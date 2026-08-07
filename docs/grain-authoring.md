@@ -206,9 +206,23 @@ empty netns.
   `HTTPS_PROXY` (a platform forward proxy on a bind-mounted UDS).
   Most stacks honor it (Go, Python httpx, Node undici); verify yours
   does, or it gets `ENETUNREACH`.
+- **UDP rides the same socket.** The bridge also serves a SOCKS5
+  proxy — `$DARUDE_SOCKS_PROXY` (socks5h: the proxy resolves, your
+  grain still does no DNS) — whose UDP ASSOCIATE relays datagrams
+  through the platform proxy's `ASSOCIATE` verb: DHT, UDP trackers,
+  STUN. Same allowlist and SSRF filter; recording is per distinct
+  host per association. One deliberate divergence: any-host UDP
+  permits *public* bare-IP destinations (swarm protocols address
+  peers by IP:port), where TCP CONNECT keeps refusing literals unless
+  allowlisted. IPv4 only for now, and inbound is reply-routing only —
+  your grain is never a listening peer. Configure the app explicitly
+  (it is deliberately not in `ALL_PROXY` — HTTP clients that honor
+  that var often can't speak SOCKS).
 - Pin the allowlist when you can (`egress: [api.openai.com]`);
   `egress: true` still rides the proxy (SSRF/metadata targets
-  blocked, every connection a `net.egress` audit row).
+  blocked, every connection a `net.egress` audit row). Allowlist
+  entries can be scoped per transport with a `tcp:` / `udp:` prefix
+  (`udp:tracker.example.org`); bare entries cover both.
 - The bridge's `egress-bridge: warning: could not bring up lo` log
   line is benign under gVisor — loopback works regardless.
 - **Synchronous first-fetch is a UX trap**: miniflux fetches a feed

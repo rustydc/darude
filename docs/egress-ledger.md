@@ -29,8 +29,19 @@ gets stamped is the instance's **egress mode**:
   (`'admin-grant'`) never prompt — that consent already happened at
   install/grant time. Flipping a grain back to auto retires its stale
   prompts.
+- **all**: the recording opt-out. Enforcement is unchanged — the
+  allowlist, SSRF filter, and blocks still apply per connection — but
+  allowed connections leave no per-connection audit row and no ledger
+  row. This is for grains whose egress is a peer swarm (a torrent
+  client talking to thousands of ephemeral IPs): per-host rows are
+  noise at that cardinality, and a ledger write per dial is real cost.
+  Denied attempts are still audited and recorded — rare and
+  high-signal — and the mode flip itself lands in the audit stream
+  (`egress.mode all`), so the *decision* to stop watching stays
+  visible even though the traffic doesn't. Pre-emptive blocks keep
+  working (they're consulted live, not derived from the ledger).
 
-Either mode, the row also records: `first_seen` / `last_seen`,
+In the recording modes (auto/prompt), the row also records: `first_seen` / `last_seen`,
 `ok_count` / `denied_count` (denied attempts are recorded too — a
 grain repeatedly probing hosts it can't reach is exactly the signal
 you want surfaced), and blocks:
@@ -95,3 +106,11 @@ ledger stays the visibility layer that makes later tightening
 informed: run the grain in auto, read its real egress surface, then
 flip to prompt (already-approved rows keep working) or narrow the
 manifest.
+
+UDP egress (the proxy's `ASSOCIATE` relay) records through the same
+approval flow, but its unit is the distinct host per association, not
+the datagram — and a swarm-scale UDP grain is exactly what **all**
+mode exists for. Two prompt-mode notes: a *named* UDP destination
+parks pending like any TCP host, while a bare-IP destination under an
+any-host manifest is refused outright rather than parked — a peer
+swarm would flood the consent queue with addresses nobody can review.

@@ -42,7 +42,15 @@
 //     the row parks as pending, the owner gets pinged, and approval
 //     opens the host on the next connection. Hosts the manifest
 //     allowlist names (author-declared, installer-accepted) and
-//     admin-granted private literals never prompt. An admin/owner can
+//     admin-granted private literals never prompt. In **all** mode
+//     everything the policy permits is pre-approved and allowed
+//     connections go unrecorded — no audit row, no ledger row — the
+//     owner's opt-out for grains whose egress is a peer swarm
+//     (thousands of ephemeral IPs would drown both surfaces, and a
+//     ledger write per dial is real cost). Enforcement is untouched:
+//     the allowlist, SSRF filter, and blocks still apply, denied
+//     attempts still audit and record (rare, high-signal), and the
+//     mode flip itself is audited. An admin/owner can
 //     also block any entry (or pre-emptively block or approve a
 //     host/wildcard never contacted); approvals, blocks, and the mode
 //     are consulted live per connection, same as private-egress
@@ -53,6 +61,31 @@
 // platform never sees plaintext prompts or keys, only the host it's
 // asked to reach. That keeps egress control orthogonal to the
 // secret-minimization the membrane is built around.
+//
+// ## UDP: the ASSOCIATE verb
+//
+// CONNECT is TCP-shaped; peer-to-peer protocols (BitTorrent DHT, UDP
+// trackers, uTP) need datagrams. `ASSOCIATE * HTTP/1.1` upgrades the
+// UDS stream to a datagram relay: after the 200, both directions carry
+// length-prefixed frames (see `read_frame`), each naming a destination
+// (grain→proxy) or source (proxy→grain) plus one UDP payload. One
+// association = one host-side UDP socket, so replies route back the
+// way NAT does it — the grain can be a functioning DHT node without
+// ever holding a routable port. Policy is per *datagram destination*:
+// the same allowlist (scoped by `udp:`/`tcp:` entry prefixes; bare
+// entries cover both), the same SSRF filter, the same live blocks
+// (re-read every few seconds on a live association). One deliberate
+// divergence from CONNECT: under an "any host" policy a PUBLIC IP
+// literal destination is permitted — swarm protocols hand back bare
+// IP:port pairs, and refusing literals would refuse the use case. The
+// SSRF floor is identical (private/metadata ranges stay blocked), so
+// the loosening grants only the public internet — which an any-host
+// grain already reaches by name over TCP. Recording is per distinct
+// host per association, not per datagram; 'all' mode mutes allowed
+// hosts here exactly as it does connections. Denied datagrams are
+// dropped silently (UDP has no per-datagram error channel) — the
+// ledger row is the observable. IPv4 only for now: the association
+// socket is v4, and v6-only destinations resolve as unreachable.
 //
 // Today an empty allowlist still permits any (public) host — the
 // `egress: true` legacy shape — so this is a strict tightening: nothing
@@ -71,12 +104,35 @@ pub struct EgressPolicy {
     /// Host allowlist. Empty = any host (still SSRF-filtered + audited).
     /// Entries may be exact (`api.openai.com`), apex+subdomain wildcards
     /// (`*.openai.com` or `.openai.com`), or — to permit a raw IP
-    /// literal target — the literal itself (`1.2.3.4`). Private-range
+    /// literal target — the literal itself (`1.2.3.4`). An entry may be
+    /// scoped to one transport with a `tcp:` or `udp:` prefix
+    /// (`udp:tracker.example.org`); a bare entry covers both. Private-range
     /// literals here still resolve BLOCKED: only an admin `private_egress`
     /// grant (checked per connection against the broker) opens a private
     /// range, and the hard-blocked ranges (loopback, link-local/metadata,
     /// multicast, …) are refused no matter what.
     pub allow: Vec<String>,
+}
+
+/// Which transport a policy check is for — allowlist entries can be
+/// scoped per transport with `tcp:` / `udp:` prefixes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Proto {
+    Tcp,
+    Udp,
+}
+
+/// The host part of allowlist `entry` if it applies to `proto`; None
+/// when the entry is scoped to the other transport.
+fn entry_for_proto(entry: &str, proto: Proto) -> Option<&str> {
+    let e = entry.trim();
+    if let Some(h) = e.strip_prefix("tcp:") {
+        (proto == Proto::Tcp).then_some(h)
+    } else if let Some(h) = e.strip_prefix("udp:") {
+        (proto == Proto::Udp).then_some(h)
+    } else {
+        Some(e)
+    }
 }
 
 impl EgressPolicy {
@@ -94,6 +150,7 @@ enum Deny {
     Unresolvable,
     DomainBlocked,
     ApprovalPending,
+    UdpPromptIpLiteral,
 }
 
 impl Deny {
@@ -108,6 +165,10 @@ impl Deny {
             Deny::Unresolvable => "host did not resolve",
             Deny::DomainBlocked => "host blocked for this grain (egress domain ledger)",
             Deny::ApprovalPending => "host awaiting owner egress approval (prompt mode)",
+            Deny::UdpPromptIpLiteral => {
+                "bare-IP UDP refused in prompt mode (a peer swarm can't be \
+                 approved host-by-host — use auto or all mode)"
+            }
         }
     }
 
@@ -194,6 +255,13 @@ async fn handle_conn(
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("");
 
+    // ASSOCIATE upgrades the stream to a UDP datagram relay; it manages
+    // its own policy snapshot (refreshed while the association lives),
+    // so it branches before the per-connection reads below.
+    if method.eq_ignore_ascii_case("ASSOCIATE") {
+        return handle_associate(client, rest, policy, broker, subject).await;
+    }
+
     // The instance's live admin-granted private hosts, read fresh per
     // connection (one indexed query) so a revoke applies to the NEXT
     // connection — no restart. A read failure fails closed: no grants.
@@ -205,7 +273,10 @@ async fn handle_conn(
     // allowlist; losing them must not take working egress down) and
     // the mode falls back to auto.
     let states = broker.egress_states_for_instance(&subject).unwrap_or_default();
-    let prompt = broker.egress_mode(&subject).map(|m| m == "prompt").unwrap_or(false);
+    let mode = broker.egress_mode(&subject).unwrap_or_else(|_| "auto".to_string());
+    let prompt = mode == "prompt";
+    // 'all' mutes recording for allowed traffic only — see should_record.
+    let quiet = mode == "all";
 
     if method.eq_ignore_ascii_case("CONNECT") {
         // target = host:port
@@ -213,11 +284,15 @@ async fn handle_conn(
         let result = resolve_checked(&host, port, &policy, &private_allow, &states, prompt).await;
         // TOFU ledger: remember every host this grain asked for —
         // allowed (stamping the auto/manifest approval), denied, or
-        // parked pending the owner.
-        let _ = broker.record_egress_contact(&subject, &host, contact_of(&result));
+        // parked pending the owner. 'all' mode skips the allowed rows.
+        if should_record(quiet, result.is_ok()) {
+            let _ = broker.record_egress_contact(&subject, &host, contact_of(&result));
+        }
         match result {
             Ok((upstream, _)) => {
-                audit(&broker, &subject, format!("CONNECT {host}:{port}"), AuditStatus::Ok, None);
+                if !quiet {
+                    audit(&broker, &subject, format!("CONNECT {host}:{port}"), AuditStatus::Ok, None);
+                }
                 client
                     .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
                     .await?;
@@ -249,16 +324,20 @@ async fn handle_conn(
         let path = if slash < after.len() { &after[slash..] } else { "/" };
         let (host, port) = split_host_port(authority, 80);
         let result = resolve_checked(&host, port, &policy, &private_allow, &states, prompt).await;
-        let _ = broker.record_egress_contact(&subject, &host, contact_of(&result));
+        if should_record(quiet, result.is_ok()) {
+            let _ = broker.record_egress_contact(&subject, &host, contact_of(&result));
+        }
         match result {
             Ok((mut upstream, _)) => {
-                audit(
-                    &broker,
-                    &subject,
-                    format!("{method} http://{host}:{port}{path}"),
-                    AuditStatus::Ok,
-                    None,
-                );
+                if !quiet {
+                    audit(
+                        &broker,
+                        &subject,
+                        format!("{method} http://{host}:{port}{path}"),
+                        AuditStatus::Ok,
+                        None,
+                    );
+                }
                 // Rewrite the request line to origin-form and replay the
                 // remaining headers + any buffered body verbatim.
                 let rest_of_head = &head_str[request_line.len()..]; // starts with \r\n…
@@ -288,6 +367,288 @@ async fn handle_conn(
             .await?;
         Ok(())
     }
+}
+
+// ── ASSOCIATE: the UDP relay ─────────────────────────────────────────
+//
+// Frame format, both directions, after the 200:
+//
+//   [u16 addr_len][addr utf8][u16 data_len][data]
+//
+// grain→proxy: addr is the destination ("host:port" — a name the proxy
+// resolves, or an IP literal as swarm protocols hand back).
+// proxy→grain: addr is the source ("ip:port"). Lengths are big-endian;
+// a UDP payload always fits u16.
+
+/// Read one datagram frame; Ok(None) on a clean EOF at a frame boundary.
+async fn read_frame<R: AsyncReadExt + Unpin>(
+    r: &mut R,
+) -> std::io::Result<Option<(String, Vec<u8>)>> {
+    let mut len = [0u8; 2];
+    match r.read_exact(&mut len).await {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let mut addr = vec![0u8; u16::from_be_bytes(len) as usize];
+    r.read_exact(&mut addr).await?;
+    r.read_exact(&mut len).await?;
+    let mut data = vec![0u8; u16::from_be_bytes(len) as usize];
+    r.read_exact(&mut data).await?;
+    let addr = String::from_utf8(addr)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "non-utf8 frame addr"))?;
+    Ok(Some((addr, data)))
+}
+
+/// Write one datagram frame (single write_all: frames from concurrent
+/// sources must not interleave).
+async fn write_frame<W: AsyncWriteExt + Unpin>(
+    w: &mut W,
+    addr: &str,
+    data: &[u8],
+) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(4 + addr.len() + data.len());
+    buf.extend_from_slice(&(addr.len() as u16).to_be_bytes());
+    buf.extend_from_slice(addr.as_bytes());
+    buf.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    buf.extend_from_slice(data);
+    w.write_all(&buf).await
+}
+
+/// One UDP association: policy inputs (re-read every few seconds so a
+/// block or mode flip lands on a live association — the TCP path's
+/// consult-per-connection discipline, approximated for a long-lived
+/// stream without a broker query per datagram), the per-association
+/// resolve cache, and once-per-host reporting dedup (an association's
+/// audit/ledger unit is the distinct host, never the datagram).
+struct AssocState {
+    broker: Arc<Broker>,
+    subject: String,
+    private_allow: Vec<String>,
+    states: Vec<EgressDomainState>,
+    mode: String,
+    refreshed: std::time::Instant,
+    resolved: std::collections::HashMap<String, std::net::SocketAddr>,
+    reported: std::collections::HashSet<(String, bool)>,
+}
+
+const ASSOC_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl AssocState {
+    fn new(broker: Arc<Broker>, subject: String) -> Self {
+        let private_allow = broker.private_egress_for_instance(&subject).unwrap_or_default();
+        let states = broker.egress_states_for_instance(&subject).unwrap_or_default();
+        let mode = broker.egress_mode(&subject).unwrap_or_else(|_| "auto".to_string());
+        Self {
+            broker,
+            subject,
+            private_allow,
+            states,
+            mode,
+            refreshed: std::time::Instant::now(),
+            resolved: Default::default(),
+            reported: Default::default(),
+        }
+    }
+
+    fn maybe_refresh(&mut self) {
+        if self.refreshed.elapsed() < ASSOC_REFRESH {
+            return;
+        }
+        self.refreshed = std::time::Instant::now();
+        // Same failure semantics as the per-connection reads: grants
+        // fail closed (empty), states/mode fail open to the last known
+        // (losing the ledger must not take working egress down).
+        self.private_allow = self.broker.private_egress_for_instance(&self.subject).unwrap_or_default();
+        if let Ok(s) = self.broker.egress_states_for_instance(&self.subject) {
+            self.states = s;
+        }
+        if let Ok(m) = self.broker.egress_mode(&self.subject) {
+            self.mode = m;
+        }
+    }
+
+    /// Policy-check one outbound datagram and forward it. A denied
+    /// datagram is dropped silently — UDP has no per-datagram error
+    /// channel; the ledger/audit row (first denial per host) is the
+    /// observable.
+    async fn forward(
+        &mut self,
+        udp: &tokio::net::UdpSocket,
+        policy: &EgressPolicy,
+        dest: &str,
+        data: &[u8],
+    ) {
+        self.maybe_refresh();
+        let (host, port) = split_host_port(dest, 0);
+        if port == 0 {
+            return; // no default port for UDP — destinations are explicit
+        }
+        let quiet = self.mode == "all";
+        match self.resolve_udp(&host, port, policy).await {
+            Ok((addr, via)) => {
+                if self.reported.insert((host.clone(), true)) && should_record(quiet, true) {
+                    let _ = self.broker.record_egress_contact(
+                        &self.subject,
+                        &host,
+                        EgressContact::Allowed { via },
+                    );
+                    audit(
+                        &self.broker,
+                        &self.subject,
+                        format!("UDP {host}:{port}"),
+                        AuditStatus::Ok,
+                        None,
+                    );
+                }
+                let _ = udp.send_to(data, addr).await;
+            }
+            Err(d) => {
+                if self.reported.insert((host.clone(), false)) {
+                    // Denials always record (should_record(quiet, false)).
+                    let contact = if matches!(d, Deny::ApprovalPending) {
+                        EgressContact::Pending
+                    } else {
+                        EgressContact::Denied
+                    };
+                    let _ = self.broker.record_egress_contact(&self.subject, &host, contact);
+                    audit(
+                        &self.broker,
+                        &self.subject,
+                        format!("UDP {host}:{port}"),
+                        AuditStatus::Error,
+                        Some(d.reason().to_string()),
+                    );
+                }
+            }
+        }
+    }
+
+    /// The UDP flavor of `resolve_checked`: classify one datagram
+    /// destination, prompt-gate it, resolve (cached per association),
+    /// SSRF-filter. IPv4 only — the association socket is v4.
+    async fn resolve_udp(
+        &mut self,
+        host: &str,
+        port: u16,
+        policy: &EgressPolicy,
+    ) -> Result<(std::net::SocketAddr, &'static str), Deny> {
+        if state_matches(host, &self.states, |s| s.blocked) {
+            return Err(Deny::DomainBlocked);
+        }
+        let prompt = self.mode == "prompt";
+        let target = check_host(host, policy, &self.private_allow, Proto::Udp)?;
+        let via = match target {
+            Target::AnyHostName => {
+                if prompt && !state_matches(host, &self.states, |s| s.approved) {
+                    return Err(Deny::ApprovalPending);
+                }
+                "auto"
+            }
+            Target::AnyHostIpLiteral => {
+                if prompt {
+                    return Err(Deny::UdpPromptIpLiteral);
+                }
+                "auto"
+            }
+            Target::AllowlistedName | Target::AllowlistedIpLiteral => "manifest",
+            Target::PrivateGranted => "admin-grant",
+        };
+        let key = format!("{host}:{port}");
+        if let Some(addr) = self.resolved.get(&key) {
+            return Ok((*addr, via));
+        }
+        let allow_private = target == Target::PrivateGranted;
+        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|_| Deny::Unresolvable)?
+            .collect();
+        let mut saw_blocked = false;
+        for addr in addrs {
+            if !addr.is_ipv4() {
+                continue;
+            }
+            if ip_is_blocked(addr.ip(), allow_private) {
+                saw_blocked = true;
+                continue;
+            }
+            self.resolved.insert(key, addr);
+            return Ok((addr, via));
+        }
+        Err(if saw_blocked { Deny::BlockedAddress } else { Deny::Unresolvable })
+    }
+}
+
+/// Serve one `ASSOCIATE` upgrade: bind the association's UDP socket,
+/// answer 200, then relay frames↔datagrams until the grain closes the
+/// stream. Inbound datagrams from public sources are framed back with
+/// their source address (that's what makes DHT request/response work);
+/// private/metadata sources are dropped.
+async fn handle_associate(
+    client: UnixStream,
+    rest: Vec<u8>,
+    policy: Arc<EgressPolicy>,
+    broker: Arc<Broker>,
+    subject: String,
+) -> std::io::Result<()> {
+    let udp = match tokio::net::UdpSocket::bind(("0.0.0.0", 0)).await {
+        Ok(s) => Arc::new(s),
+        Err(e) => {
+            let mut client = client;
+            let _ = client
+                .write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\n\r\n")
+                .await;
+            return Err(e);
+        }
+    };
+    let mut assoc = AssocState::new(broker, subject);
+    // One audit row per association open — the association is the
+    // auditable unit; per-host rows follow as destinations show up.
+    if assoc.mode != "all" {
+        audit(&assoc.broker, &assoc.subject, "ASSOCIATE".to_string(), AuditStatus::Ok, None);
+    }
+    let (read_half, mut write_half) = client.into_split();
+    write_half.write_all(b"HTTP/1.1 200 Association Established\r\n\r\n").await?;
+    // `rest` (bytes buffered past the request head) is the start of the
+    // frame stream if the client pipelined.
+    let mut reader = std::io::Cursor::new(rest).chain(read_half);
+
+    let inbound = {
+        let udp = udp.clone();
+        tokio::task::spawn_local(async move {
+            let mut buf = vec![0u8; 65536];
+            loop {
+                let Ok((n, src)) = udp.recv_from(&mut buf).await else { break };
+                if ip_is_blocked(src.ip(), false) {
+                    continue;
+                }
+                if write_frame(&mut write_half, &src.to_string(), &buf[..n]).await.is_err() {
+                    break;
+                }
+            }
+        })
+    };
+
+    let result = async {
+        while let Some((dest, data)) = read_frame(&mut reader).await? {
+            assoc.forward(&udp, &policy, &dest, &data).await;
+        }
+        Ok(())
+    }
+    .await;
+    // The inbound pump holds the write half and the socket — abort it
+    // whether we ended cleanly or on a stream error, or it would sit on
+    // recv_from forever.
+    inbound.abort();
+    result
+}
+
+/// Should this contact land in the audit stream + domain ledger?
+/// `quiet` ('all' mode) mutes allowed traffic only — denials always
+/// record, whatever the mode: they're rare, high-signal, and the
+/// blocked/denied counters are how a probing grain gets noticed.
+fn should_record(quiet: bool, allowed: bool) -> bool {
+    !quiet || !allowed
 }
 
 /// Map a proxy decision to its ledger record.
@@ -320,7 +681,7 @@ async fn resolve_checked(
     if state_matches(host, states, |s| s.blocked) {
         return Err(Deny::DomainBlocked);
     }
-    let target = check_host(host, policy, private_allow)?;
+    let target = check_host(host, policy, private_allow, Proto::Tcp)?;
     let via = match target {
         Target::AnyHostName => {
             if prompt && !state_matches(host, states, |s| s.approved) {
@@ -331,6 +692,8 @@ async fn resolve_checked(
             // auto-mode first contacts.
             "auto"
         }
+        // check_host never yields this for TCP.
+        Target::AnyHostIpLiteral => "auto",
         Target::AllowlistedName | Target::AllowlistedIpLiteral => "manifest",
         Target::PrivateGranted => "admin-grant",
     };
@@ -373,6 +736,11 @@ enum Target {
     /// Name permitted only because the policy is "any host" — the one
     /// class prompt mode gates behind owner approval.
     AnyHostName,
+    /// PUBLIC IP literal permitted under an "any host" policy — UDP
+    /// only (swarm protocols address peers by bare IP:port; TCP keeps
+    /// refusing literals under any-host). Prompt mode refuses these
+    /// outright rather than flooding the consent queue.
+    AnyHostIpLiteral,
     /// Name permitted by an explicit manifest allowlist entry
     /// (author-declared, installer-accepted — never prompts).
     AllowlistedName,
@@ -384,26 +752,39 @@ enum Target {
 }
 
 /// Allowlist check on the *name* the grain asked for (pre-resolution).
+/// `proto` scopes which allowlist entries apply (`tcp:`/`udp:`
+/// prefixes; bare entries cover both) and selects the IP-literal rule:
+/// TCP refuses bare literals under an "any host" policy, UDP permits
+/// public ones (see `Target::AnyHostIpLiteral`).
 fn check_host(
     host: &str,
     policy: &EgressPolicy,
     private_allow: &[String],
+    proto: Proto,
 ) -> Result<Target, Deny> {
     let host = host.trim_end_matches('.'); // drop FQDN trailing dot
     let is_ip_literal = host.parse::<IpAddr>().is_ok()
         // bracketed IPv6 literal, e.g. [::1]
         || host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).map(|h| h.parse::<IpAddr>().is_ok()).unwrap_or(false);
+    fn applicable(entry: &String, proto: Proto) -> Option<&str> {
+        entry_for_proto(entry, proto)
+    }
 
     if is_ip_literal {
-        // IP literals bypass name allowlisting, so they must be named
-        // explicitly — never permitted by an empty ("any host") policy.
+        // IP literals bypass name allowlisting, so over TCP they must
+        // be named explicitly — never permitted by an empty ("any
+        // host") policy. Over UDP an empty policy permits public
+        // literals (the SSRF filter still applies at resolve time).
         let bare = host.trim_start_matches('[').trim_end_matches(']');
         let strip = |a: &str| a.trim_start_matches('[').trim_end_matches(']').to_string();
         if private_allow.iter().any(|a| strip(a) == bare) {
             return Ok(Target::PrivateGranted);
         }
-        if policy.allow.iter().any(|a| strip(a) == bare) {
+        if policy.allow.iter().filter_map(|e| applicable(e, proto)).any(|a| strip(a) == bare) {
             return Ok(Target::AllowlistedIpLiteral);
+        }
+        if policy.allow.is_empty() && proto == Proto::Udp {
+            return Ok(Target::AnyHostIpLiteral);
         }
         return Err(Deny::IpLiteralNotAllowlisted);
     }
@@ -411,7 +792,7 @@ fn check_host(
     if policy.allow.is_empty() {
         return Ok(Target::AnyHostName); // any host (still SSRF-filtered after resolve)
     }
-    if policy.allow.iter().any(|entry| host_matches(host, entry)) {
+    if policy.allow.iter().filter_map(|e| applicable(e, proto)).any(|entry| host_matches(host, entry)) {
         Ok(Target::AllowlistedName)
     } else {
         Err(Deny::NotAllowlisted)
@@ -573,9 +954,10 @@ mod tests {
         EgressPolicy::new(allow.iter().map(|s| s.to_string()).collect())
     }
 
-    /// check_host with no admin private-egress grants (the common case).
+    /// check_host over TCP with no admin private-egress grants (the
+    /// common case).
     fn check(host: &str, p: &EgressPolicy) -> Result<Target, Deny> {
-        check_host(host, p, &[])
+        check_host(host, p, &[], Proto::Tcp)
     }
 
     #[test]
@@ -683,19 +1065,19 @@ mod tests {
         // the rebinding attack the resolve-side check refuses.
         let p = policy(&["192.168.1.10", "1.2.3.4", "ha.example.com"]);
         let grants = vec!["192.168.1.20".to_string()];
-        assert_eq!(check_host("192.168.1.20", &p, &grants), Ok(Target::PrivateGranted));
-        assert_eq!(check_host("192.168.1.10", &p, &grants), Ok(Target::AllowlistedIpLiteral));
-        assert_eq!(check_host("1.2.3.4", &p, &grants), Ok(Target::AllowlistedIpLiteral));
-        assert_eq!(check_host("ha.example.com", &p, &grants), Ok(Target::AllowlistedName));
-        assert_eq!(check_host("192.168.1.11", &p, &grants), Err(Deny::IpLiteralNotAllowlisted));
+        assert_eq!(check_host("192.168.1.20", &p, &grants, Proto::Tcp), Ok(Target::PrivateGranted));
+        assert_eq!(check_host("192.168.1.10", &p, &grants, Proto::Tcp), Ok(Target::AllowlistedIpLiteral));
+        assert_eq!(check_host("1.2.3.4", &p, &grants, Proto::Tcp), Ok(Target::AllowlistedIpLiteral));
+        assert_eq!(check_host("ha.example.com", &p, &grants, Proto::Tcp), Ok(Target::AllowlistedName));
+        assert_eq!(check_host("192.168.1.11", &p, &grants, Proto::Tcp), Err(Deny::IpLiteralNotAllowlisted));
         // A grant also serves as the literal's name-side permit under an
         // empty ("any host") policy — no manifest entry needed. An
         // any-host name classifies distinctly (AnyHostName) — that's
         // the one class prompt mode gates.
         let any = policy(&[]);
-        assert_eq!(check_host("192.168.1.20", &any, &grants), Ok(Target::PrivateGranted));
-        assert_eq!(check_host("anything.example", &any, &grants), Ok(Target::AnyHostName));
-        assert_eq!(check_host("192.168.1.10", &any, &grants), Err(Deny::IpLiteralNotAllowlisted));
+        assert_eq!(check_host("192.168.1.20", &any, &grants, Proto::Tcp), Ok(Target::PrivateGranted));
+        assert_eq!(check_host("anything.example", &any, &grants, Proto::Tcp), Ok(Target::AnyHostName));
+        assert_eq!(check_host("192.168.1.10", &any, &grants, Proto::Tcp), Err(Deny::IpLiteralNotAllowlisted));
     }
 
     #[test]
@@ -932,6 +1314,176 @@ mod tests {
         assert!(row.pending_at.is_none());
         assert_eq!(row.denied_count, 1);
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn all_mode_mutes_allowed_traffic_only() {
+        // quiet=false (auto/prompt): everything records.
+        assert!(should_record(false, true));
+        assert!(should_record(false, false));
+        // quiet=true ('all'): allowed traffic is muted, denials record.
+        assert!(!should_record(true, true));
+        assert!(should_record(true, false));
+    }
+
+    #[tokio::test]
+    async fn all_mode_still_records_and_audits_denials() {
+        // 'all' mode is a recording opt-out, not an enforcement one: a
+        // denied target (here a non-allowlisted IP literal) is still
+        // refused, still lands in the ledger with a denied count, and
+        // never parks anything pending (there is no prompt gate to wait
+        // on). The allowed-path mute is covered by should_record above —
+        // exercising it live would need a reachable public upstream.
+        let sock = temp_sock("allmode");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        broker.set_egress_mode("inst-test", "all", "owner1").unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                start(listener, Arc::new(EgressPolicy::new(vec![])), broker.clone(), "inst-test".into());
+                let resp =
+                    connect_and_get_status(&sock, b"CONNECT 1.2.3.4:443 HTTP/1.1\r\n\r\n").await;
+                assert!(resp.contains("403 Forbidden"), "expected 403, got: {resp:?}");
+            })
+            .await;
+        assert!(broker.list_pending_egress().unwrap().is_empty());
+        let row = broker
+            .list_egress_domains()
+            .unwrap()
+            .into_iter()
+            .find(|r| r.instance_id == "inst-test" && r.host == "1.2.3.4")
+            .unwrap();
+        assert_eq!(row.denied_count, 1);
+        assert!(row.pending_at.is_none());
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[test]
+    fn udp_any_host_permits_public_literals_only() {
+        let any = policy(&[]);
+        // The one deliberate TCP/UDP divergence: swarm protocols
+        // address peers by bare IP:port, so any-host UDP admits
+        // literals (SSRF still applies at resolve time)…
+        assert_eq!(check_host("1.2.3.4", &any, &[], Proto::Udp), Ok(Target::AnyHostIpLiteral));
+        // …while TCP keeps refusing them.
+        assert_eq!(check_host("1.2.3.4", &any, &[], Proto::Tcp), Err(Deny::IpLiteralNotAllowlisted));
+        // Names classify the same both ways.
+        assert_eq!(check_host("tracker.example", &any, &[], Proto::Udp), Ok(Target::AnyHostName));
+    }
+
+    #[test]
+    fn proto_prefixes_scope_allowlist_entries() {
+        let p = policy(&["udp:tracker.example.org", "tcp:api.example.com", "both.example.com"]);
+        assert_eq!(check_host("tracker.example.org", &p, &[], Proto::Udp), Ok(Target::AllowlistedName));
+        assert_eq!(check_host("tracker.example.org", &p, &[], Proto::Tcp), Err(Deny::NotAllowlisted));
+        assert_eq!(check_host("api.example.com", &p, &[], Proto::Tcp), Ok(Target::AllowlistedName));
+        assert_eq!(check_host("api.example.com", &p, &[], Proto::Udp), Err(Deny::NotAllowlisted));
+        assert!(check_host("both.example.com", &p, &[], Proto::Udp).is_ok());
+        assert!(check_host("both.example.com", &p, &[], Proto::Tcp).is_ok());
+        // A non-empty allowlist is restrictive for both transports even
+        // when no entry applies to one — it never decays to any-host.
+        assert_eq!(check_host("1.2.3.4", &p, &[], Proto::Udp), Err(Deny::IpLiteralNotAllowlisted));
+        // Proto-scoped IP literals work too.
+        let p2 = policy(&["udp:9.9.9.9"]);
+        assert_eq!(check_host("9.9.9.9", &p2, &[], Proto::Udp), Ok(Target::AllowlistedIpLiteral));
+        assert_eq!(check_host("9.9.9.9", &p2, &[], Proto::Tcp), Err(Deny::IpLiteralNotAllowlisted));
+    }
+
+    #[tokio::test]
+    async fn frame_codec_roundtrip() {
+        let (mut a, mut b) = tokio::io::duplex(1024);
+        write_frame(&mut a, "example.com:6969", b"hello").await.unwrap();
+        write_frame(&mut a, "1.2.3.4:6881", &[]).await.unwrap();
+        drop(a);
+        assert_eq!(
+            read_frame(&mut b).await.unwrap(),
+            Some(("example.com:6969".into(), b"hello".to_vec()))
+        );
+        assert_eq!(read_frame(&mut b).await.unwrap(), Some(("1.2.3.4:6881".into(), vec![])));
+        assert_eq!(read_frame(&mut b).await.unwrap(), None); // clean EOF
+    }
+
+    #[tokio::test]
+    async fn udp_prompt_mode_parks_names_but_refuses_literals() {
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        broker.set_egress_mode("inst-test", "prompt", "owner1").unwrap();
+        let mut assoc = AssocState::new(broker, "inst-test".into());
+        let any = policy(&[]);
+        // A name gates on owner approval exactly like a TCP CONNECT…
+        assert_eq!(
+            assoc.resolve_udp("tracker.invalid", 6969, &any).await.unwrap_err(),
+            Deny::ApprovalPending
+        );
+        // …a bare literal is refused outright — a swarm would flood the
+        // consent queue, so it never parks.
+        assert_eq!(
+            assoc.resolve_udp("198.51.100.7", 6881, &any).await.unwrap_err(),
+            Deny::UdpPromptIpLiteral
+        );
+    }
+
+    #[tokio::test]
+    async fn associate_applies_policy_and_records_per_host() {
+        // End to end over the UDS: an any-host grain opens an
+        // association and sends two datagrams — one to a private
+        // literal (SSRF-blocked, recorded denied) and one to a public
+        // TEST-NET-2 literal (allowed under any-host UDP, recorded
+        // once; the packet itself vanishes into unrouted space, which
+        // is fine — recording happens before the send).
+        let sock = temp_sock("assoc");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                start(listener, Arc::new(EgressPolicy::new(vec![])), broker.clone(), "inst-test".into());
+                let mut c = UnixStream::connect(&sock).await.unwrap();
+                c.write_all(b"ASSOCIATE * HTTP/1.1\r\n\r\n").await.unwrap();
+                let mut buf = vec![0u8; 256];
+                let n = c.read(&mut buf).await.unwrap();
+                let resp = String::from_utf8_lossy(&buf[..n]);
+                assert!(resp.contains("200"), "expected 200, got: {resp:?}");
+                write_frame(&mut c, "10.0.0.1:6881", b"x").await.unwrap();
+                write_frame(&mut c, "198.51.100.7:6881", b"x").await.unwrap();
+                // Repeats must not double-record (per-host dedup).
+                write_frame(&mut c, "198.51.100.7:6881", b"y").await.unwrap();
+                // Half-close and wait for the proxy to drain the stream
+                // (its clean EOF ends the association).
+                drop(c);
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            })
+            .await;
+        let rows = broker.list_egress_domains().unwrap();
+        let denied = rows.iter().find(|r| r.host == "10.0.0.1").expect("denied row");
+        assert_eq!((denied.denied_count, denied.ok_count), (1, 0));
+        let allowed = rows.iter().find(|r| r.host == "198.51.100.7").expect("allowed row");
+        assert_eq!((allowed.ok_count, allowed.denied_count), (1, 0));
+        assert_eq!(allowed.approved_by.as_deref(), Some("auto"));
+    }
+
+    #[tokio::test]
+    async fn associate_in_all_mode_records_nothing_for_allowed() {
+        let sock = temp_sock("assoc-all");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        broker.set_egress_mode("inst-test", "all", "owner1").unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                start(listener, Arc::new(EgressPolicy::new(vec![])), broker.clone(), "inst-test".into());
+                let mut c = UnixStream::connect(&sock).await.unwrap();
+                c.write_all(b"ASSOCIATE * HTTP/1.1\r\n\r\n").await.unwrap();
+                let mut buf = vec![0u8; 256];
+                let n = c.read(&mut buf).await.unwrap();
+                assert!(String::from_utf8_lossy(&buf[..n]).contains("200"));
+                write_frame(&mut c, "198.51.100.7:6881", b"x").await.unwrap();
+                drop(c);
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            })
+            .await;
+        // The swarm host left no trace — that's the point of 'all'.
+        assert!(broker.list_egress_domains().unwrap().is_empty());
     }
 
     #[tokio::test]

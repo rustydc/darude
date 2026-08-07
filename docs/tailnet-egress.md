@@ -49,8 +49,13 @@ consumer egress ─(routed)→ egress-out.sock ─→ egress-tailscale ─→ ta
 - **`egress-out.sock`** — the data plane. Each `CONNECT host:port` from a
   routed consumer is terminated here and dialed over the tailnet with
   `tailscale::Device::dial_tcp` (a userspace [smoltcp] netstack stream),
-  then spliced to the consumer with `copy_bidirectional`. Before a node
-  has joined it fail-clears with `503 Tailnet Not Connected` — never a
+  then spliced to the consumer with `copy_bidirectional`. The platform
+  proxy's UDP verb is terminated too: each `ASSOCIATE` gets one
+  tailnet-side UDP socket (`Device::listen_packet`) relaying the
+  datagram frames — so a routed grain reaches UDP services on tailnet
+  peers (DNS on the NAS, WireGuard behind NAT, syncthing discovery),
+  with MagicDNS names resolved in-process. Before a node has joined,
+  both verbs fail-clear with `503 Tailnet Not Connected` — never a
   hang, never a fallthrough to un-tunnelled egress.
 - **`http.sock`** — the config UI. Paste an auth key (grain-private, never
   echoed back), optionally a Headscale control URL and node hostname, hit
@@ -62,6 +67,33 @@ The node joins as an **ephemeral leaf**: `accept_routes = false`,
 doesn't reshape your tailnet, and an abandoned grain reaps its own node.
 The node key persists in the grain's state dir, so a restart rejoins as
 the same node.
+
+## Full-tunnel: public egress via an exit node
+
+By default a leaf reaches only tailnet-local addresses — peers and their
+MagicDNS names. Set the config's optional **exit node** field (an exit
+node's tailnet IP or MagicDNS name — a peer that ran `tailscale up
+--advertise-exit-node`) and the fork installs that peer's advertised
+default route (`0.0.0.0/0`): now *public* internet traffic egresses
+through the exit node's origin IP instead of being dropped as un-routed.
+This is the answer to "can I route public UDP over the tailnet?" — yes,
+through an exit node, and because the default route lives in the smoltcp
+netstack it covers **both** transports at once: the provider's `CONNECT`
+TCP dials and the `ASSOCIATE` UDP relay both follow it with no data-plane
+change. So a grain routed through a tailnet provider whose exit node is
+set gets a full tunnel — public DHT, UDP trackers, arbitrary TCP — out
+of the exit node's IP, with the consumer's home/platform IP never in the
+swarm.
+
+Selection is `exit_node`-only (independent of `accept_routes`, which
+stays off — the default route rides the exit-node pick, not the
+subnet-route accept), and the selector is re-resolved against the live
+peer set on each netmap change. A typo'd or absent exit node resolves to
+nothing and **fails closed**: public traffic is dropped while tailnet
+peers stay reachable — never a fallthrough to un-tunnelled egress. It is
+still the user's own tailnet and own exit node (admin-free, the SSH-key
+authority tier), and the unaudited-crypto caveat above applies with more
+force the moment real internet traffic rides it.
 
 ## Why a vendored fork
 

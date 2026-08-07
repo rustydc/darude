@@ -1067,7 +1067,10 @@ impl Broker {
     // allowed contact stamps its own approval — the ledger is the
     // audit of those auto-approvals; in 'prompt' mode a host permitted
     // only by an "any host" policy is parked pending until the
-    // instance's owner approves it. Approvals, blocks, and the mode
+    // instance's owner approves it; in 'all' mode allowed contacts are
+    // pre-approved and go unrecorded — the owner's opt-out for
+    // swarm-scale grains (P2P) whose per-host rows would be noise —
+    // while denied contacts still record. Approvals, blocks, and the mode
     // are consulted live per connection, so every decision cuts (or
     // opens) the next connection — the sever discipline. Blocks and
     // approvals can also be created pre-emptively, before first
@@ -1158,7 +1161,8 @@ impl Broker {
 
     /// An instance's egress mode: 'prompt' = new domains need owner
     /// approval; 'auto' (the default, absent a row) = first contact
-    /// self-approves.
+    /// self-approves; 'all' = everything the policy permits proceeds
+    /// with no per-host recording (denials still record).
     pub fn egress_mode(&self, instance_id: &str) -> Result<String> {
         self.db.with(|c| {
             c.query_row(
@@ -1175,8 +1179,10 @@ impl Broker {
     /// Owner/admin sets an instance's egress mode. Consulted live per
     /// connection, so the switch applies to the next connection.
     pub fn set_egress_mode(&self, instance_id: &str, mode: &str, set_by: &str) -> Result<()> {
-        if mode != "auto" && mode != "prompt" {
-            return Err(anyhow::anyhow!("egress mode must be 'auto' or 'prompt', got {mode:?}"));
+        if mode != "auto" && mode != "prompt" && mode != "all" {
+            return Err(anyhow::anyhow!(
+                "egress mode must be 'auto', 'prompt', or 'all', got {mode:?}"
+            ));
         }
         let now = (self.now)();
         self.db.with(|c| -> Result<()> {
@@ -4037,6 +4043,8 @@ mod tests {
         assert_eq!(b.egress_mode("inst-1").unwrap(), "auto");
         b.set_egress_mode("inst-1", "prompt", "owner1").unwrap();
         assert_eq!(b.egress_mode("inst-1").unwrap(), "prompt");
+        b.set_egress_mode("inst-1", "all", "owner1").unwrap();
+        assert_eq!(b.egress_mode("inst-1").unwrap(), "all");
         b.set_egress_mode("inst-1", "auto", "owner1").unwrap();
         assert_eq!(b.egress_mode("inst-1").unwrap(), "auto");
         assert!(b.set_egress_mode("inst-1", "yolo", "owner1").is_err());

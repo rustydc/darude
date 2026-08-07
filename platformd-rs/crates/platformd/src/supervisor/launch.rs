@@ -217,6 +217,17 @@ impl Supervisor {
             for k in ["NO_PROXY", "no_proxy"] {
                 env.push((k.to_string(), "localhost,127.0.0.1,::1".to_string()));
             }
+            // UDP-capable clients (torrent stacks and anything else
+            // that speaks SOCKS5 UDP ASSOCIATE) get the bridge's SOCKS
+            // listener. Deliberately NOT wired into ALL_PROXY: plenty
+            // of HTTP clients honor ALL_PROXY but can't speak SOCKS,
+            // so this is an explicit opt-in env the app is configured
+            // with. socks5h = the proxy resolves names; the grain
+            // still does no DNS of its own.
+            env.push((
+                "DARUDE_SOCKS_PROXY".to_string(),
+                format!("socks5h://127.0.0.1:{EGRESS_SOCKS_PORT}"),
+            ));
         }
 
         // Substitute {{workspace}} → real workspace path in the
@@ -277,6 +288,8 @@ impl Supervisor {
                 wrapped.extend([
                     "--listen".to_string(),
                     format!("127.0.0.1:{EGRESS_PROXY_PORT}"),
+                    "--socks".to_string(),
+                    format!("127.0.0.1:{EGRESS_SOCKS_PORT}"),
                     "--uds".to_string(),
                     format!("{run_base}/egress.sock"),
                 ]);
