@@ -19,7 +19,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use uuid::Uuid;
 
 pub use db::Db;
-pub use egress_scope::{pattern_matches_host, EgressScope};
+pub use egress_scope::{pattern_matches_host, EgressAuthority, EgressScope};
 pub use row::{AuditStatus, CapabilityRow, ScheduledTriggerRow};
 
 #[derive(Debug, Clone)]
@@ -1250,6 +1250,45 @@ impl Broker {
             }
         }
         Ok(out)
+    }
+
+    /// What egress authority `subject_id` has right now — the query the
+    /// forward proxy runs per connection.
+    ///
+    /// Union across the caps the subject holds, intersection down each
+    /// cap's chain. The three-way answer matters: a subject whose caps
+    /// were all severed is `Revoked` (deny), NOT `Unmanaged` (fall back to
+    /// the manifest) — collapsing those would make severing a grain's last
+    /// egress capability fail open.
+    ///
+    /// Cost note: this walks each held cap's parent chain with a query per
+    /// hop, on the per-connection path. Chains are shallow (root → grain)
+    /// so it is a handful of indexed reads, in the same budget as the
+    /// private-egress/ledger/mode reads already done per connection — but
+    /// it is the place to look first if egress-heavy grains show DB
+    /// pressure.
+    pub fn egress_authority(&self, subject_id: &str) -> Result<EgressAuthority> {
+        let held = self.held_egress_caps(subject_id)?;
+        if let Some(scope) = held
+            .into_iter()
+            .map(|(_, scope, _)| scope)
+            .reduce(|a, b| a.union(&b))
+        {
+            return Ok(EgressAuthority::Caps(scope));
+        }
+        // No LIVE caps. Distinguish "never had one" from "had one, it's
+        // gone" by looking for rows regardless of revocation.
+        let ever: bool = self.db.with(|c| -> Result<bool> {
+            Ok(c.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM capabilities c
+                    JOIN egress_scopes e ON e.cap_id = c.id
+                    WHERE c.subject_id = ?1)",
+                params![subject_id],
+                |r| r.get(0),
+            )?)
+        })?;
+        Ok(if ever { EgressAuthority::Revoked } else { EgressAuthority::Unmanaged })
     }
 
     /// May `subject_id` reach `host` — and if so, on which cap and network?
@@ -3004,6 +3043,41 @@ mod tests {
         assert!(b.effective_egress_scope(&plain).unwrap().is_none());
         assert!(b.attenuate_egress_cap(&plain, "grain-a", &hostset(&["a.com"]), None).is_err());
         assert!(b.egress_admits_host("subj", "a.com").unwrap().is_none());
+    }
+
+    #[test]
+    fn egress_authority_distinguishes_revoked_from_unmanaged() {
+        let b = fresh();
+        // Never had a cap: the caller falls back to the manifest, which is
+        // how grains predating the cap layer keep working.
+        assert_eq!(b.egress_authority("grain-x").unwrap(), EgressAuthority::Unmanaged);
+
+        let (_, root) = egress_root(&b, &EgressScope::Any);
+        let cap = b
+            .attenuate_egress_cap(&root, "grain-x", &hostset(&["a.com"]), None)
+            .unwrap();
+        assert_eq!(
+            b.egress_authority("grain-x").unwrap(),
+            EgressAuthority::Caps(hostset(&["a.com"]))
+        );
+
+        // Severed is NOT the same as never-had-one. Collapsing these would
+        // make revoking a grain's last egress cap fall back to its manifest
+        // — i.e. fail open, restoring the very authority just revoked.
+        b.sever(&cap, "revoked").unwrap();
+        assert_eq!(b.egress_authority("grain-x").unwrap(), EgressAuthority::Revoked);
+    }
+
+    #[test]
+    fn egress_authority_unions_held_caps() {
+        let b = fresh();
+        let (_, root) = egress_root(&b, &EgressScope::Any);
+        b.attenuate_egress_cap(&root, "grain-x", &hostset(&["a.com"]), None).unwrap();
+        b.attenuate_egress_cap(&root, "grain-x", &hostset(&["b.com"]), None).unwrap();
+        assert_eq!(
+            b.egress_authority("grain-x").unwrap(),
+            EgressAuthority::Caps(hostset(&["a.com", "b.com"]))
+        );
     }
 
     #[test]

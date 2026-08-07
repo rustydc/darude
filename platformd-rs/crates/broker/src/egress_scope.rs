@@ -115,6 +115,23 @@ impl EgressScope {
         }
     }
 
+    /// The scope admitted by EITHER — used to fold the caps a subject
+    /// holds. Holding two caps reaches the union of both.
+    pub fn union(&self, other: &EgressScope) -> EgressScope {
+        match (self, other) {
+            (EgressScope::Any, _) | (_, EgressScope::Any) => EgressScope::Any,
+            (EgressScope::Hosts(a), EgressScope::Hosts(b)) => {
+                let mut out = a.clone();
+                for y in b {
+                    if !out.iter().any(|x| x == y) {
+                        out.push(y.clone());
+                    }
+                }
+                EgressScope::Hosts(out)
+            }
+        }
+    }
+
     /// The scope admitted by BOTH — used to fold a chain into its effective
     /// scope. Keeps the narrower side of each overlapping pair, so
     /// `*.example.com ∩ api.example.com` is `api.example.com`.
@@ -148,12 +165,41 @@ impl EgressScope {
     }
 }
 
+/// What egress authority a subject actually has right now.
+///
+/// The three cases are distinct on purpose. Collapsing `Revoked` into
+/// `Unmanaged` would make severing a grain's last egress capability fall
+/// back to its manifest allowlist — i.e. fail OPEN, defeating the point of
+/// making egress severable.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum EgressAuthority {
+    /// Live capabilities; this scope is authoritative.
+    Caps(EgressScope),
+    /// Capability rows exist for this subject but every one is severed or
+    /// revoked. No authority — deny, never fall back.
+    Revoked,
+    /// No egress capability was ever minted for this subject: a grain that
+    /// predates the cap layer, or one with no owner to root a cap under.
+    /// The caller falls back to the manifest allowlist.
+    Unmanaged,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn hosts(v: &[&str]) -> EgressScope {
         EgressScope::Hosts(v.iter().map(|s| s.to_string()).collect())
+    }
+
+    #[test]
+    fn union_is_how_held_caps_compose() {
+        assert_eq!(hosts(&["a.com"]).union(&hosts(&["b.com"])), hosts(&["a.com", "b.com"]));
+        // Any absorbs.
+        assert_eq!(hosts(&["a.com"]).union(&EgressScope::Any), EgressScope::Any);
+        assert_eq!(EgressScope::Any.union(&hosts(&["a.com"])), EgressScope::Any);
+        // No duplicates.
+        assert_eq!(hosts(&["a.com"]).union(&hosts(&["a.com"])), hosts(&["a.com"]));
     }
 
     #[test]

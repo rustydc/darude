@@ -322,6 +322,24 @@ impl Supervisor {
         //     Protocol-blind: the consumer's CONNECT bytes go straight to
         //     the provider, which terminates them.
         if proxied_egress {
+            // Give the grain its egress CAPABILITY, derived from the
+            // manifest allowlist and attenuated under its owner's egress
+            // root (docs/egress-caps.md). From here the cap is what the
+            // proxy enforces; the manifest is only the seed, and the
+            // fallback for grains with no owner to root a cap under.
+            //
+            // A failure here is not fatal: with no cap row the grain reads
+            // as Unmanaged and keeps running on its manifest allowlist,
+            // which is exactly the pre-capability behavior.
+            let manifest_allow = grain_egress_allow(&grain);
+            if let Err(e) =
+                crate::egress::ensure_instance_egress_cap(&self.broker, &row.id, &manifest_allow)
+            {
+                tracing::warn!(
+                    instance = %&row.id[..8],
+                    "egress: could not mint capability ({e}); falling back to the manifest allowlist"
+                );
+            }
             let route = self
                 .broker
                 .egress_route_for_instance(&row.id)

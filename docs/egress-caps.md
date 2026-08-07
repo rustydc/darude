@@ -349,20 +349,31 @@ over patterns.
    Collapsed the duplicate `Target → via` match the TCP and UDP paths
    each carried, and made the authority decision unit-testable without a
    network.
-2. **Scope-carrying cap rows.** — **broker layer done; not yet
-   load-bearing.**
-   - Done: `egress_scopes` (migration 0044); the scope algebra
-     (`broker/src/egress_scope.rs` — subset, intersection, pattern
+2. ~~**Scope-carrying cap rows.**~~ — **done, and live.**
+   - `egress_scopes` (migration 0044); the scope algebra
+     (`broker/src/egress_scope.rs` — subset, union, intersection, pattern
      containment, fail-closed decode); `mint_egress_root` /
      `attenuate_egress_cap` with the subset check; `effective_egress_scope`
-     folding the live chain; `held_egress_caps` /`egress_admits_host` for
-     union-across-held-caps admission; the per-user egress root
+     folding the live chain; the per-user egress root
      (`users::ensure_user_egress_root`).
-   - **Still to do:** manifest `egress:` becoming the root scope at
-     install, and the forward proxy consulting `egress_admits_host`
-     instead of the `EgressPolicy` baked in at launch. Until that lands
-     the cap layer is inert — the proxy still enforces the launch-time
-     allowlist, so nothing has changed behaviorally.
+   - `egress::ensure_instance_egress_cap` mints a grain's cap from its
+     manifest allowlist at launch, attenuated under the owner's root and
+     trimmed to `manifest ∩ owner-root` — so an owner who narrowed their
+     own root binds a grain whose manifest asks for more, instead of
+     failing the launch.
+   - The forward proxy resolves its allowlist per connection from the
+     capability (`resolve_policy`), so severing or narrowing applies to
+     the next connection with no restart. Long-lived UDP associations
+     re-resolve on their refresh tick.
+
+   The three-way `EgressAuthority` is the load-bearing detail:
+   `Caps` (authoritative) / `Revoked` (deny) / `Unmanaged` (fall back to
+   the manifest). Collapsing `Revoked` into `Unmanaged` would make
+   severing a grain's last egress capability fall back to its manifest —
+   failing OPEN and restoring exactly the authority just revoked.
+   `Unmanaged` exists for grains with no owner to root a cap under
+   (platform singletons) and for anything predating this migration, so
+   existing installs keep working untouched.
 
    Two implementation notes worth carrying forward:
    - The egress root is minted **through the broker**, not by raw SQL
