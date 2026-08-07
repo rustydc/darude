@@ -100,6 +100,7 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (41, "0041_observer_flags.sql", include_str!("../migrations/0041_observer_flags.sql")),
     (42, "0042_saved_cap_name.sql", include_str!("../migrations/0042_saved_cap_name.sql")),
     (43, "0043_egress_routes.sql", include_str!("../migrations/0043_egress_routes.sql")),
+    (44, "0044_egress_scopes.sql", include_str!("../migrations/0044_egress_scopes.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {

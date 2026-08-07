@@ -343,14 +343,41 @@ over patterns.
 
 ## Sequencing
 
-1. **Factor `admit` / `reach`** in `platformd-foundation/src/egress.rs`.
-   Pure refactor, no behavior change, fully covered by the existing
-   egress tests. This is the seam everything else hangs on, and it is
-   worth reviewing on its own.
-2. **Scope-carrying cap rows.** The host-set column, the subset check at
-   mint, effective-scope-as-intersection down the live chain, and the
-   per-user egress root at signup. Manifest `egress:` becomes the root
-   scope at install.
+1. ~~**Factor `admit` / `reach`**~~ — **done.** `admit` (pure authority
+   decision) and `reach_direct` (DNS + floor + dial) in
+   `platformd-foundation/src/egress.rs`, composed by `resolve_checked`.
+   Collapsed the duplicate `Target → via` match the TCP and UDP paths
+   each carried, and made the authority decision unit-testable without a
+   network.
+2. **Scope-carrying cap rows.** — **broker layer done; not yet
+   load-bearing.**
+   - Done: `egress_scopes` (migration 0044); the scope algebra
+     (`broker/src/egress_scope.rs` — subset, intersection, pattern
+     containment, fail-closed decode); `mint_egress_root` /
+     `attenuate_egress_cap` with the subset check; `effective_egress_scope`
+     folding the live chain; `held_egress_caps` /`egress_admits_host` for
+     union-across-held-caps admission; the per-user egress root
+     (`users::ensure_user_egress_root`).
+   - **Still to do:** manifest `egress:` becoming the root scope at
+     install, and the forward proxy consulting `egress_admits_host`
+     instead of the `EgressPolicy` baked in at launch. Until that lands
+     the cap layer is inert — the proxy still enforces the launch-time
+     allowlist, so nothing has changed behaviorally.
+
+   Two implementation notes worth carrying forward:
+   - The egress root is minted **through the broker**, not by raw SQL
+     beside `insert_root_cap`. The broker's in-memory `parent_of` map —
+     the one `is_severed` walks — is only updated by `grant_capability`,
+     so a raw INSERT of a parented row is invisible to the sever walk
+     until restart, which would silently break the very cascade the root
+     exists for. Hence lazy-ensure rather than threading a `Broker`
+     through user creation.
+   - Root-minting and attenuation are **separately named entry points**.
+     Only `attenuate_egress_cap` enforces the subset invariant;
+     `mint_egress_root` creates unconstrained authority and its
+     authorization is the caller's job. One function with an implicit
+     "is the parent an egress cap?" branch would make bypassing the
+     invariant a plausible accident.
 3. **Shell surface.** Attenuate / widen / share / sever egress caps in
    the capabilities tab; the egress tab keeps modes and the ledger.
 4. **Transports.** `egress.transport.v1`, thin `egress-tailscale` to a

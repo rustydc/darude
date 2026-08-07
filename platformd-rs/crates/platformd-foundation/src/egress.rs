@@ -893,16 +893,11 @@ fn state_matches(
 /// wildcard `*.example.com` / `.example.com` matching the apex
 /// (`example.com`) and any subdomain (`a.b.example.com`).
 fn host_matches(host: &str, entry: &str) -> bool {
-    let host = host.to_ascii_lowercase();
-    let entry = entry.trim().to_ascii_lowercase();
-    let apex = if let Some(rest) = entry.strip_prefix("*.") {
-        rest
-    } else if let Some(rest) = entry.strip_prefix('.') {
-        rest
-    } else {
-        return host == entry;
-    };
-    host == apex || host.ends_with(&format!(".{apex}"))
+    // One definition of the platform's host-pattern semantics, shared with
+    // the egress scope algebra (broker::egress_scope). The allowlist and a
+    // capability's scope must agree on what `*.example.com` covers, or
+    // attenuation would mean something different from admission.
+    darude_broker::pattern_matches_host(entry, host)
 }
 
 /// SSRF guard: is this a non-public address the proxy must refuse?

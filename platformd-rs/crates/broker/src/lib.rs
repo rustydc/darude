@@ -9,6 +9,7 @@
 // durable side.
 
 pub mod db;
+pub mod egress_scope;
 pub mod row;
 
 use anyhow::Result;
@@ -18,6 +19,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use uuid::Uuid;
 
 pub use db::Db;
+pub use egress_scope::{pattern_matches_host, EgressScope};
 pub use row::{AuditStatus, CapabilityRow, ScheduledTriggerRow};
 
 #[derive(Debug, Clone)]
@@ -1040,6 +1042,232 @@ impl Broker {
                 None => Ok(None),
             }
         })
+    }
+
+    // --- egress as a capability (docs/egress-caps.md) ---------------------
+    //
+    // An egress capability is an ordinary `capabilities` row carrying an
+    // `egress_scopes` row: a scope (what the holder may ASK for) and a
+    // reach (which network it bottoms out on). Chaining, sever, and audit
+    // are inherited unchanged; what is new is the attenuation invariant.
+    //
+    // Two entry points, deliberately named apart so the invariant cannot be
+    // bypassed by accident:
+    //
+    //   mint_egress_root   — creates unconstrained authority. Parented to a
+    //     NON-egress cap (the user root), so there is no parent scope to
+    //     check against. This is a privileged operation: the CALLER must
+    //     authorize it (signup mints the user's root; an owner widening
+    //     past a manifest mints a new one). The broker cannot judge that
+    //     for itself, so it does not pretend to.
+    //
+    //   attenuate_egress_cap — derives a narrower cap from one that exists.
+    //     Subset-checked against the parent's EFFECTIVE scope, so it can
+    //     only ever shrink authority. This is the safe path and the one
+    //     sharing/delegation uses.
+
+    /// Mint a root egress capability — unconstrained by any parent scope.
+    ///
+    /// `parent_id` is the holder's user-root cap (a non-egress cap), so
+    /// suspending the user severs this and everything derived from it. See
+    /// the module note above: authorizing a root mint is the caller's job.
+    pub fn mint_egress_root(
+        &self,
+        subject_id: &str,
+        object_id: &str,
+        parent_id: &str,
+        scope: &EgressScope,
+        reach: &str,
+        logical: Option<&str>,
+    ) -> Result<String> {
+        let cap_id = self.grant_capability(&GrantParams {
+            subject_id: subject_id.into(),
+            object_id: object_id.into(),
+            rights: vec!["egress".into()],
+            parent_id: Some(parent_id.into()),
+            logical: logical.map(|s| s.to_string()),
+            display_tag: None,
+            offerer_username: None,
+            offer_label: None,
+            offer_interface: None,
+        })?;
+        self.put_egress_scope(&cap_id, scope, reach)?;
+        Ok(cap_id)
+    }
+
+    /// Derive an attenuated child from an existing egress capability.
+    ///
+    /// Fails unless `scope` is a subset of the parent's effective scope —
+    /// authority can only shrink. Reach is INHERITED, never chosen: a
+    /// platform cap cannot be narrowed into a transport cap, since they are
+    /// separate trees over separate networks.
+    pub fn attenuate_egress_cap(
+        &self,
+        parent_cap_id: &str,
+        subject_id: &str,
+        scope: &EgressScope,
+        display_tag: Option<&str>,
+    ) -> Result<String> {
+        let (parent_scope, reach) = match self.effective_egress_scope(parent_cap_id)? {
+            Some(v) => v,
+            None => {
+                return Err(anyhow::anyhow!(
+                    "attenuate_egress_cap: parent {parent_cap_id} is not a live egress capability"
+                ))
+            }
+        };
+        if !scope.is_subset_of(&parent_scope) {
+            return Err(anyhow::anyhow!(
+                "attenuate_egress_cap: scope is not a subset of the parent's effective scope \
+                 (attenuation may only narrow)"
+            ));
+        }
+        let object_id = self.db.with(|c| -> Result<String> {
+            Ok(c.query_row(
+                "SELECT object_id FROM capabilities WHERE id = ?1",
+                params![parent_cap_id],
+                |r| r.get(0),
+            )?)
+        })?;
+        let cap_id = self.grant_capability(&GrantParams {
+            subject_id: subject_id.into(),
+            object_id,
+            rights: vec!["egress".into()],
+            parent_id: Some(parent_cap_id.into()),
+            logical: None,
+            display_tag: display_tag.map(|s| s.to_string()),
+            offerer_username: None,
+            offer_label: None,
+            offer_interface: None,
+        })?;
+        self.put_egress_scope(&cap_id, scope, &reach)?;
+        Ok(cap_id)
+    }
+
+    fn put_egress_scope(&self, cap_id: &str, scope: &EgressScope, reach: &str) -> Result<()> {
+        let scope_col = scope.to_column();
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT INTO egress_scopes (cap_id, scope_json, reach) VALUES (?1, ?2, ?3)",
+                params![cap_id, scope_col, reach],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The scope+reach declared ON this row (not the chain). `None` when
+    /// the capability carries no egress scope — i.e. it is not an egress
+    /// capability at all.
+    pub fn egress_scope_of(&self, cap_id: &str) -> Result<Option<(EgressScope, String)>> {
+        self.db.with(|c| -> Result<Option<(EgressScope, String)>> {
+            Ok(c.query_row(
+                "SELECT scope_json, reach FROM egress_scopes WHERE cap_id = ?1",
+                params![cap_id],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .map(|(raw, reach)| (EgressScope::from_column(raw.as_deref()), reach)))
+        })
+    }
+
+    /// The scope this capability ACTUALLY carries right now: the
+    /// intersection of every egress scope on its chain, with reach taken
+    /// from the row itself.
+    ///
+    /// Returns `None` — meaning "no authority" — if the cap is severed, has
+    /// a severed ancestor, is revoked, or is not an egress capability. That
+    /// makes narrowing a parent narrow every descendant immediately, and
+    /// severing an ancestor kill the leaf, on the next connection. It is a
+    /// deliberate departure from textbook ocap (where a delegated cap is
+    /// independent once granted) and matches what the platform already does
+    /// everywhere else: authority is re-checked live, and only ever shrinks.
+    pub fn effective_egress_scope(&self, cap_id: &str) -> Result<Option<(EgressScope, String)>> {
+        // The cap must itself be an egress cap, and live.
+        let Some((own_scope, reach)) = self.egress_scope_of(cap_id)? else {
+            return Ok(None);
+        };
+        if self.is_severed(cap_id) {
+            return Ok(None);
+        }
+        let mut scope = own_scope;
+        let mut cur = cap_id.to_string();
+        // Bounded like the sever walk: nothing in the schema forbids a
+        // parent_id cycle, and this runs on the per-connection path.
+        for _ in 0..Self::MAX_SEVER_WALK {
+            let hop = self.db.with(|c| -> Result<Option<(Option<String>, Option<String>, bool)>> {
+                Ok(c.query_row(
+                    "SELECT c.parent_id, e.scope_json, e.cap_id IS NOT NULL
+                     FROM capabilities c
+                     LEFT JOIN egress_scopes e ON e.cap_id = c.id
+                     WHERE c.id = ?1 AND c.revoked_at IS NULL",
+                    params![cur],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, bool>(2)?,
+                        ))
+                    },
+                )
+                .optional()?)
+            })?;
+            // A missing or revoked row anywhere on the chain breaks it:
+            // fail closed rather than granting on a chain we can't verify.
+            let Some((parent_id, scope_json, is_egress)) = hop else {
+                return Ok(None);
+            };
+            // Non-egress ancestors (the user root) impose no host
+            // constraint; they still matter for sever, which is_severed
+            // already walked.
+            if is_egress && cur != cap_id {
+                scope = scope.intersect(&EgressScope::from_column(scope_json.as_deref()));
+            }
+            match parent_id {
+                Some(p) => cur = p,
+                None => return Ok(Some((scope, reach))),
+            }
+        }
+        tracing::error!(cap_id, "effective_egress_scope: parent chain too deep (cycle?); failing closed");
+        Ok(None)
+    }
+
+    /// Every live egress capability held by `subject_id`, with its
+    /// effective scope and reach.
+    pub fn held_egress_caps(&self, subject_id: &str) -> Result<Vec<(String, EgressScope, String)>> {
+        let ids = self.db.with(|c| -> Result<Vec<String>> {
+            let mut stmt = c.prepare(
+                "SELECT c.id FROM capabilities c
+                 JOIN egress_scopes e ON e.cap_id = c.id
+                 WHERE c.subject_id = ?1 AND c.revoked_at IS NULL",
+            )?;
+            let rows = stmt.query_map(params![subject_id], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })?;
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some((scope, reach)) = self.effective_egress_scope(&id)? {
+                out.push((id, scope, reach));
+            }
+        }
+        Ok(out)
+    }
+
+    /// May `subject_id` reach `host` — and if so, on which cap and network?
+    ///
+    /// Union across the caps the subject holds, intersection down each
+    /// cap's chain: holding more authority reaches more places, and every
+    /// path is individually attenuated and individually severable.
+    pub fn egress_admits_host(
+        &self,
+        subject_id: &str,
+        host: &str,
+    ) -> Result<Option<(String, String)>> {
+        for (cap_id, scope, reach) in self.held_egress_caps(subject_id)? {
+            if scope.contains_host(host) {
+                return Ok(Some((cap_id, reach)));
+            }
+        }
+        Ok(None)
     }
 
     /// Every live route, for the owner's egress dashboard:
@@ -2653,6 +2881,141 @@ mod tests {
         let row = b.get_capability(&id).unwrap().unwrap();
         assert_eq!(row.subject_id, "subj");
         assert!(row.revoked_at.is_none());
+    }
+
+    // --- egress as a capability (docs/egress-caps.md) ---------------------
+
+    fn hostset(v: &[&str]) -> EgressScope {
+        EgressScope::Hosts(v.iter().map(|s| s.to_string()).collect())
+    }
+
+    /// A user root (non-egress) with an egress root beneath it — the
+    /// signup shape.
+    fn egress_root(b: &Broker, scope: &EgressScope) -> (String, String) {
+        let user_root = grant(b, None);
+        let root = b
+            .mint_egress_root("user-1", "user-1", &user_root, scope, "platform", Some("egress-root"))
+            .unwrap();
+        (user_root, root)
+    }
+
+    #[test]
+    fn attenuation_may_only_narrow() {
+        let b = fresh();
+        let (_, root) = egress_root(&b, &hostset(&["*.example.com"]));
+        // Narrowing is fine.
+        let child = b
+            .attenuate_egress_cap(&root, "grain-a", &hostset(&["api.example.com"]), None)
+            .unwrap();
+        assert_eq!(
+            b.effective_egress_scope(&child).unwrap().unwrap().0,
+            hostset(&["api.example.com"])
+        );
+        // Widening past the parent is refused — that is what makes this
+        // attenuation rather than an arbitrary re-grant.
+        assert!(b
+            .attenuate_egress_cap(&root, "grain-b", &hostset(&["evil.com"]), None)
+            .is_err());
+        assert!(b
+            .attenuate_egress_cap(&root, "grain-b", &EgressScope::Any, None)
+            .is_err());
+        // Nor may a child re-widen beyond ITS parent.
+        assert!(b
+            .attenuate_egress_cap(&child, "grain-c", &hostset(&["other.example.com"]), None)
+            .is_err());
+    }
+
+    #[test]
+    fn effective_scope_is_the_intersection_down_the_chain() {
+        let b = fresh();
+        let (_, root) = egress_root(&b, &EgressScope::Any);
+        let mid = b
+            .attenuate_egress_cap(&root, "grain-a", &hostset(&["*.example.com", "other.com"]), None)
+            .unwrap();
+        let leaf = b
+            .attenuate_egress_cap(&mid, "grain-b", &hostset(&["api.example.com"]), None)
+            .unwrap();
+        assert_eq!(
+            b.effective_egress_scope(&leaf).unwrap().unwrap().0,
+            hostset(&["api.example.com"])
+        );
+
+        // Narrowing an ANCESTOR narrows the leaf live, with no re-grant:
+        // authority only ever shrinks. Here the mid cap is re-scoped to a
+        // branch that no longer covers the leaf's host.
+        b.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE egress_scopes SET scope_json = ?1 WHERE cap_id = ?2",
+                params![hostset(&["other.com"]).to_column(), mid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            b.effective_egress_scope(&leaf).unwrap().unwrap().0,
+            hostset(&[]),
+            "leaf must lose the host its ancestor stopped covering"
+        );
+    }
+
+    #[test]
+    fn severing_an_ancestor_kills_the_leaf() {
+        let b = fresh();
+        let (user_root, root) = egress_root(&b, &EgressScope::Any);
+        let leaf = b
+            .attenuate_egress_cap(&root, "grain-a", &hostset(&["api.example.com"]), None)
+            .unwrap();
+        assert!(b.effective_egress_scope(&leaf).unwrap().is_some());
+        // Severing the USER root — suspending the account — takes the
+        // whole egress subtree with it, for free, via the existing walk.
+        b.sever(&user_root, "suspended").unwrap();
+        assert!(b.effective_egress_scope(&leaf).unwrap().is_none());
+        assert!(b.egress_admits_host("grain-a", "api.example.com").unwrap().is_none());
+    }
+
+    #[test]
+    fn admission_is_the_union_across_held_caps() {
+        let b = fresh();
+        let (_, root) = egress_root(&b, &EgressScope::Any);
+        // One grain holding two separately-attenuated caps reaches the
+        // union of both, and each stays independently severable.
+        let a = b
+            .attenuate_egress_cap(&root, "grain-a", &hostset(&["api.example.com"]), None)
+            .unwrap();
+        let c = b
+            .attenuate_egress_cap(&root, "grain-a", &hostset(&["other.com"]), None)
+            .unwrap();
+        assert!(b.egress_admits_host("grain-a", "api.example.com").unwrap().is_some());
+        assert!(b.egress_admits_host("grain-a", "other.com").unwrap().is_some());
+        assert!(b.egress_admits_host("grain-a", "nope.com").unwrap().is_none());
+        // Severing one leaves the other standing.
+        b.sever(&a, "revoked").unwrap();
+        assert!(b.egress_admits_host("grain-a", "api.example.com").unwrap().is_none());
+        assert!(b.egress_admits_host("grain-a", "other.com").unwrap().is_some());
+        let _ = c;
+    }
+
+    #[test]
+    fn a_non_egress_cap_has_no_egress_authority() {
+        // A plain grant carries no scope row, so it is not an egress cap
+        // and grants no egress — the scope table is what makes one.
+        let b = fresh();
+        let plain = grant(&b, None);
+        assert!(b.effective_egress_scope(&plain).unwrap().is_none());
+        assert!(b.attenuate_egress_cap(&plain, "grain-a", &hostset(&["a.com"]), None).is_err());
+        assert!(b.egress_admits_host("subj", "a.com").unwrap().is_none());
+    }
+
+    #[test]
+    fn reach_is_inherited_not_chosen() {
+        // Attenuation never picks a network: a child of a platform cap is
+        // a platform cap. Transport trees are separate trees.
+        let b = fresh();
+        let (_, root) = egress_root(&b, &EgressScope::Any);
+        let child = b
+            .attenuate_egress_cap(&root, "grain-a", &hostset(&["a.com"]), None)
+            .unwrap();
+        assert_eq!(b.effective_egress_scope(&child).unwrap().unwrap().1, "platform");
     }
 
     #[test]
