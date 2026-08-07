@@ -4,8 +4,10 @@
 # Route another grain's egress through this one and it reaches the user's
 # tailnet peers (a home NAS, a homelab box behind NAT) — no port-forward,
 # no public exposure, admin-free (the user's own key → the user's own
-# tailnet). Serves the CONNECT-over-UDS forward proxy on egress-out.sock;
-# each CONNECT is dialed over the tailnet via `Server::dial_tcp`.
+# tailnet). Serves the forward proxy on egress-out.sock: each CONNECT is
+# dialed over the tailnet via `Device::dial_tcp`, and each ASSOCIATE (the
+# platform proxy's UDP verb) relays datagrams through a tailnet-side UDP
+# socket — tailnet UDP services are reachable from a routed grain.
 #
 # Pure Rust, built on a VENDORED FORK of tailscale-rs (GeiserX): the fork
 # routes tailscale's own control + DERP TCP dials through the grain's HTTP

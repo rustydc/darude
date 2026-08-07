@@ -8,7 +8,9 @@
 //
 // Two faces, exactly like egress-filter:
 //   - egress-out.sock  — the data plane (crate::proxy). Each CONNECT is
-//                        dialed over the tailnet via `Device::dial_tcp`.
+//                        dialed over the tailnet via `Device::dial_tcp`;
+//                        each ASSOCIATE (the platform proxy's UDP verb)
+//                        relays datagrams via a tailnet-side UDP socket.
 //   - http.sock        — the config UI (paste an auth key, pick a control
 //                        server, connect) and the readiness signal.
 //

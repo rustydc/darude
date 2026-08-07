@@ -49,8 +49,13 @@ consumer egress ─(routed)→ egress-out.sock ─→ egress-tailscale ─→ ta
 - **`egress-out.sock`** — the data plane. Each `CONNECT host:port` from a
   routed consumer is terminated here and dialed over the tailnet with
   `tailscale::Device::dial_tcp` (a userspace [smoltcp] netstack stream),
-  then spliced to the consumer with `copy_bidirectional`. Before a node
-  has joined it fail-clears with `503 Tailnet Not Connected` — never a
+  then spliced to the consumer with `copy_bidirectional`. The platform
+  proxy's UDP verb is terminated too: each `ASSOCIATE` gets one
+  tailnet-side UDP socket (`Device::listen_packet`) relaying the
+  datagram frames — so a routed grain reaches UDP services on tailnet
+  peers (DNS on the NAS, WireGuard behind NAT, syncthing discovery),
+  with MagicDNS names resolved in-process. Before a node has joined,
+  both verbs fail-clear with `503 Tailnet Not Connected` — never a
   hang, never a fallthrough to un-tunnelled egress.
 - **`http.sock`** — the config UI. Paste an auth key (grain-private, never
   echoed back), optionally a Headscale control URL and node hostname, hit

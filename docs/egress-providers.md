@@ -140,8 +140,9 @@ mechanism as `session.sock`.)
   and the splice is protocol-blind, so a routed consumer's UDP lands
   on the provider too. A provider that doesn't implement ASSOCIATE
   simply fails the association — fail-closed, like everything else.
-  Neither worked provider (egress-filter, egress-tailscale) handles it
-  yet.
+  `egress-tailscale` terminates it (one tailnet-side UDP socket per
+  association — UDP services on tailnet peers are reachable from a
+  routed grain); `egress-filter` doesn't yet.
 - **The fast tier is intentionally skipped.** The ASSOCIATE relay is
   the *slow* UDP tier — every datagram crosses the UDS chokepoint,
   which DHT-scale traffic doesn't mind. Native-speed UDP via
