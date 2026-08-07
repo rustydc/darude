@@ -222,6 +222,10 @@ echo "dev-setup: starting platformd on $BASE"
 # gVisor tier (runs everywhere runsc works, incl. hybrid-cgroup hosts where
 # crun can't); override to exercise host-kernel crun.
 export DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}"
+# Dev/demo reach grains via the /app/<id>/ path proxy (the printed URLs
+# below); it's off by default in production because it serves grain content
+# on the shell origin. Opt in here.
+export DARUDE_PATH_PROXY="${DARUDE_PATH_PROXY:-1}"
 DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_BIND_HOST="$BIND_HOST" \
 DARUDE_WORKSPACE="$ROOT" \
   "$BIN" > "$LOG" 2>&1 &

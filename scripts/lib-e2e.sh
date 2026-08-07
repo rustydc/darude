@@ -40,7 +40,11 @@ e2e_reset() {
 # call again after killing the first instance (restart tests) — the
 # trap re-arms on the new pid.
 start_platformd() {
+  # The e2e scripts drive grains through the /app/<id>/ path proxy (curl
+  # can't do the subdomain cookie handoff), which is off by default in
+  # production. Enable it for the test server.
   DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" \
+  DARUDE_PATH_PROXY="${DARUDE_PATH_PROXY:-1}" \
   DARUDE_WORKSPACE="$(pwd)" \
     "$BIN" >> "$LOG" 2>&1 &
   PLATFORMD_PID=$!

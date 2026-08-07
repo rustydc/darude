@@ -92,7 +92,7 @@
 // that worked stops working, but every connection is now namespaced,
 // filtered for SSRF, and audited.
 
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
 
 use darude_broker::{AuditInput, AuditStatus, Broker, EgressContact, EgressDomainState};
@@ -867,6 +867,34 @@ fn ip_is_blocked(ip: IpAddr, allow_private: bool) -> bool {
     !allow_private && ip_is_private(ip)
 }
 
+/// If `v6` embeds an IPv4 address the sandbox could actually reach an
+/// internal host through, return it — so the v4 rules apply to the embedded
+/// address. Covers three ways a hostile DNS record can smuggle a v4 target
+/// past a naive v6 filter:
+///   * `::ffff:a.b.c.d`  — v4-mapped (the common one)
+///   * `::a.b.c.d`       — v4-compatible (`::/96`, deprecated but still
+///                          routed on some stacks)
+///   * `64:ff9b::a.b.c.d` — the NAT64 well-known prefix (`64:ff9b::/96`);
+///                          on a host with a NAT64 gateway this reaches the
+///                          embedded v4, so `64:ff9b::7f00:1` is loopback.
+/// `Ipv6Addr::to_ipv4()` catches the first two (mapped *and* compatible);
+/// NAT64 has a non-zero high word, so it needs an explicit test.
+fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {
+    if let Some(v4) = v6.to_ipv4() {
+        return Some(v4);
+    }
+    let seg = v6.segments();
+    if seg[0] == 0x0064 && seg[1] == 0xff9b && seg[2..6].iter().all(|s| *s == 0) {
+        return Some(Ipv4Addr::new(
+            (seg[6] >> 8) as u8,
+            (seg[6] & 0xff) as u8,
+            (seg[7] >> 8) as u8,
+            (seg[7] & 0xff) as u8,
+        ));
+    }
+    None
+}
+
 /// Ranges no egress target may ever be, allowlisted or not.
 fn ip_is_hard_blocked(ip: IpAddr) -> bool {
     match ip {
@@ -877,17 +905,23 @@ fn ip_is_hard_blocked(ip: IpAddr) -> bool {
                 || (o[0] == 169 && o[1] == 254)         // link-local incl 169.254.169.254 metadata
                 || (o[0] == 192 && o[1] == 0 && o[2] == 0)     // 192.0.0.0/24 IETF
                 || (o[0] == 192 && o[1] == 0 && o[2] == 2)     // TEST-NET-1
+                || (o[0] == 192 && o[1] == 88 && o[2] == 99)   // 192.88.99/24 6to4 relay anycast
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19)) // 198.18/15 benchmarking
                 || o[0] >= 224 // multicast (224/4) + reserved/broadcast (240/4, 255…)
         }
         IpAddr::V6(v6) => {
-            // v4-mapped (::ffff:a.b.c.d) → apply v4 rules.
-            if let Some(v4) = v6.to_ipv4_mapped() {
+            // v4-mapped/compatible/NAT64 → apply the v4 rules to the target
+            // the sandbox would actually reach.
+            if let Some(v4) = embedded_ipv4(v6) {
                 return ip_is_hard_blocked(IpAddr::V4(v4));
             }
+            let seg = v6.segments();
             v6.is_loopback()
                 || v6.is_unspecified()
                 || v6.is_multicast()
-                || (v6.segments()[0] & 0xffc0) == 0xfe80 // fe80::/10 link-local
+                || (seg[0] & 0xffc0) == 0xfe80          // fe80::/10 link-local
+                || seg[0] == 0x2002                     // 2002::/16 6to4
+                || (seg[0] == 0x2001 && seg[1] == 0)    // 2001::/32 Teredo
         }
     }
 }
@@ -904,7 +938,7 @@ fn ip_is_private(ip: IpAddr) -> bool {
                 || (o[0] == 100 && (64..=127).contains(&o[1])) // 100.64/10 CGNAT
         }
         IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
+            if let Some(v4) = embedded_ipv4(v6) {
                 return ip_is_private(IpAddr::V4(v4));
             }
             (v6.segments()[0] & 0xfe00) == 0xfc00 // fc00::/7 unique-local
@@ -1013,6 +1047,37 @@ mod tests {
         for s in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255"] {
             assert!(ip_is_blocked(s.parse().unwrap(), false), "{s} should be blocked");
         }
+    }
+
+    #[test]
+    fn ssrf_blocks_reserved_v4_ranges() {
+        // 6to4 relay anycast and the benchmarking range are hard-blocked even
+        // with a grant. (TEST-NET-2/3 are left reachable on purpose — the UDP
+        // any-host tests use them as unroutable public stand-ins.)
+        for s in ["192.88.99.1", "198.18.0.1", "198.19.255.1"] {
+            assert!(ip_is_hard_blocked(s.parse().unwrap()), "{s} should be hard-blocked");
+        }
+    }
+
+    #[test]
+    fn ssrf_blocks_v6_embedded_and_transition_ranges() {
+        // v4-compatible (::a.b.c.d) smuggling loopback / metadata past the
+        // v6 branch.
+        assert!(ip_is_blocked("::7f00:1".parse().unwrap(), false)); // ::127.0.0.1
+        assert!(ip_is_blocked("::a9fe:a9fe".parse().unwrap(), false)); // ::169.254.169.254
+        // NAT64 well-known prefix embedding an internal v4.
+        assert!(ip_is_blocked("64:ff9b::7f00:1".parse().unwrap(), false)); // loopback
+        assert!(ip_is_blocked("64:ff9b::a9fe:a9fe".parse().unwrap(), false)); // metadata
+        // NAT64-embedded RFC1918: private, so refused for a resolved name
+        // (the default, allow_private=false) just like a bare 10.0.0.1.
+        assert!(ip_is_blocked("64:ff9b::a00:1".parse().unwrap(), false));
+        assert!(ip_is_private("64:ff9b::a00:1".parse().unwrap()));
+        // 6to4 and Teredo transition ranges.
+        assert!(ip_is_blocked("2002::1".parse().unwrap(), false));
+        assert!(ip_is_blocked("2001:0:1234::1".parse().unwrap(), false));
+        // A real global v6 that merely starts with 0x2001 (documentation
+        // 2001:db8::/32 is fine to reach as far as SSRF is concerned).
+        assert!(!ip_is_hard_blocked("2001:db8::1".parse().unwrap()));
     }
 
     #[test]

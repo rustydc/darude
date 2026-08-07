@@ -78,6 +78,19 @@ provider brings its own transport to a *user-owned* network (a tailnet),
 which is the user's own authority (the SSH-key tier). A one-hop routing
 cycle is rejected at set time; the supervisor also ignores a self-route.
 
+**But the consumer's own allowlist is NOT preserved.** Routing splices the
+consumer's CONNECT bytes straight to the provider (`launch.rs`), so the
+consumer's *own* manifest `egress: [hosts]` allowlist, its SSRF filter, and
+its per-connection `net.egress` audit rows no longer apply — only the
+provider's egress does. A grain that declared a narrow `egress:
+[api.example.com]` and is then routed through a provider with a broader (or
+empty) allowlist is **widened** to whatever the provider permits, and its
+per-domain ledger goes quiet (the provider keeps its own). The SSRF/LAN
+*floor* above still holds; the per-consumer *ceiling* is handed to the
+provider. Routing is an owner action, so this is a deliberate delegation of
+the consumer's egress policy — but it is a widening, not a narrowing, and
+should be read that way when choosing a provider.
+
 ## Providing egress: the manifest + the socket
 
 A provider grain declares `egress_provider: true` (lets the route API

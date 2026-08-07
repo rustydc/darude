@@ -1,6 +1,6 @@
 name: ci
 
-# Primary CI gate for the workspace. Six jobs:
+# Primary CI gate for the workspace. Seven jobs (the last advisory-only):
 #
 #   lint — `cargo clippy -D warnings` over the workspace (policy allows
 #          live in [workspace.lints.clippy]) plus `shellcheck -S warning`
@@ -47,6 +47,11 @@ name: ci
 #          and only warns when absent) — the seal needs runsc, which hosted
 #          runners can't run reliably (see the e2e job). fail-fast: false so
 #          one app's upstream hiccup doesn't mask the others; non-required.
+#
+#   supply-chain — `cargo audit` (RustSec advisories) over Cargo.lock,
+#          including the vendored capnp/capnp-rpc/geiserx_ts_* forks.
+#          Advisory-only (continue-on-error) until the forks are triaged;
+#          tighten to a hard gate once the baseline is clean.
 
 on:
   pull_request:
@@ -410,3 +415,31 @@ jobs:
           f="apps/${{ matrix.app }}/img.tar"
           [ -s "$f" ] || { echo "missing or empty: $f"; exit 1; }
           echo "ok: $f ($(du -h "$f" | cut -f1))"
+
+  # cargo audit — RustSec advisory scan over Cargo.lock, including the
+  # vendored capnp/capnp-rpc and geiserx_ts_* forks. Advisory-only for now
+  # (continue-on-error): it SURFACES advisories in the CI log without gating
+  # merges, because the vendored forks haven't been triaged against the DB.
+  # Once the baseline is clean (or known advisories are pinned in an
+  # audit.toml ignore list), drop continue-on-error to make this a hard gate.
+  supply-chain:
+    runs-on: ubuntu-latest
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cargo cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: cargo-audit-${{ runner.os }}-${{ hashFiles('platformd-rs/Cargo.lock') }}
+          restore-keys: cargo-audit-${{ runner.os }}-
+
+      - name: Install cargo-audit
+        run: cargo install cargo-audit --locked
+
+      - name: cargo audit
+        working-directory: platformd-rs
+        run: cargo audit

@@ -346,6 +346,23 @@ impl Supervisor {
                     );
                 }
                 Some(provider_id) => {
+                    // KNOWN LIMITATION: routing splices the consumer's CONNECT
+                    // bytes straight to the provider, so the consumer's OWN
+                    // manifest allowlist (`grain_egress_allow`), its SSRF/LAN
+                    // filter, and its per-connection `net.egress` audit rows are
+                    // NOT applied here — only the provider's egress is. The
+                    // safety FLOOR still holds (the provider's own egress runs
+                    // through crate::egress::start, so SSRF/metadata/LAN are
+                    // refused there), but a grain that declared a narrow
+                    // `egress: [one.host]` and is then routed through an
+                    // empty-allowlist provider (e.g. egress-filter pass-through)
+                    // is silently widened to "any host" with no per-consumer
+                    // audit trail. Routing a grain is an owner action, so this
+                    // is a deliberate handoff of the consumer's egress policy to
+                    // the provider — but it is a real widening, so it must never
+                    // be presented as preserving the consumer's allowlist. See
+                    // docs/egress-providers.md.
+                    //
                     // Make sure the provider is up so its egress-out.sock
                     // exists. Spawned (not awaited) — it's best-effort (a
                     // not-yet-ready provider just fails the first

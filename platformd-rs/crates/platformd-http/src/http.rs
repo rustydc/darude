@@ -276,17 +276,27 @@ fn now_millis() -> i64 {
         .unwrap_or(0)
 }
 
-fn session_cookie(token: &str) -> HeaderValue {
+/// `; Secure` when the shell is served over https, so the session bearer is
+/// never attached to a plaintext request. `state.public_scheme` is the
+/// authority on the deployment's external scheme (it is `https` behind a TLS
+/// terminator even though platformd itself listens on http).
+fn cookie_secure(state: &AppState) -> bool {
+    state.public_scheme.eq_ignore_ascii_case("https")
+}
+
+fn session_cookie(token: &str, secure: bool) -> HeaderValue {
     let max_age = 7 * 24 * 3600;
+    let sec = if secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}"
+        "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{sec}"
     ))
     .expect("static cookie")
 }
 
-fn clear_cookie() -> HeaderValue {
+fn clear_cookie(secure: bool) -> HeaderValue {
+    let sec = if secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
-        "{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0"
+        "{SESSION_COOKIE_NAME}=; HttpOnly; SameSite=Lax; Path=/; Max-Age=0{sec}"
     ))
     .unwrap()
 }
@@ -550,22 +560,93 @@ struct LoginPayload {
     next: Option<String>,
 }
 
+// Online-guessing defenses for the password login. Each verify is a
+// deliberately expensive scrypt hash (32 MiB), so unbounded attempts are both
+// a credential-guessing oracle and a self-inflicted CPU DoS. We cap
+// consecutive failures per handle within a rolling window; a success clears
+// the counter. State is process-global (fine for a single-node platform) and
+// held only across a synchronous map op, never an await.
+const LOGIN_MAX_FAILS: u32 = 10;
+const LOGIN_WINDOW_MS: i64 = 15 * 60 * 1000;
+
+fn login_throttle() -> &'static std::sync::Mutex<HashMap<String, (u32, i64)>> {
+    static M: std::sync::OnceLock<std::sync::Mutex<HashMap<String, (u32, i64)>>> =
+        std::sync::OnceLock::new();
+    M.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// True if `handle` has hit the failure cap inside the current window.
+fn login_locked_out(handle: &str) -> bool {
+    let now = now_millis();
+    let mut m = login_throttle().lock().unwrap();
+    match m.get(handle).copied() {
+        Some((_, first)) if now - first > LOGIN_WINDOW_MS => {
+            m.remove(handle);
+            false
+        }
+        Some((count, _)) => count >= LOGIN_MAX_FAILS,
+        None => false,
+    }
+}
+
+fn login_record_failure(handle: &str) {
+    let now = now_millis();
+    let mut m = login_throttle().lock().unwrap();
+    let e = m.entry(handle.to_string()).or_insert((0, now));
+    if now - e.1 > LOGIN_WINDOW_MS {
+        *e = (0, now);
+    }
+    e.0 += 1;
+}
+
+fn login_clear_failures(handle: &str) {
+    login_throttle().lock().unwrap().remove(handle);
+}
+
+/// A fixed valid scrypt hash used to equalize timing when the handle doesn't
+/// exist, so a missing user can't be told from a wrong password by response
+/// latency (no user-enumeration oracle). Computed once.
+fn dummy_password_hash() -> &'static str {
+    static H: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    H.get_or_init(|| {
+        darude_platformd_lib::auth::hash_password("darude-timing-equalizer").unwrap_or_default()
+    })
+}
+
 async fn route_login_post(
     State(state): State<AppState>,
     Json(body): Json<LoginPayload>,
 ) -> Response {
-    let u = match get_user_by_handle(&state.db, &body.handle) {
-        Ok(Some(u)) => u,
-        Ok(None) => return err(StatusCode::UNAUTHORIZED, "invalid credentials"),
+    let handle_key = body.handle.trim().to_ascii_lowercase();
+    if login_locked_out(&handle_key) {
+        return err(
+            StatusCode::TOO_MANY_REQUESTS,
+            "too many failed attempts; try again later",
+        );
+    }
+    // Resolve the user + hash, but ALWAYS run exactly one scrypt verify —
+    // against the real hash when present, a dummy otherwise — so timing
+    // doesn't leak whether the handle exists.
+    let found = match get_user_by_handle(&state.db, &body.handle) {
+        Ok(Some(u)) => match get_password_hash(&state.db, &u.id) {
+            Ok(Some(h)) => Some((u, h)),
+            _ => None,
+        },
+        Ok(None) => None,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let hash = match get_password_hash(&state.db, &u.id) {
-        Ok(Some(h)) => h,
-        _ => return err(StatusCode::UNAUTHORIZED, "invalid credentials"),
+    let authed = match &found {
+        Some((_, hash)) => verify_password(&body.password, hash),
+        None => {
+            verify_password(&body.password, dummy_password_hash());
+            false
+        }
     };
-    if !verify_password(&body.password, &hash) {
+    let Some((u, _)) = found.filter(|_| authed) else {
+        login_record_failure(&handle_key);
         return err(StatusCode::UNAUTHORIZED, "invalid credentials");
-    }
+    };
+    login_clear_failures(&handle_key);
     let session = match create_session(&state.db, &u.id, None) {
         Ok(s) => s,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -580,7 +661,7 @@ async fn route_login_post(
         }),
     );
     resp.headers_mut()
-        .insert("set-cookie", session_cookie(&session.id));
+        .insert("set-cookie", session_cookie(&session.id, cookie_secure(&state)));
     resp
 }
 
@@ -590,7 +671,7 @@ async fn route_logout(State(state): State<AppState>, headers: HeaderMap) -> Resp
         let _ = delete_session(&state.db, tok);
     }
     let mut resp = json(StatusCode::OK, serde_json::json!({ "ok": true }));
-    resp.headers_mut().insert("set-cookie", clear_cookie());
+    resp.headers_mut().insert("set-cookie", clear_cookie(cookie_secure(&state)));
     resp
 }
 
@@ -643,7 +724,7 @@ async fn route_setup_post(
         serde_json::json!({ "ok": true, "user": sanitize_user(&user, None) }),
     );
     resp.headers_mut()
-        .insert("set-cookie", session_cookie(&session.id));
+        .insert("set-cookie", session_cookie(&session.id, cookie_secure(&state)));
     resp
 }
 
@@ -1112,16 +1193,43 @@ async fn wake_via(
     }
 }
 
+/// Is the legacy `/app/<id>/` path proxy enabled? OFF by default; opt in
+/// with `DARUDE_PATH_PROXY=1`. Read once.
+///
+/// The path proxy serves grain-controlled content on the SHELL origin, where
+/// the `Path=/` session cookie is attached — so any JS a grain serves could
+/// `fetch('/api/…', {credentials})` and act as the user (account takeover from
+/// inside the sandbox). Production reaches grains only via per-grain
+/// subdomains (`route_grain_subdomain`), which are a separate origin. The
+/// path proxy exists only for the curl-driven e2e/dev scripts, which can't do
+/// the subdomain cookie handoff; those set the env var. It must never be on
+/// in a real deployment.
+fn path_proxy_enabled() -> bool {
+    static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ENABLED.get_or_init(|| {
+        matches!(
+            std::env::var("DARUDE_PATH_PROXY").ok().as_deref(),
+            Some("1") | Some("true") | Some("yes")
+        )
+    })
+}
+
 /// /app/<instance_id>/<rest...> — legacy port-based grain reverse
 /// proxy. Mirrors the TS dispatchGrain shape but reached via shell
 /// path rather than subdomain. Subdomain dispatch (grain.rs) is the
-/// production-shape; this path stays for the e2e script's URLs.
+/// production-shape; this path stays for the e2e script's URLs and is
+/// gated behind `DARUDE_PATH_PROXY` (see `path_proxy_enabled`).
 async fn route_app_proxy(
     State(state): State<AppState>,
     headers: HeaderMap,
     axum::extract::Path((instance_id, rest)): axum::extract::Path<(String, String)>,
     req: Request<Body>,
 ) -> Response {
+    // Off by default: grain content on the shell origin is an account-takeover
+    // vector (see path_proxy_enabled). Production uses subdomains.
+    if !path_proxy_enabled() {
+        return err(StatusCode::NOT_FOUND, "not found");
+    }
     // Reserved app-internal namespace. The wave grain (and any future
     // app that follows the same shape) exposes admin endpoints under
     // /_darude/* that are reachable only from sibling processes inside
@@ -3623,7 +3731,7 @@ async fn route_shared_redeem(
         .body(Body::empty())
         .unwrap();
     if let Some(s) = anon_session {
-        resp.headers_mut().insert("set-cookie", session_cookie(&s.id));
+        resp.headers_mut().insert("set-cookie", session_cookie(&s.id, cookie_secure(&state)));
     }
     resp
 }
@@ -3688,7 +3796,7 @@ async fn route_signup_with_token(
             "routeUrl": route_url,
         }),
     );
-    resp.headers_mut().insert("set-cookie", session_cookie(&session.id));
+    resp.headers_mut().insert("set-cookie", session_cookie(&session.id, cookie_secure(&state)));
     resp
 }
 
@@ -4418,9 +4526,10 @@ async fn route_api_attach_observer(
 // If the user lacks access to the grain, returns 403 directly.
 
 // Verify `user_id` may reach the grain identified by `slug` (its
-// route_host) and mint the redeem URL carrying a single-use handoff
-// token. Shared by the redirect (/_handoff) and JSON (/api/grain-handoff)
-// entry points.
+// route_host) and mint the redeem URL carrying a short-lived handoff
+// token (HMAC + exp, replayable within its TTL — see handoff.rs, not
+// single-use). Shared by the redirect (/_handoff) and JSON
+// (/api/grain-handoff) entry points.
 fn build_handoff_url(
     state: &AppState,
     user_id: &str,
@@ -5730,6 +5839,32 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
     use tower::ServiceExt;
+
+    #[test]
+    fn session_cookie_marks_secure_only_over_https() {
+        let insecure = session_cookie("tok", false);
+        assert!(!insecure.to_str().unwrap().contains("Secure"));
+        let secure = session_cookie("tok", true);
+        assert!(secure.to_str().unwrap().contains("; Secure"));
+        // Clearing keeps the attribute in sync so a Secure cookie can be
+        // cleared by browsers that require it.
+        assert!(clear_cookie(true).to_str().unwrap().contains("; Secure"));
+        assert!(!clear_cookie(false).to_str().unwrap().contains("Secure"));
+    }
+
+    #[test]
+    fn login_throttle_locks_after_cap_and_clears_on_success() {
+        // Unique handle so the process-global map doesn't collide with other
+        // tests.
+        let h = "throttle-test-handle-alpha";
+        assert!(!login_locked_out(h));
+        for _ in 0..LOGIN_MAX_FAILS {
+            login_record_failure(h);
+        }
+        assert!(login_locked_out(h), "locked after {LOGIN_MAX_FAILS} failures");
+        login_clear_failures(h);
+        assert!(!login_locked_out(h), "a success clears the lockout");
+    }
 
     #[test]
     fn http_route_gate_matches_rights_or_owner() {

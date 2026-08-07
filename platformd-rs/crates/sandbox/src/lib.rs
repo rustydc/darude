@@ -194,6 +194,22 @@ pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
         "namespaces": [
             { "type": "pid" }, { "type": "network" }, { "type": "ipc" },
             { "type": "uts" }, { "type": "mount" }
+        ],
+        // Hide the kernel-info side channels a hostile grain could read and
+        // make the sensitive /proc control surfaces read-only. Under gVisor
+        // the sentry already synthesizes a restricted /proc so these are
+        // belt-and-suspenders; under crun (the host-kernel tier) they are the
+        // real defense against a grain reading /proc/kcore or writing
+        // /proc/sysrq-trigger. This is the standard runc/crun default set.
+        "maskedPaths": [
+            "/proc/acpi", "/proc/asound", "/proc/kcore", "/proc/keys",
+            "/proc/latency_stats", "/proc/timer_list", "/proc/timer_stats",
+            "/proc/sched_debug", "/proc/scsi", "/sys/firmware",
+            "/sys/devices/virtual/powercap"
+        ],
+        "readonlyPaths": [
+            "/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys",
+            "/proc/sysrq-trigger"
         ]
     });
     if !resources.is_empty() {
@@ -208,6 +224,12 @@ pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
             "env": env,
             "cwd": spec.cwd,
             "terminal": false,
+            // A grain never needs to gain privilege via a setuid/setgid binary
+            // or file capabilities. Forbidding it closes the main in-sandbox
+            // escalation path on the crun tier (no-op under gVisor). Grains
+            // that must drop TO a lower uid (miniflux's Postgres) do so via
+            // CAP_SETUID, which is unaffected by noNewPrivileges.
+            "noNewPrivileges": true,
             "capabilities": {
                 "bounding": granted_caps, "effective": granted_caps,
                 "inheritable": empty_caps, "permitted": granted_caps
@@ -420,6 +442,20 @@ mod tests {
         for set in ["bounding", "effective", "inheritable", "permitted"] {
             assert_eq!(c["process"]["capabilities"][set], serde_json::json!([]));
         }
+    }
+
+    #[test]
+    fn oci_config_hardens_crun_tier() {
+        // no_new_privileges + masked/readonly /proc paths harden the
+        // host-kernel (crun) tier; a no-op under gVisor but load-bearing there.
+        let c = build_oci_config(&base_oci());
+        assert_eq!(c["process"]["noNewPrivileges"], serde_json::json!(true));
+        let masked = c["linux"]["maskedPaths"].as_array().unwrap();
+        assert!(masked.iter().any(|p| p == "/proc/kcore"));
+        assert!(masked.iter().any(|p| p == "/sys/firmware"));
+        let ro = c["linux"]["readonlyPaths"].as_array().unwrap();
+        assert!(ro.iter().any(|p| p == "/proc/sys"));
+        assert!(ro.iter().any(|p| p == "/proc/sysrq-trigger"));
     }
 
     #[test]

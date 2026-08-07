@@ -5,13 +5,23 @@
 // Browser-correctness forbids that cookie from reaching a grain
 // subdomain (basic-chat-XXX.localhost). To bridge, the grain bounces
 // unauth'd requests to /_handoff on the shell, which (with the shell
-// session in hand) mints a single-use signed token and redirects to
+// session in hand) mints a short-lived signed token and redirects to
 // the grain's /_handoff_redeem. That endpoint validates the token,
 // sets a *grain-scoped* cookie, and forwards to the original path.
 //
 // Tokens + grain cookies are both HMAC-signed payloads keyed by the
 // server_salt — short-lived, transparent (no DB row), revocation is
 // purely via the broker (checkAppAccess on every grain request).
+//
+// NOT single-use. Validation is pure HMAC + `exp` with no server-side
+// nonce/consumption record, so a handoff token is REPLAYABLE for its full
+// HANDOFF_TTL_MS window, and it travels in the redeem URL's query string
+// (browser history, Referer on any subresource the grain loads, proxy
+// logs). The mitigations are the short TTL and that a replay only re-mints
+// the same grain-scoped cookie the holder already obtained — it grants no
+// authority the broker wouldn't grant on the next request anyway. Making it
+// truly one-shot would need a redeemed-nonce table; keep the TTL tight
+// until then.
 
 use base64::Engine;
 use hmac::{Hmac, Mac};
