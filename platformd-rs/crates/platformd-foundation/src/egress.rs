@@ -524,41 +524,23 @@ impl AssocState {
         }
     }
 
-    /// The UDP flavor of `resolve_checked`: classify one datagram
-    /// destination, prompt-gate it, resolve (cached per association),
-    /// SSRF-filter. IPv4 only — the association socket is v4.
+    /// The UDP flavor of `resolve_checked`: ADMIT the destination (the
+    /// same shared decision the TCP path uses), then reach it on the
+    /// platform network — resolving once per association and caching the
+    /// address, since a datagram stream re-targets the same hosts
+    /// constantly. IPv4 only: the association socket is v4.
     async fn resolve_udp(
         &mut self,
         host: &str,
         port: u16,
         policy: &EgressPolicy,
     ) -> Result<(std::net::SocketAddr, &'static str), Deny> {
-        if state_matches(host, &self.states, |s| s.blocked) {
-            return Err(Deny::DomainBlocked);
-        }
         let prompt = self.mode == "prompt";
-        let target = check_host(host, policy, &self.private_allow, Proto::Udp)?;
-        let via = match target {
-            Target::AnyHostName => {
-                if prompt && !state_matches(host, &self.states, |s| s.approved) {
-                    return Err(Deny::ApprovalPending);
-                }
-                "auto"
-            }
-            Target::AnyHostIpLiteral => {
-                if prompt {
-                    return Err(Deny::UdpPromptIpLiteral);
-                }
-                "auto"
-            }
-            Target::AllowlistedName | Target::AllowlistedIpLiteral => "manifest",
-            Target::PrivateGranted => "admin-grant",
-        };
+        let adm = admit(host, policy, &self.private_allow, &self.states, prompt, Proto::Udp)?;
         let key = format!("{host}:{port}");
         if let Some(addr) = self.resolved.get(&key) {
-            return Ok((*addr, via));
+            return Ok((*addr, adm.via));
         }
-        let allow_private = target == Target::PrivateGranted;
         let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
             .await
             .map_err(|_| Deny::Unresolvable)?
@@ -568,12 +550,12 @@ impl AssocState {
             if !addr.is_ipv4() {
                 continue;
             }
-            if ip_is_blocked(addr.ip(), allow_private) {
+            if ip_is_blocked(addr.ip(), adm.allow_private) {
                 saw_blocked = true;
                 continue;
             }
             self.resolved.insert(key, addr);
-            return Ok((addr, via));
+            return Ok((addr, adm.via));
         }
         Err(if saw_blocked { Deny::BlockedAddress } else { Deny::Unresolvable })
     }
@@ -660,28 +642,63 @@ fn contact_of<T>(result: &Result<(T, &'static str), Deny>) -> EgressContact {
     }
 }
 
-/// Apply policy to a host, resolve it, SSRF-filter the addresses, and
-/// connect — returning the open upstream stream (plus the approval
-/// stamp for the ledger) or a `Deny`. `private_allow` is the
-/// instance's live admin-granted private hosts (`private_egress`
-/// rows); `states` the instance's live ledger states (`egress_domains`
-/// rows) — a blocked entry overrides everything, even a private-egress
-/// grant. With `prompt` set, a name permitted only by an "any host"
-/// policy additionally needs a ledger approval; hosts the manifest
-/// names and admin-granted literals never prompt (they were consented
-/// to at install/grant time).
-async fn resolve_checked(
+// ---------------------------------------------------------------------------
+// ADMIT / REACH.
+//
+// One outbound connection is two separable decisions, and keeping them
+// apart is what lets the same authority check serve different networks:
+//
+//   ADMIT — may this grain ASK for this host? Decided purely on the
+//     requested host string against the policy, the admin grants, and
+//     the ledger. No DNS, no I/O, no notion of where the bytes will
+//     actually go. Shared by TCP and UDP (they used to carry duplicate
+//     copies of this match).
+//
+//   REACH — can this destination be dialed, and on which network? This
+//     is where DNS happens and where the SSRF/LAN floor applies, because
+//     both are properties of the *network being dialed*, not of the
+//     authority. `reach_direct` is the platform's own network.
+//
+// Today there is exactly one reach (the platform's). The split is what
+// makes a second one (a grain-provided transport — a tailnet, a VPN)
+// a matter of choosing a reach rather than bypassing the whole proxy,
+// which is what routing does now. See docs/egress-caps.md.
+// ---------------------------------------------------------------------------
+
+/// The outcome of ADMIT: this grain is authorized to *attempt* this
+/// host. Carries the two things the reach step needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Admission {
+    /// Approval provenance, stamped on the ledger row:
+    /// `"auto"` | `"manifest"` | `"admin-grant"`.
+    via: &'static str,
+    /// Whether this target's classification unlocks the private ranges
+    /// at resolve time. Only an admin-granted IP literal ever does.
+    allow_private: bool,
+}
+
+/// ADMIT — the authority decision for one outbound destination. Pure:
+/// nothing here resolves, dials, or touches the network.
+///
+/// `private_allow` is the instance's live admin-granted private hosts
+/// (`private_egress` rows); `states` the instance's live ledger states
+/// (`egress_domains` rows) — a blocked entry overrides everything, even
+/// a private-egress grant. With `prompt` set, a name permitted only by
+/// an "any host" policy additionally needs a ledger approval; hosts the
+/// manifest names and admin-granted literals never prompt (they were
+/// consented to at install/grant time).
+fn admit(
     host: &str,
-    port: u16,
     policy: &EgressPolicy,
     private_allow: &[String],
     states: &[EgressDomainState],
     prompt: bool,
-) -> Result<(TcpStream, &'static str), Deny> {
+    proto: Proto,
+) -> Result<Admission, Deny> {
     if state_matches(host, states, |s| s.blocked) {
         return Err(Deny::DomainBlocked);
     }
-    let target = check_host(host, policy, private_allow, Proto::Tcp)?;
+    let target = check_host(host, policy, private_allow, proto)?;
     let via = match target {
         Target::AnyHostName => {
             if prompt && !state_matches(host, states, |s| s.approved) {
@@ -692,18 +709,37 @@ async fn resolve_checked(
             // auto-mode first contacts.
             "auto"
         }
-        // check_host never yields this for TCP.
-        Target::AnyHostIpLiteral => "auto",
+        Target::AnyHostIpLiteral => {
+            // UDP-only (check_host never yields this for TCP): a bare
+            // literal can't be parked for host-by-host consent — a peer
+            // swarm would flood the queue — so prompt mode refuses it
+            // outright rather than pending it.
+            if prompt {
+                return Err(Deny::UdpPromptIpLiteral);
+            }
+            "auto"
+        }
         Target::AllowlistedName | Target::AllowlistedIpLiteral => "manifest",
         Target::PrivateGranted => "admin-grant",
     };
-    // Only an admin-granted IP literal may sit in a private range —
-    // the grant names the exact address, so nothing is resolved on the
+    // Only an admin-granted IP literal may sit in a private range — the
+    // grant names the exact address, so nothing is resolved on the
     // grain's behalf. Manifest allowlist entries never get this (a
     // manifest is author/installer-controlled), and names never get
-    // this: a public name resolving to a private address is exactly
-    // the rebinding attack this check refuses.
-    let allow_private = target == Target::PrivateGranted;
+    // this: a public name resolving to a private address is exactly the
+    // rebinding attack the resolve-side check refuses.
+    Ok(Admission { via, allow_private: target == Target::PrivateGranted })
+}
+
+/// REACH, platform network — resolve the host ourselves, apply the
+/// SSRF/LAN floor to every resolved address, and dial the first that
+/// survives.
+///
+/// Resolving here (rather than letting the grain hand us an address) and
+/// connecting to the *resolved* `SocketAddr` without re-resolving is what
+/// closes the DNS-rebinding window: there is no gap between the address
+/// we checked and the address we dial.
+async fn reach_direct(host: &str, port: u16, allow_private: bool) -> Result<TcpStream, Deny> {
     let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
         .await
         .map_err(|_| Deny::Unresolvable)?
@@ -718,7 +754,7 @@ async fn resolve_checked(
             continue;
         }
         if let Ok(s) = TcpStream::connect(addr).await {
-            return Ok((s, via));
+            return Ok(s);
         }
     }
     if saw_blocked {
@@ -726,6 +762,21 @@ async fn resolve_checked(
     } else {
         Err(Deny::Unresolvable)
     }
+}
+
+/// ADMIT then REACH for one TCP connection: the open upstream stream
+/// plus the approval stamp for the ledger, or the refusal.
+async fn resolve_checked(
+    host: &str,
+    port: u16,
+    policy: &EgressPolicy,
+    private_allow: &[String],
+    states: &[EgressDomainState],
+    prompt: bool,
+) -> Result<(TcpStream, &'static str), Deny> {
+    let adm = admit(host, policy, private_allow, states, prompt, Proto::Tcp)?;
+    let stream = reach_direct(host, port, adm.allow_private).await?;
+    Ok((stream, adm.via))
 }
 
 /// What kind of target passed the name-side check — only an
@@ -1143,6 +1194,83 @@ mod tests {
         assert_eq!(check_host("192.168.1.20", &any, &grants, Proto::Tcp), Ok(Target::PrivateGranted));
         assert_eq!(check_host("anything.example", &any, &grants, Proto::Tcp), Ok(Target::AnyHostName));
         assert_eq!(check_host("192.168.1.10", &any, &grants, Proto::Tcp), Err(Deny::IpLiteralNotAllowlisted));
+    }
+
+    // --- ADMIT: the authority decision, now testable without a network ---
+
+    fn blocked(host: &str) -> EgressDomainState {
+        EgressDomainState { host: host.into(), approved: false, blocked: true }
+    }
+    fn approved(host: &str) -> EgressDomainState {
+        EgressDomainState { host: host.into(), approved: true, blocked: false }
+    }
+
+    #[test]
+    fn admit_stamps_provenance_and_unlocks_private_only_for_grants() {
+        let p = policy(&["api.example.com", "1.2.3.4"]);
+        let grants = vec!["192.168.1.20".to_string()];
+        // A manifest-named host is "manifest" and never unlocks private.
+        let a = admit("api.example.com", &p, &grants, &[], false, Proto::Tcp).unwrap();
+        assert_eq!((a.via, a.allow_private), ("manifest", false));
+        let a = admit("1.2.3.4", &p, &grants, &[], false, Proto::Tcp).unwrap();
+        assert_eq!((a.via, a.allow_private), ("manifest", false));
+        // Only an admin-granted literal carries allow_private — the one
+        // classification that may sit in a private range at resolve time.
+        let a = admit("192.168.1.20", &p, &grants, &[], false, Proto::Tcp).unwrap();
+        assert_eq!((a.via, a.allow_private), ("admin-grant", true));
+        // An any-host policy stamps "auto" and still never unlocks private.
+        let a = admit("anything.example", &policy(&[]), &[], &[], false, Proto::Tcp).unwrap();
+        assert_eq!((a.via, a.allow_private), ("auto", false));
+    }
+
+    #[test]
+    fn admit_blocked_ledger_entry_overrides_everything() {
+        // A block beats a manifest entry AND an admin grant — it is the
+        // owner's kill switch for one host, so nothing outranks it.
+        let p = policy(&["api.example.com"]);
+        let grants = vec!["192.168.1.20".to_string()];
+        assert_eq!(
+            admit("api.example.com", &p, &grants, &[blocked("api.example.com")], false, Proto::Tcp),
+            Err(Deny::DomainBlocked)
+        );
+        assert_eq!(
+            admit("192.168.1.20", &p, &grants, &[blocked("192.168.1.20")], false, Proto::Tcp),
+            Err(Deny::DomainBlocked)
+        );
+    }
+
+    #[test]
+    fn admit_prompt_mode_gates_only_any_host_names() {
+        let any = policy(&[]);
+        let named = policy(&["api.example.com"]);
+        let grants = vec!["192.168.1.20".to_string()];
+        // An any-host name needs a ledger approval in prompt mode…
+        assert_eq!(
+            admit("anything.example", &any, &[], &[], true, Proto::Tcp),
+            Err(Deny::ApprovalPending)
+        );
+        // …and passes once approved.
+        let a = admit("anything.example", &any, &[], &[approved("anything.example")], true, Proto::Tcp)
+            .unwrap();
+        assert_eq!(a.via, "auto");
+        // Manifest hosts and admin grants never prompt — that consent
+        // happened at install/grant time.
+        assert_eq!(admit("api.example.com", &named, &[], &[], true, Proto::Tcp).unwrap().via, "manifest");
+        assert_eq!(admit("192.168.1.20", &any, &grants, &[], true, Proto::Tcp).unwrap().via, "admin-grant");
+    }
+
+    #[test]
+    fn admit_udp_bare_literal_refused_in_prompt_mode() {
+        // A swarm of bare literals can't be parked host-by-host, so
+        // prompt mode refuses outright rather than pending. (TCP never
+        // reaches this class — check_host refuses unlisted literals.)
+        let any = policy(&[]);
+        assert_eq!(
+            admit("9.9.9.9", &any, &[], &[], true, Proto::Udp),
+            Err(Deny::UdpPromptIpLiteral)
+        );
+        // In auto mode the same datagram target is allowed.
+        assert_eq!(admit("9.9.9.9", &any, &[], &[], false, Proto::Udp).unwrap().via, "auto");
     }
 
     #[test]
