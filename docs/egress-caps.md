@@ -1,0 +1,381 @@
+# Egress as a capability
+
+> **Status: design proposal, not implemented.** This describes a target
+> model for egress authority. The shipped system is documented in
+> [`egress-ledger.md`](egress-ledger.md),
+> [`egress-providers.md`](egress-providers.md),
+> [`private-egress.md`](private-egress.md), and
+> [`tailnet-egress.md`](tailnet-egress.md); this doc supersedes the
+> authority model in the last two. Nothing here is live yet.
+
+Paths below are relative to `platformd-rs/crates/`.
+
+## The diagnosis
+
+Every authority in Darude is a capability — owning a grain, a share, a
+powerbox introduction, an agent's delegated repo access. All of them are
+rows in the same `capabilities` table, chained by `parent_id`, severed
+transitively, audited per call. [`cap-lifecycle.md`](cap-lifecycle.md)
+walks one through its whole life.
+
+**Egress is the exception.** A grain's egress is a Unix socket bound into
+its sandbox, served by a forward proxy whose policy — the manifest
+allowlist — is baked in at launch. Holding the socket *is* holding the
+authority (that part is right, and physically enforced), but the policy
+attached to it lives outside the capability lattice. It cannot be
+attenuated, cannot be delegated, cannot be severed, and does not appear
+in the capabilities tab.
+
+Every known wart follows from that one gap:
+
+- **Routing drops the allowlist.** An owner routing a grain's egress
+  through a provider gets `spawn_egress_route_splice` — a raw
+  `copy_bidirectional` to the provider's socket, dialed by filesystem
+  path, outside the broker. The consumer's allowlist, ledger, and audit
+  rows all vanish because the connection never crosses the membrane.
+- **`egress-filter` exists at all.** Its entire value is a *runtime-
+  editable, severable allowlist*. To deliver that it stands up a whole
+  grain with its own egress, receives the consumer's bytes, filters
+  them, and forwards them out through a second copy of the same platform
+  proxy it was duplicating. It is a workaround for having no way to plug
+  owner policy into egress.
+- **Admin `private_egress` grants.** A separate, admin-only,
+  IP-literal-shaped authorization mechanism, invented because the
+  allowlist could not express "reach this one LAN host" safely.
+
+Make egress a capability and all three dissolve.
+
+`docs/plan.md` reserved exactly this. Its authority model is
+`authority := { secret, egress: false | true, caps: [...] }` — with
+"later: an allowlist of hosts" — over a set-inclusion lattice where "the
+only honest cross-component statements are subset statements." The
+allowlist *is* the attenuation axis. This completes the original design
+rather than adding to it.
+
+## The capability
+
+An egress capability is a pair:
+
+```text
+egress cap := {
+  scope : any | [host patterns]   # what the holder may ASK for
+  reach : platform | transport(G) # which network it bottoms out on
+}
+```
+
+The two axes are orthogonal, and conflating them was the original
+mistake.
+
+- **Scope** is an authority statement: which hosts this holder is
+  permitted to name. Pure strings — names, wildcards, IP literals. It is
+  the attenuation axis, and it is checked as pure set logic.
+- **Reach** is a physical fact: which network the bytes actually leave
+  on. `platform` is the platform's own dial, which is SSRF/LAN-floored.
+  `transport(G)` is a grain-provided netstack (a tailnet, a VPN) that
+  reaches whatever *it* can reach.
+
+Scope never needs to know about private ranges, metadata endpoints, or
+any other floor concern. See [The floor is physics](#the-floor-is-physics).
+
+## Roots
+
+Roots are per **(user, reach)**. There is no single global egress root,
+because the authority for "the public internet" and the authority for
+"my tailnet" come from different places.
+
+| Root | Parent | Scope | Minted |
+| --- | --- | --- | --- |
+| `egress-root(user)` | the user's root cap | `any` (public, floored) | at signup, beside `insert_root_cap` |
+| `egress-root(user, G)` | **the user's owner cap on grain G** | `any` (on G's network) | lazily, on first delegation of G's reach |
+
+The platform root is minted at signup, exactly like the user root
+itself — one row, same moment, same pattern. Suspending a user severs
+their user root, which cascades to their egress root, which cascades to
+every egress cap they ever minted or shared. That falls out of the
+existing machinery.
+
+A transport's root chains under **grain ownership**, because that is
+where the authority actually comes from: holding the tailnet grain *is*
+holding the tailnet. Sever your ownership of `G` and every cap you
+handed out over `G`'s network dies with it, without touching your public
+egress.
+
+**Cross-reach attenuation is not a thing.** A platform-reach cap cannot
+be narrowed into a transport-reach cap; they are separate trees over
+separate networks. `reach` is fixed at the root and inherited unchanged
+by every descendant.
+
+### Why a distinct egress root, rather than implying it from the user root
+
+Because the subset check needs a parent scope to check against. If a
+user's first egress cap chained directly under the user root, its parent
+would have no scope — a user root is a principal anchor, not an egress
+object — so the invariant would acquire a base case ("caps parented to a
+user root may have any scope, unchecked"). That asymmetry leaks into the
+code as an `Option<Scope>` and a branch on every mint.
+
+With an egress root, **every** egress cap has an egress-cap parent and
+the invariant is total.
+
+It also buys two operations that are otherwise unreachable:
+
+- **Kill switch.** One sever turns off all of a user's egress. Without
+  it, the only single-sever option is the user root, which also destroys
+  grain ownership and everything else.
+- **Account-wide narrow.** Narrowing the root narrows every derived cap
+  at once (see the intersection rule below) — "my whole account is
+  restricted to these domains" is one edit.
+
+## Attenuation
+
+A child's scope must be a **subset** of its parent's, checked at mint.
+This is the same shape as `delegate_held` (`broker/src/lib.rs`), which
+already mints an attenuated child chained under the holder's anchor; the
+difference is that the attenuation axis is a host set rather than a
+rights list.
+
+Subset is pure set logic over host patterns:
+
+- `any` contains everything.
+- `*.example.com` contains `api.example.com`.
+- A literal contains only itself.
+
+Nothing about private-ness enters this check. A child scoped to
+`192.168.1.50` under an `any` parent is subset-legal; whether it
+*resolves* is decided at reach, not at mint.
+
+**Effective scope is the intersection down the live chain**, computed
+per connection. Narrowing a parent immediately narrows everything
+derived from it, and severing any ancestor kills the leaf. This is a
+deliberate departure from textbook ocap (where a delegated cap is
+independent once granted), and it is consistent with what the platform
+already does everywhere else: `check_app_access` is re-checked on every
+grain request, caretakers check a severed flag on every call. Authority
+here only ever shrinks.
+
+**Widening is not attenuation.** An owner adding a host their grain's
+manifest never declared cannot be a child cap — it mints a *new* root
+grant. That is a legitimate operation (the app declared
+`api.example.com`, you also want your mirror), but it is structurally
+distinct, separately audited, and should read that way in the UI.
+
+## Sharing, severing, auditing
+
+All inherited, no new mechanism:
+
+- **Share** an egress cap to a user, a grain, or an agent through the
+  same powerbox/share flow as any other cap, chained under the sharer's
+  own hold.
+- **Sever** any hop and the subtree below it dies on the next
+  connection — the same transitive cascade as everything else in the
+  `capabilities` table.
+- **Audit** rides the caretaker chain. A multi-hop delegation
+  (A holds a cap rooted at transport B) is a delegation chain in the
+  broker, so each hop already checks severed-ness and writes its own
+  row. "The platform checks and logs each hop" is not a feature to
+  build; it is what a caretaker chain does.
+
+The egress caps appear in the shell's capabilities tab, in the app
+forest, with sever buttons, like everything else.
+
+## Enforcement
+
+The physical layer does not change. A grain gets one `egress.sock` bound
+into an otherwise-empty network namespace; take the socket away and it
+cannot reach the network at all. The grain's ABI is unchanged — it makes
+an ordinary HTTP `CONNECT`.
+
+What changes is how the host end decides. Per connection:
+
+1. Collect the grain's **held egress caps** (live rows, unsevered).
+2. **Admit**: the destination must be covered by the effective scope of
+   at least one held cap — union across the caps you hold, intersection
+   down each cap's chain. Ledger blocks and prompt-mode consent apply
+   here, as today.
+3. **Audit** under the grain's own subject, before any dial.
+4. **Reach** on the admitting cap's network: the platform's floored dial,
+   or a splice to `transport(G)`.
+
+Union across held caps is the natural composition: holding more
+authority reaches more places, and every path is individually
+attenuated and individually severable.
+
+This is the `admit` / `reach` seam — worth factoring first as a pure
+refactor (see [Sequencing](#sequencing)), since it is the shape the rest
+hangs on.
+
+## The floor is physics
+
+The SSRF/LAN filter — loopback, link-local and the 169.254.169.254
+metadata endpoint, RFC1918, CGNAT, ULA, multicast — is **not an
+authority statement and is not part of any scope.** It is a property of
+one network: the platform's own dial refuses those destinations, always,
+for everyone, with no override. It is invisible to the authority model
+in the same way that a tailnet netstack's inability to reach the
+platform's containers is invisible.
+
+This is what lets scopes stay pure. There is no private-literal rule, no
+admin escape hatch, no interaction between attenuation and addressing. A
+cap scoped to a LAN address is a perfectly legal cap; on platform reach
+it simply fails, and on a transport that reaches that address it works.
+
+**It still needs a voice.** A scope that silently does nothing is a
+footgun, so the deny path should say so plainly. `Deny::BlockedAddress`
+already exists (`platformd-foundation/src/egress.rs`) and already writes
+an audited, ledger-counted refusal that the egress tab renders. Only its
+reason string needs rewording — today it reads "private ranges need an
+admin private-egress grant"; it should point at the replacement:
+
+```text
+target is a private address, unreachable on this cap's network —
+hold a cap rooted at a transport that reaches it
+```
+
+That is the whole surfacing story: an existing row, an existing tab, one
+better string.
+
+## Transports: the only remaining provider
+
+A transport grain is the one thing the platform genuinely cannot absorb,
+because it carries an authority the platform does not have — your key,
+your tailnet, your VPN.
+
+```capnp
+@0x<generate>;
+# egress.transport.v1 — a network the platform egress engine dispatches
+# to for the REACH step, when the platform itself has no route.
+#
+# The engine has already ADMITTED and AUDITED the connection against the
+# holder's cap chain. The transport does NOT re-check policy: it is
+# reachable only through the engine, so it trusts the engine's decision
+# and simply dials on its own network. A tailnet name won't resolve on
+# the platform — that is precisely why reach is delegated.
+
+interface EgressTransportV1 {
+  # Liveness + presentation for the egress tab. A failure fails the
+  # holder's egress CLOSED — never a fallback to un-transported egress.
+  ready @0 () -> (info :TransportInfo);
+  struct TransportInfo {
+    ok     @0 :Bool;
+    kind   @1 :Text;   # "tailnet" | "vpn" | ... (presentation only)
+    detail @2 :Text;   # e.g. the tailnet name, for the UI
+  }
+
+  # Open one outbound connection. Returns a freshly-bound, single-use
+  # UDS in the transport grain's run dir; the engine connects to it and
+  # splices, and both ends tear down on EOF. `error` is in-band
+  # (unreachable/refused), never a capnp exception, so the engine can
+  # turn it into a clean 502 for the grain.
+  connect @1 (target :Target) -> (result :DialResult);
+  struct Target { host @0 :Text; port @1 :UInt16; proto @2 :Proto; }
+  enum Proto { tcp @0; udp @1; }
+  struct DialResult {
+    ok     @0 :Bool;
+    error  @1 :Text;
+    socket @2 :Text;   # on ok: absolute path of the per-dial UDS
+  }
+}
+```
+
+A per-dial UDS rather than a capnp `ByteStream` keeps tunnel throughput
+off the RPC path; the socket lives in the platform-managed run dir, so
+nothing is exposed. The data plane is membraned at the **decision**
+layer — every `connect` is an audited, severable call — rather than
+per byte, which is the honest boundary for a tunnel.
+
+## What this deletes
+
+| Today | After |
+| --- | --- |
+| `egress-filter` grain (proxy + allowlist UI + its own egress) | **deleted.** Its value — a runtime-editable, severable allowlist — is what an attenuated cap *is*. |
+| `egress_provider: true` manifest marker | **deleted** as a routing concept; replaced by `provides: egress.transport.v1`. |
+| `set_egress_route` / `clear_egress_route` / the route table | **deleted.** "Route A through B" becomes "A holds a cap rooted at B" — ordinary delegation. |
+| `spawn_egress_route_splice` (raw path dial, outside the broker) | **deleted.** Reach dispatches through the transport cap. |
+| Admin `private_egress` grants + `/api/admin/egress/*` | **deleted.** See migration below. |
+| `Deny::BlockedAddress` reason string | reworded to point at transports. |
+
+`egress-tailscale` survives, thinner: it keeps the netstack and loses
+any allowlist/ledger reasoning, becoming a pure transport.
+
+## Migration: private egress → LAN transport
+
+This is the one real behavior change, and it should be called by name.
+
+Removing admin-granted LAN access means the platform's own dial floors
+*everything* private, always, with no escape hatch. LAN destinations
+stop being reachable through platform egress at all. Today's flow — an
+admin authorizes one grain to reach one LAN IP
+([`private-egress.md`](private-egress.md)) — has no successor in that
+form.
+
+The replacement is that **the LAN becomes just another transport.** A
+LAN-reach transport grain (same shape as `egress-tailscale`, network =
+the local segment) is stood up once; the owner then attenuates and
+shares caps over it exactly as they would for a tailnet. "Reach my
+house" and "reach my tailnet" become the same pattern, and the admin
+stops minting IP literals entirely.
+
+The affected consumer is **home-assistant**
+(`apps/ha-bridge`), whose base URL is a LAN address in the common
+self-hosted case. Its setup instructions change from "ask an admin for a
+private-egress grant" to "hold a cap rooted at your LAN transport,
+scoped to the HA box."
+
+The trade, stated plainly: on a single-host box where platformd already
+sits on the LAN, this swaps "admin ticks one IP" for "someone runs a LAN
+transport grain." That is more setup for that one case, in exchange for
+deleting a bespoke authorization mechanism and folding its job into the
+capability model. Worth it, but it is a decision rather than a
+refactor — and it wants its own migration note for existing installs
+carrying `private_egress` rows.
+
+## Storage
+
+Almost all reuse. `GrantParams { subject_id, object_id, rights,
+parent_id, ... }` already carries the chaining and the attenuation
+slot; sever, audit, and replay all work unchanged.
+
+The one genuinely new piece is **a host set per cap row**.
+`rights: Vec<String>` is the wrong container for hostname patterns
+(it is a fixed vocabulary of verbs, matched exactly), so scope wants its
+own column or side table keyed by `cap_id`, plus the subset predicate
+over patterns.
+
+## Sequencing
+
+1. **Factor `admit` / `reach`** in `platformd-foundation/src/egress.rs`.
+   Pure refactor, no behavior change, fully covered by the existing
+   egress tests. This is the seam everything else hangs on, and it is
+   worth reviewing on its own.
+2. **Scope-carrying cap rows.** The host-set column, the subset check at
+   mint, effective-scope-as-intersection down the live chain, and the
+   per-user egress root at signup. Manifest `egress:` becomes the root
+   scope at install.
+3. **Shell surface.** Attenuate / widen / share / sever egress caps in
+   the capabilities tab; the egress tab keeps modes and the ledger.
+4. **Transports.** `egress.transport.v1`, thin `egress-tailscale` to a
+   pure transport, dispatch reach through the cap, delete the route
+   table and `spawn_egress_route_splice`.
+5. **Migration.** LAN transport grain, home-assistant docs, retire
+   `private_egress` and its admin endpoints.
+
+Steps 1–2 stand alone and already close the audit hole; 4 is what makes
+routing ordinary delegation; 5 is the behavior change and should land
+last, with its own note.
+
+## Open questions
+
+- **Default root scope.** `any` (public, floored) matches today's
+  `egress: true` and keeps narrowing as the deliberate act. The
+  alternative — default-closed roots — is safer but makes every fresh
+  install a permissions exercise.
+- **Prompt mode across a delegation chain.** Whose consent queue does an
+  unapproved host park in — the leaf holder's owner, or the root's? Leaf
+  seems right (it is their grain), but a chain crossing users needs a
+  stated rule.
+- **UDP.** `AssocState` already separates admission from send, so the
+  same split applies; worth doing in the same change so TCP and UDP do
+  not diverge.
+- **Retiring existing `private_egress` rows.** Auto-translate to a LAN
+  transport cap where one exists, or refuse to start and make the
+  operator do it deliberately?

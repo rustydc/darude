@@ -9,6 +9,13 @@
 > of the owner's provider grains. Manifest: `egress_provider: true`.
 > Worked provider: `crates/apps/egress-filter`. The tailnet provider is
 > the documented next consumer (see the end).
+>
+> **Successor design.** [`egress-caps.md`](egress-caps.md) proposes
+> making egress a first-class capability, which dissolves routing into
+> ordinary delegation ("route A through B" becomes "A holds a cap rooted
+> at B") and retires the route table, the `egress_provider` marker, and
+> the `egress-filter` grain — leaving *transports* as the only provider.
+> Not implemented; this doc describes what ships today.
 
 darude's founding claim is that "network egress is a held capability
 rather than ambient authority" — but egress was the one authority that

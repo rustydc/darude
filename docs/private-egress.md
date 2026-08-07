@@ -1,5 +1,11 @@
 # Private egress: the admin-controlled LAN whitelist
 
+> **Superseded by a design proposal.** [`egress-caps.md`](egress-caps.md)
+> makes egress a first-class capability and retires the admin
+> `private_egress` grant entirely — the LAN becomes an ordinary
+> transport, reached by holding an attenuated cap rooted at it. That
+> work is not implemented; everything below is what ships today.
+
 The per-grain forward proxy SSRF-filters every resolved target, which
 blanket-refuses private ranges (RFC1918, CGNAT 100.64/10, ULA fc00::/7)
 alongside the hard-blocked ones (loopback, link-local — including the
