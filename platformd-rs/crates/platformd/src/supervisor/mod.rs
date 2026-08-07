@@ -87,6 +87,12 @@ const QUIESCE_STOP_TIMEOUT: Duration = Duration::from_secs(60);
 /// grain has its own netns, so the port never collides across grains.
 const EGRESS_PROXY_PORT: u16 = 3128;
 
+/// Loopback port for the bridge's SOCKS5 listener (same netns, same
+/// UDS behind it). SOCKS5 is what UDP-capable clients speak — torrent
+/// clients use its UDP ASSOCIATE for DHT/trackers — and
+/// `$DARUDE_SOCKS_PROXY` points here (socks5h: the proxy resolves).
+const EGRESS_SOCKS_PORT: u16 = 3129;
+
 mod launch;
 mod order;
 mod resolvers;

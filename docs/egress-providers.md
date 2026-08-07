@@ -135,7 +135,16 @@ mechanism as `session.sock`.)
 - **Deep cycle detection** is one-hop at the API; a longer A→B→C→A cycle
   is the owner's to avoid (and ultimately bounded by `ensure_running`
   idempotence + fail-closed dials).
-- **The fast tier is intentionally skipped.** Native-speed / UDP via
+- **UDP.** The platform proxy speaks an `ASSOCIATE` verb (datagram
+  frames over the same UDS — `platformd-foundation/src/egress.rs`),
+  and the splice is protocol-blind, so a routed consumer's UDP lands
+  on the provider too. A provider that doesn't implement ASSOCIATE
+  simply fails the association — fail-closed, like everything else.
+  Neither worked provider (egress-filter, egress-tailscale) handles it
+  yet.
+- **The fast tier is intentionally skipped.** The ASSOCIATE relay is
+  the *slow* UDP tier — every datagram crosses the UDS chokepoint,
+  which DHT-scale traffic doesn't mind. Native-speed UDP via
   netns-sharing or `SCM_RIGHTS` fd-passing (docs discussion) costs the
   per-connection chokepoint, needs `CAP_NET_ADMIN`, and fights gVisor —
   reserved for an explicit trusted-gateway mode, not this.

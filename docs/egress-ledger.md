@@ -106,3 +106,11 @@ ledger stays the visibility layer that makes later tightening
 informed: run the grain in auto, read its real egress surface, then
 flip to prompt (already-approved rows keep working) or narrow the
 manifest.
+
+UDP egress (the proxy's `ASSOCIATE` relay) records through the same
+approval flow, but its unit is the distinct host per association, not
+the datagram — and a swarm-scale UDP grain is exactly what **all**
+mode exists for. Two prompt-mode notes: a *named* UDP destination
+parks pending like any TCP host, while a bare-IP destination under an
+any-host manifest is refused outright rather than parked — a peer
+swarm would flood the consent queue with addresses nobody can review.

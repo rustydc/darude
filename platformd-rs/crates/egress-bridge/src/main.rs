@@ -35,17 +35,30 @@
 // once the app's port is up, so the platform's readiness signal (http.sock
 // appearing) tracks the app actually serving, just like a native grain.
 //
+// The HTTP CONNECT listener covers every proxy-honoring HTTP client,
+// but CONNECT is TCP-only. `--socks` adds a second loopback listener
+// speaking SOCKS5 (RFC 1928, no auth): CONNECT is translated to the
+// platform proxy's CONNECT verb, and UDP ASSOCIATE to its ASSOCIATE
+// verb — a loopback UDP relay shuttles SOCKS5-encapsulated datagrams
+// into the length-prefixed frames platformd's proxy speaks (see
+// crates/platformd-foundation/src/egress.rs). Peer-to-peer apps
+// (torrent clients speak SOCKS5 natively, UDP included) point at this
+// via $DARUDE_SOCKS_PROXY. Names are never resolved here — socks5h
+// semantics: the destination, name or literal, passes through for the
+// platform proxy to resolve and police.
+//
 // Usage:
 //   darude-egress-bridge \
-//     [--listen 127.0.0.1:3128 --uds /darude/run/egress.sock] \
+//     [--listen 127.0.0.1:3128 --socks 127.0.0.1:3129 --uds /darude/run/egress.sock] \
 //     [--http-sock /darude/run/http.sock --http-to 127.0.0.1:4096] \
 //     -- <cmd> [args...]
 
 use std::io::{Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -56,6 +69,7 @@ static CHILD_PID: AtomicI32 = AtomicI32::new(0);
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     let mut listen = String::new();
+    let mut socks = String::new();
     let mut uds = String::new();
     let mut http_sock = String::new();
     let mut http_to = String::new();
@@ -65,6 +79,10 @@ fn main() {
         match args[i].as_str() {
             "--listen" => {
                 listen = args.get(i + 1).cloned().unwrap_or_default();
+                i += 2;
+            }
+            "--socks" => {
+                socks = args.get(i + 1).cloned().unwrap_or_default();
                 i += 2;
             }
             "--uds" => {
@@ -93,11 +111,12 @@ fn main() {
     let ingress = !http_sock.is_empty() || !http_to.is_empty();
     if cmd.is_empty()
         || (egress && (listen.is_empty() || uds.is_empty()))
+        || (!socks.is_empty() && uds.is_empty())
         || (ingress && (http_sock.is_empty() || http_to.is_empty()))
     {
         eprintln!(
             "usage: darude-egress-bridge \
-             [--listen 127.0.0.1:PORT --uds PATH] \
+             [--listen 127.0.0.1:PORT [--socks 127.0.0.1:PORT] --uds PATH] \
              [--http-sock PATH --http-to 127.0.0.1:PORT] -- CMD [ARGS...]"
         );
         std::process::exit(2);
@@ -136,6 +155,33 @@ fn main() {
                 };
                 let uds = uds.clone();
                 thread::spawn(move || splice(tcp, &uds));
+            }
+        });
+    }
+
+    // 2b. SOCKS5: same discipline — bind before spawning the grain.
+    if !socks.is_empty() {
+        let listener = match TcpListener::bind(&socks) {
+            Ok(l) => l,
+            Err(e) => {
+                eprintln!("egress-bridge: cannot bind socks {socks}: {e}");
+                std::process::exit(1);
+            }
+        };
+        let uds = uds.clone();
+        thread::spawn(move || {
+            for conn in listener.incoming() {
+                let tcp = match conn {
+                    Ok(c) => c,
+                    Err(e) => {
+                        eprintln!("egress-bridge: socks accept failed: {e}");
+                        continue;
+                    }
+                };
+                let uds = uds.clone();
+                thread::spawn(move || {
+                    let _ = socks_conn(tcp, &uds);
+                });
             }
         });
     }
@@ -401,6 +447,244 @@ fn ingress_one(uds: UnixStream, tcp_addr: &str) {
     splice_duplex(uds, tcp);
 }
 
+// ── SOCKS5 (RFC 1928) ────────────────────────────────────────────────
+
+/// A SOCKS5 reply with the given status code and a zero bind address
+/// (clients ignore the bind address for CONNECT; UDP builds its own).
+fn socks_reply(code: u8) -> [u8; 10] {
+    [5, code, 0, 1, 0, 0, 0, 0, 0, 0]
+}
+
+/// Serve one SOCKS5 client connection: greeting (no auth), then either
+/// CONNECT (→ the platform proxy's CONNECT verb) or UDP ASSOCIATE
+/// (→ its ASSOCIATE verb). Anything else is "command not supported".
+fn socks_conn(mut tcp: TcpStream, uds_path: &str) -> std::io::Result<()> {
+    let mut hdr = [0u8; 2];
+    tcp.read_exact(&mut hdr)?;
+    if hdr[0] != 5 {
+        return Ok(());
+    }
+    let mut methods = vec![0u8; hdr[1] as usize];
+    tcp.read_exact(&mut methods)?;
+    tcp.write_all(&[5, 0])?; // no authentication required
+    let mut req = [0u8; 4];
+    tcp.read_exact(&mut req)?;
+    if req[0] != 5 {
+        return Ok(());
+    }
+    let dest = read_socks_addr(&mut tcp, req[3])?;
+    match req[1] {
+        1 => socks_connect(tcp, &dest, uds_path),
+        3 => socks_udp(tcp, uds_path),
+        _ => {
+            let _ = tcp.write_all(&socks_reply(7)); // command not supported
+            Ok(())
+        }
+    }
+}
+
+/// Read one SOCKS5 address (ATYP + addr + port) as "host:port" —
+/// exactly the string the platform proxy's verbs take. Domain names
+/// pass through unresolved (socks5h semantics).
+fn read_socks_addr(r: &mut impl Read, atyp: u8) -> std::io::Result<String> {
+    let host = match atyp {
+        1 => {
+            let mut a = [0u8; 4];
+            r.read_exact(&mut a)?;
+            format!("{}.{}.{}.{}", a[0], a[1], a[2], a[3])
+        }
+        3 => {
+            let mut len = [0u8; 1];
+            r.read_exact(&mut len)?;
+            let mut name = vec![0u8; len[0] as usize];
+            r.read_exact(&mut name)?;
+            String::from_utf8(name).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidData, "non-utf8 socks name")
+            })?
+        }
+        4 => {
+            let mut a = [0u8; 16];
+            r.read_exact(&mut a)?;
+            format!("[{}]", std::net::Ipv6Addr::from(a))
+        }
+        _ => {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "unsupported socks address type",
+            ))
+        }
+    };
+    let mut p = [0u8; 2];
+    r.read_exact(&mut p)?;
+    Ok(format!("{host}:{}", u16::from_be_bytes(p)))
+}
+
+/// Read an HTTP response head byte-by-byte (it's tiny and once per
+/// connection) so nothing past the blank line is consumed — after a
+/// 200 the stream belongs to the tunnel.
+fn read_http_head(r: &mut impl Read) -> std::io::Result<String> {
+    let mut head = Vec::with_capacity(128);
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        if head.len() > 64 * 1024 {
+            return Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "oversized head"));
+        }
+        r.read_exact(&mut b)?;
+        head.push(b[0]);
+    }
+    Ok(String::from_utf8_lossy(&head).into_owned())
+}
+
+/// SOCKS5 CONNECT → platform-proxy CONNECT: relay the verdict, then
+/// splice. A refusal maps to "connection not allowed by ruleset" —
+/// the truthful SOCKS code for a policy denial.
+fn socks_connect(mut tcp: TcpStream, dest: &str, uds_path: &str) -> std::io::Result<()> {
+    let mut unix = match UnixStream::connect(uds_path) {
+        Ok(u) => u,
+        Err(e) => {
+            eprintln!("egress-bridge: cannot reach egress proxy at {uds_path}: {e}");
+            let _ = tcp.write_all(&socks_reply(1)); // general failure
+            return Ok(());
+        }
+    };
+    unix.write_all(format!("CONNECT {dest} HTTP/1.1\r\n\r\n").as_bytes())?;
+    let head = read_http_head(&mut unix)?;
+    if head.starts_with("HTTP/1.1 200") {
+        tcp.write_all(&socks_reply(0))?;
+        splice_duplex(tcp, unix);
+    } else {
+        let _ = tcp.write_all(&socks_reply(2)); // not allowed by ruleset
+    }
+    Ok(())
+}
+
+/// SOCKS5 UDP ASSOCIATE → platform-proxy ASSOCIATE: a loopback UDP
+/// relay socket faces the client; datagrams are re-framed onto the
+/// egress UDS. Per RFC 1928 the TCP control connection's lifetime IS
+/// the association — when the client drops it, the UDS is shut down
+/// and the relay unwinds. (The grain→world thread may linger blocked
+/// in recv_from until the client's next stray datagram, whose UDS
+/// write then fails; that's bounded and harmless — the whole netns
+/// dies with the grain.)
+fn socks_udp(mut control: TcpStream, uds_path: &str) -> std::io::Result<()> {
+    let (udp, mut unix) = match (UdpSocket::bind(("127.0.0.1", 0)), UnixStream::connect(uds_path)) {
+        (Ok(u), Ok(x)) => (u, x),
+        _ => {
+            let _ = control.write_all(&socks_reply(1));
+            return Ok(());
+        }
+    };
+    unix.write_all(b"ASSOCIATE * HTTP/1.1\r\n\r\n")?;
+    if !read_http_head(&mut unix)?.starts_with("HTTP/1.1 200") {
+        let _ = control.write_all(&socks_reply(2));
+        return Ok(());
+    }
+    let port = udp.local_addr()?.port();
+    let mut rep = vec![5, 0, 0, 1, 127, 0, 0, 1];
+    rep.extend_from_slice(&port.to_be_bytes());
+    control.write_all(&rep)?;
+
+    // The client's datagram source address, learned from its first
+    // packet (clients routinely declare 0.0.0.0:0 in the request).
+    let client: Arc<Mutex<Option<SocketAddr>>> = Arc::new(Mutex::new(None));
+
+    // grain → world: SOCKS5-encapsulated datagrams → UDS frames.
+    let (udp_out, mut unix_w, c1) = (udp.try_clone()?, unix.try_clone()?, client.clone());
+    thread::spawn(move || {
+        let mut buf = [0u8; 65536];
+        loop {
+            let Ok((n, src)) = udp_out.recv_from(&mut buf) else { break };
+            *c1.lock().unwrap() = Some(src);
+            let Some((dest, payload)) = parse_socks_udp(&buf[..n]) else { continue };
+            if write_frame_sync(&mut unix_w, &dest, payload).is_err() {
+                break;
+            }
+        }
+    });
+
+    // world → grain: UDS frames → SOCKS5-encapsulated datagrams.
+    let (udp_in, mut unix_r, c2) = (udp.try_clone()?, unix.try_clone()?, client);
+    thread::spawn(move || {
+        while let Ok(Some((src, payload))) = read_frame_sync(&mut unix_r) {
+            let Some(addr) = *c2.lock().unwrap() else { continue };
+            if let Some(pkt) = encaps_socks_udp(&src, &payload) {
+                let _ = udp_in.send_to(&pkt, addr);
+            }
+        }
+    });
+
+    // Hold the association open until the client closes the control
+    // connection, then tear the UDS down so the relay threads unblock.
+    let mut sink = [0u8; 128];
+    while matches!(control.read(&mut sink), Ok(n) if n > 0) {}
+    let _ = unix.shutdown(Shutdown::Both);
+    Ok(())
+}
+
+/// Strip a SOCKS5 UDP request header: RSV(2) FRAG(1) ATYP ADDR PORT,
+/// then the payload. Fragmented datagrams (FRAG != 0) are dropped —
+/// nobody sends them.
+fn parse_socks_udp(pkt: &[u8]) -> Option<(String, &[u8])> {
+    if pkt.len() < 4 || pkt[2] != 0 {
+        return None;
+    }
+    let mut cur = std::io::Cursor::new(&pkt[4..]);
+    let dest = read_socks_addr(&mut cur, pkt[3]).ok()?;
+    let consumed = 4 + cur.position() as usize;
+    Some((dest, &pkt[consumed..]))
+}
+
+/// Build a SOCKS5 UDP response header for a datagram from `src`
+/// ("ip:port", as the platform proxy frames sources).
+fn encaps_socks_udp(src: &str, payload: &[u8]) -> Option<Vec<u8>> {
+    let addr: SocketAddr = src.parse().ok()?;
+    let mut pkt = vec![0, 0, 0]; // RSV RSV FRAG
+    match addr {
+        SocketAddr::V4(v4) => {
+            pkt.push(1);
+            pkt.extend_from_slice(&v4.ip().octets());
+        }
+        SocketAddr::V6(v6) => {
+            pkt.push(4);
+            pkt.extend_from_slice(&v6.ip().octets());
+        }
+    }
+    pkt.extend_from_slice(&addr.port().to_be_bytes());
+    pkt.extend_from_slice(payload);
+    Some(pkt)
+}
+
+// The UDS datagram framing the platform proxy speaks on an ASSOCIATE
+// stream: [u16 addr_len][addr "host:port"][u16 data_len][data], both
+// directions (destination outbound, source inbound). Mirrors the async
+// codec in crates/platformd-foundation/src/egress.rs.
+
+fn write_frame_sync(w: &mut impl Write, addr: &str, data: &[u8]) -> std::io::Result<()> {
+    let mut buf = Vec::with_capacity(4 + addr.len() + data.len());
+    buf.extend_from_slice(&(addr.len() as u16).to_be_bytes());
+    buf.extend_from_slice(addr.as_bytes());
+    buf.extend_from_slice(&(data.len() as u16).to_be_bytes());
+    buf.extend_from_slice(data);
+    w.write_all(&buf)
+}
+
+fn read_frame_sync(r: &mut impl Read) -> std::io::Result<Option<(String, Vec<u8>)>> {
+    let mut len = [0u8; 2];
+    match r.read_exact(&mut len) {
+        Ok(_) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(e) => return Err(e),
+    }
+    let mut addr = vec![0u8; u16::from_be_bytes(len) as usize];
+    r.read_exact(&mut addr)?;
+    r.read_exact(&mut len)?;
+    let mut data = vec![0u8; u16::from_be_bytes(len) as usize];
+    r.read_exact(&mut data)?;
+    let addr = String::from_utf8(addr)
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidData, "non-utf8 frame addr"))?;
+    Ok(Some((addr, data)))
+}
+
 fn pump<R: Read, W: Write>(mut from: R, to: &mut W) {
     let mut buf = [0u8; 16 * 1024];
     loop {
@@ -429,6 +713,59 @@ mod tests {
         assert!(!iff_up("0x0"));
         assert!(!iff_up("")); // unreadable counts as down
         assert!(!iff_up("garbage"));
+    }
+
+    #[test]
+    fn socks_addr_parses_all_atyps() {
+        // ATYP 1: IPv4 + port
+        let mut c = std::io::Cursor::new(vec![1u8, 2, 3, 4, 0x1a, 0xe1]);
+        assert_eq!(read_socks_addr(&mut c, 1).unwrap(), "1.2.3.4:6881");
+        // ATYP 3: domain name (proxy-side resolution — passes through)
+        let mut v = vec![11u8];
+        v.extend_from_slice(b"example.com");
+        v.extend_from_slice(&6969u16.to_be_bytes());
+        let mut c = std::io::Cursor::new(v);
+        assert_eq!(read_socks_addr(&mut c, 3).unwrap(), "example.com:6969");
+        // ATYP 4: IPv6, bracketed for the host:port form
+        let mut v = vec![0u8; 16];
+        v[15] = 1;
+        v.extend_from_slice(&53u16.to_be_bytes());
+        let mut c = std::io::Cursor::new(v);
+        assert_eq!(read_socks_addr(&mut c, 4).unwrap(), "[::1]:53");
+        // Unknown ATYP is an error, not garbage.
+        let mut c = std::io::Cursor::new(vec![0u8; 8]);
+        assert!(read_socks_addr(&mut c, 9).is_err());
+    }
+
+    #[test]
+    fn socks_udp_encaps_roundtrip() {
+        // A datagram the platform frames as coming from 9.9.9.9:6881,
+        // encapsulated for the SOCKS client, parses back out.
+        let pkt = encaps_socks_udp("9.9.9.9:6881", b"payload").unwrap();
+        assert_eq!(&pkt[..4], &[0, 0, 0, 1]); // RSV RSV FRAG ATYP=v4
+        let (dest, data) = parse_socks_udp(&pkt).unwrap();
+        assert_eq!(dest, "9.9.9.9:6881");
+        assert_eq!(data, b"payload");
+        // Fragmented datagrams are dropped.
+        let mut frag = pkt.clone();
+        frag[2] = 1;
+        assert!(parse_socks_udp(&frag).is_none());
+        // Unparsable source (a name) can't be encapsulated.
+        assert!(encaps_socks_udp("not-an-ip:1", b"").is_none());
+    }
+
+    #[test]
+    fn frame_sync_roundtrip() {
+        let mut buf = Vec::new();
+        write_frame_sync(&mut buf, "example.com:6969", b"hi").unwrap();
+        write_frame_sync(&mut buf, "1.2.3.4:6881", &[]).unwrap();
+        let mut c = std::io::Cursor::new(buf);
+        assert_eq!(
+            read_frame_sync(&mut c).unwrap(),
+            Some(("example.com:6969".into(), b"hi".to_vec()))
+        );
+        assert_eq!(read_frame_sync(&mut c).unwrap(), Some(("1.2.3.4:6881".into(), vec![])));
+        assert_eq!(read_frame_sync(&mut c).unwrap(), None);
     }
 
     // The bidirectional splice underpins both egress (TCP↔UDS) and ingress

@@ -274,7 +274,10 @@ pub enum Requirement {
         /// SSRF-filtered, just not restricted to named hosts. A
         /// non-empty list restricts the grain to exactly these hosts
         /// (exact match, or a leading-dot / `*.` wildcard for
-        /// subdomains). This is the manifest's `egress: [hosts]` form.
+        /// subdomains). An entry may be scoped to one transport with a
+        /// `tcp:` / `udp:` prefix (`udp:tracker.example.org`); bare
+        /// entries cover both. This is the manifest's `egress: [hosts]`
+        /// form.
         allow: Vec<String>,
     },
 }
