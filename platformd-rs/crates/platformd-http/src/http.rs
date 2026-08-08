@@ -2952,11 +2952,22 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
         if !darude_platformd_lib::manifest::grain_egress(&manifest.grain) {
             continue;
         }
+        // The grain's egress CAPABILITY (docs/egress-caps.md) — the only
+        // thing the proxy consults. `scope: null` means any host; an
+        // absent capability (`hasCap: false`) means no egress at all,
+        // which is what a severed cap leaves behind.
+        let (has_cap, scope) = match state.broker.egress_authority(&id) {
+            Ok(Some(darude_broker::EgressScope::Any)) => (true, serde_json::Value::Null),
+            Ok(Some(darude_broker::EgressScope::Hosts(h))) => (true, serde_json::json!(h)),
+            _ => (false, serde_json::Value::Null),
+        };
         instances.push(serde_json::json!({
             "instanceId": id,
             "name": name,
             "appId": manifest.id,
             "mode": state.broker.egress_mode(&id).unwrap_or_else(|_| "auto".into()),
+            "hasCap": has_cap,
+            "scope": scope,
             // The provider this grain's egress is currently routed
             // through (None = direct platform egress).
             "route": state.broker.egress_route_for_instance(&id).ok().flatten(),
@@ -3041,6 +3052,17 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
             })
         })
         .collect();
+    // The caller's own egress root — the account-wide ceiling every grain
+    // of theirs is attenuated under. `null` = any host.
+    let root_scope = darude_platformd_lib::users::user_egress_root_cap_id(&state.db, &user.id)
+        .ok()
+        .flatten()
+        .and_then(|root| state.broker.effective_egress_scope(&root).ok().flatten())
+        .map(|(scope, _)| match scope {
+            darude_broker::EgressScope::Any => serde_json::Value::Null,
+            darude_broker::EgressScope::Hosts(h) => serde_json::json!(h),
+        })
+        .unwrap_or(serde_json::Value::Null);
     json(
         StatusCode::OK,
         serde_json::json!({
@@ -3049,6 +3071,7 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
             "domains": domains,
             "providers": providers,
             "routes": routes,
+            "rootScope": root_scope,
         }),
     )
 }
@@ -3555,6 +3578,103 @@ async fn route_api_egress_mode(
     let user = session_user(&state, &headers).expect("checked by require_instance_manager");
     match state.broker.set_egress_mode(&body.instance_id, body.mode.trim(), &user.id) {
         Ok(()) => json(StatusCode::OK, serde_json::json!({ "mode": body.mode.trim() })),
+        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+/// `hosts: null` = any host; `hosts: []` = nothing.
+#[derive(Deserialize)]
+struct EgressScopePayload {
+    #[serde(rename = "instanceId")]
+    instance_id: String,
+    #[serde(default)]
+    hosts: Option<Vec<String>>,
+}
+
+fn scope_from_payload(hosts: Option<Vec<String>>) -> darude_broker::EgressScope {
+    match hosts {
+        None => darude_broker::EgressScope::Any,
+        Some(h) => darude_broker::EgressScope::Hosts(
+            h.into_iter()
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty())
+                .collect(),
+        ),
+    }
+}
+
+/// Set a grain's egress scope — the owner-facing narrow/widen.
+///
+/// Bounded by the owner's egress root, so a grain can be given any host
+/// its owner may reach, and never more. If the grain has no capability
+/// yet (never launched since the cap layer, or its cap was severed), this
+/// mints a fresh one under the owner's root rather than failing — that is
+/// what makes this the recovery path for a grain whose egress was cut.
+async fn route_api_egress_scope(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EgressScopePayload>,
+) -> Response {
+    if let Err(resp) = require_instance_manager(&state, &headers, &body.instance_id) {
+        return resp;
+    }
+    let user = session_user(&state, &headers).expect("checked by require_instance_manager");
+    let scope = scope_from_payload(body.hosts);
+    // Scope the edit to the OWNER's root, not the caller's: an admin
+    // acting on someone else's grain must not silently reparent that
+    // grain's egress under their own authority.
+    let owner = darude_platformd_lib::owners::get_owner(&state.db, &body.instance_id)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| user.id.clone());
+    let existing = state
+        .broker
+        .held_egress_caps(&body.instance_id)
+        .ok()
+        .and_then(|v| v.into_iter().next().map(|(id, _, _)| id));
+    let result = match existing {
+        Some(cap_id) => state.broker.set_egress_scope(&cap_id, &scope).map(|_| cap_id),
+        None => darude_platformd_lib::users::ensure_user_egress_root(&state.broker, &state.db, &owner)
+            .and_then(|root| {
+                state
+                    .broker
+                    .attenuate_egress_cap(&root, &body.instance_id, &scope, Some("shell"))
+            }),
+    };
+    match result {
+        Ok(_) => json(
+            StatusCode::OK,
+            serde_json::json!({ "ok": true, "instanceId": body.instance_id }),
+        ),
+        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(Deserialize)]
+struct EgressRootScopePayload {
+    #[serde(default)]
+    hosts: Option<Vec<String>>,
+}
+
+/// Set the caller's OWN egress root scope — the account-wide ceiling.
+///
+/// Narrowing here narrows every grain derived from it at once, live
+/// (effective scope is the intersection down the chain), which is the
+/// account-wide equivalent of the kill switch.
+async fn route_api_egress_root_scope(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<EgressRootScopePayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let scope = scope_from_payload(body.hosts);
+    let result =
+        darude_platformd_lib::users::ensure_user_egress_root(&state.broker, &state.db, &user.id)
+            .and_then(|root| state.broker.set_egress_scope(&root, &scope).map(|_| root));
+    match result {
+        Ok(_) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -5706,6 +5826,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/egress/block", post(route_api_egress_block))
         .route("/api/egress/unblock", post(route_api_egress_unblock))
         .route("/api/egress/mode", post(route_api_egress_mode))
+        .route("/api/egress/scope", post(route_api_egress_scope))
+        .route("/api/egress/root-scope", post(route_api_egress_root_scope))
         .route("/api/egress/route", post(route_api_egress_route_set))
         .route("/api/egress/route/clear", post(route_api_egress_route_clear))
         .route("/api/apps", get(route_api_apps_list).post(route_install_app))
@@ -6093,6 +6215,67 @@ mod tests {
             supervisor_tx: None,
             events: Default::default(),
         })
+    }
+
+    #[test]
+    fn egress_scope_payload_parses_the_any_vs_nothing_distinction() {
+        // `hosts: null` is "any host"; `hosts: []` is a legal scope that
+        // reaches nothing (park a grain without severing its capability).
+        // Conflating them would make an empty box silently grant
+        // everything, which is the wrong direction to be wrong in.
+        assert_eq!(scope_from_payload(None), darude_broker::EgressScope::Any);
+        assert_eq!(
+            scope_from_payload(Some(vec![])),
+            darude_broker::EgressScope::Hosts(vec![])
+        );
+        // Entries are normalized, and blanks dropped rather than becoming
+        // an empty pattern that matches nothing useful.
+        assert_eq!(
+            scope_from_payload(Some(vec![
+                "  API.Example.com ".into(),
+                "".into(),
+                "*.b.com".into()
+            ])),
+            darude_broker::EgressScope::Hosts(vec!["api.example.com".into(), "*.b.com".into()])
+        );
+    }
+
+    #[test]
+    fn egress_scope_edit_is_bounded_by_the_owners_root() {
+        let st = test_state();
+        let alice =
+            darude_platformd_lib::users::create_user(&st.db, "alice", "Alice", "hunter2hunter2", false)
+                .unwrap();
+        darude_platformd_lib::owners::set_owner(&st.broker, "inst-1", &alice.id, &["owner".into()])
+            .unwrap();
+        let root =
+            darude_platformd_lib::users::ensure_user_egress_root(&st.broker, &st.db, &alice.id)
+                .unwrap();
+        st.broker
+            .set_egress_scope(&root, &darude_broker::EgressScope::Hosts(vec!["*.example.com".into()]))
+            .unwrap();
+
+        // Granting a grain a host inside the ceiling works, and creates the
+        // capability if it has none — the recovery path for a severed cap.
+        let cap = st
+            .broker
+            .attenuate_egress_cap(
+                &root,
+                "inst-1",
+                &darude_broker::EgressScope::Hosts(vec!["api.example.com".into()]),
+                Some("shell"),
+            )
+            .unwrap();
+        assert_eq!(
+            st.broker.egress_authority("inst-1").unwrap(),
+            Some(darude_broker::EgressScope::Hosts(vec!["api.example.com".into()]))
+        );
+        // Past the ceiling is refused: an owner cannot hand a grain more
+        // than they hold themselves.
+        assert!(st
+            .broker
+            .set_egress_scope(&cap, &darude_broker::EgressScope::Hosts(vec!["elsewhere.com".into()]))
+            .is_err());
     }
 
     #[test]

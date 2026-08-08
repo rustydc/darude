@@ -1144,6 +1144,56 @@ impl Broker {
         Ok(cap_id)
     }
 
+    /// Re-scope an existing egress capability in place — the owner-facing
+    /// edit behind the shell's egress surface.
+    ///
+    /// Bounded by the PARENT's effective scope, so this covers narrowing
+    /// and widening with one rule: you may set a child to anything its
+    /// parent still admits, and never past it. (Widening past a grain's
+    /// manifest needs no special case, because the manifest only seeds the
+    /// cap at launch and carries no standing afterwards — the owner's root
+    /// is the only ceiling.)
+    ///
+    /// A cap whose parent is not an egress capability — a user's egress
+    /// root, parented to their user root — is bounded only by that
+    /// principal's own authority, so any scope is legal there.
+    pub fn set_egress_scope(&self, cap_id: &str, scope: &EgressScope) -> Result<()> {
+        if self.egress_scope_of(cap_id)?.is_none() {
+            return Err(anyhow::anyhow!("set_egress_scope: {cap_id} is not an egress capability"));
+        }
+        if self.is_severed(cap_id) {
+            return Err(anyhow::anyhow!("set_egress_scope: {cap_id} is severed"));
+        }
+        let parent_id: Option<String> = self.db.with(|c| -> Result<Option<String>> {
+            Ok(c.query_row(
+                "SELECT parent_id FROM capabilities WHERE id = ?1",
+                params![cap_id],
+                |r| r.get(0),
+            )?)
+        })?;
+        let bound = match parent_id {
+            // A non-egress parent (the user root) imposes no host bound.
+            Some(p) => self
+                .effective_egress_scope(&p)?
+                .map(|(s, _)| s)
+                .unwrap_or(EgressScope::Any),
+            None => EgressScope::Any,
+        };
+        if !scope.is_subset_of(&bound) {
+            return Err(anyhow::anyhow!(
+                "set_egress_scope: scope exceeds what the parent capability admits"
+            ));
+        }
+        let col = scope.to_column();
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE egress_scopes SET scope_json = ?1 WHERE cap_id = ?2",
+                params![col, cap_id],
+            )?;
+            Ok(())
+        })
+    }
+
     fn put_egress_scope(&self, cap_id: &str, scope: &EgressScope, reach: &str) -> Result<()> {
         let scope_col = scope.to_column();
         self.db.with(|c| -> Result<()> {
@@ -3049,6 +3099,29 @@ mod tests {
         // than to some weaker-but-nonzero one.
         b.sever(&cap, "revoked").unwrap();
         assert_eq!(b.egress_authority("grain-x").unwrap(), None);
+    }
+
+    #[test]
+    fn set_scope_is_bounded_by_the_parent_not_by_history() {
+        let b = fresh();
+        let (_, root) = egress_root(&b, &hostset(&["*.example.com", "other.com"]));
+        let cap = b
+            .attenuate_egress_cap(&root, "grain-a", &hostset(&["api.example.com"]), None)
+            .unwrap();
+        // Narrowing: fine.
+        b.set_egress_scope(&cap, &hostset(&[])).unwrap();
+        assert_eq!(b.egress_authority("grain-a").unwrap(), Some(hostset(&[])));
+        // WIDENING back out is also fine, as long as the parent still
+        // admits it — the cap's own history is not a ceiling, the parent
+        // is. This is what lets an owner grant a grain a host its manifest
+        // never declared.
+        b.set_egress_scope(&cap, &hostset(&["other.com"])).unwrap();
+        assert_eq!(b.egress_authority("grain-a").unwrap(), Some(hostset(&["other.com"])));
+        // But never past the parent.
+        assert!(b.set_egress_scope(&cap, &hostset(&["elsewhere.com"])).is_err());
+        assert!(b.set_egress_scope(&cap, &EgressScope::Any).is_err());
+        // A root, whose parent is a non-egress user root, is unbounded.
+        b.set_egress_scope(&root, &EgressScope::Any).unwrap();
     }
 
     #[test]
