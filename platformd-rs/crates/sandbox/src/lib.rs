@@ -108,6 +108,80 @@ pub struct OciGrainSpec {
     pub caps: Vec<String>,
 }
 
+/// The syscall filter for the OCI spec — the half of bubblewrap's
+/// isolation that was lost when `runtime: command` collapsed into the OCI
+/// shape. `crun` applies no default profile of its own: without this, a
+/// grain on the host-kernel tier faces the full host syscall surface with
+/// only capability drops in the way. (Under gVisor it is belt-and-braces:
+/// the sentry is already the boundary.)
+///
+/// **This is a DENY list, not the runc/Docker allowlist, and that is a
+/// deliberate weaker choice.** The allowlist profile (~350 permitted
+/// syscalls, everything else refused) is strictly stronger, but it only
+/// stays correct if it is validated against every workload that ships:
+/// an OpenJDK 8 grain, a bundled PostgreSQL, CPU tensorflow, ttyd's PTY
+/// handling. Getting one entry wrong there fails at runtime, in one app,
+/// often under load. A deny list of syscalls that are unambiguously
+/// dangerous and essentially never used by an application is short enough
+/// to review by eye and very unlikely to break anything.
+///
+/// The honest framing: this closes the "no filter at all" gap and raises
+/// the cost of a kernel-surface attack; it does not match runc's default.
+/// Moving to an allowlist is worth doing once the catalog can be
+/// exercised against it end to end.
+///
+/// `ptrace` and `process_vm_readv`/`writev` are deliberately NOT denied —
+/// Docker's own default has permitted them since 19.03, and the workspace
+/// grain is a developer environment where debuggers are the point. They
+/// are contained by the PID namespace and `noNewPrivileges`.
+fn seccomp_profile() -> serde_json::Value {
+    use serde_json::json;
+    // EPERM rather than killing the process: a grain that probes one of
+    // these gets a clean error it can handle, and the failure shows up in
+    // its logs rather than as an unexplained death.
+    const DENIED: &[&str] = &[
+        // Load or unload kernel code.
+        "init_module", "finit_module", "delete_module", "create_module", "query_module",
+        // Replace the running kernel.
+        "kexec_load", "kexec_file_load",
+        // Kernel-side programmable tracing/filtering.
+        "bpf", "perf_event_open",
+        // Kernel keyring — a shared namespace across containers.
+        "add_key", "request_key", "keyctl",
+        // Open a file from a raw handle, bypassing path resolution: the
+        // "shocker" escape when combined with a leaked host fd.
+        "open_by_handle_at",
+        // Join another process's namespaces.
+        "setns",
+        // Reshape the mount table (also gated by CAP_SYS_ADMIN; denied
+        // here so a granted capability doesn't silently re-open it).
+        "mount", "umount2", "pivot_root", "move_mount", "open_tree",
+        "fsopen", "fsconfig", "fsmount", "fspick",
+        // Host-wide state a container has no business touching.
+        "reboot", "swapon", "swapoff",
+        "settimeofday", "clock_settime", "clock_adjtime", "adjtimex",
+        // A common exploit primitive (userspace page-fault handling used
+        // to widen use-after-free races).
+        "userfaultfd",
+        // Obsolete or legacy interfaces with poor hardening histories.
+        "nfsservctl", "uselib", "ustat", "sysfs", "_sysctl", "vm86", "vm86old",
+    ];
+    json!({
+        "defaultAction": "SCMP_ACT_ALLOW",
+        // Listing architectures the host may not have is harmless; a
+        // missing one simply never matches.
+        "architectures": [
+            "SCMP_ARCH_X86_64", "SCMP_ARCH_X86", "SCMP_ARCH_X32",
+            "SCMP_ARCH_AARCH64", "SCMP_ARCH_ARM"
+        ],
+        "syscalls": [{
+            "names": DENIED,
+            "action": "SCMP_ACT_ERRNO",
+            "errnoRet": 1, // EPERM
+        }],
+    })
+}
+
 /// Build the OCI runtime spec (`config.json`) for a grain's gVisor sandbox.
 /// Pure: returns the JSON value; the caller writes it into the bundle dir.
 /// The fixed parts (mounts for /proc,/dev,/sys; the namespace set; hostname)
@@ -210,7 +284,8 @@ pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
         "readonlyPaths": [
             "/proc/bus", "/proc/fs", "/proc/irq", "/proc/sys",
             "/proc/sysrq-trigger"
-        ]
+        ],
+        "seccomp": seccomp_profile()
     });
     if !resources.is_empty() {
         linux["resources"] = json!(resources);
@@ -456,6 +531,37 @@ mod tests {
         let ro = c["linux"]["readonlyPaths"].as_array().unwrap();
         assert!(ro.iter().any(|p| p == "/proc/sys"));
         assert!(ro.iter().any(|p| p == "/proc/sysrq-trigger"));
+    }
+
+    #[test]
+    fn oci_config_carries_a_seccomp_filter() {
+        // crun applies no default profile, so without this a host-kernel
+        // grain faces the whole syscall surface with only cap drops in
+        // the way.
+        let c = build_oci_config(&base_oci());
+        let sc = &c["linux"]["seccomp"];
+        assert_eq!(sc["defaultAction"], serde_json::json!("SCMP_ACT_ALLOW"));
+        let denied = sc["syscalls"][0]["names"].as_array().unwrap();
+        let has = |n: &str| denied.iter().any(|s| s == n);
+        // Load kernel code, replace the kernel, program the kernel.
+        assert!(has("init_module") && has("finit_module") && has("delete_module"));
+        assert!(has("kexec_load"));
+        assert!(has("bpf") && has("perf_event_open"));
+        // Escape primitives: raw file handles, namespace joining, remounts.
+        assert!(has("open_by_handle_at"));
+        assert!(has("setns") && has("pivot_root") && has("mount"));
+        assert!(has("userfaultfd"));
+        // Host-wide state.
+        assert!(has("reboot") && has("swapon") && has("settimeofday"));
+        // EPERM, not SIGKILL: a probe gets a handleable error that shows
+        // up in the grain's own logs.
+        assert_eq!(sc["syscalls"][0]["action"], serde_json::json!("SCMP_ACT_ERRNO"));
+        assert_eq!(sc["syscalls"][0]["errnoRet"], serde_json::json!(1));
+        // Deliberately permitted — Docker's default has allowed these
+        // since 19.03, and the workspace grain is a dev environment where
+        // debuggers are the point.
+        assert!(!has("ptrace"), "ptrace must stay permitted");
+        assert!(!has("process_vm_readv"), "process_vm_readv must stay permitted");
     }
 
     #[test]

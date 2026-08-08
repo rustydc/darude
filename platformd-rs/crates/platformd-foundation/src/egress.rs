@@ -311,58 +311,58 @@ fn migrate_private_egress_grants(broker: &Broker, instance_id: &str) -> anyhow::
     Ok(())
 }
 
-/// The allowlist in force for this connection, or `None` to deny.
+/// The grain's egress authority for this connection: the allowlist in
+/// force, and the network it leaves on. `None` denies.
+///
+/// ONE lookup, because a grain holds ONE capability — scope and reach
+/// come from the same row, so resolving them separately walked the same
+/// parent chain twice per connection. Reach does not depend on the
+/// destination either: which network the bytes take is a property of the
+/// capability, not of the host.
 ///
 /// The capability is the only authority. There is no manifest fallback:
-/// "no live cap" denies, whether the cap was severed or never minted. A
+/// "no live cap" denies, whether it was severed or never minted. A
 /// fallback would mean revoking a grain's last egress capability silently
 /// restored the manifest's authority — failing open on the one operation
 /// whose purpose is taking authority away.
-fn resolve_policy(broker: &Broker, subject: &str) -> Option<Arc<EgressPolicy>> {
-    match broker.egress_authority(subject) {
-        Ok(Some(scope)) => Some(Arc::new(EgressPolicy::new(match scope {
-            // `EgressPolicy`'s empty allowlist already means "any host".
-            EgressScope::Any => Vec::new(),
-            EgressScope::Hosts(h) => h,
-        }))),
-        Ok(None) => None,
+fn resolve_egress(
+    broker: &Broker,
+    subject: &str,
+    data_dir: &std::path::Path,
+) -> Option<(Arc<EgressPolicy>, Reach)> {
+    let cap = match broker.egress_cap_for(subject) {
+        Ok(c) => c,
         Err(e) => {
             // Fail closed: we could not establish authority, so we grant
-            // none. (Contrast the ledger reads, which fail open — losing an
-            // approval layer must not take working egress down, but losing
-            // the authority check itself must.)
+            // none. (Contrast the ledger reads, which fail open — losing
+            // an approval layer must not take working egress down, but
+            // losing the authority check itself must.)
             tracing::error!(subject, "egress: authority lookup failed ({e}); denying");
-            None
+            return None;
         }
-    }
-}
-
-/// Which network this host leaves on, from the capability that admits it.
-///
-/// A grain holding several caps can reach different hosts over different
-/// networks — the tailnet through one, the public internet through
-/// another — so reach is resolved per destination, not per grain.
-/// Unknown/absent resolves to the platform's own dial, which is the
-/// floored one, so an unrecognized value degrades to the safe network.
-fn resolve_reach(broker: &Broker, subject: &str, host: &str, data_dir: &std::path::Path) -> Reach {
-    match broker.egress_admits_host(subject, host) {
-        Ok(Some((_, reach))) => {
-            if let Some(provider) = reach.strip_prefix("transport:") {
-                Reach::Transport(
-                    data_dir
-                        .join("instances")
-                        .join(provider)
-                        .join("run")
-                        .join("egress-out.sock"),
-                )
-            } else if reach == "lan" {
-                Reach::Lan
-            } else {
-                Reach::Platform
-            }
-        }
-        _ => Reach::Platform,
-    }
+    };
+    let (_, scope, reach) = cap?;
+    let policy = Arc::new(EgressPolicy::new(match scope {
+        // `EgressPolicy`'s empty allowlist already means "any host".
+        EgressScope::Any => Vec::new(),
+        EgressScope::Hosts(h) => h,
+    }));
+    let reach = if let Some(provider) = reach.strip_prefix("transport:") {
+        Reach::Transport(
+            data_dir
+                .join("instances")
+                .join(provider)
+                .join("run")
+                .join("egress-out.sock"),
+        )
+    } else if reach == "lan" {
+        Reach::Lan
+    } else {
+        // Unknown values resolve to the platform's own dial — the floored
+        // one — so an unrecognized reach degrades to the safe network.
+        Reach::Platform
+    };
+    Some((policy, reach))
 }
 
 /// Spawn the proxy task for one grain. `listener` is already bound to
@@ -445,13 +445,13 @@ async fn handle_conn(
     // its own policy snapshot (refreshed while the association lives),
     // so it branches before the per-connection reads below.
     if method.eq_ignore_ascii_case("ASSOCIATE") {
-        return handle_associate(client, rest, broker, subject).await;
+        return handle_associate(client, rest, broker, subject, data_dir).await;
     }
 
     // The allowlist in force for THIS connection, from the grain's egress
     // capability. Re-read per connection like the grants and ledger below,
     // so severing or narrowing applies to the next connection, no restart.
-    let Some(policy) = resolve_policy(&broker, &subject) else {
+    let Some((policy, reach)) = resolve_egress(&broker, &subject, &data_dir) else {
         let (host, port) = split_host_port(target, 443);
         audit(
             &broker,
@@ -483,7 +483,6 @@ async fn handle_conn(
     if method.eq_ignore_ascii_case("CONNECT") {
         // target = host:port
         let (host, port) = split_host_port(target, 443);
-        let reach = resolve_reach(&broker, &subject, &host, &data_dir);
         let result =
             resolve_checked(&host, port, &policy, &states, prompt, &reach).await;
         // TOFU ledger: remember every host this grain asked for —
@@ -523,7 +522,6 @@ async fn handle_conn(
         let authority = &after[..slash];
         let path = if slash < after.len() { &after[slash..] } else { "/" };
         let (host, port) = split_host_port(authority, 80);
-        let reach = resolve_reach(&broker, &subject, &host, &data_dir);
         let result =
             resolve_checked(&host, port, &policy, &states, prompt, &reach).await;
         if should_record(quiet, result.is_ok()) {
@@ -626,11 +624,13 @@ struct AssocState {
     subject: String,
     states: Vec<EgressDomainState>,
     mode: String,
-    /// The allowlist in force, re-resolved on refresh. `None` means the
-    /// grain has no live egress capability: a running association stops
-    /// forwarding within one refresh window rather than continuing until
-    /// the grain closes it.
-    policy: Option<Arc<EgressPolicy>>,
+    /// Where to find a transport's socket, for re-resolving on refresh.
+    data_dir: std::path::PathBuf,
+    /// The allowlist and network in force, re-resolved on refresh. `None`
+    /// means the grain has no live egress capability: a running
+    /// association stops forwarding within one refresh window rather than
+    /// continuing until the grain closes it.
+    policy: Option<(Arc<EgressPolicy>, Reach)>,
     refreshed: std::time::Instant,
     resolved: std::collections::HashMap<String, std::net::SocketAddr>,
     reported: std::collections::HashSet<(String, bool)>,
@@ -639,15 +639,16 @@ struct AssocState {
 const ASSOC_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl AssocState {
-    fn new(broker: Arc<Broker>, subject: String) -> Self {
+    fn new(broker: Arc<Broker>, subject: String, data_dir: std::path::PathBuf) -> Self {
             let states = broker.egress_states_for_instance(&subject).unwrap_or_default();
         let mode = broker.egress_mode(&subject).unwrap_or_else(|_| "auto".to_string());
-        let policy = resolve_policy(&broker, &subject);
+        let policy = resolve_egress(&broker, &subject, &data_dir);
         Self {
             broker,
             subject,
             states,
             mode,
+            data_dir,
             policy,
             refreshed: std::time::Instant::now(),
             resolved: Default::default(),
@@ -672,7 +673,7 @@ impl AssocState {
         // Re-resolve the capability scope too, so severing a cap cuts a
         // live association's next datagrams instead of waiting for the
         // grain to close the stream.
-        self.policy = resolve_policy(&self.broker, &self.subject);
+        self.policy = resolve_egress(&self.broker, &self.subject, &self.data_dir);
     }
 
     /// Policy-check one outbound datagram and forward it. A denied
@@ -687,7 +688,7 @@ impl AssocState {
         }
         let quiet = self.mode == "all";
         // No live capability: drop the datagram like any other denial.
-        let Some(policy) = self.policy.clone() else {
+        let Some((policy, reach)) = self.policy.clone() else {
             if self.reported.insert((host.clone(), false)) {
                 let _ = self
                     .broker
@@ -702,7 +703,7 @@ impl AssocState {
             }
             return;
         };
-        match self.resolve_udp(&host, port, &policy).await {
+        match self.resolve_udp(&host, port, &policy, &reach).await {
             Ok((addr, via)) => {
                 if self.reported.insert((host.clone(), true)) && should_record(quiet, true) {
                     let _ = self.broker.record_egress_contact(
@@ -751,6 +752,7 @@ impl AssocState {
         host: &str,
         port: u16,
         policy: &EgressPolicy,
+        reach: &Reach,
     ) -> Result<(std::net::SocketAddr, &'static str), Deny> {
         let prompt = self.mode == "prompt";
         let adm = admit(host, policy, &self.states, prompt, Proto::Udp)?;
@@ -758,19 +760,19 @@ impl AssocState {
         if let Some(addr) = self.resolved.get(&key) {
             return Ok((*addr, adm.via));
         }
-        // Reach decides the floor here too. Looked up once per new host —
-        // the cache above short-circuits repeats, which matters for a
-        // swarm re-targeting the same peers.
-        let allow_private = match self.broker.egress_admits_host(&self.subject, host) {
-            Ok(Some((_, reach))) if reach == "lan" => true,
+        // Reach decides the floor here too, and it comes from the
+        // association's own capability — no per-host lookup.
+        let allow_private = match reach {
+            // Only an explicitly-named literal may sit in a private range;
+            // a name resolving there is the rebinding attack (see
+            // `is_ip_literal`).
+            Reach::Lan => is_ip_literal(host),
             // A datagram cannot be tunnelled through a CONNECT proxy, so a
             // transport-reach capability has no UDP path. Refuse rather
             // than silently sending it out the platform's own network,
             // which is a different network than the holder was granted.
-            Ok(Some((_, reach))) if reach.starts_with("transport:") => {
-                return Err(Deny::TransportUdpUnsupported)
-            }
-            _ => false,
+            Reach::Transport(_) => return Err(Deny::TransportUdpUnsupported),
+            Reach::Platform => false,
         };
         let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
             .await
@@ -802,6 +804,7 @@ async fn handle_associate(
     rest: Vec<u8>,
     broker: Arc<Broker>,
     subject: String,
+    data_dir: std::path::PathBuf,
 ) -> std::io::Result<()> {
     let udp = match tokio::net::UdpSocket::bind(("0.0.0.0", 0)).await {
         Ok(s) => Arc::new(s),
@@ -813,7 +816,7 @@ async fn handle_associate(
             return Err(e);
         }
     };
-    let mut assoc = AssocState::new(broker, subject);
+    let mut assoc = AssocState::new(broker, subject, data_dir);
     // One audit row per association open — the association is the
     // auditable unit; per-host rows follow as destinations show up.
     if assoc.mode != "all" {
@@ -1631,7 +1634,7 @@ mod tests {
         // No cap, no egress — there is nothing else to consult. A grain
         // whose owner is gone, or that never got one, is simply denied.
         let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
-        assert!(resolve_policy(&broker, "inst-x").is_none());
+        assert!(resolve_egress(&broker, "inst-x", std::path::Path::new("/tmp")).is_none());
     }
 
     #[test]
@@ -1644,11 +1647,11 @@ mod tests {
         let cap = ensure_instance_egress_cap(&broker, "inst-1", &owner, &manifest)
             .unwrap()
             .unwrap();
-        assert!(resolve_policy(&broker, "inst-1").is_some());
+        assert!(resolve_egress(&broker, "inst-1", std::path::Path::new("/tmp")).is_some());
 
         broker.sever(&cap, "revoked").unwrap();
         assert!(
-            resolve_policy(&broker, "inst-1").is_none(),
+            resolve_egress(&broker, "inst-1", std::path::Path::new("/tmp")).is_none(),
             "a severed cap must leave the grain with no egress at all"
         );
     }
@@ -1675,7 +1678,7 @@ mod tests {
                 Ok(())
             })
             .unwrap();
-        let got = resolve_policy(&broker, "inst-1").unwrap();
+        let (got, _) = resolve_egress(&broker, "inst-1", std::path::Path::new("/tmp")).unwrap();
         assert_eq!(got.allow, vec!["a.example.com".to_string()]);
     }
 
@@ -2157,17 +2160,17 @@ mod tests {
     async fn udp_prompt_mode_parks_names_but_refuses_literals() {
         let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
         broker.set_egress_mode("inst-test", "prompt", "owner1").unwrap();
-        let mut assoc = AssocState::new(broker, "inst-test".into());
+        let mut assoc = AssocState::new(broker, "inst-test".into(), std::path::PathBuf::from("/tmp"));
         let any = policy(&[]);
         // A name gates on owner approval exactly like a TCP CONNECT…
         assert_eq!(
-            assoc.resolve_udp("tracker.invalid", 6969, &any).await.unwrap_err(),
+            assoc.resolve_udp("tracker.invalid", 6969, &any, &Reach::Platform).await.unwrap_err(),
             Deny::ApprovalPending
         );
         // …a bare literal is refused outright — a swarm would flood the
         // consent queue, so it never parks.
         assert_eq!(
-            assoc.resolve_udp("198.51.100.7", 6881, &any).await.unwrap_err(),
+            assoc.resolve_udp("198.51.100.7", 6881, &any, &Reach::Platform).await.unwrap_err(),
             Deny::UdpPromptIpLiteral
         );
     }

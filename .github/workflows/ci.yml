@@ -224,6 +224,17 @@ jobs:
       # reshaping the recipient's shelf. Imaged cap-echo, path-routed.
       - name: e2e — shelf + factory (home projection)
         run: bash scripts/e2e-shelf-rs.sh
+      # Slot rebinding: powerbox-offering a cap into a declared `requires:`
+      # slot at runtime, and the tool surface changing to match. Was
+      # written but wired into nothing — neither `npm run e2e` nor CI —
+      # so its 12 assertions ran only if someone invoked it by hand.
+      - name: e2e — slot rebinding (offer into a requires: slot)
+        run: bash scripts/e2e-slot-rs.sh
+      # Late readiness: a grain whose http.sock binds well after launch.
+      # Guards the readiness gate against regressing to "proxy as soon as
+      # the socket exists". Also previously unwired.
+      - name: e2e — late readiness (slow-binding grain)
+        run: bash scripts/e2e-late-ready-rs.sh
       # Powerbox consent: a grain requests a cap it wasn't wired with,
       # the owner approves, the offer machinery delivers it, and a
       # source-access sever cuts the introduction transitively.
