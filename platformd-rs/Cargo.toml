@@ -124,6 +124,12 @@ capnp = { path = "vendor/capnp" }
 geiserx_ts_http_util = { path = "vendor/geiserx_ts_http_util" }
 geiserx_ts_control = { path = "vendor/geiserx_ts_control" }
 geiserx_ts_derp = { path = "vendor/geiserx_ts_derp" }
+# magicsock carries the Darude underlay seam: when DARUDE_SOCKS_PROXY is
+# set (inside an egress grain), the NAT-traversal UDP underlay runs over
+# the platform's SOCKS5 UDP relay instead of a raw socket the empty netns
+# can't route (docs/tailnet-egress.md). Patching redirects ts_runtime's
+# edge onto this copy too, so no other ts crate needs vendoring.
+geiserx_ts_magicsock = { path = "vendor/geiserx_ts_magicsock" }
 
 # --- Build-time tuning -------------------------------------------------
 # The dev inner loop (edit a source file, rebuild platformd) is ~7x faster

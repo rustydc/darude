@@ -5,53 +5,55 @@
 > lifecycle, config UI) and `proxy.rs` (the CONNECT-over-UDS forward proxy
 > whose upstream dial goes over the tailnet). Built on a vendored fork of
 > [tailscale-rs](https://github.com/GeiserX/tailscale-rs)
-> (`platformd-rs/vendor/geiserx_ts_*` + the workspace `[patch.crates-io]`).
+> (`platformd-rs/vendor/geiserx_ts_*` + the workspace `[patch.crates-io]`;
+> `ts_magicsock` is vendored too, for the direct-path underlay seam below).
 > Packed static-musl by `scripts/pack-first-party.sh`.
 >
-> **All peer traffic is DERP-relayed. Direct paths cannot work here, and
-> that is structural rather than a missing feature.**
+> **The NAT-traversal underlay runs over the platform's SOCKS5 UDP relay
+> (`vendor/geiserx_ts_magicsock`, the `darude_underlay` module), so direct
+> paths are now *possible*. Whether a given peer is reached directly still
+> depends on both ends' NAT, and unreachable peers still fall back to
+> DERP — which is the ordinary tailscale outcome, not a grain limitation.**
 >
-> The stack is not a cut-down client — `geiserx_ts_runtime` ships the real
-> NAT-traversal machinery (`direct.rs`, disco, STUN endpoint discovery,
-> `working_udp` reporting to the control plane). But hole punching needs a
-> UDP socket with a stable external endpoint: something to send probes
-> from, a reflexive address to learn and advertise, and a path for an
-> unsolicited peer probe to arrive on. A grain has an empty network
-> namespace whose only route out is the platform's proxy, so none of that
-> exists. The endpoint set comes up empty and the runtime falls back
-> (`fallback_tcp.rs`) to DERP over TCP.
+> The problem it solves. `geiserx_ts_runtime` ships the real machinery
+> (`direct.rs`, disco, STUN endpoint discovery, `working_udp` reporting),
+> but hole punching needs a UDP socket with a stable external endpoint, and
+> a grain's empty network namespace has none. Upstream `MagicSock` binds a
+> raw `tokio::net::UdpSocket`, which in that namespace goes nowhere: the
+> endpoint set came up empty and every peer was reached over DERP.
 >
-> Cost: relay latency and DERP's throughput ceiling on every tailnet
-> connection — fine for SSH, config fetches, API calls; poor for bulk
-> transfer. Not a confidentiality cost: DERP carries ciphertext and the
-> WireGuard keys are endpoint-to-endpoint, so the relay sees opaque bytes.
+> The seam. The socket a `MagicSock` sends and receives on is now an
+> `Underlay` enum — a real `UdpSocket` by default, or a `Socks5Relay` when
+> `DARUDE_SOCKS_PROXY` is set (which it is inside every egress grain). The
+> relay speaks SOCKS5 UDP to the egress bridge, which already translates it
+> to the platform proxy's `ASSOCIATE` verb over the bind-mounted UDS. STUN
+> sent through it is reflected by the *platform's* egress endpoint — this
+> node's true external address — and an unsolicited peer datagram to that
+> endpoint is relayed back in. That is exactly what disco needs.
 >
-> **What it would take.** The platform side is closer than it looks: the
-> `ASSOCIATE` verb already binds a real host UDP socket per association,
-> relays outbound to named destinations, and relays *unsolicited* inbound
-> from any non-blocked source back to the grain. STUN through it would
-> learn the platform socket's reflexive address, which is the grain's
-> correct external endpoint.
+> The fork stayed minimal: only `ts_magicsock` is vendored. `MagicSock`'s
+> socket field, its `bind`, and its `rebind` route through `darude_underlay`;
+> `[patch.crates-io]` redirects `ts_runtime`'s edge onto the vendored copy,
+> so `ts_runtime`, `tsnet`, and `ts_control` are untouched — no config
+> threading, no new API. The env gate means unset (upstream, tests) is
+> byte-for-byte the old `UdpSocket::bind`.
 >
-> The blocker is upstream. `MagicSock::bind` takes a `SocketAddr` and
-> constructs the `tokio::net::UdpSocket` itself; the socket is concretely
-> typed as `Mutex<Arc<UdpSocket>>` through ~3.9k lines of
-> `ts_magicsock/src/sock.rs`, with STUN, disco and rebind all riding it.
-> Proxying it needs that socket abstracted behind a datagram-transport
-> trait, plus a constructor threaded through `ts_runtime`'s
-> `bind_underlay_addr` — i.e. vendoring two more large crates and doing
-> surgery on the subtlest part of the stack. The crate author has already
-> flagged a smaller version of the same gap in a comment on
-> `bind_underlay_addr` ("`MagicSock` must expose a bind that accepts a
-> pre-configured socket", wanted there for `IPV6_V6ONLY`), so the seam is
-> a plausible upstream ask rather than a fork-only fix.
+> **What is proven, and what is not.** The SOCKS5 client is tested end to
+> end against a stand-in relay
+> (`crates/apps/egress-tailscale/tests/underlay.rs`): a datagram round-trips
+> and the true peer source is decoded from the response header. That
+> verifies the datagram transport the underlay rides. It does **not** verify
+> a live hole-punch: that needs two real tailnet peers, a control server,
+> and cooperating NAT — none of which the test suite here has. The honest
+> claim is "direct paths are now reachable in principle and the transport
+> underneath them works", not "P2P is confirmed against a real peer".
 >
-> **Not** worth solving by handing the grain a real socket. A donated host
-> UDP fd would restore direct paths, but it is ambient network authority
-> that bypasses the egress-capability layer entirely — unfiltered,
-> unaudited, unattenuable — and it would only work on the crun tier
-> anyway, since a gVisor sentry under `--network=none` has no stack to
-> import it into.
+> Costs and limits that remain. The host's own NAT type still governs
+> success — behind symmetric NAT the platform's reflexive port varies per
+> destination and hole punching fails, falling back to DERP, as it would
+> for any tailscale node. DERP was never a confidentiality cost (it carries
+> ciphertext; WireGuard keys are endpoint-to-endpoint), so this is a
+> latency/throughput win, not a security one.
 
 > **Security: EXPERIMENTAL, UNAUDITED cryptography.** tailscale-rs is
 > pre-audit; its README says to assume traffic could be exposed in the

@@ -903,6 +903,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "geiserx_tailscale",
+ "geiserx_ts_magicsock",
  "http-body-util",
  "hyper",
  "hyper-util",
@@ -2433,8 +2434,6 @@ dependencies = [
 [[package]]
 name = "geiserx_ts_magicsock"
 version = "0.43.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "31c7fc2d6f80925013dbb9154b2516e203a95bc3cfe9e8d538d127958c03711e"
 dependencies = [
  "geiserx_ts_disco_protocol",
  "geiserx_ts_keys",
