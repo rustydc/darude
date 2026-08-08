@@ -85,6 +85,15 @@ mistake.
 Scope never needs to know about private ranges, metadata endpoints, or
 any other floor concern. See [The floor is physics](#the-floor-is-physics).
 
+**One exception, and it is a deliberate one.** `reach: lan` unlocks the
+private ranges only for an IP **literal** the scope names explicitly —
+never for a name, even on the same capability. A public name resolving to
+a private address is the DNS-rebinding attack; a literal is its own
+address, so nothing is resolved on the grain's behalf and there is no
+window. The retired `private_egress` design got this right by only ever
+granting literals, and moving the decision from the target to the reach
+must not lose it.
+
 ## Roots
 
 Roots are per **(user, reach)**. There is no single global egress root,
@@ -197,16 +206,27 @@ What changes is how the host end decides. Per connection:
 
 1. Collect the grain's **held egress caps** (live rows, unsevered).
 2. **Admit**: the destination must be covered by the effective scope of
-   at least one held cap — union across the caps you hold, intersection
-   down each cap's chain. Ledger blocks and prompt-mode consent apply
-   here, as today.
+   the grain's capability — intersection down its chain. Ledger blocks
+   and prompt-mode consent apply here, as today.
 3. **Audit** under the grain's own subject, before any dial.
-4. **Reach** on the admitting cap's network: the platform's floored dial,
-   or a splice to `transport(G)`.
+4. **Reach** on the capability's network: the platform's floored dial
+   (`platform`), the same dial with private ranges unlocked for
+   explicitly-scoped IP literals (`lan`), or a splice to
+   `transport(G)`.
 
-Union across held caps is the natural composition: holding more
-authority reaches more places, and every path is individually
-attenuated and individually severable.
+**A grain holds exactly one egress capability.** Minting replaces rather
+than adds (`replace_egress_cap`), which is what keeps "which network do
+these bytes leave on" a question with one answer. Several capabilities
+would mean a grain could hold, say, a tailnet capability and an any-host
+platform one, and which network a given request took would depend on
+which capability was consulted first — all of them authorized, so not an
+escalation, but not a decision either. The old routing model agreed:
+`egress_routes` carried a UNIQUE index on the consumer, so one network
+per grain was always the shape.
+
+So routing a grain to a transport MOVES it there rather than adding a
+network, and an egress capability is not something that accumulates in a
+grain by delegation — it is a property its owner sets.
 
 This is the `admit` / `reach` seam — worth factoring first as a pure
 refactor (see [Sequencing](#sequencing)), since it is the shape the rest

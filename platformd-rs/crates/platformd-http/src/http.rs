@@ -3138,38 +3138,52 @@ async fn route_api_admin_egress_grant(
     if !exists {
         return err(StatusCode::NOT_FOUND, "no such instance");
     }
-    // A LAN grant is now an ordinary egress CAPABILITY with `reach: lan`
-    // (docs/egress-caps.md): scoped to the one literal, rooted under the
-    // granting admin's LAN root, and severable from the capabilities tab
-    // like anything else. The admin gate stays exactly where it was —
-    // owning a grain must never become a path onto the LAN, and only an
-    // operator can decide otherwise.
-    let already = state
-        .broker
-        .held_egress_caps(&body.instance_id)
-        .unwrap_or_default()
-        .into_iter()
-        .any(|(_, scope, reach)| reach == "lan" && scope.contains_host(&host));
-    if already {
+    // A LAN grant is an ordinary egress CAPABILITY with `reach: lan`
+    // (docs/egress-caps.md): scoped to the literal, rooted under the
+    // granting admin's LAN root, severable from the capabilities tab. The
+    // admin gate stays exactly where it was — owning a grain must never
+    // become a path onto the LAN, and only an operator decides otherwise.
+    //
+    // A grain holds ONE capability, so this replaces its existing one,
+    // carrying the hosts it already had across: `reach: lan` is the
+    // platform's own dial with private ranges unlocked for explicitly
+    // named literals, so the grain keeps reaching everything it did plus
+    // this address.
+    let current = state.broker.egress_cap_for(&body.instance_id).unwrap_or(None);
+    if current
+        .as_ref()
+        .map(|(_, scope, reach)| reach == "lan" && scope.contains_host(&host))
+        .unwrap_or(false)
+    {
         return err(StatusCode::CONFLICT, "already granted");
     }
-    let minted = darude_platformd_lib::users::ensure_lan_egress_root(&state.broker, &state.db, &user.id)
-        .and_then(|root| {
-            // Widen the admin's own LAN root to cover this host before
-            // attenuating the grain's cap under it — the root starts empty
-            // so it never grants more than was asked for.
-            if let Some((root_scope, _)) = state.broker.effective_egress_scope(&root)? {
-                let widened =
-                    root_scope.union(&darude_broker::EgressScope::Hosts(vec![host.clone()]));
-                state.broker.set_egress_scope(&root, &widened)?;
-            }
-            state.broker.attenuate_egress_cap(
-                &root,
-                &body.instance_id,
-                &darude_broker::EgressScope::Hosts(vec![host.clone()]),
-                Some("lan"),
-            )
-        });
+    let carried = match current.map(|(_, scope, _)| scope) {
+        Some(darude_broker::EgressScope::Hosts(h)) => h,
+        // An any-host grain narrows to "any public host it could already
+        // reach" is not expressible, so carry nothing and let the admin
+        // name what it needs. Rare: an any-host grain wanting one LAN box.
+        _ => Vec::new(),
+    };
+    let mut hosts = carried;
+    hosts.push(host.clone());
+    let minted =
+        darude_platformd_lib::users::ensure_lan_egress_root(&state.broker, &state.db, &user.id)
+            .and_then(|root| {
+                // Widen the admin's own LAN root to cover this host before
+                // attenuating under it — the root starts empty so it never
+                // grants more than was asked for.
+                if let Some((root_scope, _)) = state.broker.effective_egress_scope(&root)? {
+                    let widened = root_scope
+                        .union(&darude_broker::EgressScope::Hosts(hosts.clone()));
+                    state.broker.set_egress_scope(&root, &widened)?;
+                }
+                state.broker.replace_egress_cap(
+                    &root,
+                    &body.instance_id,
+                    &darude_broker::EgressScope::Hosts(hosts),
+                    Some("lan"),
+                )
+            });
     match minted {
         Ok(id) => json(StatusCode::OK, serde_json::json!({ "id": id })),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -3349,24 +3363,15 @@ async fn route_api_egress_route_set(
     {
         return err(StatusCode::BAD_REQUEST, "that would form an egress routing cycle");
     }
-    // Routing is now ordinary delegation (docs/egress-caps.md): the
-    // consumer gets an egress CAPABILITY whose reach is the provider's
-    // network, rooted under the owner's ownership of that provider grain.
-    // Sever the ownership and every cap over its network dies; sever this
-    // cap and just this consumer loses that network.
+    // Routing is ordinary delegation (docs/egress-caps.md): the consumer
+    // gets an egress CAPABILITY whose reach is the provider's network,
+    // rooted under the owner's ownership of that provider grain. Sever the
+    // ownership and every cap over its network dies; sever this cap and
+    // just this consumer loses that network.
     //
-    // The consumer's platform-egress caps are severed at the same time:
-    // holding both would union into "the tailnet OR the open internet",
-    // which is not what routing means. Un-routing re-grants platform
-    // egress from the manifest at the next launch.
-    let existing: Vec<String> = state
-        .broker
-        .held_egress_caps(&body.consumer_id)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|(_, _, reach)| reach == "platform")
-        .map(|(id, _, _)| id)
-        .collect();
+    // This REPLACES the consumer's capability rather than adding one — a
+    // grain has exactly one, so routing moves it to the transport's
+    // network instead of leaving it holding both.
     let minted = darude_platformd_lib::users::ensure_transport_egress_root(
         &state.broker,
         &state.db,
@@ -3374,7 +3379,7 @@ async fn route_api_egress_route_set(
         &body.provider_id,
     )
     .and_then(|root| {
-        state.broker.attenuate_egress_cap(
+        state.broker.replace_egress_cap(
             &root,
             &body.consumer_id,
             &darude_broker::EgressScope::Any,
@@ -3383,9 +3388,6 @@ async fn route_api_egress_route_set(
     });
     if let Err(e) = minted {
         return err(StatusCode::BAD_REQUEST, e.to_string());
-    }
-    for cap in existing {
-        let _ = state.broker.sever(&cap, "egress routed through a transport");
     }
     restart_instance(&state, &body.consumer_id);
     json(StatusCode::OK, serde_json::json!({ "routed": true }))

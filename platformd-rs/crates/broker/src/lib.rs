@@ -1209,11 +1209,15 @@ impl Broker {
     /// Every live egress capability held by `subject_id`, with its
     /// effective scope and reach.
     pub fn held_egress_caps(&self, subject_id: &str) -> Result<Vec<(String, EgressScope, String)>> {
+        // Ordered so callers get a stable answer: which capability admits
+        // a host decides which NETWORK the bytes leave on, and that must
+        // not vary between connections (see `egress_admits_host`).
         let ids = self.db.with(|c| -> Result<Vec<String>> {
             let mut stmt = c.prepare(
                 "SELECT c.id FROM capabilities c
                  JOIN egress_scopes e ON e.cap_id = c.id
-                 WHERE c.subject_id = ?1 AND c.revoked_at IS NULL",
+                 WHERE c.subject_id = ?1 AND c.revoked_at IS NULL
+                 ORDER BY c.created_at ASC, c.id ASC",
             )?;
             let rows = stmt.query_map(params![subject_id], |r| r.get::<_, String>(0))?;
             Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
@@ -1245,11 +1249,7 @@ impl Broker {
     /// it is the place to look first if egress-heavy grains show DB
     /// pressure.
     pub fn egress_authority(&self, subject_id: &str) -> Result<Option<EgressScope>> {
-        Ok(self
-            .held_egress_caps(subject_id)?
-            .into_iter()
-            .map(|(_, scope, _)| scope)
-            .reduce(|a, b| a.union(&b)))
+        Ok(self.egress_cap_for(subject_id)?.map(|(_, scope, _)| scope))
     }
 
     /// The transport grains this subject's live egress capabilities point
@@ -1275,17 +1275,62 @@ impl Broker {
     /// Union across the caps the subject holds, intersection down each
     /// cap's chain: holding more authority reaches more places, and every
     /// path is individually attenuated and individually severable.
+    /// The one live egress capability this subject holds, if any.
+    ///
+    /// **A grain has at most one.** Minting replaces rather than adds
+    /// (`replace_egress_cap`), which is what keeps "which network do these
+    /// bytes leave on" a question with one answer. Allowing several would
+    /// mean a grain could hold, say, a tailnet capability and an any-host
+    /// platform one, and the network a given request took would depend on
+    /// which capability happened to be consulted first — every one of them
+    /// authorized, so not an escalation, but not a decision either. The
+    /// old routing model agreed: `egress_routes` had a UNIQUE index on the
+    /// consumer, so one network per grain was always the shape.
+    ///
+    /// Newest wins, defensively — with replacement on mint there should
+    /// only ever be one.
+    pub fn egress_cap_for(&self, subject_id: &str) -> Result<Option<(String, EgressScope, String)>> {
+        Ok(self.held_egress_caps(subject_id)?.into_iter().next_back())
+    }
+
+    /// Give `subject_id` an egress capability, replacing any it holds.
+    ///
+    /// Replacement (rather than addition) is the one-capability invariant.
+    /// The old capability is severed, so its own descendants — anything it
+    /// was delegated into — go with it, which is the honest outcome: that
+    /// authority no longer exists.
+    pub fn replace_egress_cap(
+        &self,
+        parent_cap_id: &str,
+        subject_id: &str,
+        scope: &EgressScope,
+        display_tag: Option<&str>,
+    ) -> Result<String> {
+        let prior: Vec<String> = self
+            .held_egress_caps(subject_id)?
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        let cap_id = self.attenuate_egress_cap(parent_cap_id, subject_id, scope, display_tag)?;
+        for old in prior {
+            self.sever(&old, "egress capability replaced")?;
+        }
+        Ok(cap_id)
+    }
+
+    /// Does `subject_id`'s capability admit `host` — and on which network?
+    ///
+    /// One capability, so one answer: no union, no precedence, no tie to
+    /// break.
     pub fn egress_admits_host(
         &self,
         subject_id: &str,
         host: &str,
     ) -> Result<Option<(String, String)>> {
-        for (cap_id, scope, reach) in self.held_egress_caps(subject_id)? {
-            if scope.contains_host(host) {
-                return Ok(Some((cap_id, reach)));
-            }
-        }
-        Ok(None)
+        Ok(self
+            .egress_cap_for(subject_id)?
+            .filter(|(_, scope, _)| scope.contains_host(host))
+            .map(|(cap_id, _, reach)| (cap_id, reach)))
     }
 
     // --- Egress domain ledger (per-grain contacted-hosts whitelist) ---
@@ -2976,28 +3021,6 @@ mod tests {
     }
 
     #[test]
-    fn admission_is_the_union_across_held_caps() {
-        let b = fresh();
-        let (_, root) = egress_root(&b, &EgressScope::Any);
-        // One grain holding two separately-attenuated caps reaches the
-        // union of both, and each stays independently severable.
-        let a = b
-            .attenuate_egress_cap(&root, "grain-a", &hostset(&["api.example.com"]), None)
-            .unwrap();
-        let c = b
-            .attenuate_egress_cap(&root, "grain-a", &hostset(&["other.com"]), None)
-            .unwrap();
-        assert!(b.egress_admits_host("grain-a", "api.example.com").unwrap().is_some());
-        assert!(b.egress_admits_host("grain-a", "other.com").unwrap().is_some());
-        assert!(b.egress_admits_host("grain-a", "nope.com").unwrap().is_none());
-        // Severing one leaves the other standing.
-        b.sever(&a, "revoked").unwrap();
-        assert!(b.egress_admits_host("grain-a", "api.example.com").unwrap().is_none());
-        assert!(b.egress_admits_host("grain-a", "other.com").unwrap().is_some());
-        let _ = c;
-    }
-
-    #[test]
     fn a_non_egress_cap_has_no_egress_authority() {
         // A plain grant carries no scope row, so it is not an egress cap
         // and grants no egress — the scope table is what makes one.
@@ -3088,6 +3111,61 @@ mod tests {
     }
 
     #[test]
+    fn a_grain_holds_exactly_one_egress_capability() {
+        // The invariant that makes "which network do these bytes leave
+        // on" a question with one answer. Minting REPLACES: the old
+        // capability is severed, so nothing accumulates.
+        let b = fresh();
+        let (_, root) = egress_root(&b, &EgressScope::Any);
+        let first = b
+            .replace_egress_cap(&root, "grain-a", &hostset(&["a.com"]), None)
+            .unwrap();
+        assert_eq!(b.egress_authority("grain-a").unwrap(), Some(hostset(&["a.com"])));
+
+        let second = b
+            .replace_egress_cap(&root, "grain-a", &hostset(&["b.com"]), None)
+            .unwrap();
+        assert_eq!(b.egress_authority("grain-a").unwrap(), Some(hostset(&["b.com"])));
+        assert_eq!(b.held_egress_caps("grain-a").unwrap().len(), 1);
+        // The replaced capability is severed, not merely shadowed — so
+        // anything delegated from it dies too, which is the honest
+        // outcome: that authority no longer exists.
+        assert!(b.is_severed(&first));
+        assert!(!b.is_severed(&second));
+        // And the old scope is genuinely gone, not unioned in.
+        assert!(b.egress_admits_host("grain-a", "a.com").unwrap().is_none());
+    }
+
+    #[test]
+    fn routing_moves_a_grain_between_networks_rather_than_adding_one() {
+        // Platform and transport are separate trees, and a grain lives in
+        // exactly one at a time. Routing it to a transport takes its
+        // platform egress away — holding both would be "the tailnet OR
+        // the open internet", which is not what routing means.
+        let b = fresh();
+        let (_, plat) = egress_root(&b, &EgressScope::Any);
+        b.replace_egress_cap(&plat, "grain-a", &EgressScope::Any, None).unwrap();
+        assert_eq!(
+            b.egress_admits_host("grain-a", "example.com").unwrap().unwrap().1,
+            "platform"
+        );
+
+        let owner_cap = grant(&b, None);
+        let tnet = b
+            .mint_egress_root("user-1", "tn", &owner_cap, &EgressScope::Any, "transport:tn", None)
+            .unwrap();
+        b.replace_egress_cap(&tnet, "grain-a", &hostset(&["home-nas"]), None).unwrap();
+
+        assert_eq!(
+            b.egress_admits_host("grain-a", "home-nas").unwrap().unwrap().1,
+            "transport:tn"
+        );
+        // The public internet is no longer reachable — one network.
+        assert!(b.egress_admits_host("grain-a", "example.com").unwrap().is_none());
+        assert_eq!(b.egress_transports_for("grain-a").unwrap(), vec!["tn".to_string()]);
+    }
+
+    #[test]
     fn lan_reach_is_an_ordinary_capability() {
         // What replaced the admin private_egress table: LAN access is a
         // capability whose reach permits private ranges at the dial, and
@@ -3117,40 +3195,6 @@ mod tests {
         // Revoking is a sever, and it takes effect on the next connection.
         b.sever(&cap, "LAN egress revoked").unwrap();
         assert_eq!(b.egress_admits_host("ha-grain", "192.168.1.50").unwrap(), None);
-    }
-
-    #[test]
-    fn platform_and_transport_are_separate_trees() {
-        // A grain can hold both: some hosts over the tailnet, the rest over
-        // the public internet. Reach is resolved per destination.
-        let b = fresh();
-        let (_, plat) = egress_root(&b, &EgressScope::Any);
-        let owner_cap = grant(&b, None);
-        let tnet = b
-            .mint_egress_root("user-1", "tn", &owner_cap, &EgressScope::Any, "transport:tn", None)
-            .unwrap();
-        b.attenuate_egress_cap(&plat, "grain-a", &hostset(&["api.example.com"]), None).unwrap();
-        b.attenuate_egress_cap(&tnet, "grain-a", &hostset(&["home-nas"]), None).unwrap();
-        assert_eq!(
-            b.egress_admits_host("grain-a", "api.example.com").unwrap().unwrap().1,
-            "platform"
-        );
-        assert_eq!(
-            b.egress_admits_host("grain-a", "home-nas").unwrap().unwrap().1,
-            "transport:tn"
-        );
-    }
-
-    #[test]
-    fn egress_authority_unions_held_caps() {
-        let b = fresh();
-        let (_, root) = egress_root(&b, &EgressScope::Any);
-        b.attenuate_egress_cap(&root, "grain-x", &hostset(&["a.com"]), None).unwrap();
-        b.attenuate_egress_cap(&root, "grain-x", &hostset(&["b.com"]), None).unwrap();
-        assert_eq!(
-            b.egress_authority("grain-x").unwrap(),
-            Some(hostset(&["a.com", "b.com"]))
-        );
     }
 
     #[test]

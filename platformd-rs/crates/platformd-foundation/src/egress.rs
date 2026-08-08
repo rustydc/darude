@@ -274,32 +274,40 @@ fn migrate_private_egress_grants(broker: &Broker, instance_id: &str) -> anyhow::
         return Ok(());
     }
     let db = broker.db();
-    for (host, granted_by) in rows {
-        // Already carried over? (scope holds the host on a lan-reach cap)
-        let already = broker.held_egress_caps(instance_id)?.into_iter().any(|(_, scope, reach)| {
-            reach == "lan" && scope.contains_host(&host)
-        });
-        if already {
-            continue;
-        }
-        let root = crate::users::ensure_lan_egress_root(broker, &db, &granted_by)?;
-        // The root starts empty, so widen it to cover what the admin had
-        // already authorized before attenuating the grain's own cap.
-        if let Some((root_scope, _)) = broker.effective_egress_scope(&root)? {
-            let widened = root_scope.union(&EgressScope::Hosts(vec![host.clone()]));
-            broker.set_egress_scope(&root, &widened)?;
-        }
-        broker.attenuate_egress_cap(
-            &root,
-            instance_id,
-            &EgressScope::Hosts(vec![host.clone()]),
-            Some("private-egress"),
-        )?;
-        tracing::info!(
-            instance = %instance_id, %host,
-            "egress: carried a private-egress grant over to a LAN capability"
-        );
+    // A grain holds ONE capability, so the grants fold into it: keep the
+    // hosts its manifest already gave it and add the granted literals,
+    // with `reach: lan` so those literals may resolve into private ranges.
+    let (existing, reach) = match broker.egress_cap_for(instance_id)? {
+        Some((_, EgressScope::Hosts(h), reach)) => (h, reach),
+        Some((_, EgressScope::Any, reach)) => (Vec::new(), reach),
+        None => (Vec::new(), "platform".to_string()),
+    };
+    let granted: Vec<String> = rows.iter().map(|(h, _)| h.clone()).collect();
+    if reach == "lan" && granted.iter().all(|h| existing.iter().any(|e| e == h)) {
+        return Ok(()); // already carried over
     }
+    let granted_by = rows[0].1.clone();
+    let mut hosts = existing;
+    for h in &granted {
+        if !hosts.iter().any(|e| e == h) {
+            hosts.push(h.clone());
+        }
+    }
+    let root = crate::users::ensure_lan_egress_root(broker, &db, &granted_by)?;
+    if let Some((root_scope, _)) = broker.effective_egress_scope(&root)? {
+        let widened = root_scope.union(&EgressScope::Hosts(hosts.clone()));
+        broker.set_egress_scope(&root, &widened)?;
+    }
+    broker.replace_egress_cap(
+        &root,
+        instance_id,
+        &EgressScope::Hosts(hosts),
+        Some("private-egress"),
+    )?;
+    tracing::info!(
+        instance = %instance_id, hosts = ?granted,
+        "egress: carried private-egress grants over to a LAN capability"
+    );
     Ok(())
 }
 
@@ -1054,7 +1062,19 @@ async fn resolve_checked(
     let adm = admit(host, policy, states, prompt, Proto::Tcp)?;
     let up = match reach {
         Reach::Platform => Upstream::Direct(reach_direct(host, port, false).await?),
-        Reach::Lan => Upstream::Direct(reach_direct(host, port, true).await?),
+        // LAN reach unlocks the private ranges ONLY for an IP literal.
+        // `check_host` has already established that a literal is named
+        // explicitly by the scope (an any-host scope refuses bare literals
+        // over TCP), so this is "an address the owner wrote down".
+        //
+        // A NAME never unlocks them, even on a LAN capability: a public
+        // name resolving to a private address is the DNS-rebinding attack,
+        // and the resolve-side check must keep refusing it. The old
+        // `private_egress` design got this right by only ever granting
+        // literals; moving the decision to the reach must not lose it.
+        Reach::Lan => {
+            Upstream::Direct(reach_direct(host, port, is_ip_literal(host)).await?)
+        }
         Reach::Transport(sock) => Upstream::Transport(reach_transport(sock, host, port).await?),
     };
     Ok((up, adm.via))
@@ -1124,6 +1144,19 @@ enum Target {
     AllowlistedIpLiteral,
 }
 
+/// Is this an IP literal (bare, or bracketed IPv6 like `[::1]`) rather
+/// than a name? Load-bearing for LAN reach: only a literal may resolve
+/// into a private range, because a literal IS its address — nothing is
+/// resolved on the grain's behalf, so there is no rebinding window.
+fn is_ip_literal(host: &str) -> bool {
+    host.parse::<IpAddr>().is_ok()
+        || host
+            .strip_prefix('[')
+            .and_then(|h| h.strip_suffix(']'))
+            .map(|h| h.parse::<IpAddr>().is_ok())
+            .unwrap_or(false)
+}
+
 /// Allowlist check on the *name* the grain asked for (pre-resolution).
 /// `proto` scopes which allowlist entries apply (`tcp:`/`udp:`
 /// prefixes; bare entries cover both) and selects the IP-literal rule:
@@ -1135,9 +1168,7 @@ fn check_host(
     proto: Proto,
 ) -> Result<Target, Deny> {
     let host = host.trim_end_matches('.'); // drop FQDN trailing dot
-    let is_ip_literal = host.parse::<IpAddr>().is_ok()
-        // bracketed IPv6 literal, e.g. [::1]
-        || host.strip_prefix('[').and_then(|h| h.strip_suffix(']')).map(|h| h.parse::<IpAddr>().is_ok()).unwrap_or(false);
+    let is_ip_literal = is_ip_literal(host);
     fn applicable(entry: &String, proto: Proto) -> Option<&str> {
         entry_for_proto(entry, proto)
     }
@@ -1404,6 +1435,31 @@ mod tests {
     fn trailing_dot_is_ignored() {
         let p = policy(&["api.openai.com"]);
         assert!(check("api.openai.com.", &p).is_ok());
+    }
+
+    #[test]
+    fn lan_reach_unlocks_private_only_for_literals() {
+        // The rebinding defense, restated for the capability model. A LAN
+        // capability lets an explicitly-scoped IP LITERAL sit in a private
+        // range — the address is written down, nothing is resolved on the
+        // grain's behalf. A NAME never gets that, even on the same
+        // capability: a public name resolving to a private address is the
+        // rebinding attack, and moving the private-range decision from the
+        // target to the reach must not quietly drop it.
+        assert!(is_ip_literal("192.168.1.50"));
+        assert!(is_ip_literal("[fc00::1]"));
+        assert!(!is_ip_literal("ha.example.com"));
+        assert!(!is_ip_literal("192.168.1.50.evil.com"));
+
+        // What reach_direct is handed for each: literals true, names false.
+        // (ip_is_blocked with allow_private=false refuses the private
+        // resolution; with true it permits it.)
+        assert!(!ip_is_blocked("192.168.1.50".parse().unwrap(), true));
+        assert!(ip_is_blocked("192.168.1.50".parse().unwrap(), false));
+        // The hard block holds either way — a LAN capability never reaches
+        // loopback or the cloud metadata endpoint.
+        assert!(ip_is_blocked("127.0.0.1".parse().unwrap(), true));
+        assert!(ip_is_blocked("169.254.169.254".parse().unwrap(), true));
     }
 
     #[test]

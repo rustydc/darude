@@ -127,6 +127,11 @@ impl EgressScope {
                         out.push(y.clone());
                     }
                 }
+                // A union of sets has no inherent order, and the inputs
+                // arrive in whatever order the caps were created. Sort so
+                // the result is canonical: equal scopes compare equal, and
+                // an edit doesn't shuffle the host list in the UI.
+                out.sort();
                 EgressScope::Hosts(out)
             }
         }
