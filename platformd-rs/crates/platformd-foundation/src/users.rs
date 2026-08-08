@@ -6,7 +6,7 @@
 // subject=user:<uuid>, object=instance:<uuid>, interface=http.route.v1.
 
 use anyhow::{anyhow, Result};
-use darude_broker::Db;
+use darude_broker::{Broker, Db, EgressScope};
 use rusqlite::params;
 use uuid::Uuid;
 
@@ -165,6 +165,161 @@ pub fn ensure_user_root_cap(db: &Db, user_id: &str) -> Result<String> {
     let now = wall_clock_millis();
     db.with(|c| insert_root_cap(c, user_id, now))?;
     Ok(user_root_cap_id(db, user_id)?.expect("root cap just inserted"))
+}
+
+// --- the user's egress root (docs/egress-caps.md) ------------------------
+//
+// Every user gets one platform-reach egress root, chained under their user
+// root, from which all their egress caps are attenuated. Suspending the
+// user severs the user root, which cascades here, which cascades to every
+// egress cap they ever minted or shared — the kill switch falls out of the
+// existing walk.
+//
+// Minted through the BROKER rather than by raw SQL beside `insert_root_cap`,
+// and that is load-bearing: this row has a parent, and the broker's
+// in-memory `parent_of` map (which `is_severed` walks) is only updated by
+// `grant_capability`. A raw INSERT would be invisible to the sever walk
+// until the next restart, silently breaking exactly the cascade this exists
+// for. Hence lazy-ensure at the first point that needs it, rather than
+// threading a Broker through user creation.
+
+/// The user's platform-reach egress root, if it exists.
+pub fn user_egress_root_cap_id(db: &Db, user_id: &str) -> Result<Option<String>> {
+    db.with(|c| -> Result<Option<String>> {
+        Ok(c.query_row(
+            "SELECT id FROM capabilities
+             WHERE subject_id = ?1 AND logical = 'egress-root' AND revoked_at IS NULL
+             ORDER BY created_at ASC LIMIT 1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .ok())
+    })
+}
+
+/// The user's LAN egress root, minting one if absent.
+///
+/// `reach: lan` is the platform's own dial with private ranges permitted.
+/// It is a real network the platform can reach — it sits on the LAN — so
+/// unlike a tailnet it needs no transport grain; what it needs is
+/// authority, and that is what this root subdivides.
+///
+/// Chained under the user's root like the platform egress root, so
+/// suspending the account takes it down. **Minting one is an operator
+/// decision**: the broker cannot tell who may open the LAN, so the HTTP
+/// layer admin-gates it, preserving the posture the `private_egress`
+/// table had (owning a grain must never become a path onto the LAN).
+///
+/// Scope defaults to nothing — an empty host set. A LAN root that granted
+/// everything by default would be exactly the hole this replaces.
+pub fn ensure_lan_egress_root(broker: &Broker, db: &Db, user_id: &str) -> Result<String> {
+    let existing: Option<String> = db.with(|c| -> Result<Option<String>> {
+        Ok(c.query_row(
+            "SELECT c.id FROM capabilities c
+             JOIN egress_scopes e ON e.cap_id = c.id
+             WHERE c.subject_id = ?1 AND e.reach = 'lan' AND c.logical = 'egress-root'
+               AND c.revoked_at IS NULL
+             ORDER BY c.created_at ASC LIMIT 1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .ok())
+    })?;
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    let user_root = ensure_user_root_cap(db, user_id)?;
+    broker.mint_egress_root(
+        user_id,
+        user_id,
+        &user_root,
+        &EgressScope::Hosts(Vec::new()),
+        "lan",
+        Some("egress-root"),
+    )
+}
+
+/// The user's egress root for ONE transport grain's network, minting it
+/// if absent (docs/egress-caps.md).
+///
+/// Chained under the user's OWNER capability on that grain, not under
+/// their platform egress root, because that is where the authority
+/// actually comes from: holding the tailnet grain *is* holding the
+/// tailnet. Sever your ownership of it and every cap you handed out over
+/// its network dies with it, without touching your public egress.
+///
+/// Scope defaults to `Any` — any host reachable on that network. The
+/// network itself is the bound, and it is a physical one.
+pub fn ensure_transport_egress_root(
+    broker: &Broker,
+    db: &Db,
+    user_id: &str,
+    provider_instance_id: &str,
+) -> Result<String> {
+    let reach = format!("transport:{provider_instance_id}");
+    let existing: Option<String> = db.with(|c| -> Result<Option<String>> {
+        Ok(c.query_row(
+            "SELECT c.id FROM capabilities c
+             JOIN egress_scopes e ON e.cap_id = c.id
+             WHERE c.subject_id = ?1 AND e.reach = ?2 AND c.logical = 'egress-root'
+               AND c.revoked_at IS NULL
+             ORDER BY c.created_at ASC LIMIT 1",
+            params![user_id, reach],
+            |r| r.get(0),
+        )
+        .ok())
+    })?;
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    // The owner cap on the transport grain is the parent — the authority
+    // this root subdivides.
+    let owner_cap: Option<String> = db.with(|c| -> Result<Option<String>> {
+        Ok(c.query_row(
+            "SELECT id FROM capabilities
+             WHERE object_id = ?1 AND subject_id = ?2 AND logical = 'owner'
+               AND revoked_at IS NULL
+             ORDER BY created_at DESC LIMIT 1",
+            params![provider_instance_id, user_id],
+            |r| r.get(0),
+        )
+        .ok())
+    })?;
+    let parent = owner_cap.ok_or_else(|| {
+        anyhow!("ensure_transport_egress_root: {user_id} does not own {provider_instance_id}")
+    })?;
+    broker.mint_egress_root(
+        user_id,
+        provider_instance_id,
+        &parent,
+        &EgressScope::Any,
+        &reach,
+        Some("egress-root"),
+    )
+}
+
+/// The user's platform-reach egress root, minting one if absent.
+///
+/// Default scope is `Any` — the public internet, still floored by the
+/// platform's dial — which matches today's `egress: true` and keeps
+/// narrowing as the deliberate act rather than making every fresh install a
+/// permissions exercise.
+///
+/// Not concurrency-safe against itself (a check-then-mint), which is fine:
+/// platformd runs a single-threaded runtime, so there is no interleaving.
+pub fn ensure_user_egress_root(broker: &Broker, db: &Db, user_id: &str) -> Result<String> {
+    if let Some(id) = user_egress_root_cap_id(db, user_id)? {
+        return Ok(id);
+    }
+    let user_root = ensure_user_root_cap(db, user_id)?;
+    broker.mint_egress_root(
+        user_id,
+        user_id,
+        &user_root,
+        &EgressScope::Any,
+        "platform",
+        Some("egress-root"),
+    )
 }
 
 // --- agent service accounts ----------------------------------------------
@@ -638,6 +793,49 @@ fn is_valid_handle(h: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn egress_root_is_idempotent_and_defaults_open() {
+        let db = Db::memory().unwrap();
+        let broker = Broker::new(db.clone()).unwrap();
+        let u = create_user(&db, "Alice", "Alice", "hunter2hunter2", true).unwrap();
+        // Lazily minted, then stable.
+        assert!(user_egress_root_cap_id(&db, &u.id).unwrap().is_none());
+        let root = ensure_user_egress_root(&broker, &db, &u.id).unwrap();
+        assert_eq!(ensure_user_egress_root(&broker, &db, &u.id).unwrap(), root);
+        // Default scope is the public internet (still floored at reach).
+        let (scope, reach) = broker.effective_egress_scope(&root).unwrap().unwrap();
+        assert_eq!(scope, EgressScope::Any);
+        assert_eq!(reach, "platform");
+    }
+
+    #[test]
+    fn suspending_a_user_kills_every_egress_cap_they_delegated() {
+        // The kill switch, end to end through the real signup path: a
+        // user's egress root chains under their user root, so one sever
+        // takes down everything derived from it — including caps already
+        // handed to grains.
+        let db = Db::memory().unwrap();
+        let broker = Broker::new(db.clone()).unwrap();
+        let u = create_user(&db, "Alice", "Alice", "hunter2hunter2", true).unwrap();
+        let root = ensure_user_egress_root(&broker, &db, &u.id).unwrap();
+        let grain_cap = broker
+            .attenuate_egress_cap(
+                &root,
+                "grain-a",
+                &EgressScope::Hosts(vec!["api.example.com".into()]),
+                None,
+            )
+            .unwrap();
+        assert!(broker.egress_admits_host("grain-a", "api.example.com").unwrap().is_some());
+
+        // Suspend the account: sever the user root, nothing egress-specific.
+        let user_root = user_root_cap_id(&db, &u.id).unwrap().unwrap();
+        broker.sever(&user_root, "suspended").unwrap();
+
+        assert!(broker.effective_egress_scope(&grain_cap).unwrap().is_none());
+        assert!(broker.egress_admits_host("grain-a", "api.example.com").unwrap().is_none());
+    }
 
     #[test]
     fn create_and_lookup_user() {

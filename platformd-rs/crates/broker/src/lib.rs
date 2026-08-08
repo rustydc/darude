@@ -9,6 +9,7 @@
 // durable side.
 
 pub mod db;
+pub mod egress_scope;
 pub mod row;
 
 use anyhow::Result;
@@ -18,6 +19,7 @@ use std::sync::{Arc, Mutex, RwLock};
 use uuid::Uuid;
 
 pub use db::Db;
+pub use egress_scope::{pattern_matches_host, EgressScope};
 pub use row::{AuditStatus, CapabilityRow, ScheduledTriggerRow};
 
 #[derive(Debug, Clone)]
@@ -932,6 +934,25 @@ impl Broker {
         })
     }
 
+    /// Live grants for one instance as (host, granted_by) — what the
+    /// lazy migration to LAN capabilities needs (docs/egress-caps.md).
+    pub fn private_egress_for_instance_detailed(
+        &self,
+        instance_id: &str,
+    ) -> Result<Vec<(String, String)>> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT host, granted_by FROM private_egress
+                 WHERE instance_id = ?1 AND revoked_at IS NULL
+                 ORDER BY created_at ASC",
+            )?;
+            let it = stmt.query_map(params![instance_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            it.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+    }
+
     /// Every live grant, for the admin dashboard:
     /// (id, instance_id, host, reason, granted_by, created_at).
     pub fn list_private_egress(&self) -> Result<Vec<(String, String, String, String, String, i64)>> {
@@ -948,114 +969,368 @@ impl Broker {
         })
     }
 
-    // --- Egress routing (point a grain's egress at a provider grain) ---
+    // --- egress as a capability (docs/egress-caps.md) ---------------------
     //
-    // Where `private_egress` grants a consumer a private HOST, an egress
-    // route binds a consumer to a provider GRAIN: the supervisor splices
-    // the consumer's egress socket to the provider's `egress-out.sock`
-    // instead of the platform's direct forward proxy, so the provider (a
-    // tailnet node, a filter, a VPN gateway) decides how the bytes leave
-    // (docs/egress-providers.md). Owner-scoped, not admin — a route names
-    // two of the owner's own grains and reaches only what the provider
-    // reaches, so there's no shared-resource foothold. One live route per
-    // consumer; setting a new one revokes the old.
+    // An egress capability is an ordinary `capabilities` row carrying an
+    // `egress_scopes` row: a scope (what the holder may ASK for) and a
+    // reach (which network it bottoms out on). Chaining, sever, and audit
+    // are inherited unchanged; what is new is the attenuation invariant.
+    //
+    // Two entry points, deliberately named apart so the invariant cannot be
+    // bypassed by accident:
+    //
+    //   mint_egress_root   — creates unconstrained authority. Parented to a
+    //     NON-egress cap (the user root), so there is no parent scope to
+    //     check against. This is a privileged operation: the CALLER must
+    //     authorize it (signup mints the user's root; an owner widening
+    //     past a manifest mints a new one). The broker cannot judge that
+    //     for itself, so it does not pretend to.
+    //
+    //   attenuate_egress_cap — derives a narrower cap from one that exists.
+    //     Subset-checked against the parent's EFFECTIVE scope, so it can
+    //     only ever shrink authority. This is the safe path and the one
+    //     sharing/delegation uses.
 
-    /// Route `consumer_id`'s egress through `provider_id`. Replaces any
-    /// existing live route for the consumer (one provider per consumer).
-    /// The supervisor picks this up when the consumer (re)launches.
-    pub fn set_egress_route(
+    /// Mint a root egress capability — unconstrained by any parent scope.
+    ///
+    /// `parent_id` is the holder's user-root cap (a non-egress cap), so
+    /// suspending the user severs this and everything derived from it. See
+    /// the module note above: authorizing a root mint is the caller's job.
+    pub fn mint_egress_root(
         &self,
-        consumer_id: &str,
-        provider_id: &str,
-        set_by: &str,
+        subject_id: &str,
+        object_id: &str,
+        parent_id: &str,
+        scope: &EgressScope,
+        reach: &str,
+        logical: Option<&str>,
     ) -> Result<String> {
-        let id = Uuid::new_v4().to_string();
-        let now = (self.now)();
-        self.db.with(|c| -> Result<()> {
-            // Revoke any existing live route first (the unique live index
-            // would otherwise reject the insert), then bind the new one.
-            c.execute(
-                "UPDATE egress_routes SET revoked_at = ?1
-                 WHERE consumer_id = ?2 AND revoked_at IS NULL",
-                params![now, consumer_id],
-            )?;
-            c.execute(
-                "INSERT INTO egress_routes
-                   (id, consumer_id, provider_id, set_by, created_at, revoked_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
-                params![id, consumer_id, provider_id, set_by, now],
-            )?;
-            Ok(())
+        let cap_id = self.grant_capability(&GrantParams {
+            subject_id: subject_id.into(),
+            object_id: object_id.into(),
+            rights: vec!["egress".into()],
+            parent_id: Some(parent_id.into()),
+            logical: logical.map(|s| s.to_string()),
+            display_tag: None,
+            offerer_username: None,
+            offer_label: None,
+            offer_interface: None,
         })?;
-        let _ = self.audit(&AuditInput {
-            caretaker_id: id.clone(),
-            subject_id: consumer_id.to_string(),
-            session_id: Some(set_by.to_string()),
-            interface: Some("net.egress".to_string()),
-            operation: format!("egress_route.set {provider_id}"),
-            status: AuditStatus::Ok,
-            error: None,
-        });
-        Ok(id)
+        self.put_egress_scope(&cap_id, scope, reach)?;
+        Ok(cap_id)
     }
 
-    /// Clear a consumer's egress route (revert to the platform's direct
-    /// egress on the consumer's next launch). Returns the number cleared.
-    pub fn clear_egress_route(&self, consumer_id: &str, cleared_by: &str) -> Result<usize> {
-        let now = (self.now)();
-        let n = self.db.with(|c| -> Result<usize> {
-            Ok(c.execute(
-                "UPDATE egress_routes SET revoked_at = ?1
-                 WHERE consumer_id = ?2 AND revoked_at IS NULL",
-                params![now, consumer_id],
+    /// Derive an attenuated child from an existing egress capability.
+    ///
+    /// Fails unless `scope` is a subset of the parent's effective scope —
+    /// authority can only shrink. Reach is INHERITED, never chosen: a
+    /// platform cap cannot be narrowed into a transport cap, since they are
+    /// separate trees over separate networks.
+    pub fn attenuate_egress_cap(
+        &self,
+        parent_cap_id: &str,
+        subject_id: &str,
+        scope: &EgressScope,
+        display_tag: Option<&str>,
+    ) -> Result<String> {
+        let (parent_scope, reach) = match self.effective_egress_scope(parent_cap_id)? {
+            Some(v) => v,
+            None => {
+                return Err(anyhow::anyhow!(
+                    "attenuate_egress_cap: parent {parent_cap_id} is not a live egress capability"
+                ))
+            }
+        };
+        if !scope.is_subset_of(&parent_scope) {
+            return Err(anyhow::anyhow!(
+                "attenuate_egress_cap: scope is not a subset of the parent's effective scope \
+                 (attenuation may only narrow)"
+            ));
+        }
+        let object_id = self.db.with(|c| -> Result<String> {
+            Ok(c.query_row(
+                "SELECT object_id FROM capabilities WHERE id = ?1",
+                params![parent_cap_id],
+                |r| r.get(0),
             )?)
         })?;
-        if n > 0 {
-            let _ = self.audit(&AuditInput {
-                caretaker_id: consumer_id.to_string(),
-                subject_id: consumer_id.to_string(),
-                session_id: Some(cleared_by.to_string()),
-                interface: Some("net.egress".to_string()),
-                operation: "egress_route.clear".to_string(),
-                status: AuditStatus::Ok,
-                error: None,
-            });
+        let cap_id = self.grant_capability(&GrantParams {
+            subject_id: subject_id.into(),
+            object_id,
+            rights: vec!["egress".into()],
+            parent_id: Some(parent_cap_id.into()),
+            logical: None,
+            display_tag: display_tag.map(|s| s.to_string()),
+            offerer_username: None,
+            offer_label: None,
+            offer_interface: None,
+        })?;
+        self.put_egress_scope(&cap_id, scope, &reach)?;
+        Ok(cap_id)
+    }
+
+    /// Re-scope an existing egress capability in place — the owner-facing
+    /// edit behind the shell's egress surface.
+    ///
+    /// Bounded by the PARENT's effective scope, so this covers narrowing
+    /// and widening with one rule: you may set a child to anything its
+    /// parent still admits, and never past it. (Widening past a grain's
+    /// manifest needs no special case, because the manifest only seeds the
+    /// cap at launch and carries no standing afterwards — the owner's root
+    /// is the only ceiling.)
+    ///
+    /// A cap whose parent is not an egress capability — a user's egress
+    /// root, parented to their user root — is bounded only by that
+    /// principal's own authority, so any scope is legal there.
+    pub fn set_egress_scope(&self, cap_id: &str, scope: &EgressScope) -> Result<()> {
+        if self.egress_scope_of(cap_id)?.is_none() {
+            return Err(anyhow::anyhow!("set_egress_scope: {cap_id} is not an egress capability"));
         }
-        Ok(n)
-    }
-
-    /// The provider a consumer's egress is routed through, if any — what
-    /// the supervisor consults when the consumer launches. None for the
-    /// (common) unrouted case (direct platform egress).
-    pub fn egress_route_for_instance(&self, consumer_id: &str) -> Result<Option<String>> {
-        self.db.with(|c| {
-            let mut stmt = c.prepare(
-                "SELECT provider_id FROM egress_routes
-                 WHERE consumer_id = ?1 AND revoked_at IS NULL
-                 LIMIT 1",
+        if self.is_severed(cap_id) {
+            return Err(anyhow::anyhow!("set_egress_scope: {cap_id} is severed"));
+        }
+        let parent_id: Option<String> = self.db.with(|c| -> Result<Option<String>> {
+            Ok(c.query_row(
+                "SELECT parent_id FROM capabilities WHERE id = ?1",
+                params![cap_id],
+                |r| r.get(0),
+            )?)
+        })?;
+        let bound = match parent_id {
+            // A non-egress parent (the user root) imposes no host bound.
+            Some(p) => self
+                .effective_egress_scope(&p)?
+                .map(|(s, _)| s)
+                .unwrap_or(EgressScope::Any),
+            None => EgressScope::Any,
+        };
+        if !scope.is_subset_of(&bound) {
+            return Err(anyhow::anyhow!(
+                "set_egress_scope: scope exceeds what the parent capability admits"
+            ));
+        }
+        let col = scope.to_column();
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE egress_scopes SET scope_json = ?1 WHERE cap_id = ?2",
+                params![col, cap_id],
             )?;
-            let mut it = stmt.query_map(params![consumer_id], |r| r.get::<_, String>(0))?;
-            match it.next() {
-                Some(row) => Ok(Some(row?)),
-                None => Ok(None),
-            }
+            Ok(())
         })
     }
 
-    /// Every live route, for the owner's egress dashboard:
-    /// (id, consumer_id, provider_id, set_by, created_at).
-    pub fn list_egress_routes(&self) -> Result<Vec<(String, String, String, String, i64)>> {
-        self.db.with(|c| {
-            let mut stmt = c.prepare(
-                "SELECT id, consumer_id, provider_id, set_by, created_at
-                 FROM egress_routes WHERE revoked_at IS NULL
-                 ORDER BY created_at ASC",
+    fn put_egress_scope(&self, cap_id: &str, scope: &EgressScope, reach: &str) -> Result<()> {
+        let scope_col = scope.to_column();
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT INTO egress_scopes (cap_id, scope_json, reach) VALUES (?1, ?2, ?3)",
+                params![cap_id, scope_col, reach],
             )?;
-            let it = stmt.query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            Ok(())
+        })
+    }
+
+    /// The scope+reach declared ON this row (not the chain). `None` when
+    /// the capability carries no egress scope — i.e. it is not an egress
+    /// capability at all.
+    pub fn egress_scope_of(&self, cap_id: &str) -> Result<Option<(EgressScope, String)>> {
+        self.db.with(|c| -> Result<Option<(EgressScope, String)>> {
+            Ok(c.query_row(
+                "SELECT scope_json, reach FROM egress_scopes WHERE cap_id = ?1",
+                params![cap_id],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?
+            .map(|(raw, reach)| (EgressScope::from_column(raw.as_deref()), reach)))
+        })
+    }
+
+    /// The scope this capability ACTUALLY carries right now: the
+    /// intersection of every egress scope on its chain, with reach taken
+    /// from the row itself.
+    ///
+    /// Returns `None` — meaning "no authority" — if the cap is severed, has
+    /// a severed ancestor, is revoked, or is not an egress capability. That
+    /// makes narrowing a parent narrow every descendant immediately, and
+    /// severing an ancestor kill the leaf, on the next connection. It is a
+    /// deliberate departure from textbook ocap (where a delegated cap is
+    /// independent once granted) and matches what the platform already does
+    /// everywhere else: authority is re-checked live, and only ever shrinks.
+    pub fn effective_egress_scope(&self, cap_id: &str) -> Result<Option<(EgressScope, String)>> {
+        // The cap must itself be an egress cap, and live.
+        let Some((own_scope, reach)) = self.egress_scope_of(cap_id)? else {
+            return Ok(None);
+        };
+        if self.is_severed(cap_id) {
+            return Ok(None);
+        }
+        let mut scope = own_scope;
+        let mut cur = cap_id.to_string();
+        // Bounded like the sever walk: nothing in the schema forbids a
+        // parent_id cycle, and this runs on the per-connection path.
+        for _ in 0..Self::MAX_SEVER_WALK {
+            let hop = self.db.with(|c| -> Result<Option<(Option<String>, Option<String>, bool)>> {
+                Ok(c.query_row(
+                    "SELECT c.parent_id, e.scope_json, e.cap_id IS NOT NULL
+                     FROM capabilities c
+                     LEFT JOIN egress_scopes e ON e.cap_id = c.id
+                     WHERE c.id = ?1 AND c.revoked_at IS NULL",
+                    params![cur],
+                    |r| {
+                        Ok((
+                            r.get::<_, Option<String>>(0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, bool>(2)?,
+                        ))
+                    },
+                )
+                .optional()?)
             })?;
-            it.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-        })
+            // A missing or revoked row anywhere on the chain breaks it:
+            // fail closed rather than granting on a chain we can't verify.
+            let Some((parent_id, scope_json, is_egress)) = hop else {
+                return Ok(None);
+            };
+            // Non-egress ancestors (the user root) impose no host
+            // constraint; they still matter for sever, which is_severed
+            // already walked.
+            if is_egress && cur != cap_id {
+                scope = scope.intersect(&EgressScope::from_column(scope_json.as_deref()));
+            }
+            match parent_id {
+                Some(p) => cur = p,
+                None => return Ok(Some((scope, reach))),
+            }
+        }
+        tracing::error!(cap_id, "effective_egress_scope: parent chain too deep (cycle?); failing closed");
+        Ok(None)
+    }
+
+    /// Every live egress capability held by `subject_id`, with its
+    /// effective scope and reach.
+    pub fn held_egress_caps(&self, subject_id: &str) -> Result<Vec<(String, EgressScope, String)>> {
+        // Ordered so callers get a stable answer: which capability admits
+        // a host decides which NETWORK the bytes leave on, and that must
+        // not vary between connections (see `egress_admits_host`).
+        let ids = self.db.with(|c| -> Result<Vec<String>> {
+            let mut stmt = c.prepare(
+                "SELECT c.id FROM capabilities c
+                 JOIN egress_scopes e ON e.cap_id = c.id
+                 WHERE c.subject_id = ?1 AND c.revoked_at IS NULL
+                 ORDER BY c.created_at ASC, c.id ASC",
+            )?;
+            let rows = stmt.query_map(params![subject_id], |r| r.get::<_, String>(0))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        })?;
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some((scope, reach)) = self.effective_egress_scope(&id)? {
+                out.push((id, scope, reach));
+            }
+        }
+        Ok(out)
+    }
+
+    /// The scope `subject_id` may reach right now — the query the forward
+    /// proxy runs per connection. `None` means NO egress authority, and
+    /// the proxy denies.
+    ///
+    /// Union across the caps the subject holds, intersection down each
+    /// cap's chain. There is deliberately no second authority source: a
+    /// grain's manifest seeds its capability at launch and has no say
+    /// afterwards, so "no live cap" is always a denial — whether the cap
+    /// was severed or never minted. Anything else would mean egress is
+    /// only *sometimes* a capability.
+    ///
+    /// Cost note: this walks each held cap's parent chain with a query per
+    /// hop, on the per-connection path. Chains are shallow (root → grain)
+    /// so it is a handful of indexed reads, in the same budget as the
+    /// private-egress/ledger/mode reads already done per connection — but
+    /// it is the place to look first if egress-heavy grains show DB
+    /// pressure.
+    pub fn egress_authority(&self, subject_id: &str) -> Result<Option<EgressScope>> {
+        Ok(self.egress_cap_for(subject_id)?.map(|(_, scope, _)| scope))
+    }
+
+    /// The transport grains this subject's live egress capabilities point
+    /// at — what the supervisor wakes so their sockets exist before the
+    /// consumer's first connection. Empty for the ordinary
+    /// platform-egress case.
+    pub fn egress_transports_for(&self, subject_id: &str) -> Result<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        for (_, _, reach) in self.held_egress_caps(subject_id)? {
+            if let Some(provider) = reach.strip_prefix("transport:") {
+                // A self-route is a degenerate cycle; ignore it rather than
+                // waking ourselves recursively.
+                if provider != subject_id && !out.iter().any(|p| p == provider) {
+                    out.push(provider.to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// May `subject_id` reach `host` — and if so, on which cap and network?
+    ///
+    /// Union across the caps the subject holds, intersection down each
+    /// cap's chain: holding more authority reaches more places, and every
+    /// path is individually attenuated and individually severable.
+    /// The one live egress capability this subject holds, if any.
+    ///
+    /// **A grain has at most one.** Minting replaces rather than adds
+    /// (`replace_egress_cap`), which is what keeps "which network do these
+    /// bytes leave on" a question with one answer. Allowing several would
+    /// mean a grain could hold, say, a tailnet capability and an any-host
+    /// platform one, and the network a given request took would depend on
+    /// which capability happened to be consulted first — every one of them
+    /// authorized, so not an escalation, but not a decision either. The
+    /// old routing model agreed: `egress_routes` had a UNIQUE index on the
+    /// consumer, so one network per grain was always the shape.
+    ///
+    /// Newest wins, defensively — with replacement on mint there should
+    /// only ever be one.
+    pub fn egress_cap_for(&self, subject_id: &str) -> Result<Option<(String, EgressScope, String)>> {
+        Ok(self.held_egress_caps(subject_id)?.into_iter().next_back())
+    }
+
+    /// Give `subject_id` an egress capability, replacing any it holds.
+    ///
+    /// Replacement (rather than addition) is the one-capability invariant.
+    /// The old capability is severed, so its own descendants — anything it
+    /// was delegated into — go with it, which is the honest outcome: that
+    /// authority no longer exists.
+    pub fn replace_egress_cap(
+        &self,
+        parent_cap_id: &str,
+        subject_id: &str,
+        scope: &EgressScope,
+        display_tag: Option<&str>,
+    ) -> Result<String> {
+        let prior: Vec<String> = self
+            .held_egress_caps(subject_id)?
+            .into_iter()
+            .map(|(id, _, _)| id)
+            .collect();
+        let cap_id = self.attenuate_egress_cap(parent_cap_id, subject_id, scope, display_tag)?;
+        for old in prior {
+            self.sever(&old, "egress capability replaced")?;
+        }
+        Ok(cap_id)
+    }
+
+    /// Does `subject_id`'s capability admit `host` — and on which network?
+    ///
+    /// One capability, so one answer: no union, no precedence, no tie to
+    /// break.
+    pub fn egress_admits_host(
+        &self,
+        subject_id: &str,
+        host: &str,
+    ) -> Result<Option<(String, String)>> {
+        Ok(self
+            .egress_cap_for(subject_id)?
+            .filter(|(_, scope, _)| scope.contains_host(host))
+            .map(|(cap_id, _, reach)| (cap_id, reach)))
     }
 
     // --- Egress domain ledger (per-grain contacted-hosts whitelist) ---
@@ -2655,6 +2930,285 @@ mod tests {
         assert!(row.revoked_at.is_none());
     }
 
+    // --- egress as a capability (docs/egress-caps.md) ---------------------
+
+    fn hostset(v: &[&str]) -> EgressScope {
+        EgressScope::Hosts(v.iter().map(|s| s.to_string()).collect())
+    }
+
+    /// A user root (non-egress) with an egress root beneath it — the
+    /// signup shape.
+    fn egress_root(b: &Broker, scope: &EgressScope) -> (String, String) {
+        let user_root = grant(b, None);
+        let root = b
+            .mint_egress_root("user-1", "user-1", &user_root, scope, "platform", Some("egress-root"))
+            .unwrap();
+        (user_root, root)
+    }
+
+    #[test]
+    fn attenuation_may_only_narrow() {
+        let b = fresh();
+        let (_, root) = egress_root(&b, &hostset(&["*.example.com"]));
+        // Narrowing is fine.
+        let child = b
+            .attenuate_egress_cap(&root, "grain-a", &hostset(&["api.example.com"]), None)
+            .unwrap();
+        assert_eq!(
+            b.effective_egress_scope(&child).unwrap().unwrap().0,
+            hostset(&["api.example.com"])
+        );
+        // Widening past the parent is refused — that is what makes this
+        // attenuation rather than an arbitrary re-grant.
+        assert!(b
+            .attenuate_egress_cap(&root, "grain-b", &hostset(&["evil.com"]), None)
+            .is_err());
+        assert!(b
+            .attenuate_egress_cap(&root, "grain-b", &EgressScope::Any, None)
+            .is_err());
+        // Nor may a child re-widen beyond ITS parent.
+        assert!(b
+            .attenuate_egress_cap(&child, "grain-c", &hostset(&["other.example.com"]), None)
+            .is_err());
+    }
+
+    #[test]
+    fn effective_scope_is_the_intersection_down_the_chain() {
+        let b = fresh();
+        let (_, root) = egress_root(&b, &EgressScope::Any);
+        let mid = b
+            .attenuate_egress_cap(&root, "grain-a", &hostset(&["*.example.com", "other.com"]), None)
+            .unwrap();
+        let leaf = b
+            .attenuate_egress_cap(&mid, "grain-b", &hostset(&["api.example.com"]), None)
+            .unwrap();
+        assert_eq!(
+            b.effective_egress_scope(&leaf).unwrap().unwrap().0,
+            hostset(&["api.example.com"])
+        );
+
+        // Narrowing an ANCESTOR narrows the leaf live, with no re-grant:
+        // authority only ever shrinks. Here the mid cap is re-scoped to a
+        // branch that no longer covers the leaf's host.
+        b.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE egress_scopes SET scope_json = ?1 WHERE cap_id = ?2",
+                params![hostset(&["other.com"]).to_column(), mid],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(
+            b.effective_egress_scope(&leaf).unwrap().unwrap().0,
+            hostset(&[]),
+            "leaf must lose the host its ancestor stopped covering"
+        );
+    }
+
+    #[test]
+    fn severing_an_ancestor_kills_the_leaf() {
+        let b = fresh();
+        let (user_root, root) = egress_root(&b, &EgressScope::Any);
+        let leaf = b
+            .attenuate_egress_cap(&root, "grain-a", &hostset(&["api.example.com"]), None)
+            .unwrap();
+        assert!(b.effective_egress_scope(&leaf).unwrap().is_some());
+        // Severing the USER root — suspending the account — takes the
+        // whole egress subtree with it, for free, via the existing walk.
+        b.sever(&user_root, "suspended").unwrap();
+        assert!(b.effective_egress_scope(&leaf).unwrap().is_none());
+        assert!(b.egress_admits_host("grain-a", "api.example.com").unwrap().is_none());
+    }
+
+    #[test]
+    fn a_non_egress_cap_has_no_egress_authority() {
+        // A plain grant carries no scope row, so it is not an egress cap
+        // and grants no egress — the scope table is what makes one.
+        let b = fresh();
+        let plain = grant(&b, None);
+        assert!(b.effective_egress_scope(&plain).unwrap().is_none());
+        assert!(b.attenuate_egress_cap(&plain, "grain-a", &hostset(&["a.com"]), None).is_err());
+        assert!(b.egress_admits_host("subj", "a.com").unwrap().is_none());
+    }
+
+    #[test]
+    fn egress_authority_is_the_capability_or_nothing() {
+        let b = fresh();
+        // No capability, no egress. There is no second authority source to
+        // fall back to — a grain's manifest seeds its cap at launch and has
+        // no say afterwards.
+        assert_eq!(b.egress_authority("grain-x").unwrap(), None);
+
+        let (_, root) = egress_root(&b, &EgressScope::Any);
+        let cap = b
+            .attenuate_egress_cap(&root, "grain-x", &hostset(&["a.com"]), None)
+            .unwrap();
+        assert_eq!(b.egress_authority("grain-x").unwrap(), Some(hostset(&["a.com"])));
+
+        // Severing returns it to exactly the no-authority state, rather
+        // than to some weaker-but-nonzero one.
+        b.sever(&cap, "revoked").unwrap();
+        assert_eq!(b.egress_authority("grain-x").unwrap(), None);
+    }
+
+    #[test]
+    fn set_scope_is_bounded_by_the_parent_not_by_history() {
+        let b = fresh();
+        let (_, root) = egress_root(&b, &hostset(&["*.example.com", "other.com"]));
+        let cap = b
+            .attenuate_egress_cap(&root, "grain-a", &hostset(&["api.example.com"]), None)
+            .unwrap();
+        // Narrowing: fine.
+        b.set_egress_scope(&cap, &hostset(&[])).unwrap();
+        assert_eq!(b.egress_authority("grain-a").unwrap(), Some(hostset(&[])));
+        // WIDENING back out is also fine, as long as the parent still
+        // admits it — the cap's own history is not a ceiling, the parent
+        // is. This is what lets an owner grant a grain a host its manifest
+        // never declared.
+        b.set_egress_scope(&cap, &hostset(&["other.com"])).unwrap();
+        assert_eq!(b.egress_authority("grain-a").unwrap(), Some(hostset(&["other.com"])));
+        // But never past the parent.
+        assert!(b.set_egress_scope(&cap, &hostset(&["elsewhere.com"])).is_err());
+        assert!(b.set_egress_scope(&cap, &EgressScope::Any).is_err());
+        // A root, whose parent is a non-egress user root, is unbounded.
+        b.set_egress_scope(&root, &EgressScope::Any).unwrap();
+    }
+
+    #[test]
+    fn transport_reach_is_carried_and_reported() {
+        let b = fresh();
+        // A transport root is rooted somewhere else entirely (in practice
+        // the owner's cap on the transport grain), and its reach is
+        // inherited by everything derived from it.
+        let owner_cap = grant(&b, None);
+        let root = b
+            .mint_egress_root("user-1", "tailnet-grain", &owner_cap, &EgressScope::Any,
+                              "transport:tailnet-grain", Some("egress-root"))
+            .unwrap();
+        let cap = b
+            .attenuate_egress_cap(&root, "grain-a", &hostset(&["home-nas"]), None)
+            .unwrap();
+        assert_eq!(
+            b.effective_egress_scope(&cap).unwrap().unwrap().1,
+            "transport:tailnet-grain"
+        );
+        // The supervisor wakes exactly the transports a grain's caps name.
+        assert_eq!(
+            b.egress_transports_for("grain-a").unwrap(),
+            vec!["tailnet-grain".to_string()]
+        );
+        // The reach travels with the admitting cap, so a host admitted by
+        // this cap leaves on that network.
+        assert_eq!(
+            b.egress_admits_host("grain-a", "home-nas").unwrap(),
+            Some((cap, "transport:tailnet-grain".to_string()))
+        );
+        // Severing the OWNERSHIP of the transport grain kills every cap
+        // over its network — holding the grain is holding the network.
+        b.sever(&owner_cap, "gave up the tailnet grain").unwrap();
+        assert_eq!(b.egress_transports_for("grain-a").unwrap(), Vec::<String>::new());
+        assert_eq!(b.egress_authority("grain-a").unwrap(), None);
+    }
+
+    #[test]
+    fn a_grain_holds_exactly_one_egress_capability() {
+        // The invariant that makes "which network do these bytes leave
+        // on" a question with one answer. Minting REPLACES: the old
+        // capability is severed, so nothing accumulates.
+        let b = fresh();
+        let (_, root) = egress_root(&b, &EgressScope::Any);
+        let first = b
+            .replace_egress_cap(&root, "grain-a", &hostset(&["a.com"]), None)
+            .unwrap();
+        assert_eq!(b.egress_authority("grain-a").unwrap(), Some(hostset(&["a.com"])));
+
+        let second = b
+            .replace_egress_cap(&root, "grain-a", &hostset(&["b.com"]), None)
+            .unwrap();
+        assert_eq!(b.egress_authority("grain-a").unwrap(), Some(hostset(&["b.com"])));
+        assert_eq!(b.held_egress_caps("grain-a").unwrap().len(), 1);
+        // The replaced capability is severed, not merely shadowed — so
+        // anything delegated from it dies too, which is the honest
+        // outcome: that authority no longer exists.
+        assert!(b.is_severed(&first));
+        assert!(!b.is_severed(&second));
+        // And the old scope is genuinely gone, not unioned in.
+        assert!(b.egress_admits_host("grain-a", "a.com").unwrap().is_none());
+    }
+
+    #[test]
+    fn routing_moves_a_grain_between_networks_rather_than_adding_one() {
+        // Platform and transport are separate trees, and a grain lives in
+        // exactly one at a time. Routing it to a transport takes its
+        // platform egress away — holding both would be "the tailnet OR
+        // the open internet", which is not what routing means.
+        let b = fresh();
+        let (_, plat) = egress_root(&b, &EgressScope::Any);
+        b.replace_egress_cap(&plat, "grain-a", &EgressScope::Any, None).unwrap();
+        assert_eq!(
+            b.egress_admits_host("grain-a", "example.com").unwrap().unwrap().1,
+            "platform"
+        );
+
+        let owner_cap = grant(&b, None);
+        let tnet = b
+            .mint_egress_root("user-1", "tn", &owner_cap, &EgressScope::Any, "transport:tn", None)
+            .unwrap();
+        b.replace_egress_cap(&tnet, "grain-a", &hostset(&["home-nas"]), None).unwrap();
+
+        assert_eq!(
+            b.egress_admits_host("grain-a", "home-nas").unwrap().unwrap().1,
+            "transport:tn"
+        );
+        // The public internet is no longer reachable — one network.
+        assert!(b.egress_admits_host("grain-a", "example.com").unwrap().is_none());
+        assert_eq!(b.egress_transports_for("grain-a").unwrap(), vec!["tn".to_string()]);
+    }
+
+    #[test]
+    fn lan_reach_is_an_ordinary_capability() {
+        // What replaced the admin private_egress table: LAN access is a
+        // capability whose reach permits private ranges at the dial, and
+        // whose scope names the one host — attenuable and severable like
+        // anything else, instead of a row in a bespoke side table.
+        let b = fresh();
+        let user_root = grant(&b, None);
+        let lan = b
+            .mint_egress_root("admin-1", "admin-1", &user_root, &hostset(&[]), "lan", None)
+            .unwrap();
+        // The root starts EMPTY — a LAN root granting everything by
+        // default would be the hole it replaces.
+        assert_eq!(b.effective_egress_scope(&lan).unwrap().unwrap().0, hostset(&[]));
+        b.set_egress_scope(&lan, &hostset(&["192.168.1.50"])).unwrap();
+        let cap = b
+            .attenuate_egress_cap(&lan, "ha-grain", &hostset(&["192.168.1.50"]), Some("lan"))
+            .unwrap();
+        assert_eq!(
+            b.egress_admits_host("ha-grain", "192.168.1.50").unwrap(),
+            Some((cap.clone(), "lan".to_string()))
+        );
+        // A grain cannot reach a LAN host the admin never authorized,
+        // even though its own cap could name one syntactically.
+        assert!(b
+            .attenuate_egress_cap(&lan, "ha-grain", &hostset(&["192.168.1.99"]), None)
+            .is_err());
+        // Revoking is a sever, and it takes effect on the next connection.
+        b.sever(&cap, "LAN egress revoked").unwrap();
+        assert_eq!(b.egress_admits_host("ha-grain", "192.168.1.50").unwrap(), None);
+    }
+
+    #[test]
+    fn reach_is_inherited_not_chosen() {
+        // Attenuation never picks a network: a child of a platform cap is
+        // a platform cap. Transport trees are separate trees.
+        let b = fresh();
+        let (_, root) = egress_root(&b, &EgressScope::Any);
+        let child = b
+            .attenuate_egress_cap(&root, "grain-a", &hostset(&["a.com"]), None)
+            .unwrap();
+        assert_eq!(b.effective_egress_scope(&child).unwrap().unwrap().1, "platform");
+    }
+
     #[test]
     fn offer_label_round_trips() {
         // The replay-on-Ready path reads offer_label off the grant to
@@ -3928,34 +4482,6 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].1, "inst-2");
         assert_eq!(live[0].2, "10.0.0.5");
-    }
-
-    #[test]
-    fn egress_route_set_replace_clear() {
-        let b = fresh();
-        // Unrouted by default.
-        assert_eq!(b.egress_route_for_instance("consumer-1").unwrap(), None);
-        // Route consumer-1 through provider-a.
-        b.set_egress_route("consumer-1", "provider-a", "rusty").unwrap();
-        assert_eq!(
-            b.egress_route_for_instance("consumer-1").unwrap(),
-            Some("provider-a".to_string())
-        );
-        // Routes are per consumer — consumer-2 is unaffected.
-        assert_eq!(b.egress_route_for_instance("consumer-2").unwrap(), None);
-        // Setting a new provider replaces the old (one live route per
-        // consumer — the unique live index would otherwise reject it).
-        b.set_egress_route("consumer-1", "provider-b", "rusty").unwrap();
-        assert_eq!(
-            b.egress_route_for_instance("consumer-1").unwrap(),
-            Some("provider-b".to_string())
-        );
-        assert_eq!(b.list_egress_routes().unwrap().len(), 1);
-        // Clear reverts to direct egress; clearing again is a no-op.
-        assert_eq!(b.clear_egress_route("consumer-1", "rusty").unwrap(), 1);
-        assert_eq!(b.egress_route_for_instance("consumer-1").unwrap(), None);
-        assert_eq!(b.clear_egress_route("consumer-1", "rusty").unwrap(), 0);
-        assert!(b.list_egress_routes().unwrap().is_empty());
     }
 
     /// Blocked hosts for an instance, as the old single-purpose query

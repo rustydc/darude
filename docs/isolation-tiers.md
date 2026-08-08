@@ -26,7 +26,31 @@ is left is one spec builder and two launchers.
 Darude is moving from a first-party-only catalog to **untrusted users
 deploying their own grains**. bwrap (namespaces + seccomp, *shared host
 kernel*) is the right floor for cooperative first-party code but not for
-hostile code: a kernel LPE escapes it. gVisor/runsc (an intercepting
+hostile code: a kernel LPE escapes it.
+
+> **On the host-kernel tier's syscall filter.** When `runtime: command`
+> collapsed into the OCI shape, bwrap's seccomp half was silently lost —
+> `crun` applies no default profile of its own, so for a while a
+> host-kernel grain faced the full host syscall surface with only
+> capability drops in the way. `build_oci_config` now emits a
+> `linux.seccomp` block (plus `noNewPrivileges` and the standard
+> masked/read-only `/proc` paths).
+>
+> It is a **deny list** — roughly forty syscalls that are unambiguously
+> dangerous and essentially never used by an application (module loading,
+> `kexec`, `bpf`, `perf_event_open`, the kernel keyring,
+> `open_by_handle_at`, `setns`, mount reshaping, `userfaultfd`, host-wide
+> time and power control) — not runc's ~350-entry allowlist. The
+> allowlist is strictly stronger, but it only stays correct if validated
+> against every workload that ships: OpenJDK 8, a bundled PostgreSQL, CPU
+> tensorflow, ttyd's PTY handling. This closes the "no filter at all" gap
+> with something reviewable by eye; moving to an allowlist is worth doing
+> once the catalog can be exercised against it end to end.
+>
+> `ptrace` and `process_vm_readv`/`writev` stay permitted, matching
+> Docker's default since 19.03 — the workspace grain is a developer
+> environment where debuggers are the point, and both are contained by
+> the PID namespace and `noNewPrivileges`. gVisor/runsc (an intercepting
 userspace kernel) gives a second boundary at a compat/perf cost.
 
 We keep **both**. The decision is which sandbox a given package runs under,

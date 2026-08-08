@@ -199,5 +199,14 @@ pub fn load_or_create_salt(data_dir: &std::path::Path) -> Result<String> {
     rand::thread_rng().fill_bytes(&mut buf);
     let s = hex::encode(buf);
     std::fs::write(&p, &s)?;
+    // This file is the forgery key for every HMAC-signed grain cookie and
+    // handoff token — anyone who can read it can mint a valid one. Lock it
+    // to owner-only before returning (write() lands it at the default umask,
+    // typically 0644).
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o600))?;
+    }
     Ok(s)
 }

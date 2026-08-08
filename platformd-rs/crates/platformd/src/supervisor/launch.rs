@@ -322,13 +322,50 @@ impl Supervisor {
         //     Protocol-blind: the consumer's CONNECT bytes go straight to
         //     the provider, which terminates them.
         if proxied_egress {
-            let route = self
-                .broker
-                .egress_route_for_instance(&row.id)
-                .unwrap_or_default()
-                // A self-route is a degenerate cycle — ignore it and fall
-                // back to direct egress (the route API rejects it too).
-                .filter(|provider| provider != &row.id);
+            // Give the grain its egress CAPABILITY, derived from the
+            // manifest allowlist and attenuated under its owner's egress
+            // root (docs/egress-caps.md). From here the cap is the ONLY
+            // authority the proxy consults — the manifest is a seed, not a
+            // standing permission — so a grain that gets no cap here gets
+            // no egress.
+            //
+            // The owner must be resolved by SUBTREE walk, not by
+            // `owners::get_owner`: a spawned grain's ownership row is held
+            // by the spawning *instance* with `logical: None`, so it never
+            // appears in `instance_owners` and a direct lookup returns
+            // nothing. Every spawned tool grain (web-fetch, web-search —
+            // precisely the ones that exist to make outbound calls) would
+            // silently lose egress. `resolve_subtree_owner` checks the
+            // instance itself first, then walks up to the launched
+            // ancestor's user owner.
+            let manifest_allow = grain_egress_allow(&grain);
+            match crate::rpc::spawner::resolve_subtree_owner(&self.db, &self.broker, &row.id) {
+                Ok(Some(owner)) => {
+                    if let Err(e) = crate::egress::ensure_instance_egress_cap(
+                        &self.broker,
+                        &row.id,
+                        &owner.id,
+                        &manifest_allow,
+                    ) {
+                        tracing::warn!(
+                            instance = %&row.id[..8],
+                            "egress: could not mint capability ({e}); this grain has no egress"
+                        );
+                    }
+                }
+                // No live user owner: an orphaned subtree, or a suspended
+                // owner (ownership chains under the user root, so
+                // suspension severs it). Either way there is no authority
+                // to root egress under, and the grain gets none.
+                Ok(None) => tracing::warn!(
+                    instance = %&row.id[..8],
+                    "egress: no live owner to root an egress capability under; no egress"
+                ),
+                Err(e) => tracing::warn!(
+                    instance = %&row.id[..8],
+                    "egress: owner lookup failed ({e}); no egress"
+                ),
+            }
             let listener = tokio::net::UnixListener::bind(&egress_sock).map_err(|e| {
                 anyhow!(
                     "instance {}: failed to bind egress socket {}: {e}",
@@ -336,45 +373,44 @@ impl Supervisor {
                     egress_sock.display()
                 )
             })?;
-            match route {
-                None => {
-                    crate::egress::start(
-                        listener,
-                        Arc::new(EgressPolicy::new(grain_egress_allow(&grain))),
-                        self.broker.clone(),
-                        row.id.clone(),
-                    );
-                }
-                Some(provider_id) => {
-                    // Make sure the provider is up so its egress-out.sock
-                    // exists. Spawned (not awaited) — it's best-effort (a
-                    // not-yet-ready provider just fails the first
-                    // connections, which is safe: the consumer gets no
-                    // egress rather than un-filtered direct egress), and
-                    // awaiting would recurse start_instance → ensure_running
-                    // → start_instance.
-                    {
-                        let sup = self.clone();
-                        let provider_id = provider_id.clone();
-                        let consumer8 = row.id[..8].to_string();
-                        tokio::task::spawn_local(async move {
-                            if let Err(e) = sup.ensure_running(&provider_id).await {
-                                tracing::warn!(
-                                    consumer = %consumer8, provider = %provider_id,
-                                    "egress route: could not start provider: {e}"
-                                );
-                            }
-                        });
+            // Every connection now goes through the platform proxy, which
+            // ADMITS it against the consumer's own capability scope and
+            // AUDITS it under the consumer's subject BEFORE any dial. If the
+            // admitting capability's reach names a transport grain, the proxy
+            // itself forwards the CONNECT to that grain's `egress-out.sock`.
+            //
+            // This replaces the old routing splice, which handed the
+            // consumer's raw socket to the provider at launch: dialed by
+            // filesystem path, outside the broker, so the consumer's
+            // allowlist, ledger, and every `net.egress` row vanished the
+            // moment a grain was routed. Routing is now ordinary delegation
+            // (docs/egress-caps.md) and crosses the membrane like everything
+            // else.
+            //
+            // Wake any transport the consumer's caps point at, so its socket
+            // exists. Spawned, not awaited: awaiting would recurse
+            // start_instance -> ensure_running -> start_instance, and a
+            // not-yet-ready transport just fails the first connections —
+            // which is safe, since the consumer gets no egress rather than
+            // un-transported egress.
+            for provider_id in self.broker.egress_transports_for(&row.id).unwrap_or_default() {
+                let sup = self.clone();
+                let consumer8 = row.id[..8].to_string();
+                tokio::task::spawn_local(async move {
+                    if let Err(e) = sup.ensure_running(&provider_id).await {
+                        tracing::warn!(
+                            consumer = %consumer8, provider = %provider_id,
+                            "egress transport: could not start provider: {e}"
+                        );
                     }
-                    let provider_sock = self
-                        .data_dir
-                        .join("instances")
-                        .join(&provider_id)
-                        .join("run")
-                        .join("egress-out.sock");
-                    spawn_egress_route_splice(listener, provider_sock, row.id.clone(), provider_id);
-                }
+                });
             }
+            crate::egress::start(
+                listener,
+                self.broker.clone(),
+                row.id.clone(),
+                self.data_dir.clone(),
+            );
         }
 
         tracing::info!(
@@ -1172,49 +1208,6 @@ impl Supervisor {
         tracing::info!(%image, digest = %got, rootfs = %rootfs.display(), "stage image: rootfs cached");
         Ok(rootfs)
     }
-}
-
-/// Splice a routed consumer's egress socket to its provider grain's
-/// `egress-out.sock` (docs/egress-providers.md). Accept on the (already
-/// bound) consumer listener, and for each connection open the provider's
-/// socket and pump bytes both ways — protocol-blind, so the consumer's
-/// CONNECT request lands on the provider, which terminates it. The
-/// provider socket is re-dialed per connection, so a provider restart is
-/// transparent to already-launched consumers; a provider that's down (or
-/// gone) simply fails that connection — the consumer gets NO egress
-/// rather than falling through to un-filtered direct egress.
-fn spawn_egress_route_splice(
-    listener: tokio::net::UnixListener,
-    provider_sock: PathBuf,
-    consumer_id: String,
-    provider_id: String,
-) {
-    tokio::task::spawn_local(async move {
-        loop {
-            let (mut down, _) = match listener.accept().await {
-                Ok(c) => c,
-                Err(e) => {
-                    tracing::warn!(consumer = %consumer_id, "egress route: accept failed: {e}");
-                    break;
-                }
-            };
-            let provider_sock = provider_sock.clone();
-            let provider_id = provider_id.clone();
-            tokio::task::spawn_local(async move {
-                let mut up = match tokio::net::UnixStream::connect(&provider_sock).await {
-                    Ok(s) => s,
-                    Err(e) => {
-                        tracing::debug!(
-                            provider = %provider_id,
-                            "egress route: provider egress-out.sock unavailable: {e}"
-                        );
-                        return;
-                    }
-                };
-                let _ = tokio::io::copy_bidirectional(&mut down, &mut up).await;
-            });
-        }
-    });
 }
 
 /// Build the OCI spec for a grain. The unpacked image *is* the rootfs (its own

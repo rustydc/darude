@@ -1276,6 +1276,45 @@ export function EgressTab() {
     if (!r.ok) alert(r.data.error || "mode change failed");
     reload();
   }
+  // Scope edits. A blank box means "any host" (null); otherwise the
+  // lines become the host list. Empty-but-not-blank ("[]") is a legal
+  // scope that reaches nothing, which is how you park a grain without
+  // severing its capability.
+  function parseScope(text) {
+    const t = (text ?? "").trim();
+    if (t === "*" || t === "") return null; // any
+    return t.split(/[\s,]+/).filter(Boolean);
+  }
+  function scopeText(scope) {
+    return scope === null || scope === undefined ? "*" : scope.join("\n");
+  }
+  async function editScope(i) {
+    const next = prompt(
+      `Hosts ${i.name} may reach — one per line.\n` +
+        `"*" means any host. Patterns like *.example.com are allowed.\n` +
+        `Bounded by your own egress scope; you cannot grant more than you hold.`,
+      scopeText(i.scope),
+    );
+    if (next === null) return;
+    const r = await post("/api/egress/scope", {
+      instanceId: i.instanceId,
+      hosts: parseScope(next),
+    });
+    if (!r.ok) alert(r.data.error || "scope change failed");
+    reload();
+  }
+  async function editRootScope() {
+    const next = prompt(
+      "Hosts ANY of your grains may reach — one per line.\n" +
+        '"*" means any host. This is the ceiling: narrowing it narrows\n' +
+        "every grain you own at once, on their next connection.",
+      scopeText(data?.rootScope ?? null),
+    );
+    if (next === null) return;
+    const r = await post("/api/egress/root-scope", { hosts: parseScope(next) });
+    if (!r.ok) alert(r.data.error || "scope change failed");
+    reload();
+  }
   // Route a grain's egress through a provider grain, or "" for direct
   // platform egress. Either change restarts the consumer.
   async function setRoute(consumerId, providerId) {
@@ -1341,6 +1380,54 @@ export function EgressTab() {
   return html`<section>
     ${privateEgress}
 
+    <h2>egress scope</h2>
+    <p class="status">
+      A grain's egress is a <em>capability</em> (docs/egress-caps.md): a
+      host scope, attenuated under your own egress root, severable from
+      the capabilities tab like anything else. Its manifest only seeds
+      the scope the first time the grain starts — after that this is the
+      whole story, so a grain with no capability has no egress at all.
+      Edits apply to the grain's next connection, no restart.
+    </p>
+    <table>
+      <thead><tr><th>scope</th><th>hosts</th><th></th></tr></thead>
+      <tbody>
+        <tr>
+          <td><strong>everything you own</strong></td>
+          <td>
+            ${data?.rootScope == null
+              ? html`<span class="status">any host</span>`
+              : data.rootScope.length === 0
+                ? html`<${Pill} kind="admin">nothing<//>`
+                : data.rootScope.join(", ")}
+          </td>
+          <td><button onClick=${editRootScope}>edit ceiling…</button></td>
+        </tr>
+        ${instances.map(
+          (i) => html`<tr key=${i.instanceId}>
+            <td>${i.name} (${i.appId})</td>
+            <td>
+              ${!i.hasCap
+                ? html`<${Pill} kind="admin">no capability — no egress<//>`
+                : i.scope == null
+                  ? html`<span class="status">any host</span>`
+                  : i.scope.length === 0
+                    ? html`<${Pill} kind="admin">nothing<//>`
+                    : i.scope.join(", ")}
+            </td>
+            <td>
+              <button onClick=${() => editScope(i)}>
+                ${i.hasCap ? "edit…" : "grant…"}
+              </button>
+            </td>
+          </tr>`,
+        )}
+        ${instances.length === 0
+          ? html`<tr><td colspan="3" class="status">no egress-capable grains you manage</td></tr>`
+          : null}
+      </tbody>
+    </table>
+
     <h2>egress mode</h2>
     <p class="status">
       Your grains' egress, your call. auto: a grain's first contact with
@@ -1385,7 +1472,7 @@ export function EgressTab() {
     </p>
     ${providers.length === 0
       ? html`<p class="status">
-          no egress-provider grains — install one (e.g. <code>egress-filter</code>)
+          no transport grains — install one (e.g. <code>egress-tailscale</code>)
           and it appears here as a target.
         </p>`
       : html`<table>

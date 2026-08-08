@@ -130,13 +130,14 @@ First-party grains (`platformd-rs/crates/apps/`):
   `/api/states`), and — behind `write` — `callService` plus
   `writeConfig`/`deleteConfig`, so an agent can author its own HA
   automations/scripts/scenes (HA's config REST API), not just drive
-  devices. A LAN instance needs an
-  **admin private-egress grant** (`docs/private-egress.md`): manifests
-  can never open private ranges — installing an app must not open the
-  LAN — so an admin authorizes the one grain to reach the one IP
-  literal, checked live per connection (revoke cuts the next
-  connection), with loopback/metadata and private *resolutions* (the
-  rebinding vector) still refused.
+  devices. A LAN instance needs a **LAN egress capability**
+  (`docs/egress-caps.md`): manifests can never open private ranges —
+  installing an app must not open the LAN — so an admin mints a
+  `reach: lan` root and attenuates a cap scoped to the one IP literal,
+  resolved live per connection (severing cuts the next connection), with
+  loopback/metadata and private *resolutions* (the rebinding vector)
+  still refused. Existing `private_egress` grants are carried over
+  automatically at each grain's next launch.
 - **github-repo** — bridge to *one* repository on github.com, the
   grain-per-repo attenuation applied to a hosted forge. The
   home-assistant trust posture (owner/repo + a fine-grained PAT scoped

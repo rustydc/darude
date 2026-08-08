@@ -5,9 +5,56 @@
 > lifecycle, config UI) and `proxy.rs` (the CONNECT-over-UDS forward proxy
 > whose upstream dial goes over the tailnet). Built on a vendored fork of
 > [tailscale-rs](https://github.com/GeiserX/tailscale-rs)
-> (`platformd-rs/vendor/geiserx_ts_*` + the workspace `[patch.crates-io]`).
+> (`platformd-rs/vendor/geiserx_ts_*` + the workspace `[patch.crates-io]`;
+> `ts_magicsock` is vendored too, for the direct-path underlay seam below).
 > Packed static-musl by `scripts/pack-first-party.sh`.
 >
+> **The NAT-traversal underlay runs over the platform's SOCKS5 UDP relay
+> (`vendor/geiserx_ts_magicsock`, the `darude_underlay` module), so direct
+> paths are now *possible*. Whether a given peer is reached directly still
+> depends on both ends' NAT, and unreachable peers still fall back to
+> DERP — which is the ordinary tailscale outcome, not a grain limitation.**
+>
+> The problem it solves. `geiserx_ts_runtime` ships the real machinery
+> (`direct.rs`, disco, STUN endpoint discovery, `working_udp` reporting),
+> but hole punching needs a UDP socket with a stable external endpoint, and
+> a grain's empty network namespace has none. Upstream `MagicSock` binds a
+> raw `tokio::net::UdpSocket`, which in that namespace goes nowhere: the
+> endpoint set came up empty and every peer was reached over DERP.
+>
+> The seam. The socket a `MagicSock` sends and receives on is now an
+> `Underlay` enum — a real `UdpSocket` by default, or a `Socks5Relay` when
+> `DARUDE_SOCKS_PROXY` is set (which it is inside every egress grain). The
+> relay speaks SOCKS5 UDP to the egress bridge, which already translates it
+> to the platform proxy's `ASSOCIATE` verb over the bind-mounted UDS. STUN
+> sent through it is reflected by the *platform's* egress endpoint — this
+> node's true external address — and an unsolicited peer datagram to that
+> endpoint is relayed back in. That is exactly what disco needs.
+>
+> The fork stayed minimal: only `ts_magicsock` is vendored. `MagicSock`'s
+> socket field, its `bind`, and its `rebind` route through `darude_underlay`;
+> `[patch.crates-io]` redirects `ts_runtime`'s edge onto the vendored copy,
+> so `ts_runtime`, `tsnet`, and `ts_control` are untouched — no config
+> threading, no new API. The env gate means unset (upstream, tests) is
+> byte-for-byte the old `UdpSocket::bind`.
+>
+> **What is proven, and what is not.** The SOCKS5 client is tested end to
+> end against a stand-in relay
+> (`crates/apps/egress-tailscale/tests/underlay.rs`): a datagram round-trips
+> and the true peer source is decoded from the response header. That
+> verifies the datagram transport the underlay rides. It does **not** verify
+> a live hole-punch: that needs two real tailnet peers, a control server,
+> and cooperating NAT — none of which the test suite here has. The honest
+> claim is "direct paths are now reachable in principle and the transport
+> underneath them works", not "P2P is confirmed against a real peer".
+>
+> Costs and limits that remain. The host's own NAT type still governs
+> success — behind symmetric NAT the platform's reflexive port varies per
+> destination and hole punching fails, falling back to DERP, as it would
+> for any tailscale node. DERP was never a confidentiality cost (it carries
+> ciphertext; WireGuard keys are endpoint-to-endpoint), so this is a
+> latency/throughput win, not a security one.
+
 > **Security: EXPERIMENTAL, UNAUDITED cryptography.** tailscale-rs is
 > pre-audit; its README says to assume traffic could be exposed in the
 > clear. The grain's config UI carries a red banner saying so. It is

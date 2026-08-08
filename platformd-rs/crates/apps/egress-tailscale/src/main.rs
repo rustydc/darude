@@ -317,6 +317,15 @@ mod config_ui {
  with no port-forward. Your own key, your own tailnet; no platform admin needed.</p>
 
  <div class="status">status: {status}</div>
+ <p class="muted"><strong>Direct paths where the NAT allows, DERP otherwise.</strong>
+ A grain has no real network socket to hole-punch from, so the NAT-traversal
+ UDP underlay runs over the platform's egress relay (docs/tailnet-egress.md):
+ STUN through it discovers the platform's external endpoint, which is this
+ node's reachable address, and disco negotiates a direct path when both ends'
+ NATs cooperate. Peers it cannot reach directly fall back to DERP over TCP —
+ the ordinary tailscale outcome. DERP costs latency and throughput but not
+ confidentiality: it relays ciphertext, and the WireGuard keys are
+ endpoint-to-endpoint, so the relay carries opaque bytes.</p>
 
  <label for="key">Auth key</label>
  <input id="key" type="password" placeholder="tskey-auth-…" autocomplete="off">
