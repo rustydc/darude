@@ -8,6 +8,51 @@
 > (`platformd-rs/vendor/geiserx_ts_*` + the workspace `[patch.crates-io]`).
 > Packed static-musl by `scripts/pack-first-party.sh`.
 >
+> **All peer traffic is DERP-relayed. Direct paths cannot work here, and
+> that is structural rather than a missing feature.**
+>
+> The stack is not a cut-down client — `geiserx_ts_runtime` ships the real
+> NAT-traversal machinery (`direct.rs`, disco, STUN endpoint discovery,
+> `working_udp` reporting to the control plane). But hole punching needs a
+> UDP socket with a stable external endpoint: something to send probes
+> from, a reflexive address to learn and advertise, and a path for an
+> unsolicited peer probe to arrive on. A grain has an empty network
+> namespace whose only route out is the platform's proxy, so none of that
+> exists. The endpoint set comes up empty and the runtime falls back
+> (`fallback_tcp.rs`) to DERP over TCP.
+>
+> Cost: relay latency and DERP's throughput ceiling on every tailnet
+> connection — fine for SSH, config fetches, API calls; poor for bulk
+> transfer. Not a confidentiality cost: DERP carries ciphertext and the
+> WireGuard keys are endpoint-to-endpoint, so the relay sees opaque bytes.
+>
+> **What it would take.** The platform side is closer than it looks: the
+> `ASSOCIATE` verb already binds a real host UDP socket per association,
+> relays outbound to named destinations, and relays *unsolicited* inbound
+> from any non-blocked source back to the grain. STUN through it would
+> learn the platform socket's reflexive address, which is the grain's
+> correct external endpoint.
+>
+> The blocker is upstream. `MagicSock::bind` takes a `SocketAddr` and
+> constructs the `tokio::net::UdpSocket` itself; the socket is concretely
+> typed as `Mutex<Arc<UdpSocket>>` through ~3.9k lines of
+> `ts_magicsock/src/sock.rs`, with STUN, disco and rebind all riding it.
+> Proxying it needs that socket abstracted behind a datagram-transport
+> trait, plus a constructor threaded through `ts_runtime`'s
+> `bind_underlay_addr` — i.e. vendoring two more large crates and doing
+> surgery on the subtlest part of the stack. The crate author has already
+> flagged a smaller version of the same gap in a comment on
+> `bind_underlay_addr` ("`MagicSock` must expose a bind that accepts a
+> pre-configured socket", wanted there for `IPV6_V6ONLY`), so the seam is
+> a plausible upstream ask rather than a fork-only fix.
+>
+> **Not** worth solving by handing the grain a real socket. A donated host
+> UDP fd would restore direct paths, but it is ambient network authority
+> that bypasses the egress-capability layer entirely — unfiltered,
+> unaudited, unattenuable — and it would only work on the crun tier
+> anyway, since a gVisor sentry under `--network=none` has no stack to
+> import it into.
+
 > **Security: EXPERIMENTAL, UNAUDITED cryptography.** tailscale-rs is
 > pre-audit; its README says to assume traffic could be exposed in the
 > clear. The grain's config UI carries a red banner saying so. It is

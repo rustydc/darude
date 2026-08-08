@@ -103,7 +103,10 @@ impl Status {
         match self {
             Status::Idle => "not configured".into(),
             Status::Connecting => "connecting…".into(),
-            Status::Connected { ipv4 } => format!("connected as {ipv4}"),
+            // Say "relayed" plainly: peer traffic goes through DERP, always,
+            // and an owner expecting direct paths would otherwise see only an
+            // unexplained throughput ceiling. The config page explains why.
+            Status::Connected { ipv4 } => format!("connected as {ipv4} (DERP-relayed)"),
             Status::Failed { error } => format!("failed: {error}"),
         }
     }
@@ -317,6 +320,16 @@ mod config_ui {
  with no port-forward. Your own key, your own tailnet; no platform admin needed.</p>
 
  <div class="status">status: {status}</div>
+ <p class="muted"><strong>Peer traffic is relayed, not peer-to-peer.</strong>
+ Tailscale normally hole-punches a direct UDP path between peers. This grain
+ cannot: it runs in an empty network namespace whose only route out is the
+ platform's proxy, so there is no socket to hole-punch from and no external
+ endpoint to advertise. Everything rides DERP over TCP.
+ <br><br>
+ That costs latency and throughput on every tailnet connection — fine for SSH,
+ config fetches and API calls, poor for bulk transfer. It does <em>not</em> cost
+ confidentiality: DERP relays ciphertext, and the WireGuard keys are
+ endpoint-to-endpoint, so the relay carries opaque bytes.</p>
 
  <label for="key">Auth key</label>
  <input id="key" type="password" placeholder="tskey-auth-…" autocomplete="off">
