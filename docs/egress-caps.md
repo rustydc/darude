@@ -410,9 +410,43 @@ over patterns.
      invariant a plausible accident.
 3. **Shell surface.** Attenuate / widen / share / sever egress caps in
    the capabilities tab; the egress tab keeps modes and the ledger.
-4. **Transports.** `egress.transport.v1`, thin `egress-tailscale` to a
-   pure transport, dispatch reach through the cap, delete the route
-   table and `spawn_egress_route_splice`.
+4. **Transports.** — **the membrane bypass is closed; the capnp
+   interface is not built.**
+   - A capability's `reach` may name a transport grain
+     (`transport:<instance>`), inherited by everything derived from it.
+     `users::ensure_transport_egress_root` roots one under the owner's
+     OWNERSHIP cap on that grain, so severing the ownership kills every
+     cap over its network without touching public egress.
+   - The proxy dispatches reach per DESTINATION, not per grain: a grain
+     holding both a platform cap and a transport cap reaches some hosts
+     over the tailnet and the rest over the internet, decided by
+     whichever capability admits the host.
+   - `spawn_egress_route_splice` is **deleted**. Routing used to hand the
+     consumer's raw socket to the provider at launch — dialed by
+     filesystem path, outside the broker — so the consumer's scope,
+     ledger, and every `net.egress` row vanished the moment a grain was
+     routed. Every connection now crosses the membrane first: admitted
+     against the consumer's own scope and audited under the consumer's
+     subject, *then* forwarded to the transport.
+   - `/api/egress/route` mints a transport-reach capability instead of
+     writing a route row (and severs the consumer's platform caps, since
+     holding both would union into "the tailnet OR the open internet").
+     Clearing a route is just severing those caps.
+
+   **Deliberately not done, and why.** The transport still speaks
+   CONNECT-over-UDS on `egress-out.sock` — the protocol it already
+   serves — rather than the `egress.transport.v1` capnp interface
+   sketched above. That interface buys `ready()` liveness and a per-dial
+   socket; it does not change the security property, which is that the
+   connection is admitted and audited before the transport sees it. Using
+   the existing protocol meant `egress-tailscale` needed no changes at
+   all, which matters because its tailnet path cannot be exercised by the
+   test suite here. The capnp interface remains the right refinement.
+
+   Also still standing: the `egress_routes` table (now unread — no
+   migration drops it yet), the `egress-filter` grain, and the
+   `egress_provider` manifest marker, which still gates which grains the
+   route picker offers.
 5. **Migration.** LAN transport grain, home-assistant docs, retire
    `private_egress` and its admin endpoints.
 

@@ -1327,6 +1327,24 @@ impl Broker {
             .reduce(|a, b| a.union(&b)))
     }
 
+    /// The transport grains this subject's live egress capabilities point
+    /// at — what the supervisor wakes so their sockets exist before the
+    /// consumer's first connection. Empty for the ordinary
+    /// platform-egress case.
+    pub fn egress_transports_for(&self, subject_id: &str) -> Result<Vec<String>> {
+        let mut out: Vec<String> = Vec::new();
+        for (_, _, reach) in self.held_egress_caps(subject_id)? {
+            if let Some(provider) = reach.strip_prefix("transport:") {
+                // A self-route is a degenerate cycle; ignore it rather than
+                // waking ourselves recursively.
+                if provider != subject_id && !out.iter().any(|p| p == provider) {
+                    out.push(provider.to_string());
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// May `subject_id` reach `host` — and if so, on which cap and network?
     ///
     /// Union across the caps the subject holds, intersection down each
@@ -3122,6 +3140,64 @@ mod tests {
         assert!(b.set_egress_scope(&cap, &EgressScope::Any).is_err());
         // A root, whose parent is a non-egress user root, is unbounded.
         b.set_egress_scope(&root, &EgressScope::Any).unwrap();
+    }
+
+    #[test]
+    fn transport_reach_is_carried_and_reported() {
+        let b = fresh();
+        // A transport root is rooted somewhere else entirely (in practice
+        // the owner's cap on the transport grain), and its reach is
+        // inherited by everything derived from it.
+        let owner_cap = grant(&b, None);
+        let root = b
+            .mint_egress_root("user-1", "tailnet-grain", &owner_cap, &EgressScope::Any,
+                              "transport:tailnet-grain", Some("egress-root"))
+            .unwrap();
+        let cap = b
+            .attenuate_egress_cap(&root, "grain-a", &hostset(&["home-nas"]), None)
+            .unwrap();
+        assert_eq!(
+            b.effective_egress_scope(&cap).unwrap().unwrap().1,
+            "transport:tailnet-grain"
+        );
+        // The supervisor wakes exactly the transports a grain's caps name.
+        assert_eq!(
+            b.egress_transports_for("grain-a").unwrap(),
+            vec!["tailnet-grain".to_string()]
+        );
+        // The reach travels with the admitting cap, so a host admitted by
+        // this cap leaves on that network.
+        assert_eq!(
+            b.egress_admits_host("grain-a", "home-nas").unwrap(),
+            Some((cap, "transport:tailnet-grain".to_string()))
+        );
+        // Severing the OWNERSHIP of the transport grain kills every cap
+        // over its network — holding the grain is holding the network.
+        b.sever(&owner_cap, "gave up the tailnet grain").unwrap();
+        assert_eq!(b.egress_transports_for("grain-a").unwrap(), Vec::<String>::new());
+        assert_eq!(b.egress_authority("grain-a").unwrap(), None);
+    }
+
+    #[test]
+    fn platform_and_transport_are_separate_trees() {
+        // A grain can hold both: some hosts over the tailnet, the rest over
+        // the public internet. Reach is resolved per destination.
+        let b = fresh();
+        let (_, plat) = egress_root(&b, &EgressScope::Any);
+        let owner_cap = grant(&b, None);
+        let tnet = b
+            .mint_egress_root("user-1", "tn", &owner_cap, &EgressScope::Any, "transport:tn", None)
+            .unwrap();
+        b.attenuate_egress_cap(&plat, "grain-a", &hostset(&["api.example.com"]), None).unwrap();
+        b.attenuate_egress_cap(&tnet, "grain-a", &hostset(&["home-nas"]), None).unwrap();
+        assert_eq!(
+            b.egress_admits_host("grain-a", "api.example.com").unwrap().unwrap().1,
+            "platform"
+        );
+        assert_eq!(
+            b.egress_admits_host("grain-a", "home-nas").unwrap().unwrap().1,
+            "transport:tn"
+        );
     }
 
     #[test]

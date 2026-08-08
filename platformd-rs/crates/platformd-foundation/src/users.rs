@@ -197,6 +197,65 @@ pub fn user_egress_root_cap_id(db: &Db, user_id: &str) -> Result<Option<String>>
     })
 }
 
+/// The user's egress root for ONE transport grain's network, minting it
+/// if absent (docs/egress-caps.md).
+///
+/// Chained under the user's OWNER capability on that grain, not under
+/// their platform egress root, because that is where the authority
+/// actually comes from: holding the tailnet grain *is* holding the
+/// tailnet. Sever your ownership of it and every cap you handed out over
+/// its network dies with it, without touching your public egress.
+///
+/// Scope defaults to `Any` — any host reachable on that network. The
+/// network itself is the bound, and it is a physical one.
+pub fn ensure_transport_egress_root(
+    broker: &Broker,
+    db: &Db,
+    user_id: &str,
+    provider_instance_id: &str,
+) -> Result<String> {
+    let reach = format!("transport:{provider_instance_id}");
+    let existing: Option<String> = db.with(|c| -> Result<Option<String>> {
+        Ok(c.query_row(
+            "SELECT c.id FROM capabilities c
+             JOIN egress_scopes e ON e.cap_id = c.id
+             WHERE c.subject_id = ?1 AND e.reach = ?2 AND c.logical = 'egress-root'
+               AND c.revoked_at IS NULL
+             ORDER BY c.created_at ASC LIMIT 1",
+            params![user_id, reach],
+            |r| r.get(0),
+        )
+        .ok())
+    })?;
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    // The owner cap on the transport grain is the parent — the authority
+    // this root subdivides.
+    let owner_cap: Option<String> = db.with(|c| -> Result<Option<String>> {
+        Ok(c.query_row(
+            "SELECT id FROM capabilities
+             WHERE object_id = ?1 AND subject_id = ?2 AND logical = 'owner'
+               AND revoked_at IS NULL
+             ORDER BY created_at DESC LIMIT 1",
+            params![provider_instance_id, user_id],
+            |r| r.get(0),
+        )
+        .ok())
+    })?;
+    let parent = owner_cap.ok_or_else(|| {
+        anyhow!("ensure_transport_egress_root: {user_id} does not own {provider_instance_id}")
+    })?;
+    broker.mint_egress_root(
+        user_id,
+        provider_instance_id,
+        &parent,
+        &EgressScope::Any,
+        &reach,
+        Some("egress-root"),
+    )
+}
+
 /// The user's platform-reach egress root, minting one if absent.
 ///
 /// Default scope is `Any` — the public internet, still floored by the

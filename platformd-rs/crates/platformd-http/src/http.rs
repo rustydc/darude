@@ -2968,32 +2968,34 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
             "mode": state.broker.egress_mode(&id).unwrap_or_else(|_| "auto".into()),
             "hasCap": has_cap,
             "scope": scope,
-            // The provider this grain's egress is currently routed
-            // through (None = direct platform egress).
-            "route": state.broker.egress_route_for_instance(&id).ok().flatten(),
+            // The transport grain this grain's egress rides, derived from
+            // its capabilities' reach (None = the platform's own network).
+            "route": state
+                .broker
+                .egress_transports_for(&id)
+                .unwrap_or_default()
+                .into_iter()
+                .next(),
         }));
     }
-    // Live egress routes on the caller's grains — the "routed through"
-    // table. Scoped to managed consumers; provider names resolved where
-    // the provider is also the caller's.
-    let routes: Vec<_> = match state.broker.list_egress_routes() {
-        Ok(v) => v,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    // The "routed through" table, now derived from egress capabilities
+    // rather than a side table: a consumer is routed exactly when it holds
+    // a capability whose reach names a transport grain.
+    let mut routes: Vec<serde_json::Value> = Vec::new();
+    for consumer_id in instance_names.keys() {
+        for provider_id in state
+            .broker
+            .egress_transports_for(consumer_id)
+            .unwrap_or_default()
+        {
+            routes.push(serde_json::json!({
+                "consumerId": consumer_id,
+                "consumerName": instance_names.get(consumer_id),
+                "providerId": provider_id,
+                "providerName": instance_names.get(&provider_id),
+            }));
+        }
     }
-    .into_iter()
-    .filter(|(_, consumer_id, ..)| user.is_admin || instance_names.contains_key(consumer_id))
-    .map(|(id, consumer_id, provider_id, set_by, created_at)| {
-        serde_json::json!({
-            "id": id,
-            "consumerId": consumer_id,
-            "consumerName": instance_names.get(&consumer_id),
-            "providerId": provider_id,
-            "providerName": instance_names.get(&provider_id),
-            "setBy": set_by,
-            "createdAt": created_at,
-        })
-    })
-    .collect();
     let grants = match state.broker.list_private_egress() {
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -3286,15 +3288,54 @@ async fn route_api_egress_route_set(
             "providerId is not an egress provider (its manifest lacks `egress_provider: true`)",
         );
     }
-    // A one-hop cycle guard (provider already routed back to the consumer);
-    // deeper cycles are the owner's to avoid.
-    if state.broker.egress_route_for_instance(&body.provider_id).ok().flatten().as_deref()
-        == Some(body.consumer_id.as_str())
+    // A one-hop cycle guard (the provider's own egress already routed back
+    // through the consumer); deeper cycles are the owner's to avoid.
+    if state
+        .broker
+        .egress_transports_for(&body.provider_id)
+        .unwrap_or_default()
+        .iter()
+        .any(|p| p == &body.consumer_id)
     {
         return err(StatusCode::BAD_REQUEST, "that would form an egress routing cycle");
     }
-    if let Err(e) = state.broker.set_egress_route(&body.consumer_id, &body.provider_id, &user.id) {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    // Routing is now ordinary delegation (docs/egress-caps.md): the
+    // consumer gets an egress CAPABILITY whose reach is the provider's
+    // network, rooted under the owner's ownership of that provider grain.
+    // Sever the ownership and every cap over its network dies; sever this
+    // cap and just this consumer loses that network.
+    //
+    // The consumer's platform-egress caps are severed at the same time:
+    // holding both would union into "the tailnet OR the open internet",
+    // which is not what routing means. Un-routing re-grants platform
+    // egress from the manifest at the next launch.
+    let existing: Vec<String> = state
+        .broker
+        .held_egress_caps(&body.consumer_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, _, reach)| reach == "platform")
+        .map(|(id, _, _)| id)
+        .collect();
+    let minted = darude_platformd_lib::users::ensure_transport_egress_root(
+        &state.broker,
+        &state.db,
+        &user.id,
+        &body.provider_id,
+    )
+    .and_then(|root| {
+        state.broker.attenuate_egress_cap(
+            &root,
+            &body.consumer_id,
+            &darude_broker::EgressScope::Any,
+            Some("route"),
+        )
+    });
+    if let Err(e) = minted {
+        return err(StatusCode::BAD_REQUEST, e.to_string());
+    }
+    for cap in existing {
+        let _ = state.broker.sever(&cap, "egress routed through a transport");
     }
     restart_instance(&state, &body.consumer_id);
     json(StatusCode::OK, serde_json::json!({ "routed": true }))
@@ -3316,16 +3357,28 @@ async fn route_api_egress_route_clear(
     if let Err(resp) = require_instance_manager(&state, &headers, &body.consumer_id) {
         return resp;
     }
-    let user = session_user(&state, &headers).expect("checked by require_instance_manager");
-    match state.broker.clear_egress_route(&body.consumer_id, &user.id) {
-        Ok(n) => {
-            if n > 0 {
-                restart_instance(&state, &body.consumer_id);
-            }
-            json(StatusCode::OK, serde_json::json!({ "cleared": n }))
+    // Severing the transport-reach capabilities IS un-routing. The
+    // consumer's platform egress is re-granted from its manifest at the
+    // next launch (ensure_instance_egress_cap), which the restart below
+    // triggers.
+    let caps: Vec<String> = state
+        .broker
+        .held_egress_caps(&body.consumer_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, _, reach)| reach.starts_with("transport:"))
+        .map(|(id, _, _)| id)
+        .collect();
+    let n = caps.len();
+    for cap in caps {
+        if let Err(e) = state.broker.sever(&cap, "egress route cleared") {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
         }
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
+    if n > 0 {
+        restart_instance(&state, &body.consumer_id);
+    }
+    json(StatusCode::OK, serde_json::json!({ "cleared": n }))
 }
 
 /// Ask the supervisor to restart an instance so its launch-time wiring —

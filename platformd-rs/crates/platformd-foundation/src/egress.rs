@@ -154,6 +154,8 @@ enum Deny {
     ApprovalPending,
     UdpPromptIpLiteral,
     NoEgressCapability,
+    TransportUnavailable,
+    TransportRefused,
 }
 
 impl Deny {
@@ -176,6 +178,11 @@ impl Deny {
                 "no live egress capability for this grain (severed, or its \
                  owner's egress root was)"
             }
+            Deny::TransportUnavailable => {
+                "the transport grain providing this capability's network is \
+                 not reachable (not running?)"
+            }
+            Deny::TransportRefused => "the transport grain refused the connection",
         }
     }
 
@@ -267,6 +274,29 @@ fn resolve_policy(broker: &Broker, subject: &str) -> Option<Arc<EgressPolicy>> {
     }
 }
 
+/// Which network this host leaves on, from the capability that admits it.
+///
+/// A grain holding several caps can reach different hosts over different
+/// networks — the tailnet through one, the public internet through
+/// another — so reach is resolved per destination, not per grain.
+/// Unknown/absent resolves to the platform's own dial, which is the
+/// floored one, so an unrecognized value degrades to the safe network.
+fn resolve_reach(broker: &Broker, subject: &str, host: &str, data_dir: &std::path::Path) -> Reach {
+    match broker.egress_admits_host(subject, host) {
+        Ok(Some((_, reach))) => match reach.strip_prefix("transport:") {
+            Some(provider) => Reach::Transport(
+                data_dir
+                    .join("instances")
+                    .join(provider)
+                    .join("run")
+                    .join("egress-out.sock"),
+            ),
+            None => Reach::Platform,
+        },
+        _ => Reach::Platform,
+    }
+}
+
 /// Spawn the proxy task for one grain. `listener` is already bound to
 /// the grain's egress UDS (bound synchronously by the caller so the
 /// grain never races a not-yet-ready socket). Runs on the current
@@ -275,7 +305,15 @@ fn resolve_policy(broker: &Broker, subject: &str) -> Option<Arc<EgressPolicy>> {
 /// The proxy carries no allowlist of its own: the grain's egress
 /// CAPABILITY is resolved per connection (`resolve_policy`), so severing
 /// or narrowing it applies to the next connection with no restart.
-pub fn start(listener: UnixListener, broker: Arc<Broker>, subject_id: String) {
+///
+/// `data_dir` locates a transport grain's `egress-out.sock` when a
+/// capability's reach names one.
+pub fn start(
+    listener: UnixListener,
+    broker: Arc<Broker>,
+    subject_id: String,
+    data_dir: std::path::PathBuf,
+) {
     tokio::task::spawn_local(async move {
         loop {
             let (stream, _) = match listener.accept().await {
@@ -287,8 +325,9 @@ pub fn start(listener: UnixListener, broker: Arc<Broker>, subject_id: String) {
             };
             let broker = broker.clone();
             let subject = subject_id.clone();
+            let data_dir = data_dir.clone();
             tokio::task::spawn_local(async move {
-                if let Err(e) = handle_conn(stream, broker, subject).await {
+                if let Err(e) = handle_conn(stream, broker, subject, data_dir).await {
                     tracing::debug!("egress: connection ended: {e}");
                 }
             });
@@ -302,6 +341,7 @@ async fn handle_conn(
     mut client: UnixStream,
     broker: Arc<Broker>,
     subject: String,
+    data_dir: std::path::PathBuf,
 ) -> std::io::Result<()> {
     // Read the request head (everything up to and including the blank
     // line). Anything after it is the start of the body / tunnel and is
@@ -376,7 +416,9 @@ async fn handle_conn(
     if method.eq_ignore_ascii_case("CONNECT") {
         // target = host:port
         let (host, port) = split_host_port(target, 443);
-        let result = resolve_checked(&host, port, &policy, &private_allow, &states, prompt).await;
+        let reach = resolve_reach(&broker, &subject, &host, &data_dir);
+        let result =
+            resolve_checked(&host, port, &policy, &private_allow, &states, prompt, &reach).await;
         // TOFU ledger: remember every host this grain asked for —
         // allowed (stamping the auto/manifest approval), denied, or
         // parked pending the owner. 'all' mode skips the allowed rows.
@@ -393,11 +435,7 @@ async fn handle_conn(
                     .await?;
                 // CONNECT clients send nothing before the 200, so `rest`
                 // is normally empty; forward it anyway for safety.
-                let mut upstream = upstream;
-                if !rest.is_empty() {
-                    upstream.write_all(&rest).await?;
-                }
-                tokio::io::copy_bidirectional(&mut client, &mut upstream).await.ok();
+                splice_upstream(&mut client, upstream, &rest).await?;
                 Ok(())
             }
             Err(d) => {
@@ -418,12 +456,14 @@ async fn handle_conn(
         let authority = &after[..slash];
         let path = if slash < after.len() { &after[slash..] } else { "/" };
         let (host, port) = split_host_port(authority, 80);
-        let result = resolve_checked(&host, port, &policy, &private_allow, &states, prompt).await;
+        let reach = resolve_reach(&broker, &subject, &host, &data_dir);
+        let result =
+            resolve_checked(&host, port, &policy, &private_allow, &states, prompt, &reach).await;
         if should_record(quiet, result.is_ok()) {
             let _ = broker.record_egress_contact(&subject, &host, contact_of(&result));
         }
         match result {
-            Ok((mut upstream, _)) => {
+            Ok((upstream, _)) => {
                 if !quiet {
                     audit(
                         &broker,
@@ -437,11 +477,9 @@ async fn handle_conn(
                 // remaining headers + any buffered body verbatim.
                 let rest_of_head = &head_str[request_line.len()..]; // starts with \r\n…
                 let rewritten = format!("{method} {path} HTTP/1.1{rest_of_head}");
-                upstream.write_all(rewritten.as_bytes()).await?;
-                if !rest.is_empty() {
-                    upstream.write_all(&rest).await?;
-                }
-                tokio::io::copy_bidirectional(&mut client, &mut upstream).await.ok();
+                let mut preamble = rewritten.into_bytes();
+                preamble.extend_from_slice(&rest);
+                splice_upstream(&mut client, upstream, &preamble).await?;
                 Ok(())
             }
             Err(d) => {
@@ -879,8 +917,72 @@ async fn reach_direct(host: &str, port: u16, allow_private: bool) -> Result<TcpS
     }
 }
 
-/// ADMIT then REACH for one TCP connection: the open upstream stream
-/// plus the approval stamp for the ledger, or the refusal.
+/// REACH, transport network — hand the dial to a grain that carries a
+/// network the platform does not have (a tailnet, a VPN).
+///
+/// The transport already speaks CONNECT-over-UDS on `egress-out.sock`, so
+/// this forwards the same request the grain made and splices the tunnel.
+/// The platform's SSRF/LAN floor is deliberately NOT applied: the
+/// destination lives on the user's own network, whose authority is the
+/// transport grain itself, and the floor would refuse exactly the
+/// addresses that network exists to reach.
+///
+/// Note what has changed versus the old routing splice: the connection
+/// has already been ADMITTED against the consumer's own capability scope
+/// and AUDITED under the consumer's subject before we get here. Routing
+/// used to bypass all of that by splicing the raw socket at launch.
+async fn reach_transport(
+    transport_sock: &std::path::Path,
+    host: &str,
+    port: u16,
+) -> Result<UnixStream, Deny> {
+    let mut up = UnixStream::connect(transport_sock)
+        .await
+        .map_err(|_| Deny::TransportUnavailable)?;
+    let req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
+    up.write_all(req.as_bytes())
+        .await
+        .map_err(|_| Deny::TransportUnavailable)?;
+    // Read just the status line/head; the transport answers 200 then goes
+    // binary, so stop at the blank line and splice from there.
+    let mut buf = Vec::with_capacity(256);
+    let mut tmp = [0u8; 256];
+    loop {
+        if find_subslice(&buf, b"\r\n\r\n").is_some() {
+            break;
+        }
+        if buf.len() > 8192 {
+            return Err(Deny::TransportRefused);
+        }
+        let n = up
+            .read(&mut tmp)
+            .await
+            .map_err(|_| Deny::TransportUnavailable)?;
+        if n == 0 {
+            return Err(Deny::TransportUnavailable);
+        }
+        buf.extend_from_slice(&tmp[..n]);
+    }
+    let head = String::from_utf8_lossy(&buf);
+    if !head.split_whitespace().nth(1).map(|c| c == "200").unwrap_or(false) {
+        return Err(Deny::TransportRefused);
+    }
+    Ok(up)
+}
+
+/// Where the bytes go once admitted. `Direct` is the platform's own
+/// (floored) dial; `Transport` is a grain-provided network.
+enum Upstream {
+    Direct(TcpStream),
+    Transport(UnixStream),
+}
+
+/// ADMIT then REACH for one TCP connection: the open upstream plus the
+/// approval stamp for the ledger, or the refusal.
+///
+/// `reach` comes from the capability that admitted the host, so which
+/// network a connection leaves on is a property of the authority used,
+/// not of the grain.
 async fn resolve_checked(
     host: &str,
     port: u16,
@@ -888,10 +990,47 @@ async fn resolve_checked(
     private_allow: &[String],
     states: &[EgressDomainState],
     prompt: bool,
-) -> Result<(TcpStream, &'static str), Deny> {
+    reach: &Reach,
+) -> Result<(Upstream, &'static str), Deny> {
     let adm = admit(host, policy, private_allow, states, prompt, Proto::Tcp)?;
-    let stream = reach_direct(host, port, adm.allow_private).await?;
-    Ok((stream, adm.via))
+    let up = match reach {
+        Reach::Platform => Upstream::Direct(reach_direct(host, port, adm.allow_private).await?),
+        Reach::Transport(sock) => Upstream::Transport(reach_transport(sock, host, port).await?),
+    };
+    Ok((up, adm.via))
+}
+
+/// Write any buffered preamble upstream, then splice the tunnel. Both
+/// reaches are byte-identical from here — the difference is only which
+/// network the far end sits on.
+async fn splice_upstream(
+    client: &mut UnixStream,
+    upstream: Upstream,
+    preamble: &[u8],
+) -> std::io::Result<()> {
+    match upstream {
+        Upstream::Direct(mut up) => {
+            if !preamble.is_empty() {
+                up.write_all(preamble).await?;
+            }
+            tokio::io::copy_bidirectional(client, &mut up).await.ok();
+        }
+        Upstream::Transport(mut up) => {
+            if !preamble.is_empty() {
+                up.write_all(preamble).await?;
+            }
+            tokio::io::copy_bidirectional(client, &mut up).await.ok();
+        }
+    }
+    Ok(())
+}
+
+/// The network a connection leaves on, resolved from the admitting cap.
+#[derive(Debug, Clone)]
+enum Reach {
+    Platform,
+    /// Path to the transport grain's `egress-out.sock`.
+    Transport(std::path::PathBuf),
 }
 
 /// What kind of target passed the name-side check — only an
@@ -1593,7 +1732,7 @@ mod tests {
         let listener = UnixListener::bind(&sock).unwrap();
         let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
         seed_egress_cap(&broker, "inst-test", allow);
-        start(listener, broker.clone(), "inst-test".to_string());
+        start(listener, broker.clone(), "inst-test".to_string(), std::path::PathBuf::from("/tmp"));
         let resp = connect_and_get_status(&sock, request).await;
         assert!(resp.contains("403"), "expected 403, got: {resp:?}");
         let _ = std::fs::remove_file(&sock);
@@ -1650,7 +1789,7 @@ mod tests {
         local
             .run_until(async {
                 seed_egress_cap(&broker, "inst-test", &[]);
-                start(listener, broker.clone(), "inst-test".into());
+                start(listener, broker.clone(), "inst-test".into(), std::path::PathBuf::from("/tmp"));
                 let resp = connect_and_get_status(
                     &sock,
                     b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n",
@@ -1687,7 +1826,7 @@ mod tests {
         local
             .run_until(async {
                 seed_egress_cap(&broker, "inst-test", &[]);
-                start(listener, broker.clone(), "inst-test".into());
+                start(listener, broker.clone(), "inst-test".into(), std::path::PathBuf::from("/tmp"));
                 let req = b"CONNECT api.new-tool.invalid:443 HTTP/1.1\r\n\r\n";
                 let resp = connect_and_get_status(&sock, req).await;
                 assert!(
@@ -1730,7 +1869,7 @@ mod tests {
         local
             .run_until(async {
                 seed_egress_cap(&broker, "inst-test", &["api.openai.com"]);
-                start(listener, broker.clone(), "inst-test".into());
+                start(listener, broker.clone(), "inst-test".into(), std::path::PathBuf::from("/tmp"));
                 let resp =
                     connect_and_get_status(&sock, b"CONNECT evil.example:443 HTTP/1.1\r\n\r\n")
                         .await;
@@ -1775,7 +1914,7 @@ mod tests {
         local
             .run_until(async {
                 seed_egress_cap(&broker, "inst-test", &[]);
-                start(listener, broker.clone(), "inst-test".into());
+                start(listener, broker.clone(), "inst-test".into(), std::path::PathBuf::from("/tmp"));
                 let resp =
                     connect_and_get_status(&sock, b"CONNECT 1.2.3.4:443 HTTP/1.1\r\n\r\n").await;
                 assert!(resp.contains("403 Forbidden"), "expected 403, got: {resp:?}");
@@ -1872,7 +2011,7 @@ mod tests {
         local
             .run_until(async {
                 seed_egress_cap(&broker, "inst-test", &[]);
-                start(listener, broker.clone(), "inst-test".into());
+                start(listener, broker.clone(), "inst-test".into(), std::path::PathBuf::from("/tmp"));
                 let mut c = UnixStream::connect(&sock).await.unwrap();
                 c.write_all(b"ASSOCIATE * HTTP/1.1\r\n\r\n").await.unwrap();
                 let mut buf = vec![0u8; 256];
@@ -1907,7 +2046,7 @@ mod tests {
         local
             .run_until(async {
                 seed_egress_cap(&broker, "inst-test", &[]);
-                start(listener, broker.clone(), "inst-test".into());
+                start(listener, broker.clone(), "inst-test".into(), std::path::PathBuf::from("/tmp"));
                 let mut c = UnixStream::connect(&sock).await.unwrap();
                 c.write_all(b"ASSOCIATE * HTTP/1.1\r\n\r\n").await.unwrap();
                 let mut buf = vec![0u8; 256];
@@ -1933,7 +2072,7 @@ mod tests {
         local
             .run_until(async {
                 seed_egress_cap(&broker, "inst-test", &[]);
-                start(listener, broker, "inst-test".into());
+                start(listener, broker, "inst-test".into(), std::path::PathBuf::from("/tmp"));
                 let resp =
                     connect_and_get_status(&sock, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
                 assert!(resp.contains("400"), "expected 400, got: {resp:?}");
