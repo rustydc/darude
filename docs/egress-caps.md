@@ -309,9 +309,10 @@ dropped.
 | Admin `private_egress` grants | **retired.** The table is no longer read; live rows migrate to LAN capabilities at each grain's next launch. |
 | `/api/admin/egress/grant` + `/revoke` | **kept, re-backed.** Same URLs, same admin gate, now minting and severing capabilities. |
 | `set_egress_route` / `clear_egress_route` | **kept, re-backed.** Routing mints a transport-reach capability; clearing severs it. |
-| the `egress_routes` and `private_egress` tables | **still present, unread.** No migration drops them; a cleanup migration is future work. |
-| `egress-filter` grain | **still present.** Its job — a runtime-editable, severable allowlist — is now what an attenuated cap *is*, so it is redundant, but removing a shipped catalog app was left as its own change. |
-| `egress_provider: true` manifest marker | **still present.** It gates which grains the route picker offers. |
+| the `egress_routes` table | **dropped** (migration 0045). A live route row carried no authority to preserve — the transport capability is minted afresh — so there was nothing to migrate, only a stale mapping. |
+| the `private_egress` table | **kept, unread by the proxy.** Unlike routes, its rows still carry authority: they are translated to LAN capabilities lazily at each grain's next launch, so dropping it would strand un-launched grains. |
+| `egress-filter` grain | **deleted.** Its whole value was a runtime-editable, severable allowlist, which is exactly what an attenuated capability is. Edit a grain's scope in the egress tab instead. |
+| `egress_provider: true` manifest marker | **kept, reframed.** No longer a routing concept: it marks a grain as a TRANSPORT (it carries a network the platform lacks) and gates which grains the shell offers to root one under. Renaming it would churn every shipped manifest. |
 | `egress.transport.v1` capnp interface | **not built.** Transports still speak CONNECT-over-UDS on `egress-out.sock`; see step 4. |
 | `Deny::BlockedAddress` reason string | **reworded** to name LAN reach and transports. |
 

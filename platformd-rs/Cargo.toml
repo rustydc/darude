@@ -29,7 +29,6 @@ members = [
     "crates/apps/workspace-init",
     "crates/apps/workspace-monitor",
     "crates/apps/remote-host",
-    "crates/apps/egress-filter",
     "crates/apps/egress-tailscale",
     "crates/apps/nodered-bridge",
     "crates/apps/photoprism-bridge",

@@ -115,13 +115,22 @@ pub struct GrainConfig {
     /// (docs/grain-templates.md): it makes every boot fast instead of merely
     /// tolerated-slow. Template builds always get 180s regardless.
     pub ready_secs: Option<u64>,
-    /// This grain provides egress for OTHER grains (manifest
-    /// `egress_provider: true`) — it serves a CONNECT-over-UDS forward
-    /// proxy on `egress-out.sock`, and an owner can route another grain's
-    /// egress through it (docs/egress-providers.md). Marker only: it lets
-    /// the route API validate that a named provider actually provides
-    /// egress, and documents intent. A provider still needs its own
-    /// `net: egress` (or its own transport) to reach anything.
+    /// This grain is an egress TRANSPORT: it carries a network the
+    /// platform does not have — a tailnet, a VPN — and serves it as a
+    /// CONNECT-over-UDS proxy on `egress-out.sock`
+    /// (docs/egress-caps.md).
+    ///
+    /// Marker only, and it no longer means "routing": routing is ordinary
+    /// capability delegation now, and what this gates is which grains the
+    /// shell offers as a transport to root one under. The name is kept
+    /// because renaming it would churn every shipped manifest.
+    ///
+    /// A transport still needs its own way out — `net: egress` for one
+    /// that tunnels to public infrastructure (how `egress-tailscale`
+    /// reaches its control plane and DERP relays), or its own netstack.
+    /// Note that a transport CANNOT be used to reach the platform's own
+    /// LAN: its egress is floored like any other grain's, which is why
+    /// LAN access is `reach: lan` on a capability rather than a grain.
     pub egress_provider: bool,
 }
 

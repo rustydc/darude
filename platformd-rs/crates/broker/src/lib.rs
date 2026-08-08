@@ -969,100 +969,6 @@ impl Broker {
         })
     }
 
-    // --- Egress routing (point a grain's egress at a provider grain) ---
-    //
-    // Where `private_egress` grants a consumer a private HOST, an egress
-    // route binds a consumer to a provider GRAIN: the supervisor splices
-    // the consumer's egress socket to the provider's `egress-out.sock`
-    // instead of the platform's direct forward proxy, so the provider (a
-    // tailnet node, a filter, a VPN gateway) decides how the bytes leave
-    // (docs/egress-providers.md). Owner-scoped, not admin — a route names
-    // two of the owner's own grains and reaches only what the provider
-    // reaches, so there's no shared-resource foothold. One live route per
-    // consumer; setting a new one revokes the old.
-
-    /// Route `consumer_id`'s egress through `provider_id`. Replaces any
-    /// existing live route for the consumer (one provider per consumer).
-    /// The supervisor picks this up when the consumer (re)launches.
-    pub fn set_egress_route(
-        &self,
-        consumer_id: &str,
-        provider_id: &str,
-        set_by: &str,
-    ) -> Result<String> {
-        let id = Uuid::new_v4().to_string();
-        let now = (self.now)();
-        self.db.with(|c| -> Result<()> {
-            // Revoke any existing live route first (the unique live index
-            // would otherwise reject the insert), then bind the new one.
-            c.execute(
-                "UPDATE egress_routes SET revoked_at = ?1
-                 WHERE consumer_id = ?2 AND revoked_at IS NULL",
-                params![now, consumer_id],
-            )?;
-            c.execute(
-                "INSERT INTO egress_routes
-                   (id, consumer_id, provider_id, set_by, created_at, revoked_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, NULL)",
-                params![id, consumer_id, provider_id, set_by, now],
-            )?;
-            Ok(())
-        })?;
-        let _ = self.audit(&AuditInput {
-            caretaker_id: id.clone(),
-            subject_id: consumer_id.to_string(),
-            session_id: Some(set_by.to_string()),
-            interface: Some("net.egress".to_string()),
-            operation: format!("egress_route.set {provider_id}"),
-            status: AuditStatus::Ok,
-            error: None,
-        });
-        Ok(id)
-    }
-
-    /// Clear a consumer's egress route (revert to the platform's direct
-    /// egress on the consumer's next launch). Returns the number cleared.
-    pub fn clear_egress_route(&self, consumer_id: &str, cleared_by: &str) -> Result<usize> {
-        let now = (self.now)();
-        let n = self.db.with(|c| -> Result<usize> {
-            Ok(c.execute(
-                "UPDATE egress_routes SET revoked_at = ?1
-                 WHERE consumer_id = ?2 AND revoked_at IS NULL",
-                params![now, consumer_id],
-            )?)
-        })?;
-        if n > 0 {
-            let _ = self.audit(&AuditInput {
-                caretaker_id: consumer_id.to_string(),
-                subject_id: consumer_id.to_string(),
-                session_id: Some(cleared_by.to_string()),
-                interface: Some("net.egress".to_string()),
-                operation: "egress_route.clear".to_string(),
-                status: AuditStatus::Ok,
-                error: None,
-            });
-        }
-        Ok(n)
-    }
-
-    /// The provider a consumer's egress is routed through, if any — what
-    /// the supervisor consults when the consumer launches. None for the
-    /// (common) unrouted case (direct platform egress).
-    pub fn egress_route_for_instance(&self, consumer_id: &str) -> Result<Option<String>> {
-        self.db.with(|c| {
-            let mut stmt = c.prepare(
-                "SELECT provider_id FROM egress_routes
-                 WHERE consumer_id = ?1 AND revoked_at IS NULL
-                 LIMIT 1",
-            )?;
-            let mut it = stmt.query_map(params![consumer_id], |r| r.get::<_, String>(0))?;
-            match it.next() {
-                Some(row) => Ok(Some(row?)),
-                None => Ok(None),
-            }
-        })
-    }
-
     // --- egress as a capability (docs/egress-caps.md) ---------------------
     //
     // An egress capability is an ordinary `capabilities` row carrying an
@@ -1380,22 +1286,6 @@ impl Broker {
             }
         }
         Ok(None)
-    }
-
-    /// Every live route, for the owner's egress dashboard:
-    /// (id, consumer_id, provider_id, set_by, created_at).
-    pub fn list_egress_routes(&self) -> Result<Vec<(String, String, String, String, i64)>> {
-        self.db.with(|c| {
-            let mut stmt = c.prepare(
-                "SELECT id, consumer_id, provider_id, set_by, created_at
-                 FROM egress_routes WHERE revoked_at IS NULL
-                 ORDER BY created_at ASC",
-            )?;
-            let it = stmt.query_map([], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
-            })?;
-            it.collect::<Result<Vec<_>, _>>().map_err(Into::into)
-        })
     }
 
     // --- Egress domain ledger (per-grain contacted-hosts whitelist) ---
@@ -4548,34 +4438,6 @@ mod tests {
         assert_eq!(live.len(), 1);
         assert_eq!(live[0].1, "inst-2");
         assert_eq!(live[0].2, "10.0.0.5");
-    }
-
-    #[test]
-    fn egress_route_set_replace_clear() {
-        let b = fresh();
-        // Unrouted by default.
-        assert_eq!(b.egress_route_for_instance("consumer-1").unwrap(), None);
-        // Route consumer-1 through provider-a.
-        b.set_egress_route("consumer-1", "provider-a", "rusty").unwrap();
-        assert_eq!(
-            b.egress_route_for_instance("consumer-1").unwrap(),
-            Some("provider-a".to_string())
-        );
-        // Routes are per consumer — consumer-2 is unaffected.
-        assert_eq!(b.egress_route_for_instance("consumer-2").unwrap(), None);
-        // Setting a new provider replaces the old (one live route per
-        // consumer — the unique live index would otherwise reject it).
-        b.set_egress_route("consumer-1", "provider-b", "rusty").unwrap();
-        assert_eq!(
-            b.egress_route_for_instance("consumer-1").unwrap(),
-            Some("provider-b".to_string())
-        );
-        assert_eq!(b.list_egress_routes().unwrap().len(), 1);
-        // Clear reverts to direct egress; clearing again is a no-op.
-        assert_eq!(b.clear_egress_route("consumer-1", "rusty").unwrap(), 1);
-        assert_eq!(b.egress_route_for_instance("consumer-1").unwrap(), None);
-        assert_eq!(b.clear_egress_route("consumer-1", "rusty").unwrap(), 0);
-        assert!(b.list_egress_routes().unwrap().is_empty());
     }
 
     /// Blocked hosts for an instance, as the old single-purpose query

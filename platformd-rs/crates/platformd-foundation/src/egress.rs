@@ -1764,6 +1764,71 @@ mod tests {
         String::from_utf8_lossy(&buf[..n]).into_owned()
     }
 
+    /// A stand-in transport grain: serve one CONNECT-over-UDS request the
+    /// way `egress-tailscale`/`egress-filter` do, then echo. `accept`
+    /// chooses whether it answers 200 or refuses, so the proxy's handling
+    /// of both is exercised against a real socket rather than a mock.
+    async fn serve_fake_transport(listener: UnixListener, accept: bool) {
+        let Ok((mut s, _)) = listener.accept().await else { return };
+        // Read the CONNECT head.
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        while find_subslice(&buf, b"\r\n\r\n").is_none() {
+            let Ok(n) = s.read(&mut tmp).await else { return };
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        if !accept {
+            let _ = s.write_all(b"HTTP/1.1 403 Forbidden\r\n\r\n").await;
+            return;
+        }
+        let _ = s.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await;
+        // Echo whatever the grain sends through the tunnel, so the test
+        // can prove bytes actually traverse it.
+        loop {
+            let Ok(n) = s.read(&mut tmp).await else { return };
+            if n == 0 {
+                return;
+            }
+            if s.write_all(&tmp[..n]).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// Give `subject` a transport-reach capability pointing at
+    /// `provider`, with the fake transport's socket living where the
+    /// proxy will look for it. Returns the data_dir to hand `start`.
+    fn seed_transport_cap(
+        broker: &Broker,
+        subject: &str,
+        provider: &str,
+        allow: &[&str],
+    ) -> std::path::PathBuf {
+        let db = broker.db();
+        let u = crate::users::create_user(&db, "t-owner", "T", "hunter2hunter2", true).unwrap();
+        // The transport root chains under the owner's cap on the provider
+        // grain — holding the grain is holding the network.
+        crate::owners::set_owner(broker, provider, &u.id, &["owner".to_string()]).unwrap();
+        let root =
+            crate::users::ensure_transport_egress_root(broker, &db, &u.id, provider).unwrap();
+        let scope = if allow.is_empty() {
+            EgressScope::Any
+        } else {
+            EgressScope::Hosts(allow.iter().map(|s| s.to_string()).collect())
+        };
+        broker.attenuate_egress_cap(&root, subject, &scope, None).unwrap();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let data_dir = std::env::temp_dir().join(format!("darude-egress-dd-{nanos}"));
+        std::fs::create_dir_all(data_dir.join("instances").join(provider).join("run")).unwrap();
+        data_dir
+    }
+
     /// Give `subject` an egress capability scoped to `allow` (empty =
     /// any host). The proxy takes its allowlist from the capability, so
     /// this is what used to be `start(.., EgressPolicy::new(allow), ..)`.
@@ -2114,6 +2179,122 @@ mod tests {
             .await;
         // The swarm host left no trace — that's the point of 'all'.
         assert!(broker.list_egress_domains().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn transport_reach_tunnels_through_the_provider_socket() {
+        // End to end over real sockets: a grain holding a transport-reach
+        // capability CONNECTs, the proxy admits + audits it under the
+        // GRAIN's subject, forwards the CONNECT to the transport, and
+        // splices. This is the path that replaced the raw routing splice,
+        // and the difference is that everything before the splice now
+        // happens.
+        let sock = temp_sock("tr-ok");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        let data_dir = seed_transport_cap(&broker, "inst-test", "prov-1", &["home-nas"]);
+        let up_sock = data_dir.join("instances").join("prov-1").join("run").join("egress-out.sock");
+        let up = UnixListener::bind(&up_sock).unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                tokio::task::spawn_local(serve_fake_transport(up, true));
+                start(listener, broker.clone(), "inst-test".into(), data_dir.clone());
+                let mut c = UnixStream::connect(&sock).await.unwrap();
+                c.write_all(b"CONNECT home-nas:22 HTTP/1.1\r\nHost: home-nas:22\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut buf = vec![0u8; 128];
+                let n = c.read(&mut buf).await.unwrap();
+                assert!(
+                    String::from_utf8_lossy(&buf[..n]).contains("200"),
+                    "proxy should establish the tunnel"
+                );
+                // Bytes really traverse the transport (it echoes).
+                c.write_all(b"ping").await.unwrap();
+                let n = c.read(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"ping");
+            })
+            .await;
+        // Audited under the CONSUMER, before the transport ever saw it —
+        // the property the old splice destroyed.
+        let rows = broker.list_egress_domains().unwrap();
+        let row = rows.iter().find(|r| r.host == "home-nas").expect("ledger row for the consumer");
+        assert_eq!(row.instance_id, "inst-test");
+        assert_eq!((row.ok_count, row.denied_count), (1, 0));
+        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn transport_reach_still_enforces_the_consumers_scope() {
+        // The original finding: routing used to widen a narrowly-scoped
+        // grain to whatever the provider allowed. Now the consumer's own
+        // scope is checked first, so a host it never named is refused
+        // before the transport is dialed at all.
+        let sock = temp_sock("tr-scope");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        let data_dir = seed_transport_cap(&broker, "inst-test", "prov-1", &["home-nas"]);
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                // Note: no transport is even listening — the refusal must
+                // happen at admission, not at the dial.
+                start(listener, broker.clone(), "inst-test".into(), data_dir.clone());
+                let resp = connect_and_get_status(
+                    &sock,
+                    b"CONNECT elsewhere.example:443 HTTP/1.1\r\n\r\n",
+                )
+                .await;
+                assert!(resp.contains("403"), "expected 403, got: {resp:?}");
+            })
+            .await;
+        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn transport_failures_deny_rather_than_falling_back() {
+        // A transport that is down, or that refuses, must NOT quietly
+        // send the connection out the platform's own network — that is a
+        // different network than the holder was granted.
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        let data_dir = seed_transport_cap(&broker, "inst-test", "prov-1", &[]);
+
+        // (a) transport not running: no socket bound at all.
+        let sock = temp_sock("tr-down");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                start(listener, broker.clone(), "inst-test".into(), data_dir.clone());
+                let resp =
+                    connect_and_get_status(&sock, b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+                        .await;
+                assert!(resp.contains("403"), "down transport should deny, got: {resp:?}");
+            })
+            .await;
+        let _ = std::fs::remove_file(&sock);
+
+        // (b) transport up but refusing.
+        let sock2 = temp_sock("tr-refuse");
+        let listener2 = UnixListener::bind(&sock2).unwrap();
+        let up_sock = data_dir.join("instances").join("prov-1").join("run").join("egress-out.sock");
+        let up = UnixListener::bind(&up_sock).unwrap();
+        let local2 = tokio::task::LocalSet::new();
+        local2
+            .run_until(async {
+                tokio::task::spawn_local(serve_fake_transport(up, false));
+                start(listener2, broker.clone(), "inst-test".into(), data_dir.clone());
+                let resp =
+                    connect_and_get_status(&sock2, b"CONNECT example.com:443 HTTP/1.1\r\n\r\n")
+                        .await;
+                assert!(resp.contains("403"), "refusing transport should deny, got: {resp:?}");
+            })
+            .await;
+        let _ = std::fs::remove_file(&sock2);
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[tokio::test]

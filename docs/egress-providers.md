@@ -1,21 +1,25 @@
 # Egress providers: point one grain's egress at another grain
 
-> **Status: implemented (v1).** Broker: `egress_routes` (owner-scoped
-> binding, `crates/broker`). Supervisor: launch-time data-plane splice
-> (`crates/platformd/src/supervisor/launch.rs`). API:
-> `POST /api/egress/route` + `/clear` (owner-of-both); `GET /api/egress`
-> also returns `providers` + per-grain `route`. Shell: the egress tab's
-> **"egress routing"** section — a per-grain "routed through ▾" dropdown
-> of the owner's provider grains. Manifest: `egress_provider: true`.
-> Worked provider: `crates/apps/egress-filter`. The tailnet provider is
-> the documented next consumer (see the end).
+> **Retired.** Egress is a capability now ([`egress-caps.md`](egress-caps.md)).
+> "Route A through B" is ordinary delegation: A holds an egress capability
+> whose `reach` names B, rooted under the owner's ownership of B, and every
+> connection is admitted against A's own scope and audited under A's subject
+> *before* B is dialed. The raw `spawn_egress_route_splice` this doc
+> described — which bypassed the broker entirely and is why a routed grain
+> lost its allowlist, ledger, and audit trail — is deleted, along with the
+> `egress_routes` table.
 >
-> **Successor design.** [`egress-caps.md`](egress-caps.md) proposes
-> making egress a first-class capability, which dissolves routing into
-> ordinary delegation ("route A through B" becomes "A holds a cap rooted
-> at B") and retires the route table, the `egress_provider` marker, and
-> the `egress-filter` grain — leaving *transports* as the only provider.
-> Not implemented; this doc describes what ships today.
+> The `egress-filter` grain is **deleted** too: its whole value was a
+> runtime-editable, severable allowlist, which is precisely what an
+> attenuated capability is. Edit a grain's scope in the shell's egress tab
+> instead.
+>
+> `egress-tailscale` survives as a **transport** — the one kind of provider
+> the platform genuinely cannot absorb, because it carries a network
+> (your key, your tailnet) the platform does not have.
+>
+> Everything below describes the retired mechanism, kept for its rationale.
+
 
 darude's founding claim is that "network egress is a held capability
 rather than ambient authority" — but egress was the one authority that

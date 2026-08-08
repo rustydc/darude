@@ -1472,7 +1472,7 @@ export function EgressTab() {
     </p>
     ${providers.length === 0
       ? html`<p class="status">
-          no egress-provider grains — install one (e.g. <code>egress-filter</code>)
+          no transport grains — install one (e.g. <code>egress-tailscale</code>)
           and it appears here as a target.
         </p>`
       : html`<table>
