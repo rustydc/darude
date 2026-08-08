@@ -539,9 +539,18 @@ last, with its own note.
   unapproved host park in — the leaf holder's owner, or the root's? Leaf
   seems right (it is their grain), but a chain crossing users needs a
   stated rule.
-- **UDP.** `AssocState` already separates admission from send, so the
-  same split applies; worth doing in the same change so TCP and UDP do
-  not diverge.
+- ~~**UDP.**~~ Done, and it needed a correction. Transport-reach
+  capabilities briefly refused UDP outright, on the reasoning that "a
+  datagram cannot be tunnelled through a CONNECT proxy." That was wrong:
+  a transport speaks `ASSOCIATE` as well as `CONNECT` —
+  `egress-tailscale` implements it precisely so UDP services on the
+  tailnet (DNS, syncthing discovery, game servers) are reachable from a
+  routed grain — so refusing it disabled a shipped feature. The platform
+  now relays the association to the transport, admitting and auditing
+  each destination on the way out. It deliberately does NOT resolve on
+  that path: a tailnet name means nothing to the platform's resolver and
+  MagicDNS resolves inside the transport grain, so the scope check is
+  name-side and destinations pass through as written.
 - **Retiring existing `private_egress` rows.** Auto-translate to a LAN
   transport cap where one exists, or refuse to start and make the
   operator do it deliberately?

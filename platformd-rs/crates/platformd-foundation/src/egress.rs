@@ -742,6 +742,75 @@ impl AssocState {
         }
     }
 
+    /// Admission for one datagram destined for a TRANSPORT's network.
+    ///
+    /// Name-side only: unlike the platform path this does NOT resolve, and
+    /// must not — a tailnet name means nothing to the platform's resolver,
+    /// and MagicDNS resolves in-process inside the transport grain. The
+    /// scope check, the ledger, and the audit row all still happen here,
+    /// so the consumer's own authority is enforced before a single byte
+    /// reaches the transport. Returns true if the datagram may be sent.
+    fn admit_for_transport(&mut self, dest: &str) -> bool {
+        self.maybe_refresh();
+        let (host, port) = split_host_port(dest, 0);
+        if port == 0 {
+            return false; // no default port for UDP — destinations are explicit
+        }
+        let quiet = self.mode == "all";
+        let Some((policy, _)) = self.policy.clone() else {
+            if self.reported.insert((host.clone(), false)) {
+                let _ = self
+                    .broker
+                    .record_egress_contact(&self.subject, &host, EgressContact::Denied);
+                audit(
+                    &self.broker,
+                    &self.subject,
+                    format!("UDP {host}:{port}"),
+                    AuditStatus::Error,
+                    Some(Deny::NoEgressCapability.reason().to_string()),
+                );
+            }
+            return false;
+        };
+        match admit(&host, &policy, &self.states, self.mode == "prompt", Proto::Udp) {
+            Ok(adm) => {
+                if self.reported.insert((host.clone(), true)) && should_record(quiet, true) {
+                    let _ = self.broker.record_egress_contact(
+                        &self.subject,
+                        &host,
+                        EgressContact::Allowed { via: adm.via },
+                    );
+                    audit(
+                        &self.broker,
+                        &self.subject,
+                        format!("UDP {host}:{port}"),
+                        AuditStatus::Ok,
+                        None,
+                    );
+                }
+                true
+            }
+            Err(d) => {
+                if self.reported.insert((host.clone(), false)) {
+                    let contact = if matches!(d, Deny::ApprovalPending) {
+                        EgressContact::Pending
+                    } else {
+                        EgressContact::Denied
+                    };
+                    let _ = self.broker.record_egress_contact(&self.subject, &host, contact);
+                    audit(
+                        &self.broker,
+                        &self.subject,
+                        format!("UDP {host}:{port}"),
+                        AuditStatus::Error,
+                        Some(d.reason().to_string()),
+                    );
+                }
+                false
+            }
+        }
+    }
+
     /// The UDP flavor of `resolve_checked`: ADMIT the destination (the
     /// same shared decision the TCP path uses), then reach it on the
     /// platform network — resolving once per association and caching the
@@ -767,10 +836,11 @@ impl AssocState {
             // a name resolving there is the rebinding attack (see
             // `is_ip_literal`).
             Reach::Lan => is_ip_literal(host),
-            // A datagram cannot be tunnelled through a CONNECT proxy, so a
-            // transport-reach capability has no UDP path. Refuse rather
-            // than silently sending it out the platform's own network,
-            // which is a different network than the holder was granted.
+            // Unreachable: handle_associate routes a transport-reach
+            // association to associate_via_transport before any host UDP
+            // socket is bound. Refuse defensively rather than send the
+            // datagram out the platform's network, which is not the one
+            // the holder was granted.
             Reach::Transport(_) => return Err(Deny::TransportUdpUnsupported),
             Reach::Platform => false,
         };
@@ -794,6 +864,110 @@ impl AssocState {
     }
 }
 
+/// Serve one `ASSOCIATE` upgrade whose capability names a TRANSPORT:
+/// open an association on the transport's own socket and relay frames,
+/// admitting and auditing each destination on the way out.
+///
+/// The transport already speaks this verb, so the platform forwards the
+/// same request and pumps frames both ways. What it does NOT do is
+/// resolve: a tailnet name is meaningless to the platform's resolver and
+/// MagicDNS resolves inside the transport grain, so destinations pass
+/// through as written and the scope check is name-side (see
+/// `admit_for_transport`).
+///
+/// Inbound frames are relayed verbatim: their source addresses are
+/// tailnet addresses, which the platform's SSRF floor would refuse —
+/// correctly for its own network, wrongly for this one. Filtering them
+/// is the transport's business and its tailnet ACLs'.
+async fn associate_via_transport(
+    client: UnixStream,
+    rest: Vec<u8>,
+    broker: Arc<Broker>,
+    subject: String,
+    data_dir: std::path::PathBuf,
+    transport_sock: std::path::PathBuf,
+) -> std::io::Result<()> {
+    let mut up = match UnixStream::connect(&transport_sock).await {
+        Ok(s) => s,
+        Err(_) => {
+            let mut client = client;
+            let _ = client.write_all(Deny::TransportUnavailable.response()).await;
+            return Ok(());
+        }
+    };
+    // Open the association on the transport and wait for its 200.
+    if up.write_all(b"ASSOCIATE * HTTP/1.1\r\n\r\n").await.is_err() {
+        let mut client = client;
+        let _ = client.write_all(Deny::TransportUnavailable.response()).await;
+        return Ok(());
+    }
+    let mut head = Vec::with_capacity(128);
+    let mut tmp = [0u8; 128];
+    loop {
+        if find_subslice(&head, b"\r\n\r\n").is_some() {
+            break;
+        }
+        if head.len() > 8192 {
+            let mut client = client;
+            let _ = client.write_all(Deny::TransportRefused.response()).await;
+            return Ok(());
+        }
+        match up.read(&mut tmp).await {
+            Ok(0) | Err(_) => {
+                let mut client = client;
+                let _ = client.write_all(Deny::TransportUnavailable.response()).await;
+                return Ok(());
+            }
+            Ok(n) => head.extend_from_slice(&tmp[..n]),
+        }
+    }
+    if !String::from_utf8_lossy(&head)
+        .split_whitespace()
+        .nth(1)
+        .map(|c| c == "200")
+        .unwrap_or(false)
+    {
+        let mut client = client;
+        let _ = client.write_all(Deny::TransportRefused.response()).await;
+        return Ok(());
+    }
+
+    let mut assoc = AssocState::new(broker, subject, data_dir);
+    if assoc.mode != "all" {
+        audit(&assoc.broker, &assoc.subject, "ASSOCIATE".to_string(), AuditStatus::Ok, None);
+    }
+    let (client_read, mut client_write) = client.into_split();
+    client_write.write_all(b"HTTP/1.1 200 Association Established\r\n\r\n").await?;
+    let (up_read, mut up_write) = up.into_split();
+    let mut reader = std::io::Cursor::new(rest).chain(client_read);
+
+    // Inbound: transport → consumer, verbatim.
+    let inbound = tokio::task::spawn_local(async move {
+        let mut up_reader = up_read;
+        while let Ok(Some((src, data))) = read_frame(&mut up_reader).await {
+            if write_frame(&mut client_write, &src, &data).await.is_err() {
+                break;
+            }
+        }
+    });
+
+    // Outbound: consumer → transport, one admission check per datagram.
+    let result = async {
+        while let Some((dest, data)) = read_frame(&mut reader).await? {
+            if !assoc.admit_for_transport(&dest) {
+                continue; // dropped; UDP has no per-datagram error channel
+            }
+            if write_frame(&mut up_write, &dest, &data).await.is_err() {
+                break;
+            }
+        }
+        Ok(())
+    }
+    .await;
+    inbound.abort();
+    result
+}
+
 /// Serve one `ASSOCIATE` upgrade: bind the association's UDP socket,
 /// answer 200, then relay frames↔datagrams until the grain closes the
 /// stream. Inbound datagrams from public sources are framed back with
@@ -806,6 +980,14 @@ async fn handle_associate(
     subject: String,
     data_dir: std::path::PathBuf,
 ) -> std::io::Result<()> {
+    // A transport carries its own network, so it terminates ASSOCIATE
+    // itself (egress-tailscale binds one tailnet-side UDP socket per
+    // association). The platform admits and audits, then relays frames —
+    // it must NOT bind a host UDP socket, which would send the datagrams
+    // out the wrong network entirely.
+    if let Some((_, Reach::Transport(sock))) = resolve_egress(&broker, &subject, &data_dir) {
+        return associate_via_transport(client, rest, broker, subject, data_dir, sock).await;
+    }
     let udp = match tokio::net::UdpSocket::bind(("0.0.0.0", 0)).await {
         Ok(s) => Arc::new(s),
         Err(e) => {
@@ -2238,6 +2420,109 @@ mod tests {
             .await;
         // The swarm host left no trace — that's the point of 'all'.
         assert!(broker.list_egress_domains().unwrap().is_empty());
+    }
+
+    /// A stand-in transport that terminates ASSOCIATE the way
+    /// egress-tailscale does: answer 200, then echo each frame back with
+    /// the destination as the source (a "reply" from the peer).
+    async fn serve_fake_transport_assoc(listener: UnixListener) {
+        let Ok((s, _)) = listener.accept().await else { return };
+        let (read_half, mut write_half) = s.into_split();
+        let mut buf = Vec::new();
+        let mut tmp = [0u8; 512];
+        let mut reader = read_half;
+        while find_subslice(&buf, b"\r\n\r\n").is_none() {
+            let Ok(n) = reader.read(&mut tmp).await else { return };
+            if n == 0 {
+                return;
+            }
+            buf.extend_from_slice(&tmp[..n]);
+        }
+        if write_half
+            .write_all(b"HTTP/1.1 200 Association Established\r\n\r\n")
+            .await
+            .is_err()
+        {
+            return;
+        }
+        while let Ok(Some((dest, data))) = read_frame(&mut reader).await {
+            if write_frame(&mut write_half, &dest, &data).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn transport_reach_carries_udp_associations() {
+        // egress-tailscale implements ASSOCIATE precisely so UDP services
+        // on the tailnet (DNS, syncthing discovery, game servers) are
+        // reachable from a routed grain. The platform must relay to it —
+        // admitting and auditing on the way — rather than binding a host
+        // UDP socket, which would send the datagrams out the wrong
+        // network entirely.
+        let sock = temp_sock("tr-assoc");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        let data_dir = seed_transport_cap(&broker, "inst-test", "prov-1", &["home-nas"]);
+        let up_sock = data_dir.join("instances").join("prov-1").join("run").join("egress-out.sock");
+        let up = UnixListener::bind(&up_sock).unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                tokio::task::spawn_local(serve_fake_transport_assoc(up));
+                start(listener, broker.clone(), "inst-test".into(), data_dir.clone());
+                let mut c = UnixStream::connect(&sock).await.unwrap();
+                c.write_all(b"ASSOCIATE * HTTP/1.1\r\n\r\n").await.unwrap();
+                let mut buf = vec![0u8; 128];
+                let n = c.read(&mut buf).await.unwrap();
+                assert!(String::from_utf8_lossy(&buf[..n]).contains("200"));
+
+                // A destination inside the consumer's scope round-trips.
+                write_frame(&mut c, "home-nas:53", b"query").await.unwrap();
+                let (src, data) = read_frame(&mut c).await.unwrap().expect("a reply frame");
+                assert_eq!(src, "home-nas:53");
+                assert_eq!(data, b"query");
+            })
+            .await;
+        // Audited under the CONSUMER, name-side — the platform never
+        // resolved `home-nas`, which it could not have done anyway.
+        let rows = broker.list_egress_domains().unwrap();
+        let row = rows.iter().find(|r| r.host == "home-nas").expect("ledger row");
+        assert_eq!(row.instance_id, "inst-test");
+        assert_eq!((row.ok_count, row.denied_count), (1, 0));
+        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn transport_udp_still_enforces_the_consumers_scope() {
+        // Scope is checked per datagram, so a routed grain cannot reach a
+        // tailnet host its capability never named.
+        let sock = temp_sock("tr-assoc-deny");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        let data_dir = seed_transport_cap(&broker, "inst-test", "prov-1", &["home-nas"]);
+        let up_sock = data_dir.join("instances").join("prov-1").join("run").join("egress-out.sock");
+        let up = UnixListener::bind(&up_sock).unwrap();
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                tokio::task::spawn_local(serve_fake_transport_assoc(up));
+                start(listener, broker.clone(), "inst-test".into(), data_dir.clone());
+                let mut c = UnixStream::connect(&sock).await.unwrap();
+                c.write_all(b"ASSOCIATE * HTTP/1.1\r\n\r\n").await.unwrap();
+                let mut buf = vec![0u8; 128];
+                let _ = c.read(&mut buf).await.unwrap();
+                write_frame(&mut c, "not-in-scope:53", b"x").await.unwrap();
+                drop(c);
+                tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            })
+            .await;
+        let rows = broker.list_egress_domains().unwrap();
+        let row = rows.iter().find(|r| r.host == "not-in-scope").expect("denial recorded");
+        assert_eq!((row.ok_count, row.denied_count), (0, 1));
+        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_dir_all(&data_dir);
     }
 
     #[tokio::test]
