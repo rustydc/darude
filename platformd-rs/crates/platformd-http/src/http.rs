@@ -2996,26 +2996,33 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
             }));
         }
     }
-    let grants = match state.broker.list_private_egress() {
-        Ok(v) => v,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    let grants: Vec<_> = grants
-        .into_iter()
-        // Admins keep sight of dangling grants on deleted instances.
-        .filter(|(_, instance_id, ..)| user.is_admin || instance_names.contains_key(instance_id))
-        .map(|(id, instance_id, host, reason, granted_by, created_at)| {
-            serde_json::json!({
-                "id": id,
-                "instanceId": instance_id,
-                "instanceName": instance_names.get(&instance_id),
-                "host": host,
-                "reason": reason,
-                "grantedBy": granted_by,
-                "createdAt": created_at,
-            })
-        })
-        .collect();
+    // LAN grants, now derived from `reach: lan` capabilities rather than
+    // the superseded private_egress table. Owners see grants touching
+    // their grains (transparency); only admins grant/revoke.
+    let mut grants: Vec<serde_json::Value> = Vec::new();
+    for instance_id in instance_names.keys() {
+        for (cap_id, scope, reach) in state
+            .broker
+            .held_egress_caps(instance_id)
+            .unwrap_or_default()
+        {
+            if reach != "lan" {
+                continue;
+            }
+            let hosts = match scope {
+                darude_broker::EgressScope::Any => vec!["(any)".to_string()],
+                darude_broker::EgressScope::Hosts(h) => h,
+            };
+            for host in hosts {
+                grants.push(serde_json::json!({
+                    "id": cap_id,
+                    "instanceId": instance_id,
+                    "instanceName": instance_names.get(instance_id),
+                    "host": host,
+                }));
+            }
+        }
+    }
     // The domain ledger: every host each grain has contacted (allowed
     // or denied), plus any admin blocks — the proxy's TOFU record.
     let domains = match state.broker.list_egress_domains() {
@@ -3131,14 +3138,39 @@ async fn route_api_admin_egress_grant(
     if !exists {
         return err(StatusCode::NOT_FOUND, "no such instance");
     }
-    match state.broker.private_egress_for_instance(&body.instance_id) {
-        Ok(hosts) if hosts.iter().any(|h| h == &host) => {
-            return err(StatusCode::CONFLICT, "already granted");
-        }
-        Ok(_) => {}
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    // A LAN grant is now an ordinary egress CAPABILITY with `reach: lan`
+    // (docs/egress-caps.md): scoped to the one literal, rooted under the
+    // granting admin's LAN root, and severable from the capabilities tab
+    // like anything else. The admin gate stays exactly where it was —
+    // owning a grain must never become a path onto the LAN, and only an
+    // operator can decide otherwise.
+    let already = state
+        .broker
+        .held_egress_caps(&body.instance_id)
+        .unwrap_or_default()
+        .into_iter()
+        .any(|(_, scope, reach)| reach == "lan" && scope.contains_host(&host));
+    if already {
+        return err(StatusCode::CONFLICT, "already granted");
     }
-    match state.broker.grant_private_egress(&body.instance_id, &host, &body.reason, &user.id) {
+    let minted = darude_platformd_lib::users::ensure_lan_egress_root(&state.broker, &state.db, &user.id)
+        .and_then(|root| {
+            // Widen the admin's own LAN root to cover this host before
+            // attenuating the grain's cap under it — the root starts empty
+            // so it never grants more than was asked for.
+            if let Some((root_scope, _)) = state.broker.effective_egress_scope(&root)? {
+                let widened =
+                    root_scope.union(&darude_broker::EgressScope::Hosts(vec![host.clone()]));
+                state.broker.set_egress_scope(&root, &widened)?;
+            }
+            state.broker.attenuate_egress_cap(
+                &root,
+                &body.instance_id,
+                &darude_broker::EgressScope::Hosts(vec![host.clone()]),
+                Some("lan"),
+            )
+        });
+    match minted {
         Ok(id) => json(StatusCode::OK, serde_json::json!({ "id": id })),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -3166,13 +3198,31 @@ async fn route_api_admin_egress_revoke(
     if !user.is_admin {
         return err(StatusCode::FORBIDDEN, "admin only");
     }
-    match state
+    // Sever the LAN capabilities — all of them, or just the one naming
+    // `host`. Applies to the instance's next connection, since the proxy
+    // resolves authority per connection.
+    let caps: Vec<String> = state
         .broker
-        .revoke_private_egress(&body.instance_id, body.host.as_deref(), &user.id)
-    {
-        Ok(n) => json(StatusCode::OK, serde_json::json!({ "revoked": n })),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+        .held_egress_caps(&body.instance_id)
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(_, scope, reach)| {
+            reach == "lan"
+                && body
+                    .host
+                    .as_deref()
+                    .map(|h| scope.contains_host(h))
+                    .unwrap_or(true)
+        })
+        .map(|(id, _, _)| id)
+        .collect();
+    let n = caps.len();
+    for cap in caps {
+        if let Err(e) = state.broker.sever(&cap, "LAN egress revoked") {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+        }
     }
+    json(StatusCode::OK, serde_json::json!({ "revoked": n }))
 }
 
 #[derive(Deserialize)]

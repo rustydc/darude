@@ -1,12 +1,20 @@
 # Egress as a capability
 
-> **Status: design proposal, not implemented.** This describes a target
-> model for egress authority. The shipped system is documented in
-> [`egress-ledger.md`](egress-ledger.md),
-> [`egress-providers.md`](egress-providers.md),
-> [`private-egress.md`](private-egress.md), and
-> [`tailnet-egress.md`](tailnet-egress.md); this doc supersedes the
-> authority model in the last two. Nothing here is live yet.
+> **Status: implemented.** Egress authority is now a capability. This doc
+> is both the rationale and the record; where the original plan turned
+> out to be wrong, the correction is called out inline rather than
+> rewritten away (see [Sequencing](#sequencing), steps 4 and 5).
+>
+> It supersedes the authority model in
+> [`private-egress.md`](private-egress.md) and
+> [`egress-providers.md`](egress-providers.md), both now marked as
+> retired mechanisms. [`egress-ledger.md`](egress-ledger.md) (modes,
+> the TOFU domain ledger) and [`tailnet-egress.md`](tailnet-egress.md)
+> (the tailnet grain itself) still describe live behavior.
+>
+> **Not verified end to end.** The unit suite covers the authority model
+> thoroughly, but the e2e scripts that exercise a live proxy need
+> `runsc`/`skopeo` and were not run for this work.
 
 Paths below are relative to `platformd-rs/crates/`.
 
@@ -219,20 +227,25 @@ admin escape hatch, no interaction between attenuation and addressing. A
 cap scoped to a LAN address is a perfectly legal cap; on platform reach
 it simply fails, and on a transport that reaches that address it works.
 
-**It still needs a voice.** A scope that silently does nothing is a
-footgun, so the deny path should say so plainly. `Deny::BlockedAddress`
-already exists (`platformd-foundation/src/egress.rs`) and already writes
-an audited, ledger-counted refusal that the egress tab renders. Only its
-reason string needs rewording — today it reads "private ranges need an
-admin private-egress grant"; it should point at the replacement:
+**It still needs a voice** — done. A scope that silently does nothing is
+a footgun, so `Deny::BlockedAddress` (which already writes an audited,
+ledger-counted refusal the egress tab renders) now names the fix:
 
 ```text
-target is a private address, unreachable on this cap's network —
-hold a cap rooted at a transport that reaches it
+target is a private or reserved address, unreachable on this
+capability's network — hold a capability with LAN reach, or one
+rooted at a transport that reaches it
 ```
 
-That is the whole surfacing story: an existing row, an existing tab, one
-better string.
+An existing row, an existing tab, one better string.
+
+**One correction.** The floor is a property of the DIAL, and the platform
+can perform two kinds: `reach: platform` refuses private ranges,
+`reach: lan` permits them. Both refuse the hard block (loopback,
+169.254.169.254, multicast) always. So the floor is still not an
+authority statement and still absent from every scope — but "the
+platform's dial" is not a single thing, and `reach: lan` is how the LAN
+is authorized without a bespoke grant table. See the migration section.
 
 ## Transports: the only remaining provider
 
@@ -285,14 +298,22 @@ per byte, which is the honest boundary for a tunnel.
 
 ## What this deletes
 
-| Today | After |
+Status as implemented — the plan called for more deletion than actually
+happened, and the difference is recorded here rather than quietly
+dropped.
+
+| Thing | Status |
 | --- | --- |
-| `egress-filter` grain (proxy + allowlist UI + its own egress) | **deleted.** Its value — a runtime-editable, severable allowlist — is what an attenuated cap *is*. |
-| `egress_provider: true` manifest marker | **deleted** as a routing concept; replaced by `provides: egress.transport.v1`. |
-| `set_egress_route` / `clear_egress_route` / the route table | **deleted.** "Route A through B" becomes "A holds a cap rooted at B" — ordinary delegation. |
-| `spawn_egress_route_splice` (raw path dial, outside the broker) | **deleted.** Reach dispatches through the transport cap. |
-| Admin `private_egress` grants + `/api/admin/egress/*` | **deleted.** See migration below. |
-| `Deny::BlockedAddress` reason string | reworded to point at transports. |
+| `spawn_egress_route_splice` (raw path dial, outside the broker) | **deleted.** This was the membrane bypass; every connection now crosses it. |
+| `Target::PrivateGranted` + the per-connection `private_allow` read | **deleted.** A LAN literal in a scope classifies like any other; the reach decides the floor. |
+| Admin `private_egress` grants | **retired.** The table is no longer read; live rows migrate to LAN capabilities at each grain's next launch. |
+| `/api/admin/egress/grant` + `/revoke` | **kept, re-backed.** Same URLs, same admin gate, now minting and severing capabilities. |
+| `set_egress_route` / `clear_egress_route` | **kept, re-backed.** Routing mints a transport-reach capability; clearing severs it. |
+| the `egress_routes` and `private_egress` tables | **still present, unread.** No migration drops them; a cleanup migration is future work. |
+| `egress-filter` grain | **still present.** Its job — a runtime-editable, severable allowlist — is now what an attenuated cap *is*, so it is redundant, but removing a shipped catalog app was left as its own change. |
+| `egress_provider: true` manifest marker | **still present.** It gates which grains the route picker offers. |
+| `egress.transport.v1` capnp interface | **not built.** Transports still speak CONNECT-over-UDS on `egress-out.sock`; see step 4. |
+| `Deny::BlockedAddress` reason string | **reworded** to name LAN reach and transports. |
 
 `egress-tailscale` survives, thinner: it keeps the netstack and loses
 any allowlist/ledger reasoning, becoming a pure transport.
@@ -447,8 +468,41 @@ over patterns.
    migration drops it yet), the `egress-filter` grain, and the
    `egress_provider` manifest marker, which still gates which grains the
    route picker offers.
-5. **Migration.** LAN transport grain, home-assistant docs, retire
-   `private_egress` and its admin endpoints.
+5. ~~**Migration.**~~ — **done, with one correction to this plan.**
+
+   The plan above said "the LAN becomes just another transport." **That
+   cannot work.** A transport grain reaches its network from inside the
+   sandbox, and `egress-tailscale` only manages it because tailscale's
+   control and DERP servers are *public*: it tunnels to them through the
+   platform proxy, and tailnet peers live inside that tunnel. A LAN grain
+   would have to dial `192.168.1.50` directly, and its own egress goes
+   through the same proxy that floors private ranges — so it would need a
+   platform exception, which is `private_egress` under another name.
+
+   The platform is already on the LAN, so the answer is simpler:
+   **`reach: lan`**, a dial the platform performs with private ranges
+   permitted, authorized by an ordinary capability.
+
+   - `users::ensure_lan_egress_root` mints a LAN root under the user's
+     root, scoped to **nothing** by default — a LAN root that granted
+     everything would be the hole it replaces. Minting one is admin-gated
+     at the HTTP layer, exactly where `private_egress` was gated: the
+     broker cannot tell who may open the LAN.
+   - `/api/admin/egress/grant` and `/revoke` keep their URLs and their
+     admin gate, but mint and sever capabilities.
+   - `migrate_private_egress_grants` carries live `private_egress` rows
+     over to LAN capabilities lazily, at each grain's next launch, rooted
+     under the admin who granted them. An existing install keeps working
+     with no operator step.
+   - `Target::PrivateGranted` and the per-connection `private_allow` read
+     are **gone**. A LAN literal in a scope classifies exactly like a
+     public one; only the reach differs. That is the simplification the
+     capability model promised.
+
+   Still standing: the `private_egress` table itself (unread after
+   migration; no migration drops it), alongside the equally unread
+   `egress_routes`. The `egress-filter` grain and the `egress_provider`
+   marker also remain.
 
 Steps 1–2 stand alone and already close the audit hole; 4 is what makes
 routing ordinary delegation; 5 is the behavior change and should land

@@ -1,10 +1,37 @@
 # Private egress: the admin-controlled LAN whitelist
 
-> **Superseded by a design proposal.** [`egress-caps.md`](egress-caps.md)
-> makes egress a first-class capability and retires the admin
-> `private_egress` grant entirely — the LAN becomes an ordinary
-> transport, reached by holding an attenuated cap rooted at it. That
-> work is not implemented; everything below is what ships today.
+> **Superseded and retired.** Egress is now a first-class capability
+> ([`egress-caps.md`](egress-caps.md)), and LAN access is an ordinary
+> capability with `reach: lan` — the platform's own dial with private
+> ranges permitted, scoped to the hosts the capability names, rooted
+> under an admin's LAN root and severable like anything else.
+>
+> The `private_egress` table is no longer consulted by the proxy. Live
+> rows are carried over to LAN capabilities automatically, per instance,
+> the next time each grain launches (`migrate_private_egress_grants`),
+> so an existing install keeps working with no operator step. The admin
+> endpoints (`/api/admin/egress/grant` and `/revoke`) still exist and
+> still admin-gate, but now mint and sever capabilities.
+>
+> **The security posture is unchanged**, and that is the point: a
+> manifest still cannot open the LAN, because a manifest only seeds a
+> grain's *platform*-reach capability. Only an admin can mint a LAN root,
+> and it starts scoped to nothing.
+>
+> One correction to the plan in `egress-caps.md`: it proposed the LAN as
+> a *transport grain*, like the tailnet. That cannot work. A transport
+> grain reaches its network from inside the sandbox, and `egress-tailscale`
+> manages it only because tailscale's control and DERP servers are
+> *public* — it tunnels to them through the platform proxy and the tailnet
+> peers live inside that tunnel. A LAN grain would have to dial
+> `192.168.1.50` directly, and its own egress goes through the same proxy
+> that floors private ranges, so it would need a platform exception —
+> `private_egress` under another name. The platform, however, is already
+> on the LAN: `reach: lan` is a dial it can simply perform, gated by a
+> capability instead of a bespoke table.
+>
+> Everything below describes the retired mechanism, kept for its threat
+> model and rationale, which carry over unchanged.
 
 The per-grain forward proxy SSRF-filters every resolved target, which
 blanket-refuses private ranges (RFC1918, CGNAT 100.64/10, ULA fc00::/7)

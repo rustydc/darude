@@ -197,6 +197,48 @@ pub fn user_egress_root_cap_id(db: &Db, user_id: &str) -> Result<Option<String>>
     })
 }
 
+/// The user's LAN egress root, minting one if absent.
+///
+/// `reach: lan` is the platform's own dial with private ranges permitted.
+/// It is a real network the platform can reach — it sits on the LAN — so
+/// unlike a tailnet it needs no transport grain; what it needs is
+/// authority, and that is what this root subdivides.
+///
+/// Chained under the user's root like the platform egress root, so
+/// suspending the account takes it down. **Minting one is an operator
+/// decision**: the broker cannot tell who may open the LAN, so the HTTP
+/// layer admin-gates it, preserving the posture the `private_egress`
+/// table had (owning a grain must never become a path onto the LAN).
+///
+/// Scope defaults to nothing — an empty host set. A LAN root that granted
+/// everything by default would be exactly the hole this replaces.
+pub fn ensure_lan_egress_root(broker: &Broker, db: &Db, user_id: &str) -> Result<String> {
+    let existing: Option<String> = db.with(|c| -> Result<Option<String>> {
+        Ok(c.query_row(
+            "SELECT c.id FROM capabilities c
+             JOIN egress_scopes e ON e.cap_id = c.id
+             WHERE c.subject_id = ?1 AND e.reach = 'lan' AND c.logical = 'egress-root'
+               AND c.revoked_at IS NULL
+             ORDER BY c.created_at ASC LIMIT 1",
+            params![user_id],
+            |r| r.get(0),
+        )
+        .ok())
+    })?;
+    if let Some(id) = existing {
+        return Ok(id);
+    }
+    let user_root = ensure_user_root_cap(db, user_id)?;
+    broker.mint_egress_root(
+        user_id,
+        user_id,
+        &user_root,
+        &EgressScope::Hosts(Vec::new()),
+        "lan",
+        Some("egress-root"),
+    )
+}
+
 /// The user's egress root for ONE transport grain's network, minting it
 /// if absent (docs/egress-caps.md).
 ///

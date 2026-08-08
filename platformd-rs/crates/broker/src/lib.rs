@@ -934,6 +934,25 @@ impl Broker {
         })
     }
 
+    /// Live grants for one instance as (host, granted_by) — what the
+    /// lazy migration to LAN capabilities needs (docs/egress-caps.md).
+    pub fn private_egress_for_instance_detailed(
+        &self,
+        instance_id: &str,
+    ) -> Result<Vec<(String, String)>> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT host, granted_by FROM private_egress
+                 WHERE instance_id = ?1 AND revoked_at IS NULL
+                 ORDER BY created_at ASC",
+            )?;
+            let it = stmt.query_map(params![instance_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            it.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+        })
+    }
+
     /// Every live grant, for the admin dashboard:
     /// (id, instance_id, host, reason, granted_by, created_at).
     pub fn list_private_egress(&self) -> Result<Vec<(String, String, String, String, String, i64)>> {
@@ -3176,6 +3195,38 @@ mod tests {
         b.sever(&owner_cap, "gave up the tailnet grain").unwrap();
         assert_eq!(b.egress_transports_for("grain-a").unwrap(), Vec::<String>::new());
         assert_eq!(b.egress_authority("grain-a").unwrap(), None);
+    }
+
+    #[test]
+    fn lan_reach_is_an_ordinary_capability() {
+        // What replaced the admin private_egress table: LAN access is a
+        // capability whose reach permits private ranges at the dial, and
+        // whose scope names the one host — attenuable and severable like
+        // anything else, instead of a row in a bespoke side table.
+        let b = fresh();
+        let user_root = grant(&b, None);
+        let lan = b
+            .mint_egress_root("admin-1", "admin-1", &user_root, &hostset(&[]), "lan", None)
+            .unwrap();
+        // The root starts EMPTY — a LAN root granting everything by
+        // default would be the hole it replaces.
+        assert_eq!(b.effective_egress_scope(&lan).unwrap().unwrap().0, hostset(&[]));
+        b.set_egress_scope(&lan, &hostset(&["192.168.1.50"])).unwrap();
+        let cap = b
+            .attenuate_egress_cap(&lan, "ha-grain", &hostset(&["192.168.1.50"]), Some("lan"))
+            .unwrap();
+        assert_eq!(
+            b.egress_admits_host("ha-grain", "192.168.1.50").unwrap(),
+            Some((cap.clone(), "lan".to_string()))
+        );
+        // A grain cannot reach a LAN host the admin never authorized,
+        // even though its own cap could name one syntactically.
+        assert!(b
+            .attenuate_egress_cap(&lan, "ha-grain", &hostset(&["192.168.1.99"]), None)
+            .is_err());
+        // Revoking is a sever, and it takes effect on the next connection.
+        b.sever(&cap, "LAN egress revoked").unwrap();
+        assert_eq!(b.egress_admits_host("ha-grain", "192.168.1.50").unwrap(), None);
     }
 
     #[test]
