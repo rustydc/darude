@@ -144,11 +144,26 @@ impl SelfImpl {
                     // lowers as a tool.
                     self.vend_named_shelf(entry)
                 } else if interface == crate::volumes::FS_IFACE {
-                    // A platform VOLUME shared with this grain
-                    // (docs/fs-caps.md): same doctrine as shelves.v1 —
-                    // platform-served, ordinary shareable authority,
-                    // lowers as an agent tool under the volume's name.
-                    self.vend_volume_fs(entry)
+                    // An fs.v1 share (docs/fs-caps.md), lowered as an agent
+                    // tool. Two providers wear the SAME interface, so split
+                    // by the object — exactly as the mount plane does:
+                    //   - a platform VOLUME (object is a volumes row):
+                    //     platform-served, like shelves.v1 — build a
+                    //     VolumeFsImpl over its directory.
+                    //   - a GRAIN-served face (object is a provider grain,
+                    //     e.g. remote-host's fs.v1 second face): dial the
+                    //     provider like any cross-grain grant. Routing it to
+                    //     vend_volume_fs would build a VolumeFsImpl over a
+                    //     nonexistent volume dir — the multiple-faces tension.
+                    if crate::volumes::get_volume(&self.db, &entry.object_id)
+                        .ok()
+                        .flatten()
+                        .is_some()
+                    {
+                        self.vend_volume_fs(entry)
+                    } else {
+                        self.vend_grant(entry, interface)
+                    }
                 } else if super::is_platform_synth(interface) {
                     // Platform-served: vend the same impl the resolver does
                     // (for the caps this handle can build); the rest stay

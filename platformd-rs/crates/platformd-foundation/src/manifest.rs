@@ -68,6 +68,18 @@ pub struct GrainConfig {
     /// splits into two grains — independent grant, sever, and audit
     /// per surface). None = not offerable (plumbing- or UI-only).
     pub api: Option<String>,
+    /// SECONDARY offerable interfaces this grain also serves, beyond the
+    /// primary `api:` (manifest `exports:`). The escape valve for the one
+    /// case the "split into two grains" rule can't cover: two faces
+    /// backed by ONE stateful resource — remote-host serving both
+    /// `workspace.v1` and `fs.v1` over a single SSH connection +
+    /// credential (docs/fs-caps.md, "a grain whose stuff is files serves
+    /// fs.v1 as a second face"). Each face still gets its OWN grant,
+    /// interface, rights, sever, and audit trail — only the process is
+    /// shared. Folded into `exports()`, so the offer/powerbox path
+    /// accepts them; `api:` stays the single default an unpinned offer
+    /// delivers. Empty for the ordinary single-face grain.
+    pub exports: Vec<String>,
     /// Platform mechanisms this grain exports (see `Hooks`).
     pub hooks: Hooks,
     pub requires: BTreeMap<String, Requirement>,
@@ -317,6 +329,8 @@ struct RawManifest {
     #[serde(default)]
     api: Option<String>,
     #[serde(default)]
+    exports: Vec<String>,
+    #[serde(default)]
     hooks: Option<Hooks>,
     /// Legacy shape, kept only to reject it with a pointer at the new
     /// fields instead of a silent ignore.
@@ -391,6 +405,41 @@ fn validate_api(
     Ok(api)
 }
 
+/// Validate the secondary `exports:` list: each entry is a real,
+/// non-empty wire interface, not a platform mechanism (those are
+/// `hooks:`), and not a redundant restatement of the primary `api:`.
+/// A grain declaring `exports:` without any `api:` is fine — a
+/// plumbing grain can still serve an offerable secondary face.
+fn validate_exports(
+    grain_id: &str,
+    exports: &[String],
+    api: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for e in exports {
+        let e = e.trim();
+        if e.is_empty() {
+            return Err(anyhow!("manifest: grain `{grain_id}` has an empty `exports:` entry"));
+        }
+        if e == ACCEPT_CAP_IFACE || e == RESTORABLE_IFACE {
+            return Err(anyhow!(
+                "manifest: grain `{grain_id}` lists `{e}` in `exports:` — that's a \
+                 platform mechanism; opt in under `hooks:` instead"
+            ));
+        }
+        if Some(e) == api {
+            return Err(anyhow!(
+                "manifest: grain `{grain_id}` lists its own `api: {e}` in `exports:` — \
+                 the primary interface is offerable already; list only ADDITIONAL faces"
+            ));
+        }
+        if !out.iter().any(|x: &String| x == e) {
+            out.push(e.to_string());
+        }
+    }
+    Ok(out)
+}
+
 pub fn parse(raw: &str) -> Result<Manifest> {
     let yaml: Yaml = serde_yaml::from_str(raw)?;
     let raw_m: RawManifest =
@@ -414,6 +463,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         .ok_or_else(|| anyhow!("manifest: manifest needs a `runtime`"))?;
     let requires = decode_requires(yaml.get("requires"))?;
     let api = validate_api(&raw_m.id, raw_m.provides.as_ref(), raw_m.api.clone())?;
+    let exports = validate_exports(&raw_m.id, &raw_m.exports, api.as_deref())?;
     // The accept_cap push is retired (docs/self-discovery.md step 5):
     // offered caps are durable grants the grain projects out of
     // Self.held(). Reject the opt-in with a pointer instead of
@@ -444,6 +494,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         runtime,
         routes: raw_m.routes.clone(),
         api,
+        exports,
         hooks: raw_m.hooks.clone().unwrap_or_default(),
         requires,
         rights: raw_m.rights.clone(),
@@ -650,7 +701,13 @@ impl GrainConfig {
         if let Some(a) = &self.api {
             out.push(a.clone());
         }
-        if self.hooks.restore {
+        // Secondary faces (manifest `exports:`), deduped against the api.
+        for e in &self.exports {
+            if !out.contains(e) {
+                out.push(e.clone());
+            }
+        }
+        if self.hooks.restore && !out.iter().any(|i| i == RESTORABLE_IFACE) {
             out.push(RESTORABLE_IFACE.to_string());
         }
         out
@@ -1154,6 +1211,38 @@ caps: [{caps}]
         assert!(g.hooks.restore);
         assert_eq!(g.exports(), vec!["wave.v1", RESTORABLE_IFACE]);
         assert!(grain_needs_rpc(g));
+    }
+
+    #[test]
+    fn secondary_exports_are_offerable_beyond_the_primary_api() {
+        // The remote-host shape: a primary api plus a secondary fs.v1
+        // face over one connection (docs/fs-caps.md). exports() carries
+        // both, so the offer/powerbox path accepts either.
+        let yaml = "id: rh\nname: RH\nversion: \"0\"\n\
+                    runtime: { type: image, image: darude.local/t, command: [\"./x\"] }\n\
+                    api: workspace.v1\nexports: [fs.v1]\n";
+        let g = &parse(yaml).unwrap().grain;
+        assert_eq!(g.api.as_deref(), Some("workspace.v1"));
+        assert_eq!(g.exports(), vec!["workspace.v1", "fs.v1"]);
+    }
+
+    #[test]
+    fn exports_rejects_platform_mechanisms_and_self_restatement() {
+        let base = "id: x\nname: X\nversion: \"0\"\n\
+                    runtime: { type: image, image: darude.local/t, command: [\"./x\"] }\n";
+        // A platform mechanism belongs under hooks:, not exports:.
+        let err = parse(&format!("{base}api: wave.v1\nexports: [restorable.v1]\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("platform mechanism"), "{err}");
+        // Restating the primary api in exports is an error (it's already offerable).
+        let err = parse(&format!("{base}api: wave.v1\nexports: [wave.v1]\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already"), "{err}");
+        // A plumbing grain with no api but a secondary export is fine.
+        let g = &parse(&format!("{base}exports: [fs.v1]\n")).unwrap().grain;
+        assert_eq!(g.exports(), vec!["fs.v1"]);
     }
 
     #[test]

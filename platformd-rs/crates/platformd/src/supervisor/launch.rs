@@ -867,11 +867,17 @@ impl Supervisor {
                 .join("fs-mounts")
                 .join(slot);
             let _ = std::fs::remove_dir_all(&mountpoint);
-            // The mount's rw/ro mode follows the grant's `write` right,
+            // The mount's rw/ro mode follows the grant's mutate right,
             // exactly like a volume bind: a read-only grant mounts ro
             // (and binds ro), a write grant mounts rw. The bridge serves
             // the write plane over fs.v1's writeFile/mkdir/remove/rename.
-            let writable = g.rights.iter().any(|r| r == crate::volumes::RIGHT_WRITE);
+            // `write` is fs.v1/volume vocabulary; `control` is the mutate
+            // right of a workspace-family provider (remote-host) serving
+            // fs.v1 as a second face — accept either (docs/fs-caps.md).
+            let writable = g
+                .rights
+                .iter()
+                .any(|r| r == crate::volumes::RIGHT_WRITE || r == "control");
             match super::fs_bridge::mount(client, mountpoint.clone(), writable) {
                 Ok(handle) => {
                     tracing::info!(

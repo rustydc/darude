@@ -345,6 +345,7 @@ fn dummy_grain(hibernate: Option<HibernatePolicy>) -> GrainConfig {
         },
         routes: vec![],
         api: None,
+        exports: vec![],
         hooks: Default::default(),
         requires: BTreeMap::new(),
         rights: vec![],

@@ -687,6 +687,110 @@ impl RemoteManager {
         }
     }
 
+    // --- fs.v1 provider face (docs/fs-caps.md) --------------------------
+    // The metadata/tree ops the FUSE-bridge mount needs, over SFTP (no
+    // exec fallback — the fs.v1 face requires the subsystem; readFile/
+    // writeFile still fall back via read_file/write_file above). Every
+    // op opens a fresh SFTP channel, matching read_file/write_file — the
+    // grain is not on a hot path and this keeps the session stateless
+    // across hibernation.
+
+    pub async fn list_dir(&self, path: &str) -> Result<Vec<RemoteEntry>> {
+        let sftp = self.open_sftp_any().await?;
+        let rd = sftp
+            .read_dir(norm(path))
+            .await
+            .map_err(|e| anyhow!("readdir {path}: {e}"))?;
+        let mut out = Vec::new();
+        for ent in rd {
+            let name = ent.file_name();
+            // SFTP returns "." / ".." in some servers; the fs.v1 contract
+            // is bare names within the dir.
+            if name == "." || name == ".." {
+                continue;
+            }
+            out.push(RemoteEntry::from_meta(name, &ent.metadata()));
+        }
+        Ok(out)
+    }
+
+    pub async fn stat(&self, path: &str) -> Result<RemoteEntry> {
+        let sftp = self.open_sftp_any().await?;
+        let meta = sftp.metadata(norm(path)).await.map_err(|e| anyhow!("stat {path}: {e}"))?;
+        let name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("").to_string();
+        Ok(RemoteEntry::from_meta(name, &meta))
+    }
+
+    pub async fn mkdir(&self, path: &str) -> Result<()> {
+        let sftp = self.open_sftp_any().await?;
+        // Create parents, idempotent (mirrors sftp_write's parent walk).
+        let mut acc = String::new();
+        for seg in path.split('/') {
+            if seg.is_empty() {
+                continue;
+            }
+            acc.push('/');
+            acc.push_str(seg);
+            let _ = sftp.create_dir(acc.clone()).await;
+        }
+        // Verify it exists as a directory (create_dir errors we swallowed
+        // above include "already exists", but a real failure must surface).
+        match sftp.metadata(norm(path)).await {
+            Ok(m) if m.is_dir() => Ok(()),
+            Ok(_) => Err(anyhow!("mkdir {path}: exists as a file")),
+            Err(e) => Err(anyhow!("mkdir {path}: {e}")),
+        }
+    }
+
+    pub async fn remove(&self, path: &str, recursive: bool) -> Result<()> {
+        let sftp = self.open_sftp_any().await?;
+        let meta = sftp.metadata(norm(path)).await.map_err(|e| anyhow!("remove {path}: {e}"))?;
+        if meta.is_dir() {
+            if recursive {
+                // SFTP has no recursive delete; shell it out (robust, and
+                // the exec channel is always available where SFTP is).
+                let code_ok = self
+                    .run_capture(&format!("rm -rf {} && echo ok", shell_quote(path)))
+                    .await
+                    .map(|s| s.trim() == "ok")
+                    .unwrap_or(false);
+                return if code_ok { Ok(()) } else { Err(anyhow!("remove -r {path}: failed")) };
+            }
+            sftp.remove_dir(norm(path)).await.map_err(|e| anyhow!("rmdir {path}: {e}"))
+        } else {
+            sftp.remove_file(norm(path)).await.map_err(|e| anyhow!("rm {path}: {e}"))
+        }
+    }
+
+    pub async fn rename(&self, from: &str, to: &str) -> Result<()> {
+        let sftp = self.open_sftp_any().await?;
+        // Create the destination's parent dirs (the fs.v1 rename contract).
+        if let Some(parent) = parent_dir(to) {
+            let mut acc = String::new();
+            for seg in parent.split('/') {
+                if seg.is_empty() {
+                    continue;
+                }
+                acc.push('/');
+                acc.push_str(seg);
+                let _ = sftp.create_dir(acc.clone()).await;
+            }
+        }
+        // Overwrite a same-name destination (rename(2) semantics); SFTP
+        // rename fails if the target exists, so clear it first.
+        let _ = sftp.remove_file(norm(to)).await;
+        sftp.rename(norm(from), norm(to)).await.map_err(|e| anyhow!("rename {from}->{to}: {e}"))
+    }
+
+    /// open_sftp with the error flattened to anyhow — for the fs.v1
+    /// face, which (unlike read_file/write_file) has no exec fallback.
+    async fn open_sftp_any(&self) -> Result<russh_sftp::client::SftpSession> {
+        self.open_sftp().await.map_err(|e| match e {
+            SftpUnavailable::NoSubsystem => anyhow!("remote has no SFTP subsystem"),
+            SftpUnavailable::Io(s) => anyhow!("sftp: {s}"),
+        })
+    }
+
     async fn open_sftp(&self) -> Result<russh_sftp::client::SftpSession, SftpUnavailable> {
         let handle = self.connection().await.map_err(|e| SftpUnavailable::Io(e.to_string()))?;
         let ch = handle
@@ -998,6 +1102,47 @@ fn is_env_name(k: &str) -> bool {
 fn parent_dir(path: &str) -> Option<String> {
     let trimmed = path.trim_end_matches('/');
     trimmed.rfind('/').map(|i| if i == 0 { "/".to_string() } else { trimmed[..i].to_string() })
+}
+
+/// A directory entry as the fs.v1 provider face reports it — the SFTP
+/// metadata projected onto fs.v1's Entry vocabulary (docs/fs-caps.md).
+pub struct RemoteEntry {
+    pub name: String,
+    /// "file", "dir", or "symlink".
+    pub kind: &'static str,
+    pub size: u64,
+    pub mtime_ms: u64,
+}
+
+impl RemoteEntry {
+    fn from_meta(name: String, m: &russh_sftp::protocol::FileAttributes) -> Self {
+        use russh_sftp::protocol::FileType;
+        let kind = match m.file_type() {
+            FileType::Dir => "dir",
+            FileType::Symlink => "symlink",
+            _ => "file",
+        };
+        RemoteEntry {
+            name,
+            kind,
+            size: m.size.unwrap_or(0),
+            // SFTP mtime is unix SECONDS; fs.v1 wants millis.
+            mtime_ms: m.mtime.map(|s| s as u64 * 1000).unwrap_or(0),
+        }
+    }
+}
+
+/// Map an fs.v1 relative path (rooted at this cap's tree) to the SFTP
+/// path. The fs.v1 root "" is the remote login directory (".": SFTP
+/// resolves a relative path against the session's start dir); deeper
+/// paths ride relative so the whole view is confined to the home tree.
+fn norm(rel: &str) -> String {
+    let r = rel.trim_start_matches('/');
+    if r.is_empty() {
+        ".".to_string()
+    } else {
+        r.to_string()
+    }
 }
 
 fn sig_name(sig: i32) -> Sig {

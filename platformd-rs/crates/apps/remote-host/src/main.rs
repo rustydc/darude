@@ -23,6 +23,7 @@
 mod config;
 mod config_ui;
 mod connect;
+mod fs;
 mod ssh;
 mod workspace;
 
@@ -108,9 +109,19 @@ fn main() -> Result<()> {
                 if let Some(sc) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
                     watches.rearm_from_self(&sc).await;
                 }
+                // The fs.v1 provider face (docs/fs-caps.md): the same remote
+                // tree, mountable. Rights ride the grant — an fs.v1 share
+                // carries read/write; a workspace grant (observe/control)
+                // opens this face with neither, so its ops fail closed. Both
+                // faces ride one session; a consumer only ever holds one
+                // grant, so only its interface's rights are live.
+                let fs_face: darude_runtime::fs_v1::Client =
+                    capnp_rpc::new_client(fs::SftpFsImpl::new(mgr.clone(), &ctx.rights));
                 let ws = WorkspaceV1Impl::new(mgr, principal, allow_control, watches);
                 let cap: workspace_v1::Client = capnp_rpc::new_client(ws);
-                Ok(SessionProvides::new().add("workspace.v1", cap.into_client_hook()))
+                Ok(SessionProvides::new()
+                    .add("workspace.v1", cap.into_client_hook())
+                    .add("fs.v1", fs_face.into_client_hook()))
             })
         });
         tokio::task::spawn_local(async move {

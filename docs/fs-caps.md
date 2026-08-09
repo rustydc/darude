@@ -211,7 +211,7 @@ grains). Shipped:
 - Grain-served providers implement watch however they like; the
   schema contract is just trigger + cursor.
 
-## Providers beyond the platform (designed, deferred)
+## Providers beyond the platform (the first one shipped)
 
 Once "consumer mounts whatever backs the binding" exists, storage
 gets egress's "BYO transport is a catalog concern" payoff:
@@ -225,6 +225,32 @@ gets egress's "BYO transport is a catalog concern" payoff:
   tree — sshfs-as-a-grain, composing with `egress-tailscale` to
   reach a home NAS behind NAT;
 - an rclone/S3 grain mounts cloud storage into any consumer.
+
+**Shipped: `remote-host` serves `fs.v1` (the sshfs case).** The
+`remote-host` grain — already SSH-to-a-machine-darude-doesn't-run,
+credential grain-private — now serves `fs.v1` as a **second face**
+over the *same* SSH connection (`crates/apps/remote-host/src/fs.rs`,
+`SftpFsImpl`): list/stat/readFile/writeFile/mkdir/remove/rename mapped
+onto SFTP, rooted at the login dir, `..`-confined, rights riding the
+grant (its `observe`/`control` vocabulary maps observe⇒read,
+control⇒write). Mount it into a consumer (the workspace grain now
+declares an optional `mnt: { interface: fs.v1, mount: /mnt }` slot)
+and the agent reads/edits real files on the remote box with ordinary
+tools, over the FUSE bridge. Two mechanisms made the second face
+first-class:
+- **`exports:` in the manifest** — the one case the "one `api:` per
+  grain, else split into two grains" doctrine can't cover: two faces
+  backed by ONE stateful resource (a live SSH session + credential).
+  `exports: [fs.v1]` lists the secondary offerable interface; each
+  face still gets its own grant, rights, sever, and audit — only the
+  process is shared. `GrainConfig::exports()` folds it in, so the
+  offer/powerbox path accepts it while `api:` stays the default.
+- **`vend_entry` volume-vs-grain split** — an `fs.v1` grant enumerated
+  through `Self.held()` (so an agent can use it as a tool) must route
+  by its OBJECT: a platform volume → `VolumeFsImpl` over its dir; a
+  grain-served face (object is a provider grain) → dial the provider
+  like any cross-grain grant. Without the split, held() mis-vends a
+  grain-served fs.v1 as a VolumeFsImpl over a nonexistent volume dir.
 
 The consumer-side data plane for these is the host-side FUSE bridge:
 the supervisor runs the FUSE client (`supervisor/fs_bridge.rs`),
