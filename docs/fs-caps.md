@@ -9,13 +9,18 @@ volume directory (`rpc/volume.rs`: rights re-read per call, openDir
 subtree attenuation, symlink-escape-safe resolution via the shared
 `darude-fs` engine — which also now backs workspace.v1's read side),
 share-to-grain (the shelves agent leg: the grant lands in
-`Self.held()` and lowers into the agent's tool list), and the
+`Self.held()` and lowers into the agent's tool list), the
 bind-mount data plane (manifest `requires` slots with `mount:`,
 bound by a share's `slot`, ro/rw from the grant's rights, applied at
-launch). Deferred: the shell UI (REST only today), watch/changesSince,
-the FUSE consumer bridge for grain-served providers, quota
-ENFORCEMENT (the column + `quota()` reporting exist), and remote
-providers (§Deferred/Staging).**
+launch), the reactive plane (`changesSince` + durable `watch`, host-
+side inotify-over-poll — see §Watch), and the **grain-served mount
+leg**: a `mount:` slot bound to another grain's `fs.v1` (not a
+volume) is served by a host-side FUSE bridge in the supervisor
+(`supervisor/fs_bridge.rs`, wired into `start_instance` beside
+`volume_binds`), read-only in v1. Deferred: the shell UI (REST only
+today), a WRITE path over the bridge, quota ENFORCEMENT (the column
++ `quota()` reporting exist), and remote providers
+(§Deferred/Staging).**
 
 Storage is the second verse of the egress song. Egress proved the
 recipe: a capability whose **control plane is the broker** (a grant
@@ -47,8 +52,9 @@ The design has three parts:
 2. **The mount** — the data plane for apps: a manifest `requires`
    slot with `mount: /media`. A volume-backed binding becomes a plain
    bind mount in the OCI bundle (kernel-speed, real `ro`
-   enforcement); a grain-served binding will become a FUSE mount over
-   a bind-mounted UDS (deferred).
+   enforcement); a grain-served binding becomes a host-side FUSE
+   bridge over the provider's `fs.v1`, mounted in the supervisor and
+   bind-mounted in the same way (read-only in v1).
 3. **Volumes** — the first provider, platform-served: a first-class
    platform object (like a named shelf: a `volumes` row, an `objects`
    row, an owner cap), backed by a plain directory under
@@ -218,14 +224,17 @@ gets egress's "BYO transport is a catalog concern" payoff:
   reach a home NAS behind NAT;
 - an rclone/S3 grain mounts cloud storage into any consumer.
 
-The consumer-side data plane for these is FUSE over a bind-mounted
-UDS (the `egress-bridge` pattern: provider serves `fs-out.sock`, an
-in-sandbox `fs-bridge` mounts it). gVisor supports `/dev/fuse`
-(flag-gated) and crun+userns does FUSE natively; SFTP-over-UDS via
-sshfs is a legitimate first protocol (zero protocol code), with a
-purpose-built FUSE↔`fs.v1` client as the eventual replacement.
-Until then, grain-served `fs.v1` is agent/bridge-consumable but not
-mountable.
+The consumer-side data plane for these is the host-side FUSE bridge:
+the supervisor runs the FUSE client (`supervisor/fs_bridge.rs`),
+translating kernel FUSE ops to the provider's `fs.v1` capnp calls,
+and bind-mounts the mountpoint into the consumer via the gofer — so a
+gVisor consumer sees ordinary file semantics (mmap included) with no
+in-sandbox FUSE (§Honest edges settles why host-side). This is
+**shipped and wired into `start_instance`** for the read side; each
+of the providers above becomes catalog work (serve `fs.v1`, get
+mounted) rather than new plumbing. A NAS/sftp provider is the same
+shape one hop out (the grain speaks SFTP to the remote and re-serves
+it as `fs.v1`).
 
 **Provider-face doctrine:** a grain *serves* a view of its state
 through its bridge (writes go through the app's own API, so
@@ -344,15 +353,18 @@ deliberate delegation, stated plainly.
 1. **v1 (this)** — volumes + platform-served `fs.v1` + share-to-
    grain + bind-mount plane, REST-driven (shell UI deferred). Ships
    torrent→Jellyfin and agent-browsable volumes.
-2. **v2** — watch/changesSince on volumes (host-side inotify);
-   quota ladder; the FUSE consumer bridge unlocking grain-served
-   filesystems as mounts (**prototyped + proven** in
-   `platformd-rs/spikes/fs-bridge`: a real host-side `fs-bridge`
-   translating FUSE ops to `fs.v1` capnp calls, verified with a gVisor
-   consumer reading + mmapping a file served over real `fs.v1` RPC —
-   productionizing = dial the provider's session through the membrane
-   + have the supervisor spawn it at launch, like `volume_binds`);
-   `fs.v1` provider face on silverbullet (its bridge is already
-   isomorphic).
+2. **v2 (done)** — watch/changesSince on volumes (host-side inotify
+   over a poll backstop, §Watch); the FUSE consumer bridge unlocking
+   grain-served filesystems as mounts, now **productionized**: the
+   spike (`platformd-rs/spikes/fs-bridge`) moved into
+   `supervisor/fs_bridge.rs` and wired into `start_instance` beside
+   `volume_binds` — a `mount:` slot bound to a provider grain's
+   `fs.v1` resolves that grain's face through the membrane (a
+   wake-on-call caretaker over `LazyProvider::direct`, so each FUSE op
+   wakes a hibernated provider and survives its restart), mounts it
+   host-side read-only, and binds the mountpoint in; the reap task
+   drops the mount once the sandbox exits. Still open in v2: a WRITE
+   path over the bridge, the quota ladder, and the `fs.v1` provider
+   face on silverbullet (its bridge is already isomorphic).
 3. **v3** — remote providers (NAS/sftp grain, rclone grain): pure
    catalog work by then.

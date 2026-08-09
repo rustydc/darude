@@ -413,6 +413,7 @@ fn dummy_state(
             None,
         )),
         started_at: std::time::Instant::now(),
+        fuse_bridges: RefCell::new(Vec::new()),
     })
 }
 

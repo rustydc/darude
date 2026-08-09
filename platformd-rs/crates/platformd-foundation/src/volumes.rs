@@ -454,6 +454,71 @@ pub fn live_volume_grants_for_instance(
         .collect())
 }
 
+/// A live fs.v1 grant held by an instance whose provider is another
+/// GRAIN (not a platform volume) — the grain-served leg of the mount
+/// plane (docs/fs-caps.md). The supervisor resolves the provider's
+/// fs.v1 face and mounts a host-side FUSE bridge for it, exactly where
+/// `live_volume_grants_for_instance` yields a directory to bind.
+#[derive(Debug, Clone)]
+pub struct InstanceFsGrant {
+    pub cap_id: String,
+    /// The provider grain instance whose fs.v1 face backs this mount.
+    pub provider_id: String,
+    pub slot: Option<String>,
+    pub rights: Vec<String>,
+    /// Who shared it — the principal the supervisor dials the provider
+    /// as (mirrors self_cap::vend_grant's offerer rule).
+    pub offerer: Option<String>,
+}
+
+/// Every live fs.v1 grant whose subject is `instance_id` and whose
+/// object is NOT a volume — i.e. served by a provider grain. The
+/// complement of `live_volume_grants_for_instance`: that one INNER
+/// JOINs volumes (directory-backed, platform-served); this one is the
+/// grains the volumes join excludes (FUSE-bridge-backed). Splitting the
+/// two keeps each launch leg's resolution trivial — a directory to bind
+/// vs. a capnp face to bridge — off the one `offer_interface = 'fs.v1'`
+/// grant shape.
+pub fn live_grain_fs_grants_for_instance(
+    broker: &Broker,
+    db: &Db,
+    instance_id: &str,
+) -> Result<Vec<InstanceFsGrant>> {
+    let rows: Vec<(String, String, Option<String>, String, Option<String>)> =
+        db.with(|c| -> Result<_> {
+            let mut stmt = c.prepare(
+                "SELECT cap.id, cap.object_id, cap.logical, cap.rights_json, cap.offerer_username
+                   FROM capabilities cap
+                  WHERE cap.subject_id = ?1
+                    AND cap.offer_interface = ?2
+                    AND cap.revoked_at IS NULL
+                    AND cap.object_id NOT IN (SELECT id FROM volumes)
+                  ORDER BY cap.created_at ASC",
+            )?;
+            let rows = stmt.query_map(params![instance_id, FS_IFACE], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+        })?;
+    Ok(rows
+        .into_iter()
+        .filter(|(id, _, _, _, _)| !broker.is_severed(id))
+        .map(|(cap_id, provider_id, slot, rights_json, offerer)| InstanceFsGrant {
+            cap_id,
+            provider_id,
+            slot,
+            rights: parse_rights(&rights_json),
+            offerer,
+        })
+        .collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -554,6 +619,79 @@ mod tests {
         assert!(!backing.exists());
         assert!(get_volume(&db, &vol.id).unwrap().is_none());
         assert!(volume_grant(&broker, &db, "alice", &vol.id).unwrap().is_none());
+    }
+
+    // The mount plane's two legs split cleanly off the one
+    // `offer_interface = 'fs.v1'` grant shape: a grant on a VOLUME goes
+    // to live_volume_grants_for_instance (a directory to bind), a grant
+    // on a provider GRAIN goes to live_grain_fs_grants_for_instance (a
+    // face to FUSE-bridge), and neither helper sees the other's rows.
+    #[test]
+    fn fs_grants_split_volume_from_grain() {
+        let (broker, db) = fresh();
+        let dir = tmp();
+        seed_user(&db, "alice");
+        let alice = user_row(&db, "alice");
+        let vol = create_volume(&broker, &db, &alice, "media", dir.path()).unwrap();
+
+        // A volume-backed fs.v1 grant to the consumer grain (slot `vol`).
+        broker
+            .grant_capability(&GrantParams {
+                subject_id: "consumer-grain".into(),
+                object_id: vol.id.clone(),
+                rights: vec![RIGHT_READ.into()],
+                parent_id: Some(vol.owner_cap.clone()),
+                logical: Some("vol".into()),
+                display_tag: Some("volume-share".into()),
+                offerer_username: Some("alice".into()),
+                offer_label: Some("media".into()),
+                offer_interface: Some(FS_IFACE.into()),
+            })
+            .unwrap();
+
+        // A GRAIN-served fs.v1 grant to the same consumer (slot `remote`):
+        // the object is a provider grain instance, NOT a volume.
+        db.with(|c| {
+            c.execute(
+                "INSERT INTO objects (id, type, name, created_at) VALUES ('provider-grain','app_instance','P',0)",
+                [],
+            )
+            .unwrap();
+        });
+        let grain_cap = broker
+            .grant_capability(&GrantParams {
+                subject_id: "consumer-grain".into(),
+                object_id: "provider-grain".into(),
+                rights: vec![RIGHT_READ.into()],
+                parent_id: None,
+                logical: Some("remote".into()),
+                display_tag: None,
+                offerer_username: Some("alice".into()),
+                offer_label: Some("shared fs".into()),
+                offer_interface: Some(FS_IFACE.into()),
+            })
+            .unwrap();
+
+        // The volume leg sees only the volume grant.
+        let vgrants = live_volume_grants_for_instance(&broker, &db, "consumer-grain").unwrap();
+        assert_eq!(vgrants.len(), 1);
+        assert_eq!(vgrants[0].volume_id, vol.id);
+        assert_eq!(vgrants[0].slot.as_deref(), Some("vol"));
+
+        // The grain leg sees only the grain grant — provider, slot,
+        // rights, and offerer all carried through for the FUSE bridge.
+        let ggrants = live_grain_fs_grants_for_instance(&broker, &db, "consumer-grain").unwrap();
+        assert_eq!(ggrants.len(), 1);
+        assert_eq!(ggrants[0].provider_id, "provider-grain");
+        assert_eq!(ggrants[0].slot.as_deref(), Some("remote"));
+        assert_eq!(ggrants[0].offerer.as_deref(), Some("alice"));
+        assert!(ggrants[0].rights.iter().any(|r| r == RIGHT_READ));
+
+        // Severing the grain grant drops it from the grain leg (fail-closed).
+        broker.sever(&grain_cap, "test").unwrap();
+        assert!(live_grain_fs_grants_for_instance(&broker, &db, "consumer-grain")
+            .unwrap()
+            .is_empty());
     }
 
     #[test]

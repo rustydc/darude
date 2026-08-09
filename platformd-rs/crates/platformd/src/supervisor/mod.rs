@@ -254,6 +254,11 @@ pub struct InstanceState {
     /// When this InstanceState was created (the spawn attempt), for
     /// the "ready after N s" marker.
     pub started_at: std::time::Instant,
+    /// Host-side FUSE bridges for this grain's grain-served fs.v1
+    /// `mount:` slots (docs/fs-caps.md). Each handle keeps a mount up;
+    /// the reap task clears the vec after the sandbox exits (so the
+    /// mount doesn't outlive the consumer or double up on restart).
+    pub fuse_bridges: RefCell<Vec<fs_bridge::FsBridgeHandle>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
