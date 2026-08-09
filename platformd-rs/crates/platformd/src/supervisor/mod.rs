@@ -92,6 +92,7 @@ const EGRESS_PROXY_PORT: u16 = 3128;
 /// `$DARUDE_SOCKS_PROXY` points here (socks5h: the proxy resolves).
 const EGRESS_SOCKS_PORT: u16 = 3129;
 
+pub mod fs_bridge;
 mod launch;
 mod order;
 mod resolvers;
