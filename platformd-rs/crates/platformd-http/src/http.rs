@@ -2110,6 +2110,301 @@ async fn route_api_shelf_share_delete(
     json(StatusCode::OK, serde_json::json!({ "ok": true }))
 }
 
+// --- volumes ------------------------------------------------------------
+//
+// Platform volumes (docs/fs-caps.md, migration 0046): named, shareable
+// trees of files, served as fs.v1 platform-side and bind-mounted into
+// consumer grains via manifest `mount:` slots. These routes mutate the
+// rows and caps; the data plane is the kernel's.
+
+use darude_platformd_lib::volumes;
+
+/// The caller's live grant on the volume, or an error response. Admins
+/// pass with no grant for management routes (`admin_ok`), mirroring
+/// require_shelf.
+fn require_volume(
+    state: &AppState,
+    user: &UserRow,
+    volume_id: &str,
+    right: &str,
+    admin_ok: bool,
+) -> Result<(volumes::VolumeRow, Option<volumes::VolumeGrant>), Response> {
+    let Some(vol) = volumes::get_volume(&state.db, volume_id).ok().flatten() else {
+        return Err(err(StatusCode::NOT_FOUND, "no such volume"));
+    };
+    let grant = volumes::volume_grant(&state.broker, &state.db, &user.id, volume_id)
+        .ok()
+        .flatten();
+    match &grant {
+        Some(g) if g.can(right) => Ok((vol, grant)),
+        _ if admin_ok && user.is_admin => Ok((vol, grant)),
+        Some(_) => Err(err(StatusCode::FORBIDDEN, format!("volume grant lacks '{right}'"))),
+        None => Err(err(StatusCode::FORBIDDEN, "no access to volume")),
+    }
+}
+
+/// One volume, rendered for its holder: role, quota, and — for the
+/// owner/admin — the share list (user handle or grain name, plus the
+/// mount slot when the share binds one).
+fn volume_view(
+    state: &AppState,
+    user: &UserRow,
+    vol: &volumes::VolumeRow,
+    grant: Option<&volumes::VolumeGrant>,
+) -> serde_json::Value {
+    let role = match grant {
+        Some(g) if g.is_owner => "owner",
+        Some(g) if g.can(volumes::RIGHT_WRITE) => "write",
+        Some(_) => "read",
+        None => "admin",
+    };
+    let owner_handle = darude_platformd_lib::users::get_user_by_id(&state.db, &vol.owner_id)
+        .ok()
+        .flatten()
+        .map(|u| u.handle);
+    let shares: Option<Vec<serde_json::Value>> = (role == "owner" || user.is_admin).then(|| {
+        volumes::list_shares(&state.broker, &state.db, &vol.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(cap_id, subject, rights, _, slot)| {
+                let handle = darude_platformd_lib::users::get_user_by_id(&state.db, &subject)
+                    .ok()
+                    .flatten()
+                    .map(|u| u.handle);
+                let instance_name: Option<String> = handle
+                    .is_none()
+                    .then(|| {
+                        state.db.with(|c| {
+                            c.query_row(
+                                "SELECT name FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
+                                rusqlite::params![subject],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .ok()
+                        })
+                    })
+                    .flatten();
+                serde_json::json!({
+                    "capId": cap_id, "subjectId": subject, "handle": handle,
+                    "instanceName": instance_name, "rights": rights, "slot": slot,
+                })
+            })
+            .collect()
+    });
+    serde_json::json!({
+        "id": vol.id,
+        "name": vol.name,
+        "role": role,
+        "ownerId": vol.owner_id,
+        "ownerHandle": owner_handle,
+        "quotaBytes": vol.quota_bytes,
+        "shares": shares,
+    })
+}
+
+/// GET /api/volumes — every volume the caller holds a live cap on
+/// (owned and shared alike).
+async fn route_api_volumes_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let vols = volumes::list_volumes_for_user(&state.broker, &state.db, &user.id)
+        .unwrap_or_default();
+    let out: Vec<serde_json::Value> = vols
+        .iter()
+        .map(|v| {
+            let grant =
+                volumes::volume_grant(&state.broker, &state.db, &user.id, &v.id).ok().flatten();
+            volume_view(&state, &user, v, grant.as_ref())
+        })
+        .collect();
+    json(StatusCode::OK, serde_json::json!({ "volumes": out }))
+}
+
+#[derive(serde::Deserialize)]
+struct VolumeCreatePayload {
+    name: String,
+}
+
+/// POST /api/volumes — create a volume owned by the caller.
+async fn route_api_volumes_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<VolumeCreatePayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if user.is_anonymous {
+        return err(StatusCode::FORBIDDEN, "anonymous sessions cannot create volumes");
+    }
+    match volumes::create_volume(&state.broker, &state.db, &user, &body.name, &state.data_dir) {
+        Ok(vol) => {
+            state.events.send(darude_platformd_lib::events::BusEvent::Volume);
+            let grant =
+                volumes::volume_grant(&state.broker, &state.db, &user.id, &vol.id).ok().flatten();
+            json(StatusCode::OK, volume_view(&state, &user, &vol, grant.as_ref()))
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct VolumePatchPayload {
+    name: Option<String>,
+    #[serde(rename = "quotaBytes")]
+    quota_bytes: Option<i64>,
+}
+
+/// PATCH /api/volumes/:id — rename and/or set quota (owner or admin).
+async fn route_api_volumes_patch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(volume_id): axum::extract::Path<String>,
+    Json(body): Json<VolumePatchPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let (vol, grant) = match require_volume(&state, &user, &volume_id, volumes::RIGHT_WRITE, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !grant.as_ref().map(|g| g.is_owner).unwrap_or(false) && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "only the owner may modify a volume");
+    }
+    if let Some(name) = &body.name {
+        if let Err(e) = volumes::rename_volume(&state.db, &vol.id, name) {
+            return err(StatusCode::BAD_REQUEST, e.to_string());
+        }
+    }
+    if let Some(q) = body.quota_bytes {
+        if let Err(e) = volumes::set_quota(&state.db, &vol.id, q) {
+            return err(StatusCode::BAD_REQUEST, e.to_string());
+        }
+    }
+    state.events.send(darude_platformd_lib::events::BusEvent::Volume);
+    let vol = volumes::get_volume(&state.db, &vol.id).ok().flatten().unwrap_or(vol);
+    json(StatusCode::OK, volume_view(&state, &user, &vol, grant.as_ref()))
+}
+
+/// DELETE /api/volumes/:id — sever + drop rows + REMOVE THE BACKING
+/// DIRECTORY (owner or admin). Consumers with a live bind mount keep
+/// the kernel mount until their next restart (docs/fs-caps.md).
+async fn route_api_volumes_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(volume_id): axum::extract::Path<String>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let (vol, grant) = match require_volume(&state, &user, &volume_id, volumes::RIGHT_READ, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !grant.as_ref().map(|g| g.is_owner).unwrap_or(false) && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "only the owner may delete a volume");
+    }
+    match volumes::delete_volume(&state.broker, &state.db, &vol, &state.data_dir) {
+        Ok(()) => {
+            state.events.send(darude_platformd_lib::events::BusEvent::Volume);
+            json(StatusCode::OK, serde_json::json!({ "ok": true }))
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct VolumeSharePayload {
+    /// Share to a user by handle…
+    handle: Option<String>,
+    /// …or to a grain by instance id (the agent leg + mount plane).
+    #[serde(rename = "instanceId")]
+    instance_id: Option<String>,
+    rights: Vec<String>,
+    /// Optional manifest requires slot a grain-share binds (the mount
+    /// plane; ignored for user shares).
+    slot: Option<String>,
+}
+
+/// POST /api/volumes/:id/share — share to a user (handle) or a grain
+/// (instanceId, optionally binding a mount slot).
+async fn route_api_volume_share_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(volume_id): axum::extract::Path<String>,
+    Json(body): Json<VolumeSharePayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let Some(vol) = volumes::get_volume(&state.db, &volume_id).ok().flatten() else {
+        return err(StatusCode::NOT_FOUND, "no such volume");
+    };
+    let shared = match (&body.handle, &body.instance_id) {
+        (Some(handle), None) => {
+            let target = match darude_platformd_lib::users::get_user_by_handle(&state.db, handle) {
+                Ok(Some(u)) => u,
+                _ => return err(StatusCode::BAD_REQUEST, "no such user"),
+            };
+            volumes::share_volume(&state.broker, &state.db, &user, &volume_id, &target, &body.rights)
+        }
+        (None, Some(instance_id)) => volumes::share_volume_with_grain(
+            &state.broker,
+            &state.db,
+            &user,
+            &vol,
+            instance_id,
+            &body.rights,
+            body.slot.as_deref(),
+        ),
+        _ => return err(StatusCode::BAD_REQUEST, "pass exactly one of handle / instanceId"),
+    };
+    match shared {
+        Ok(cap_id) => {
+            state.events.send(darude_platformd_lib::events::BusEvent::Volume);
+            json(StatusCode::OK, serde_json::json!({ "ok": true, "capabilityId": cap_id }))
+        }
+        Err(e) => err(StatusCode::FORBIDDEN, e.to_string()),
+    }
+}
+
+/// DELETE /api/volumes/:id/shares/:cap_id — sever one share (owner or
+/// admin). A bind mount backed by the severed grant persists until the
+/// consumer's next restart.
+async fn route_api_volume_share_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path((volume_id, cap_id)): axum::extract::Path<(String, String)>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let (vol, grant) = match require_volume(&state, &user, &volume_id, volumes::RIGHT_READ, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !grant.map(|g| g.is_owner).unwrap_or(false) && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "only the owner may revoke shares");
+    }
+    let is_ours = state
+        .broker
+        .get_capability(&cap_id)
+        .ok()
+        .flatten()
+        .map(|c| c.object_id == vol.id)
+        .unwrap_or(false);
+    if !is_ours {
+        return err(StatusCode::NOT_FOUND, "no such share on this volume");
+    }
+    if let Err(e) = state.broker.sever(&cap_id, "volume unshared") {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    state.events.send(darude_platformd_lib::events::BusEvent::Volume);
+    json(StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
 /// The /api/instances view for one user: live snapshot rows enriched
 /// with ownership + manifest data, plus tombstones for name
 /// resolution. Shared by the REST handler above and the SSE stream
@@ -2178,7 +2473,7 @@ async fn route_api_apps_list(
             .iter()
             .map(|(logical, req)| {
                 let v = match req {
-                    darude_platformd_lib::manifest::Requirement::Interface { interface, rights, many } => {
+                    darude_platformd_lib::manifest::Requirement::Interface { interface, rights, many, .. } => {
                         // `from` is always null now — install-time
                         // sibling wiring is gone. (Key kept for shell
                         // compat; the shell prompts for every unbound
@@ -5884,6 +6179,16 @@ pub fn build_router(state: AppState) -> Router {
         .route(
             "/api/shelves/:shelf_id/shares/:cap_id",
             axum::routing::delete(route_api_shelf_share_delete),
+        )
+        .route("/api/volumes", get(route_api_volumes_get).post(route_api_volumes_post))
+        .route(
+            "/api/volumes/:volume_id",
+            axum::routing::patch(route_api_volumes_patch).delete(route_api_volumes_delete),
+        )
+        .route("/api/volumes/:volume_id/share", post(route_api_volume_share_post))
+        .route(
+            "/api/volumes/:volume_id/shares/:cap_id",
+            axum::routing::delete(route_api_volume_share_delete),
         )
         .route("/api/capabilities", get(route_api_capabilities))
         .route(

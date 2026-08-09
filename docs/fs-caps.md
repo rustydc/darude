@@ -1,13 +1,21 @@
 # Filesystem capabilities: `fs.v1` + platform volumes
 
-**Status: v1 built — the `fs.v1` schema, platform **volume** objects
-(broker rows + owner caps + REST), the platform-served `fs.v1`
-implementation over a volume directory (rights-gated, subtree-safe),
-share-to-grain (the shelves agent leg, so an agent's tools grow a
-filesystem), and the bind-mount data plane (`requires` slots with
-`mount:`, ro/rw from the grant's rights). Watch/changesSince, FUSE
-consumers for grain-served providers, quotas, and remote providers are
-designed here but deferred (§Deferred).**
+**Status: v1 built and unit-tested — the `fs.v1` schema (compiled +
+registered in the wire crate), platform **volume** objects (migration
+0046: broker rows + owner caps chained under the user's root; REST at
+`/api/volumes` with create/rename/quota/delete/share/unshare + a
+`volume` SSE event), the platform-served `fs.v1` implementation over a
+volume directory (`rpc/volume.rs`: rights re-read per call, openDir
+subtree attenuation, symlink-escape-safe resolution via the shared
+`darude-fs` engine — which also now backs workspace.v1's read side),
+share-to-grain (the shelves agent leg: the grant lands in
+`Self.held()` and lowers into the agent's tool list), and the
+bind-mount data plane (manifest `requires` slots with `mount:`,
+bound by a share's `slot`, ro/rw from the grant's rights, applied at
+launch). Deferred: the shell UI (REST only today), watch/changesSince,
+the FUSE consumer bridge for grain-served providers, quota
+ENFORCEMENT (the column + `quota()` reporting exist), and remote
+providers (§Deferred/Staging).**
 
 Storage is the second verse of the egress song. Egress proved the
 recipe: a capability whose **control plane is the broker** (a grant
@@ -268,8 +276,8 @@ deliberate delegation, stated plainly.
 ## Staging
 
 1. **v1 (this)** — volumes + platform-served `fs.v1` + share-to-
-   grain + bind-mount plane. Ships torrent→Jellyfin, agent-browsable
-   volumes, the shell surface.
+   grain + bind-mount plane, REST-driven (shell UI deferred). Ships
+   torrent→Jellyfin and agent-browsable volumes.
 2. **v2** — watch/changesSince on volumes (host-side inotify);
    quota ladder; the FUSE consumer bridge (`fs-bridge` +
    `fs-out.sock`) unlocking grain-served filesystems as mounts;

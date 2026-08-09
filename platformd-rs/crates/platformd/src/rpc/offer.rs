@@ -103,7 +103,7 @@ fn matching_slots(grain: &crate::manifest::GrainConfig, iface: &str) -> Vec<Matc
         .requires
         .iter()
         .filter_map(|(logical, req)| match req {
-            crate::manifest::Requirement::Interface { interface, rights, many }
+            crate::manifest::Requirement::Interface { interface, rights, many, .. }
                 if crate::rpc::same_interface(interface, iface)
                     && !crate::rpc::is_platform_synth(interface) =>
             {

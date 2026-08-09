@@ -274,6 +274,15 @@ pub enum Requirement {
         /// them with `SessionRequires::take_all`. Singular requires
         /// (`many: false`, the default) keep exactly-one semantics.
         many: bool,
+        /// Mount point for the binding's data plane (docs/fs-caps.md):
+        /// an absolute in-sandbox path. When the slot is bound to a
+        /// platform VOLUME (an fs.v1 grant whose `logical` names this
+        /// slot), the supervisor bind-mounts the volume directory here
+        /// at launch — read-only unless the grant carries 'write'.
+        /// Bindings that aren't volume-backed ignore it (a future FUSE
+        /// consumer bridge is the grain-served story). Incompatible
+        /// with `many` — one path mounts one tree.
+        mount: Option<String>,
     },
     Egress {
         enabled: bool,
@@ -537,6 +546,25 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
                 .get(Yaml::String("many".into()))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let mount = entry
+                .get(Yaml::String("mount".into()))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(m) = &mount {
+                if !m.starts_with('/') {
+                    return Err(anyhow!(
+                        "manifest: requires.{logical}.mount must be an absolute in-sandbox \
+                         path (got {m:?})"
+                    ));
+                }
+                if many {
+                    return Err(anyhow!(
+                        "manifest: requires.{logical}: `mount` is incompatible with \
+                         `many` — one path mounts one tree"
+                    ));
+                }
+            }
             // The platform-synthesized interfaces are singletons by
             // construction — a multi-binding slot of them is meaningless.
             if many
@@ -552,7 +580,7 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
             }
             out.insert(
                 logical,
-                Requirement::Interface { interface: iface.clone(), rights, many },
+                Requirement::Interface { interface: iface.clone(), rights, many, mount },
             );
         } else {
             return Err(anyhow!("manifest: requires.{logical} unrecognized"));
@@ -687,6 +715,43 @@ pub fn grain_display_name(manifest: &Manifest, g: &GrainConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The mount plane (docs/fs-caps.md): a requires slot may declare an
+    // absolute in-sandbox mount point; relative paths and many-slots
+    // are refused at parse time.
+    #[test]
+    fn parses_mount_slots() {
+        let base = r#"
+id: jellyfin
+name: Jellyfin
+version: 0.1.0
+runtime:
+  type: image
+  image: "darude.local/jellyfin"
+  command: ["/start"]
+requires:
+  media:
+    interface: fs.v1
+    rights: [read]
+    mount: MOUNT
+"#;
+        let m = parse(&base.replace("MOUNT", "/media")).unwrap();
+        match m.grain.requires.get("media").unwrap() {
+            Requirement::Interface { interface, mount, .. } => {
+                assert_eq!(interface, "fs.v1");
+                assert_eq!(mount.as_deref(), Some("/media"));
+            }
+            _ => panic!("wrong kind"),
+        }
+
+        let err = parse(&base.replace("MOUNT", "media")).unwrap_err().to_string();
+        assert!(err.contains("absolute"), "got: {err}");
+
+        let err = parse(&base.replace("mount: MOUNT", "mount: /media\n    many: true"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("incompatible with `many`"), "got: {err}");
+    }
 
     #[test]
     fn parses_real_basic_chat_manifest() {

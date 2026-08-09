@@ -455,7 +455,7 @@ impl SelfImpl {
             .requires
             .iter()
             .filter_map(|(logical, req)| match req {
-                Requirement::Interface { interface, rights, many } => Some((
+                Requirement::Interface { interface, rights, many, .. } => Some((
                     logical.clone(),
                     interface.clone(),
                     rights.clone(),

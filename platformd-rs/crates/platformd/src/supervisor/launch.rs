@@ -434,6 +434,13 @@ impl Supervisor {
             .image_archive()
             .map(|rel| self.workspace_root.join(&app_dir_rel).join(rel));
         let bridged = proxied_egress || image_ingress;
+        // The mount plane (docs/fs-caps.md): each manifest requires slot
+        // that declares `mount:` and is bound to a live volume grant
+        // (the grant's `logical` names the slot) becomes a bind mount —
+        // read-only unless the grant carries 'write'. Resolved at
+        // launch, so a sever applies on the next restart (the
+        // documented bind-mount revocation semantic).
+        let volume_binds = self.volume_binds(&row.id, &grain);
         let mut cmd = match runtime {
             Runtime::Runsc => self.build_gvisor_command(
                 &row,
@@ -445,6 +452,7 @@ impl Supervisor {
                 grain.runtime.image(),
                 image_archive_abs.as_deref(),
                 &grain.caps,
+                &volume_binds,
             ).await?,
             Runtime::Crun => self.build_crun_command(
                 &row,
@@ -456,6 +464,7 @@ impl Supervisor {
                 grain.runtime.image(),
                 image_archive_abs.as_deref(),
                 &grain.caps,
+                &volume_binds,
             ).await?,
         };
         let spawn_what = match runtime {
@@ -674,6 +683,57 @@ impl Supervisor {
     /// listens on `127.0.0.1` (gVisor's netstack `lo`, up under
     /// `--network=none`) and splices to the host UDS through `--host-uds=all`.
     /// The grain's `HTTP(S)_PROXY` points at the bridge. (docs/isolation-tiers.md)
+    /// Resolve the mount-plane binds for an instance: manifest requires
+    /// slots with `mount:` matched against the instance's live volume
+    /// grants by slot name. An unbound or severed slot simply doesn't
+    /// mount (the app sees an empty path where it declared one — the
+    /// fail-closed shape); a mount on a non-fs.v1 slot is a manifest
+    /// smell we warn about and skip.
+    fn volume_binds(&self, instance_id: &str, grain: &crate::manifest::GrainConfig) -> Vec<OciBind> {
+        let grants =
+            match crate::volumes::live_volume_grants_for_instance(&self.broker, &self.db, instance_id)
+            {
+                Ok(g) => g,
+                Err(e) => {
+                    tracing::warn!(instance = %instance_id, error = %e, "volume grant lookup failed");
+                    return Vec::new();
+                }
+            };
+        let mut out = Vec::new();
+        for (slot, req) in &grain.requires {
+            let crate::manifest::Requirement::Interface { interface, mount: Some(mount), .. } = req
+            else {
+                continue;
+            };
+            if interface != crate::volumes::FS_IFACE {
+                tracing::warn!(
+                    instance = %instance_id, slot = %slot, interface = %interface,
+                    "mount: declared on a non-fs.v1 slot; ignored"
+                );
+                continue;
+            }
+            let Some(g) = grants.iter().find(|g| g.slot.as_deref() == Some(slot.as_str())) else {
+                tracing::info!(instance = %instance_id, slot = %slot, "mount slot unbound; skipping");
+                continue;
+            };
+            let source = crate::volumes::volume_dir(&self.data_dir, &g.volume_id);
+            if !source.is_dir() {
+                tracing::warn!(
+                    instance = %instance_id, slot = %slot, volume = %g.volume_id,
+                    "volume dir missing; skipping mount"
+                );
+                continue;
+            }
+            let readonly = !g.rights.iter().any(|r| r == crate::volumes::RIGHT_WRITE);
+            tracing::info!(
+                instance = %instance_id, slot = %slot, volume = %g.volume_id,
+                mount = %mount, readonly, "mounting volume"
+            );
+            out.push(OciBind { source, destination: mount.clone(), readonly });
+        }
+        out
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn build_gvisor_command(
         &self,
@@ -688,6 +748,7 @@ impl Supervisor {
         image: &str,
         image_archive: Option<&std::path::Path>,
         caps: &[String],
+        volume_binds: &[OciBind],
     ) -> Result<tokio::process::Command> {
         // The bundle (config.json + the overlay upper) lives under the
         // instance run dir; the unpacked image is the rootfs.
@@ -713,7 +774,7 @@ impl Supervisor {
             .with_context(|| format!("instance {}: stage image rootfs task", row.id))?
             .with_context(|| format!("instance {}: stage image rootfs", row.id))?
         };
-        let mut spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, bridged, caps)
+        let mut spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, bridged, caps, volume_binds)
             .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
         let overlay =
             std::env::var("DARUDE_RUNSC_OVERLAY").unwrap_or_else(|_| "root:memory".into());
@@ -917,6 +978,7 @@ impl Supervisor {
         image: &str,
         image_archive: Option<&std::path::Path>,
         caps: &[String],
+        volume_binds: &[OciBind],
     ) -> Result<tokio::process::Command> {
         let bundle = run_dir.join("oci-bundle");
         let _ = std::fs::remove_dir_all(&bundle);
@@ -951,7 +1013,7 @@ impl Supervisor {
                 .with_context(|| format!("instance {}: clone image rootfs", row.id))?;
         }
 
-        let mut spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, bridged, caps)
+        let mut spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, bridged, caps, volume_binds)
             .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
 
         // Resource caps: enforced only where crun can place a cgroup. Mirror the
@@ -1219,6 +1281,7 @@ impl Supervisor {
 /// private storage and `HOME`, so an app's caches/config survive restarts even
 /// though the image root is overlay-ephemeral. Pure but for the bind-source
 /// existence check.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn gvisor_oci_spec_image(
     rootfs: PathBuf,
     command: &[String],
@@ -1227,6 +1290,7 @@ pub(super) fn gvisor_oci_spec_image(
     state_dir: &std::path::Path,
     bridged: bool,
     caps: &[String],
+    volume_binds: &[OciBind],
 ) -> std::result::Result<OciGrainSpec, String> {
     if command.is_empty() {
         return Err(
@@ -1243,6 +1307,10 @@ pub(super) fn gvisor_oci_spec_image(
             readonly: false,
         },
     ];
+    // The mount plane (docs/fs-caps.md): volume-backed requires slots,
+    // resolved by the caller. Under gVisor the gofer mediates these
+    // exactly like the state dir; `readonly` is kernel-enforced.
+    binds.extend_from_slice(volume_binds);
 
     // A bridged image grain (proxied egress and/or http ingress) is launched
     // under the static bridge: the spawn path has already wrapped argv as

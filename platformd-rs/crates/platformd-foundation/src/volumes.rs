@@ -167,6 +167,22 @@ pub fn rename_volume(db: &Db, volume_id: &str, name: &str) -> Result<()> {
     })
 }
 
+/// Set the storage ceiling (0 = no quota). Advisory in v1 — fs.v1
+/// quota() reports it; enforcement is the deferred quota ladder
+/// (docs/fs-caps.md).
+pub fn set_quota(db: &Db, volume_id: &str, quota_bytes: i64) -> Result<()> {
+    if quota_bytes < 0 {
+        return Err(anyhow!("quota must be >= 0"));
+    }
+    db.with(|c| -> Result<()> {
+        c.execute(
+            "UPDATE volumes SET quota_bytes = ?2 WHERE id = ?1",
+            params![volume_id, quota_bytes],
+        )?;
+        Ok(())
+    })
+}
+
 /// Delete a volume: sever the owner cap (every share chains beneath
 /// it, so all holders lose access transitively), drop the rows, and
 /// remove the backing directory — delete = rm the dir, the documented
