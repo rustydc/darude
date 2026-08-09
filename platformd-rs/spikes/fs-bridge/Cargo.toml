@@ -1,0 +1,46 @@
+# Standalone spike (own workspace — empty [workspace] below — so the
+# parent platformd-rs build/CI is untouched). Builds the REAL host-side
+# fs-bridge that the FUSE spikes validated the shape of: a FUSE server
+# that translates kernel FUSE ops into `fs.v1` capnp calls to a provider,
+# proven with actual wire RPC (not the in-memory SpikeFs) and read+mmap
+# through the gofer under gVisor. See README.md.
+[package]
+name = "fs-bridge-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[lib]
+name = "fs_bridge_spike"
+path = "src/lib.rs"
+
+[[bin]]
+name = "fs-serve"
+path = "src/bin/fs_serve.rs"
+
+[[bin]]
+name = "fs-bridge"
+path = "src/bin/fs_bridge.rs"
+
+[build-dependencies]
+capnpc = "0.20"
+
+[dependencies]
+# The real platform schema, compiled here from ../../schemas — same wire
+# type identity as darude_wire, just built standalone for the spike.
+capnp = "0.20"
+capnp-rpc = { path = "../../vendor/capnp-rpc" }
+# The shared file-tree engine backs the TEST fs.v1 server's actual file
+# ops (stat/list/read), exactly as VolumeFsImpl uses it in the platform.
+darude-fs = { path = "../../crates/fs" }
+fuser = { version = "0.14", default-features = false }
+libc = "0.2"
+tokio = { version = "1", features = ["full"] }
+tokio-util = { version = "0.7", features = ["compat"] }
+futures = "0.3"
+anyhow = "1"
+
+[patch.crates-io]
+capnp = { path = "../../vendor/capnp" }

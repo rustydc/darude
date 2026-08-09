@@ -316,8 +316,13 @@ deliberate delegation, stated plainly.
    grain + bind-mount plane, REST-driven (shell UI deferred). Ships
    torrent→Jellyfin and agent-browsable volumes.
 2. **v2** — watch/changesSince on volumes (host-side inotify);
-   quota ladder; the FUSE consumer bridge (`fs-bridge` +
-   `fs-out.sock`) unlocking grain-served filesystems as mounts;
+   quota ladder; the FUSE consumer bridge unlocking grain-served
+   filesystems as mounts (**prototyped + proven** in
+   `platformd-rs/spikes/fs-bridge`: a real host-side `fs-bridge`
+   translating FUSE ops to `fs.v1` capnp calls, verified with a gVisor
+   consumer reading + mmapping a file served over real `fs.v1` RPC —
+   productionizing = dial the provider's session through the membrane
+   + have the supervisor spawn it at launch, like `volume_binds`);
    `fs.v1` provider face on silverbullet (its bridge is already
    isomorphic).
 3. **v3** — remote providers (NAS/sftp grain, rclone grain): pure
