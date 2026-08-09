@@ -17,9 +17,11 @@ side inotify-over-poll — see §Watch), and the **grain-served mount
 leg**: a `mount:` slot bound to another grain's `fs.v1` (not a
 volume) is served by a host-side FUSE bridge in the supervisor
 (`supervisor/fs_bridge.rs`, wired into `start_instance` beside
-`volume_binds`), read-only in v1. Deferred: the shell UI (REST only
-today), a WRITE path over the bridge, quota ENFORCEMENT (the column
-+ `quota()` reporting exist), and remote providers
+`volume_binds`) — **read AND write** (create/write/mkdir/remove/
+rename mapped onto fs.v1's whole-file primitives; rw/ro from the
+grant's `write` right), verified end to end over a live FUSE mount.
+Deferred: the shell UI (REST only today), quota ENFORCEMENT (the
+column + `quota()` reporting exist), and remote providers
 (§Deferred/Staging).**
 
 Storage is the second verse of the egress song. Egress proved the
@@ -54,7 +56,7 @@ The design has three parts:
    bind mount in the OCI bundle (kernel-speed, real `ro`
    enforcement); a grain-served binding becomes a host-side FUSE
    bridge over the provider's `fs.v1`, mounted in the supervisor and
-   bind-mounted in the same way (read-only in v1).
+   bind-mounted in the same way (read + write, rw/ro from the grant).
 3. **Volumes** — the first provider, platform-served: a first-class
    platform object (like a named shelf: a `volumes` row, an `objects`
    row, an owner cap), backed by a plain directory under
@@ -362,9 +364,13 @@ deliberate delegation, stated plainly.
    `fs.v1` resolves that grain's face through the membrane (a
    wake-on-call caretaker over `LazyProvider::direct`, so each FUSE op
    wakes a hibernated provider and survives its restart), mounts it
-   host-side read-only, and binds the mountpoint in; the reap task
-   drops the mount once the sandbox exits. Still open in v2: a WRITE
-   path over the bridge, the quota ladder, and the `fs.v1` provider
-   face on silverbullet (its bridge is already isomorphic).
+   host-side, and binds the mountpoint in; the reap task drops the
+   mount once the sandbox exits. The bridge serves the **write plane**
+   too — create/write/mkdir/remove/rename onto fs.v1's whole-file
+   primitives, rw/ro from the grant's `write` right — verified end to
+   end over a live FUSE mount (root + `/dev/fuse`; the two `#[ignore]d`
+   `fs_bridge` e2e tests). Still open in v2: the quota ladder and the
+   `fs.v1` provider face on silverbullet (its bridge is already
+   isomorphic).
 3. **v3** — remote providers (NAS/sftp grain, rclone grain): pure
    catalog work by then.

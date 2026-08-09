@@ -867,20 +867,21 @@ impl Supervisor {
                 .join("fs-mounts")
                 .join(slot);
             let _ = std::fs::remove_dir_all(&mountpoint);
-            match super::fs_bridge::mount(client, mountpoint.clone()) {
+            // The mount's rw/ro mode follows the grant's `write` right,
+            // exactly like a volume bind: a read-only grant mounts ro
+            // (and binds ro), a write grant mounts rw. The bridge serves
+            // the write plane over fs.v1's writeFile/mkdir/remove/rename.
+            let writable = g.rights.iter().any(|r| r == crate::volumes::RIGHT_WRITE);
+            match super::fs_bridge::mount(client, mountpoint.clone(), writable) {
                 Ok(handle) => {
                     tracing::info!(
                         instance = %instance_id, slot = %slot, provider = %g.provider_id,
-                        mount = %mount, "fs-bridge: grain-served fs.v1 mounted"
+                        mount = %mount, writable, "fs-bridge: grain-served fs.v1 mounted"
                     );
-                    // Read-only in v1: the bridge serves lookup/getattr/
-                    // readdir/read. A write path over the bridge is the
-                    // documented follow-up; until then the bind is ro
-                    // regardless of the grant's `write` right.
                     binds.push(OciBind {
                         source: mountpoint,
                         destination: mount.clone(),
-                        readonly: true,
+                        readonly: !writable,
                     });
                     handles.push(handle);
                 }
