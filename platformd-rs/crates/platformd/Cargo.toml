@@ -75,6 +75,9 @@ serde_yaml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
+# Host-side fs.v1 volume watch (docs/fs-caps.md): notify wraps inotify on
+# Linux; a low-latency poke over the signature-poll backstop.
+notify = "6"
 thiserror.workspace = true
 uuid.workspace = true
 rand.workspace = true

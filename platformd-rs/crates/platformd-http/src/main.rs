@@ -188,13 +188,15 @@ async fn run() -> Result<()> {
     }
 
     // Volume-watch sweep (docs/fs-caps.md): re-arm persisted fs.v1
-    // watches, then poll data/volumes/ host-side and fire changed
-    // subtrees through the durable trigger path. 2s cadence — a media
-    // rescan doesn't need finer, and it keeps the scan cost trivial.
+    // watches, then watch data/volumes/ host-side (inotify poke +
+    // signature-poll backstop) and fire changed subtrees through the
+    // durable trigger path. inotify gives ~sub-second latency where it
+    // works; the 10s backstop covers the gaps (unsupported fs, exhausted
+    // watch limit) and keeps the scan cost trivial.
     {
         let sup = supervisor.clone();
         tokio::task::spawn_local(async move {
-            sup.volume_watch_sweep_loop(std::time::Duration::from_secs(2)).await;
+            sup.volume_watch_sweep_loop(std::time::Duration::from_secs(10)).await;
         });
     }
 

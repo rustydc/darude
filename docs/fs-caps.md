@@ -183,13 +183,23 @@ grains). Shipped:
   the consumer literally can't (the gofer doesn't propagate another
   grain's writes). Same "only works host-side" character as the FUSE
   bridge.
-- **Poll, not inotify (v1).** A signature poll is dependency-free and
-  correct for bind-mount writes; inotify is a drop-in latency upgrade
-  behind the same registry. The detection core (`poll_once`) is
-  pure + unit-tested; the durable fire reuses the proven `deliver`
-  path. (What this environment can't yet e2e-test: a real consumer
-  grain hibernating and being woken by a fire — the machinery is
-  the same the eleven grain sources use.)
+- **inotify poke + poll backstop — a ladder.** inotify (via `notify`,
+  which wraps inotify on Linux) is a low-latency poke; the periodic
+  signature poll (10 s) is the correctness backstop. On either wake the
+  loop signature-verifies before firing, so a spurious inotify event
+  fires nothing and a missed one — queue overflow, exhausted
+  `max_user_watches`, an fs without inotify — is caught by the
+  backstop. inotify only ever moves latency (to ~sub-second where it
+  works), never correctness; if it fails to arm at all the loop logs it
+  and runs poll-only. A per-subtree **fire cooldown** (5 s) coalesces a
+  write burst so a continuous writer can't hammer a hibernating consumer
+  with wakeups — it wakes once, drains everything-so-far via
+  changesSince, and sleeps. The detection core (`poll_once`, cooldown
+  included) is pure + unit-tested; the durable fire reuses the proven
+  `deliver` path. (What this environment can't yet e2e-test: a real
+  consumer grain hibernating and being woken by a fire — the machinery
+  is the same the eleven grain sources use. Verified live: inotify
+  arms on boot.)
 - Grain-served providers implement watch however they like; the
   schema contract is just trigger + cursor.
 
