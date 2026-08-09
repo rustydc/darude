@@ -1407,6 +1407,7 @@ dependencies = [
  "capnp",
  "capnp-rpc",
  "darude-broker",
+ "darude-fs",
  "darude-platformd",
  "darude-platformd-foundation",
  "darude-sandbox",

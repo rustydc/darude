@@ -104,6 +104,18 @@
   .shelf-inline { border: none; background: none; color: var(--accent); font-size: 12px; padding: 0 4px; cursor: pointer; }
   .shelf-inline.danger { color: var(--danger); }
   .shelf-editcb { display: flex; align-items: center; gap: 4px; font-size: 13px; flex: none; }
+  /* Volumes (docs/fs-caps.md): sidebar section + manage dialog */
+  .vol-icon { flex: none; font-size: 11px; color: var(--muted); }
+  .shelf-items .grain-hint { flex: none; color: var(--subtle); font-size: 11px; }
+  dialog.vol-dialog { max-width: 640px; }
+  .vol-crumbs { font-size: 13px; margin: 2px 0 4px; display: flex; align-items: center; flex-wrap: wrap; gap: 2px; }
+  .vol-crumbs a { color: var(--accent); cursor: pointer; }
+  .vol-crumb-actions { margin-left: auto; }
+  .vol-files { max-height: 40vh; overflow-y: auto; }
+  .vol-files .vol-name { cursor: pointer; color: var(--fg); text-decoration: none; }
+  .vol-files .vol-name:hover { color: var(--accent); }
+  .vol-size { flex: none; min-width: 64px; text-align: right; }
+  .vol-slot { width: 150px; }
   .app-head { display: flex; align-items: center; gap: 6px; padding: 6px 16px; cursor: pointer; font-size: 13px; font-weight: 600; color: var(--fg); }
   .app-head:hover { background: var(--bg); }
   .app-head.active { background: rgba(37, 99, 235, 0.12); color: var(--accent); box-shadow: inset 2px 0 0 var(--accent); }

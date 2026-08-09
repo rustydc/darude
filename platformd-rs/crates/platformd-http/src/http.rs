@@ -2405,6 +2405,232 @@ async fn route_api_volume_share_delete(
     json(StatusCode::OK, serde_json::json!({ "ok": true }))
 }
 
+// --- volume file browser -------------------------------------------------
+//
+// The shell's file surface over a volume: the same darude-fs engine the
+// platform-served fs.v1 uses (confined resolve_beneath, sparse-aware
+// listings), spoken over REST for the browser. Deliberately NOT
+// admin_ok: reading someone's files takes a real grant, not the admin
+// bit — admins manage volumes (rename/delete/unshare), they don't read
+// them.
+
+/// Per-request ceiling for a browser download; larger files are for
+/// the mount plane (or a future streaming route), not a Vec in RAM.
+const VOLUME_DOWNLOAD_MAX: u64 = 64 * 1024 * 1024;
+/// Upload ceiling, matching the download's.
+const VOLUME_UPLOAD_MAX: usize = 64 * 1024 * 1024;
+
+#[derive(serde::Deserialize)]
+struct VolumeFsQuery {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    recursive: Option<bool>,
+}
+
+/// Resolve the caller's grant + a confined path, or an error response.
+fn volume_fs_target(
+    state: &AppState,
+    user: &UserRow,
+    volume_id: &str,
+    right: &str,
+    rel: &str,
+) -> Result<std::path::PathBuf, Response> {
+    let (vol, _grant) = require_volume(state, user, volume_id, right, false)?;
+    let root = volumes::volume_dir(&state.data_dir, &vol.id);
+    darude_fs::tree::resolve_beneath(&root, rel).map_err(|e| err(StatusCode::BAD_REQUEST, e))
+}
+
+/// GET /api/volumes/:id/fs?path= — list one directory.
+async fn route_api_volume_fs_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(volume_id): axum::extract::Path<String>,
+    Query(q): Query<VolumeFsQuery>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let path = match volume_fs_target(&state, &user, &volume_id, volumes::RIGHT_READ, &q.path) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let entries = match tokio::task::spawn_blocking(move || darude_fs::tree::list_dir(&path)).await
+    {
+        Ok(Ok(e)) => e,
+        Ok(Err(e)) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let out: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "name": e.name, "kind": e.kind, "sizeBytes": e.size_bytes,
+                "allocatedBytes": e.allocated_bytes, "modifiedMs": e.modified_ms,
+            })
+        })
+        .collect();
+    json(StatusCode::OK, serde_json::json!({ "path": q.path, "entries": out }))
+}
+
+/// GET /api/volumes/:id/fs/file?path= — download one file (bounded;
+/// the mount plane is the bulk path).
+async fn route_api_volume_fs_download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(volume_id): axum::extract::Path<String>,
+    Query(q): Query<VolumeFsQuery>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let path = match volume_fs_target(&state, &user, &volume_id, volumes::RIGHT_READ, &q.path) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let read = tokio::task::spawn_blocking(move || -> std::io::Result<(Vec<u8>, String)> {
+        let meta = std::fs::metadata(&path)?;
+        if meta.is_dir() {
+            return Err(std::io::Error::other("is a directory"));
+        }
+        if meta.len() > VOLUME_DOWNLOAD_MAX {
+            return Err(std::io::Error::other(format!(
+                "{} bytes exceeds the {VOLUME_DOWNLOAD_MAX}-byte download ceiling",
+                meta.len()
+            )));
+        }
+        let name =
+            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Ok((std::fs::read(&path)?, name))
+    })
+    .await;
+    let (bytes, name) = match read {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let mime = darude_fs::fileio::guess_mime(&name, &bytes);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", mime)
+        .header(
+            "content-disposition",
+            format!("attachment; filename=\"{}\"", name.replace('"', "_")),
+        )
+        .header("cache-control", "private, no-store")
+        .body(Body::from(bytes))
+        .unwrap()
+}
+
+/// PUT /api/volumes/:id/fs/file?path= — upload (write rights). Raw
+/// body, parents created, overwrites.
+async fn route_api_volume_fs_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(volume_id): axum::extract::Path<String>,
+    Query(q): Query<VolumeFsQuery>,
+    req: Request<Body>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if q.path.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "path is required");
+    }
+    let path = match volume_fs_target(&state, &user, &volume_id, volumes::RIGHT_WRITE, &q.path) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let bytes = match axum::body::to_bytes(req.into_body(), VOLUME_UPLOAD_MAX).await {
+        Ok(b) => b,
+        Err(_) => return err(StatusCode::PAYLOAD_TOO_LARGE, "file too large (max 64 MiB)"),
+    };
+    let wrote = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, &bytes)
+    })
+    .await;
+    match wrote {
+        Ok(Ok(())) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
+        Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// DELETE /api/volumes/:id/fs?path=&recursive= — remove a file or
+/// directory (write rights).
+async fn route_api_volume_fs_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(volume_id): axum::extract::Path<String>,
+    Query(q): Query<VolumeFsQuery>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if q.path.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "path is required");
+    }
+    let path = match volume_fs_target(&state, &user, &volume_id, volumes::RIGHT_WRITE, &q.path) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let recursive = q.recursive.unwrap_or(false);
+    let removed = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            if recursive {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_dir(&path)
+            }
+        } else {
+            std::fs::remove_file(&path)
+        }
+    })
+    .await;
+    match removed {
+        Ok(Ok(())) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
+        Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct VolumeMkdirPayload {
+    path: String,
+}
+
+/// POST /api/volumes/:id/fs/mkdir {path} — create a directory (write
+/// rights).
+async fn route_api_volume_fs_mkdir(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(volume_id): axum::extract::Path<String>,
+    Json(body): Json<VolumeMkdirPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if body.path.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "path is required");
+    }
+    let path = match volume_fs_target(&state, &user, &volume_id, volumes::RIGHT_WRITE, &body.path)
+    {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if path.is_file() {
+        return err(StatusCode::BAD_REQUEST, "exists as a file");
+    }
+    match std::fs::create_dir_all(&path) {
+        Ok(()) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
+        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
 /// The /api/instances view for one user: live snapshot rows enriched
 /// with ownership + manifest data, plus tombstones for name
 /// resolution. Shared by the REST handler above and the SSE stream
@@ -6190,6 +6416,15 @@ pub fn build_router(state: AppState) -> Router {
             "/api/volumes/:volume_id/shares/:cap_id",
             axum::routing::delete(route_api_volume_share_delete),
         )
+        .route(
+            "/api/volumes/:volume_id/fs",
+            get(route_api_volume_fs_list).delete(route_api_volume_fs_delete),
+        )
+        .route(
+            "/api/volumes/:volume_id/fs/file",
+            get(route_api_volume_fs_download).put(route_api_volume_fs_upload),
+        )
+        .route("/api/volumes/:volume_id/fs/mkdir", post(route_api_volume_fs_mkdir))
         .route("/api/capabilities", get(route_api_capabilities))
         .route(
             "/api/capabilities/:cap_id/sever",

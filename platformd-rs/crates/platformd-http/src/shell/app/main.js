@@ -125,6 +125,8 @@ function App() {
   const [shelf, setShelf] = useState([]); // /api/shelf entries: home order, labels, hidden, factories
   const [namedShelves, setNamedShelves] = useState([]); // /api/shelves: curated, shareable collections
   const [shelfManage, setShelfManage] = useState(null); // shelf id whose manage dialog is open
+  const [volumes, setVolumes] = useState([]); // /api/volumes: named file trees, owned or shared
+  const [volumeManage, setVolumeManage] = useState(null); // volume id whose manage dialog is open
   const [tick, setTick] = useState(0);
   const [share, setShare] = useState({ open: false, id: null, name: "" });
   const [launchDialog, setLaunchDialog] = useState(null); // {packageId, app, slots} | null
@@ -183,6 +185,13 @@ function App() {
       // Named shelves: curated collections, owned or shared to me.
       const ns = await getJson("/api/shelves");
       setNamedShelves(ns.shelves || []);
+    } catch {
+      /* keep last good list */
+    }
+    try {
+      // Volumes: shareable file trees (docs/fs-caps.md).
+      const vs = await getJson("/api/volumes");
+      setVolumes(vs.volumes || []);
     } catch {
       /* keep last good list */
     }
@@ -320,6 +329,17 @@ function App() {
     await refreshLists();
   }
 
+  async function createVolume() {
+    const name = prompt("New volume name:");
+    if (!name || !name.trim()) return;
+    const r = await post("/api/volumes", { name: name.trim() });
+    if (!r.ok) {
+      alert(r.data.error || "create failed");
+      return;
+    }
+    await refreshLists();
+  }
+
   // Adding a grain to a shelf shares it with every holder — say so
   // before the row lands, not after.
   async function addToShelf(s, inst) {
@@ -425,6 +445,9 @@ function App() {
     es.addEventListener("shelf", () => {
       if (!pausedRef.current) refreshLists();
     });
+    es.addEventListener("volume", () => {
+      if (!pausedRef.current) refreshLists();
+    });
     es.addEventListener("membrane", bump);
     return () => {
       clearTimeout(bumpTimer);
@@ -489,6 +512,12 @@ function App() {
           setPaused(true);
           setShelfManage(s.id);
         }}
+        volumes=${volumes}
+        onCreateVolume=${createVolume}
+        onManageVolume=${(v) => {
+          setPaused(true);
+          setVolumeManage(v.id);
+        }}
         onShareGrain=${(i) => openShare(i.id, i.name)}
         onAddToShelf=${addToShelf}
         onPromptRename=${promptRename}
@@ -548,6 +577,15 @@ function App() {
       onClose=${() => {
         setPaused(false);
         setShelfManage(null);
+      }}
+      onChanged=${refreshLists}
+    />
+    <${VolumeDialog}
+      volume=${volumes.find((v) => v.id === volumeManage) || null}
+      grains=${grains}
+      onClose=${() => {
+        setPaused(false);
+        setVolumeManage(null);
       }}
       onChanged=${refreshLists}
     />
@@ -645,7 +683,7 @@ function buildForest(grains, shelfIdx) {
   return { childrenOf, roots, nameCounts };
 }
 
-function Sidebar({ me, open, grains, launching, apps, shelf, namedShelves, currentId, onOpen, onRename, onLaunch, onHome, onCreateShelf, onManageShelf, onShareGrain, onAddToShelf, onPromptRename, onGrainAction, onDeleteGrain, setPaused }) {
+function Sidebar({ me, open, grains, launching, apps, shelf, namedShelves, currentId, onOpen, onRename, onLaunch, onHome, onCreateShelf, onManageShelf, volumes, onCreateVolume, onManageVolume, onShareGrain, onAddToShelf, onPromptRename, onGrainAction, onDeleteGrain, setPaused }) {
   // The shelf is the home surface: it orders the grain forest, hides
   // what the user hid, relabels what they relabeled, and lists the
   // factories the launch policy grants them. `grains` (the live
@@ -726,6 +764,7 @@ function Sidebar({ me, open, grains, launching, apps, shelf, namedShelves, curre
         />`,
       )}
       <div class="shelf-new"><a onClick=${onCreateShelf}>+ new shelf</a></div>
+      <${VolumesSection} volumes=${volumes} onManage=${onManageVolume} onCreate=${onCreateVolume} />
       <div class="sidebar-head">apps</div>
       <ul id="app-list">
         ${factories.length === 0
@@ -1073,6 +1112,376 @@ function ShelfDialog({ shelf, grains, onClose, onChanged }) {
             : null}
           <div class="row">
             ${isOwner ? html`<button class="danger" onClick=${deleteShelf}>delete shelf</button>` : null}
+            <button onClick=${onClose}>close</button>
+          </div>
+        `
+      : null}
+  </div></dialog>`;
+}
+
+function fmtBytes(n) {
+  if (n == null) return "";
+  if (n < 1024) return `${n} B`;
+  const units = ["KiB", "MiB", "GiB", "TiB"];
+  let v = n / 1024;
+  let i = 0;
+  while (v >= 1024 && i < units.length - 1) {
+    v /= 1024;
+    i++;
+  }
+  return `${v >= 10 ? Math.round(v) : v.toFixed(1)} ${units[i]}`;
+}
+
+// Sidebar section for volumes (docs/fs-caps.md): named, shareable
+// file trees. A row opens the manage dialog — the file browser,
+// sharing and quota all live there; there's no grain to frame.
+function VolumesSection({ volumes, onManage, onCreate }) {
+  const [open, setOpen] = useState(true);
+  const vols = volumes || [];
+  return html`<div class="shelf-section">
+    <div class="sidebar-head shelf-head">
+      <span class="caret" onClick=${() => setOpen(!open)}>${open ? "▾" : "▸"}</span>
+      <span class="shelf-name">volumes</span>
+    </div>
+    ${open
+      ? html`
+          <ul class="shelf-items">
+            ${vols.length === 0
+              ? html`<li class="empty">no volumes</li>`
+              : vols.map(
+                  (v) => html`<li key=${v.id}>
+                    <a title=${v.name} onClick=${(e) => {
+                      e.preventDefault();
+                      onManage(v);
+                    }}>
+                      <span class="caret"></span>
+                      <span class="vol-icon">▤</span>
+                      <span class="grain-name">${v.name}</span>
+                      ${v.role !== "owner" && v.ownerHandle
+                        ? html`<span class="shelf-owner" title=${`shared by @${v.ownerHandle}`}>@${v.ownerHandle}</span>`
+                        : null}
+                      ${v.role === "read" ? html`<span class="grain-hint">ro</span>` : null}
+                    </a>
+                  </li>`,
+                )}
+          </ul>
+          <div class="shelf-new"><a onClick=${onCreate}>+ new volume</a></div>
+        `
+      : null}
+  </div>`;
+}
+
+// Manage dialog for one volume: the file browser (list / navigate /
+// upload / download / mkdir / delete, rights-gated server-side),
+// quota, sharing (to a user, or to a grain — optionally binding a
+// manifest mount slot), and delete. Mount-slot changes apply on the
+// grain's next restart (docs/fs-caps.md, revocation semantics).
+function VolumeDialog({ volume, grains, onClose, onChanged }) {
+  const ref = useRef(null);
+  const fileRef = useRef(null);
+  const [path, setPath] = useState("");
+  const [entries, setEntries] = useState([]);
+  const [fsErr, setFsErr] = useState("");
+  const [shareHandle, setShareHandle] = useState("");
+  const [shareWrite, setShareWrite] = useState(false);
+  const [shareGrain, setShareGrain] = useState("");
+  const [grainWrite, setGrainWrite] = useState(false);
+  const [grainSlot, setGrainSlot] = useState("");
+  const [msg, setMsg] = useState("");
+
+  useEffect(() => {
+    const d = ref.current;
+    if (!d) return;
+    if (volume && !d.open) {
+      setPath("");
+      setEntries([]);
+      setFsErr("");
+      setShareHandle("");
+      setShareWrite(false);
+      setShareGrain("");
+      setGrainWrite(false);
+      setGrainSlot("");
+      setMsg("");
+      d.showModal();
+    } else if (!volume && d.open) {
+      d.close();
+    }
+  }, [volume && volume.id]);
+
+  const isOwner = volume && volume.role === "owner";
+  const canWrite = volume && (volume.role === "owner" || volume.role === "write");
+
+  async function loadDir(p) {
+    if (!volume) return;
+    try {
+      const r = await getJson(`/api/volumes/${volume.id}/fs?path=${encodeURIComponent(p)}`);
+      const es = r.entries || [];
+      // Directories first, then files, both name-sorted (the server
+      // sorts by name only).
+      es.sort((a, b) => (a.kind === "dir") === (b.kind === "dir") ? a.name.localeCompare(b.name) : a.kind === "dir" ? -1 : 1);
+      setEntries(es);
+      setFsErr("");
+    } catch (e) {
+      setEntries([]);
+      setFsErr(String((e && e.message) || e));
+    }
+  }
+  useEffect(() => {
+    if (volume) loadDir(path);
+    // eslint-disable-next-line
+  }, [volume && volume.id, path]);
+
+  async function run(p, failMsg) {
+    const r = await p;
+    if (!r.ok) {
+      alert((r.data && r.data.error) || failMsg);
+      return false;
+    }
+    onChanged && onChanged();
+    return true;
+  }
+
+  const join = (a, b) => (a ? `${a}/${b}` : b);
+
+  async function renameVolume() {
+    const name = prompt("Volume name:", volume.name);
+    if (!name || !name.trim() || name.trim() === volume.name) return;
+    await run(send("PATCH", `/api/volumes/${volume.id}`, { name: name.trim() }), "rename failed");
+  }
+  async function setQuota() {
+    const cur = volume.quotaBytes ? (volume.quotaBytes / 1024 ** 3).toString() : "";
+    const g = prompt("Quota in GiB (empty or 0 = none):", cur);
+    if (g === null) return;
+    const n = parseFloat(g);
+    const bytes = !g.trim() || !(n > 0) ? 0 : Math.round(n * 1024 ** 3);
+    await run(send("PATCH", `/api/volumes/${volume.id}`, { quotaBytes: bytes }), "quota failed");
+  }
+  async function deleteVolume() {
+    if (
+      !confirm(
+        `Delete volume "${volume.name}"? Its files are removed permanently and every share is revoked.`,
+      )
+    )
+      return;
+    if (await run(del(`/api/volumes/${volume.id}`), "delete failed")) onClose();
+  }
+  async function mkdir() {
+    const name = prompt("New folder name:");
+    if (!name || !name.trim()) return;
+    const r = await post(`/api/volumes/${volume.id}/fs/mkdir`, { path: join(path, name.trim()) });
+    if (!r.ok) alert((r.data && r.data.error) || "mkdir failed");
+    loadDir(path);
+  }
+  async function removeEntry(e) {
+    const target = join(path, e.name);
+    const q = e.kind === "dir" ? `Delete folder "${e.name}" and everything in it?` : `Delete "${e.name}"?`;
+    if (!confirm(q)) return;
+    const r = await fetch(
+      `/api/volumes/${volume.id}/fs?path=${encodeURIComponent(target)}&recursive=true`,
+      { method: "DELETE" },
+    );
+    if (!r.ok) alert("delete failed");
+    loadDir(path);
+  }
+  async function upload(ev) {
+    const files = Array.from(ev.target.files || []);
+    ev.target.value = "";
+    for (const f of files) {
+      const target = join(path, f.name);
+      const r = await fetch(`/api/volumes/${volume.id}/fs/file?path=${encodeURIComponent(target)}`, {
+        method: "PUT",
+        body: f,
+      });
+      if (!r.ok) {
+        let e = "upload failed";
+        try {
+          e = (await r.json()).error || e;
+        } catch { /* keep default */ }
+        alert(`${f.name}: ${e}`);
+      }
+    }
+    loadDir(path);
+  }
+  async function share() {
+    if (!shareHandle.trim()) return;
+    const rights = shareWrite ? ["read", "write"] : ["read"];
+    if (
+      await run(
+        post(`/api/volumes/${volume.id}/share`, { handle: shareHandle.trim(), rights }),
+        "share failed",
+      )
+    ) {
+      setMsg(`shared with @${shareHandle.trim()}`);
+      setShareHandle("");
+      setShareWrite(false);
+    }
+  }
+  async function shareWithGrain() {
+    if (!shareGrain) return;
+    const g = (grains || []).find((x) => x.id === shareGrain);
+    const rights = grainWrite ? ["read", "write"] : ["read"];
+    const slot = grainSlot.trim();
+    if (
+      !confirm(
+        `Share "${volume.name}" with the grain "${(g && g.name) || shareGrain}"? ` +
+          `Its agent can then ${grainWrite ? "read and write" : "read"} the volume's files` +
+          (slot
+            ? `, and the volume mounts into its "${slot}" slot on the grain's next restart`
+            : ``) +
+          `.`,
+      )
+    )
+      return;
+    if (
+      await run(
+        post(`/api/volumes/${volume.id}/share`, {
+          instanceId: shareGrain,
+          rights,
+          slot: slot || undefined,
+        }),
+        "share failed",
+      )
+    ) {
+      setMsg(`shared with ${(g && g.name) || shareGrain}${slot ? ` (slot ${slot} — restart it to mount)` : ""}`);
+      setShareGrain("");
+      setGrainWrite(false);
+      setGrainSlot("");
+    }
+  }
+  async function revoke(s) {
+    const who = s.handle ? `@${s.handle}` : `grain "${s.instanceName || s.subjectId}"`;
+    if (
+      !confirm(
+        `Revoke ${who}'s access to this volume?` +
+          (s.slot ? ` Its "${s.slot}" mount persists until the grain's next restart.` : ""),
+      )
+    )
+      return;
+    await run(del(`/api/volumes/${volume.id}/shares/${s.capId}`), "revoke failed");
+  }
+
+  const crumbs = path ? path.split("/") : [];
+
+  return html`<dialog ref=${ref} onClose=${onClose} class="vol-dialog"><div class="body">
+    ${volume
+      ? html`
+          <h3>
+            ▤ ${volume.name}
+            ${isOwner ? html` <button class="shelf-inline" onClick=${renameVolume}>rename</button>` : null}
+          </h3>
+          <p class="status">
+            ${volume.role === "owner"
+              ? "Your volume."
+              : `Shared by @${volume.ownerHandle || "?"} — ${canWrite ? "read-write" : "read-only"}.`}
+            ${volume.quotaBytes
+              ? ` Quota ${fmtBytes(volume.quotaBytes)}.`
+              : isOwner
+                ? " No quota."
+                : ""}
+            ${isOwner ? html` <button class="shelf-inline" onClick=${setQuota}>set quota</button>` : null}
+          </p>
+          <h4>files</h4>
+          <div class="vol-crumbs">
+            <a onClick=${() => setPath("")}>${volume.name}</a>
+            ${crumbs.map(
+              (c, i) =>
+                html`<span key=${i}><span> / </span><a onClick=${() => setPath(crumbs.slice(0, i + 1).join("/"))}>${c}</a></span>`,
+            )}
+            <span class="vol-crumb-actions">
+              ${canWrite
+                ? html`
+                    <button class="shelf-inline" onClick=${() => fileRef.current && fileRef.current.click()}>upload</button>
+                    <button class="shelf-inline" onClick=${mkdir}>new folder</button>
+                  `
+                : null}
+            </span>
+          </div>
+          <input type="file" multiple hidden ref=${fileRef} onChange=${upload} />
+          ${fsErr
+            ? html`<p class="status">${fsErr}</p>`
+            : html`<ul class="shelf-dlg-items vol-files">
+                ${entries.length === 0
+                  ? html`<li class="empty">empty</li>`
+                  : entries.map(
+                      (e) => html`<li key=${e.name}>
+                        ${e.kind === "dir"
+                          ? html`<a class="shelf-dlg-label vol-name" onClick=${() => setPath(join(path, e.name))}>▸ ${e.name}/</a>`
+                          : html`<a
+                              class="shelf-dlg-label vol-name"
+                              href=${`/api/volumes/${volume.id}/fs/file?path=${encodeURIComponent(join(path, e.name))}`}
+                              download=${e.name}
+                              title="download"
+                            >${e.name}</a>`}
+                        <span class="status vol-size">${e.kind === "dir" ? "" : fmtBytes(e.sizeBytes)}</span>
+                        ${canWrite
+                          ? html`<button class="shelf-inline danger" onClick=${() => removeEntry(e)}>delete</button>`
+                          : null}
+                      </li>`,
+                    )}
+              </ul>`}
+          ${isOwner
+            ? html`
+                <h4>sharing</h4>
+                ${(volume.shares || []).length
+                  ? html`<ul class="shelf-dlg-items">
+                      ${volume.shares.map(
+                        (s) => html`<li key=${s.capId}>
+                          <span class="shelf-dlg-label">
+                            ${s.handle ? `@${s.handle}` : `⚙ ${s.instanceName || s.subjectId}`}
+                          </span>
+                          <span class="status">
+                            ${(s.rights || []).join(", ")}${s.slot ? ` → ${s.slot}` : ""}
+                          </span>
+                          <button class="shelf-inline danger" onClick=${() => revoke(s)}>revoke</button>
+                        </li>`,
+                      )}
+                    </ul>`
+                  : html`<p class="status">Not shared with anyone yet.</p>`}
+                <div class="row">
+                  <input
+                    placeholder="handle"
+                    value=${shareHandle}
+                    onInput=${(e) => setShareHandle(e.target.value)}
+                  />
+                  <label class="shelf-editcb">
+                    <input
+                      type="checkbox"
+                      checked=${shareWrite}
+                      onChange=${(e) => setShareWrite(e.target.checked)}
+                    />
+                    can write
+                  </label>
+                  <button class="primary" onClick=${share}>share</button>
+                </div>
+                <div class="row">
+                  <select value=${shareGrain} onChange=${(e) => setShareGrain(e.target.value)}>
+                    <option value="">share with a grain (its agent)…</option>
+                    ${(grains || [])
+                      .filter((g) => !g.deleted)
+                      .map((g) => html`<option key=${g.id} value=${g.id}>${g.name}</option>`)}
+                  </select>
+                  <label class="shelf-editcb">
+                    <input
+                      type="checkbox"
+                      checked=${grainWrite}
+                      onChange=${(e) => setGrainWrite(e.target.checked)}
+                    />
+                    can write
+                  </label>
+                  <input
+                    class="vol-slot"
+                    placeholder="mount slot (optional)"
+                    title="a manifest requires slot with mount:; the volume bind-mounts there on the grain's next restart"
+                    value=${grainSlot}
+                    onInput=${(e) => setGrainSlot(e.target.value)}
+                  />
+                  <button class="primary" disabled=${!shareGrain} onClick=${shareWithGrain}>share</button>
+                </div>
+                ${msg ? html`<p class="status">${msg}</p>` : null}
+              `
+            : null}
+          <div class="row">
+            ${isOwner ? html`<button class="danger" onClick=${deleteVolume}>delete volume</button>` : null}
             <button onClick=${onClose}>close</button>
           </div>
         `
