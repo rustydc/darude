@@ -269,34 +269,39 @@ deliberate delegation, stated plainly.
   gang-scheduling constraint, joining the `cluster_id` machinery.
   Volumes carry a node affinity from day one so this isn't a
   migration later.
-- **The FUSE consumer plane — partially probed, NOT fully settled**
-  (`platformd-rs/spikes/gvisor-fuse`, and web verification against
-  gVisor upstream). What's firm: **`mmap`-over-FUSE is unimplemented in
-  gVisor** (upstream issue #3234, still open), so mmap-ing consumers
-  (media servers, sqlite) can't be served by a FUSE mount under the
-  gVisor tier regardless — that gap is real and independent of our
-  spike. The host-kernel path (crun tier, verified natively) serves a
-  full FUSE consumer, mmap included. What is **unresolved**: our spike's
-  in-sandbox mount (via the Rust `fuser` lib) also failed `getattr`/
-  `readdir`/`read` under gVisor, yet gVisor's own docs say in-sandbox
-  FUSE "works the same as on regular Linux" — so that failure is most
-  likely a `fuser`↔gVisor FUSE-protocol/opcode mismatch (or a partial
-  fusefs in this build), not a fundamental gap. Also **untested**:
-  gVisor's *second* FUSE mode — an external server over a `--pass-fd`
-  `SOCK_SEQPACKET` socketpair (raw FUSE protocol, no `/dev/fuse`) —
-  which is arguably a *better* architectural fit (the FUSE server can
-  live outside the consumer sandbox, closer to the provider grain).
-  Design stance meanwhile: a grain that *mounts* a grain-served `fs.v1`
-  runs host-kernel (crun) and holds `CAP_SYS_ADMIN` (mounting is a held
-  capability — the `fs-bridge` manifest declares it, as workspace grains
-  declare `CAP_SETUID`); gVisor grains holding an `fs.v1` cap always get
-  the capnp face (list/read/search as agent tools) whether or not they
-  can also mount. Platform volumes (v1) are unaffected — plain bind
-  mounts, no FUSE.
-- **Open spikes:** (a) resolve the gVisor in-sandbox FUSE basic-op
-  failure — retry with a gVisor-known-good server (go-fuse) or the raw
-  protocol to isolate `fuser` from gVisor; (b) test the `--pass-fd`
-  socketpair FUSE mode as the possible gVisor-tier mount path; (c)
+- **Where the FUSE client runs decides everything on gVisor**
+  (`platformd-rs/spikes/gvisor-fuse`, + web verification). The key
+  distinction — two different gVisor code paths:
+  - **Host-mounted, gofer-exposed** (the supervisor mounts on the host
+    and bind-mounts the path in — *this is what a platform volume
+    is*): the sandbox sees an ordinary gofer/directfs-backed file, no
+    in-sandbox FUSE. **gVisor mmaps it fine — `MAP_PRIVATE` AND
+    `MAP_SHARED`, verified** (`gofer-mmap.sh`). It's the same path
+    gVisor uses to mmap executables. So **volumes are fully
+    mmap-capable on the gVisor tier today** — Jellyfin/sqlite-class
+    consumers work. #3234 does not apply here.
+  - **In-sandbox FUSE** (the FUSE server runs *inside* the consumer,
+    sentry is the FUSE client): **`mmap` is unimplemented in gVisor**
+    (upstream #3234, open), and our `fuser`-based spike also failed
+    `getattr`/`readdir`/`read` — though that basic-op failure
+    contradicts gVisor's docs ("in-sandbox FUSE works like regular
+    Linux") and is probably a `fuser`↔gVisor protocol mismatch, not a
+    hard gap (unresolved).
+  The design consequence: **for grain-served providers, mount host-side
+  — run the `fs-bridge` (FUSE client) on the supervisor side, mount the
+  provider's `fs.v1` as a host FUSE mount, and bind-mount that into the
+  consumer via the gofer.** Then gVisor "doesn't care," and consumers get
+  normal file semantics. (One residual unknown: mmap of a file that is
+  itself backed by a *host FUSE* fs, read through the gofer, depends on
+  that host fs implementing mmap — the plain-dir/volume case is verified,
+  the host-FUSE-through-gofer case is not yet.) The in-sandbox `fs-bridge`
+  variant remains the fallback where host-side mounting isn't wanted, at
+  the cost of no mmap. Either way a gVisor grain holding an `fs.v1` cap
+  always gets the capnp face (list/read/search as agent tools).
+- **Open spikes:** (a) host-FUSE-through-gofer mmap — mount a real host
+  FUSE fs and mmap it through the gofer under gVisor; (b) if the
+  in-sandbox path is ever wanted, isolate the `fuser` failure with a
+  go-fuse/raw server and test the `--pass-fd` socketpair mode; (c)
   confirm gofer mounts don't propagate cross-grain inotify (the watch
   design assumes not).
 

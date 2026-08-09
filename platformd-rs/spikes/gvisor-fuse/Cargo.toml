@@ -23,3 +23,7 @@ path = "src/bin/fuse_spike.rs"
 fuser = { version = "0.14", default-features = false }
 libc = "0.2"
 memmap2 = "0.9"
+
+[[bin]]
+name = "gofer-mmap"
+path = "src/bin/gofer_mmap.rs"

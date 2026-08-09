@@ -46,6 +46,35 @@ mmap included; (2) confirmation that mmap-over-FUSE is out on gVisor; and
 (3) a **red flag, not a verdict**, on gVisor in-sandbox FUSE for the
 basic ops — the follow-ups below are what would actually settle it.
 
+## The companion result: gofer-backed mmap works on gVisor
+
+`gofer-mmap.sh` tests the **other** path — the supervisor bind-mounts a
+plain host directory into the sandbox (exactly what a platform *volume*
+is) and the app mmaps a file through gVisor's gofer/directfs, with no
+in-sandbox FUSE. Result: **gVisor mmaps it, `MAP_PRIVATE` and
+`MAP_SHARED` both**, matching the native control.
+
+```
+  gvisor| MAP_PRIVATE OK   MAP_SHARED OK   GOFER_MMAP_OK
+  native| MAP_PRIVATE OK   MAP_SHARED OK   GOFER_MMAP_OK
+```
+
+So #3234 (unimplemented FUSE mmap) is **specific to in-sandbox FUSE**,
+where the sentry is the FUSE client. It does **not** touch host-mounted,
+gofer-exposed files — the same machinery gVisor uses to mmap
+executables. Design consequences:
+
+- **Platform volumes are fully mmap-capable on the gVisor tier today.**
+  Media servers and sqlite over a volume work; no crun requirement.
+- **Grain-served providers should mount host-side** — run the
+  `fs-bridge` (FUSE client) on the supervisor, mount the provider's
+  `fs.v1` as a host FUSE mount, and bind-mount that into the consumer
+  via the gofer. Then gVisor treats it as an ordinary path and the
+  in-sandbox FUSE gaps (basic ops + mmap) never come up. Residual
+  unknown: mmap of a file *backed by a host FUSE fs*, read through the
+  gofer, depends on that host fs supporting mmap — the plain-dir/volume
+  case is verified here; the host-FUSE case is a follow-up.
+
 ## Follow-ups that would settle the gVisor question
 
 - Re-run the in-sandbox test with a **gVisor-known-good server**
