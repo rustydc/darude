@@ -287,23 +287,28 @@ deliberate delegation, stated plainly.
     contradicts gVisor's docs ("in-sandbox FUSE works like regular
     Linux") and is probably a `fuser`↔gVisor protocol mismatch, not a
     hard gap (unresolved).
-  The design consequence: **for grain-served providers, mount host-side
-  — run the `fs-bridge` (FUSE client) on the supervisor side, mount the
-  provider's `fs.v1` as a host FUSE mount, and bind-mount that into the
-  consumer via the gofer.** Then gVisor "doesn't care," and consumers get
-  normal file semantics. (One residual unknown: mmap of a file that is
-  itself backed by a *host FUSE* fs, read through the gofer, depends on
-  that host fs implementing mmap — the plain-dir/volume case is verified,
-  the host-FUSE-through-gofer case is not yet.) The in-sandbox `fs-bridge`
-  variant remains the fallback where host-side mounting isn't wanted, at
-  the cost of no mmap. Either way a gVisor grain holding an `fs.v1` cap
-  always gets the capnp face (list/read/search as agent tools).
-- **Open spikes:** (a) host-FUSE-through-gofer mmap — mount a real host
-  FUSE fs and mmap it through the gofer under gVisor; (b) if the
-  in-sandbox path is ever wanted, isolate the `fuser` failure with a
-  go-fuse/raw server and test the `--pass-fd` socketpair mode; (c)
-  confirm gofer mounts don't propagate cross-grain inotify (the watch
-  design assumes not).
+  The design consequence — and it **unifies the two tiers**: **mount
+  host-side.** Run the `fs-bridge` (FUSE client) on the supervisor,
+  mount the provider's `fs.v1` as a host FUSE mount, and bind-mount that
+  into the consumer via the gofer. Then gVisor treats it as an ordinary
+  path and the in-sandbox FUSE gaps never arise — **verified end to end**
+  (`hostfuse-gofer-mmap.sh`): a gVisor sandbox mmaps a file backed by a
+  *host* FUSE fs, `MAP_PRIVATE` and `MAP_SHARED` both, and the page
+  faults travel gofer → host mmap → `FUSE_READ` to the host server (64
+  reads covering the 4 MiB, observed server-side). So grain-served
+  mounts need **no per-tier story**: host-side mounting works on gVisor
+  and crun alike, mmap included. The in-sandbox `fs-bridge` variant is
+  not needed (and its gVisor limits — the `fuser` basic-op failure and
+  the #3234 mmap gap — are moot). The only cost of host-side mounting is
+  *where the fs-bridge process runs* (supervisor-side platform glue
+  translating kernel FUSE ops to the provider's `fs.v1` socket), not any
+  capability wall. A gVisor grain holding an `fs.v1` cap also always gets
+  the capnp face (list/read/search as agent tools).
+- **Open spikes:** confirm gofer mounts don't propagate cross-grain
+  inotify (the watch design assumes not). (The FUSE tier questions are
+  settled: host-side mounting is the path, verified on both tiers with
+  mmap; the in-sandbox FUSE mode is not needed, so its `fuser`/socketpair
+  loose ends don't block anything.)
 
 ## Staging
 

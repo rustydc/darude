@@ -126,6 +126,7 @@ impl Filesystem for SpikeFs {
         _lock: Option<u64>,
         reply: ReplyData,
     ) {
+        trace(&format!("read ino={ino} offset={offset} size={size}"));
         let off = offset.max(0) as usize;
         match ino {
             SMALL_INO => {
@@ -224,6 +225,22 @@ fn fail(msg: &str) -> ! {
 }
 
 fn main() {
+    // Host-side serve mode: mount SpikeFs and block, serving until the
+    // mountpoint is unmounted. Used by hostfuse-gofer-mmap.sh to stand
+    // up a HOST FUSE mount that a gVisor sandbox then reads through the
+    // gofer — the "mount the fs-bridge host-side" architecture.
+    let args: Vec<String> = std::env::args().collect();
+    if args.get(1).map(|s| s.as_str()) == Some("--serve") {
+        let mnt = args.get(2).cloned().unwrap_or_else(|| "/tmp/hostfuse".into());
+        println!("SERVING {mnt}");
+        // Blocks until unmounted (fusermount -u / umount).
+        if let Err(e) = fuser::mount2(SpikeFs, &mnt, &[MountOption::RO]) {
+            fail(&format!("serve mount failed: {e}"));
+        }
+        println!("SERVE DONE");
+        return;
+    }
+
     let mnt = std::env::args().nth(1).unwrap_or_else(|| "/mnt/fuse".into());
     let uts = std::fs::read_to_string("/proc/sys/kernel/hostname")
         .unwrap_or_default()

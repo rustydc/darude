@@ -3,16 +3,28 @@
 **Question.** The `docs/fs-caps.md` v2 mount plane wants a grain to mount
 another grain's `fs.v1` as a real POSIX path (`fs-bridge` → FUSE →
 kernel), so apps that can't speak capnp — Jellyfin seeking a media file,
-sqlite mmapping a db — get an ordinary directory. FUSE is a
-**consumer-side** mechanism (only the side that needs the path mounts
-anything). The make-or-break unknown flagged in the doc: **does a
-userspace FUSE server work inside our sandboxes** — specifically under
-gVisor (the default untrusted tier), and does the historically shaky
-**mmap-over-FUSE** path survive.
+sqlite mmapping a db — get an ordinary directory. The make-or-break
+unknown: does this work under gVisor (the default untrusted tier), and
+does the historically shaky **mmap** path survive.
 
-**Result (with the honest caveats below): the host kernel serves a full
-FUSE consumer; a naïve `fuser` mount under gVisor does not — but the
-gVisor result is only partly a real gVisor limit.**
+**Answer: mount host-side.** Where the FUSE client runs decides
+everything, and the winning arrangement works on both tiers:
+
+| Arrangement | gVisor | crun / host kernel |
+| --- | --- | --- |
+| **FUSE mounted *inside* the sandbox** (`run-spike.sh`) | ❌ basic ops fail via `fuser`; mmap unimplemented (#3234) | ✅ full, mmap incl. |
+| **Host dir bind-mounted in** = a volume (`gofer-mmap.sh`) | ✅ **mmap works** (PRIVATE+SHARED) | ✅ |
+| **Host FUSE mount bind-mounted in** (`hostfuse-gofer-mmap.sh`) | ✅ **mmap works**, `FUSE_READ`s reach the host server | ✅ |
+
+So: run the FUSE client **host-side** (supervisor), expose the result
+through the gofer, and gVisor treats it as an ordinary file — the
+in-sandbox FUSE gaps never come up. The three harnesses map the whole
+space; details below.
+
+**The in-sandbox result (still recorded, since `run-spike.sh` tests it):
+the host kernel serves a full FUSE consumer; a naïve `fuser` mount under
+gVisor does not — but that's only partly a real gVisor limit, and it no
+longer matters given host-side mounting wins.**
 
 | Tier | mount(2) | INIT | getattr / readdir / read | mmap |
 | --- | --- | --- | --- | --- |
@@ -66,24 +78,29 @@ executables. Design consequences:
 
 - **Platform volumes are fully mmap-capable on the gVisor tier today.**
   Media servers and sqlite over a volume work; no crun requirement.
-- **Grain-served providers should mount host-side** — run the
-  `fs-bridge` (FUSE client) on the supervisor, mount the provider's
-  `fs.v1` as a host FUSE mount, and bind-mount that into the consumer
-  via the gofer. Then gVisor treats it as an ordinary path and the
-  in-sandbox FUSE gaps (basic ops + mmap) never come up. Residual
-  unknown: mmap of a file *backed by a host FUSE fs*, read through the
-  gofer, depends on that host fs supporting mmap — the plain-dir/volume
-  case is verified here; the host-FUSE case is a follow-up.
+- **Grain-served providers mount host-side — VERIFIED**
+  (`hostfuse-gofer-mmap.sh`). Run the `fs-bridge` (FUSE client) on the
+  supervisor, mount the provider's `fs.v1` as a host FUSE mount, and
+  bind-mount *that* into the consumer via the gofer. A gVisor sandbox
+  then mmaps a file **backed by a host FUSE fs**, `MAP_PRIVATE` and
+  `MAP_SHARED` both, and the page faults reach the host FUSE server as
+  `FUSE_READ` (64 reads covering the 4 MiB, observed with `FUSE_TRACE=1`
+  server-side). So the in-sandbox FUSE gaps — the `fuser` basic-op
+  failure and #3234's missing mmap — are **moot**: don't mount
+  in-sandbox.
 
-## Follow-ups that would settle the gVisor question
+## Bottom line
 
-- Re-run the in-sandbox test with a **gVisor-known-good server**
-  (hanwen/go-fuse, which gVisor's own tests use) or a hand-rolled raw
-  FUSE server, to isolate `fuser` from gVisor. If those pass, the gap is
-  `fuser`, not gVisor, and gVisor grains can mount (minus mmap).
-- Test the **`--pass-fd` socketpair mode** as the gVisor-tier mount
-  path.
-- Either way, mmap stays a gVisor gap until #3234 lands.
+**Host-side mounting is the path, and it unifies the tiers.** Whether a
+consumer runs under gVisor or crun, mount the FUSE client host-side and
+expose the result through the gofer; the sandbox gets ordinary file
+semantics, mmap included. Volumes (plain host dirs) already do this;
+grain-served providers do the same with a host-side `fs-bridge`. The
+in-sandbox FUSE mode — with gVisor's basic-op friction and its
+unimplemented mmap (#3234) — is not needed, so those loose ends
+(`fuser` vs go-fuse, the `--pass-fd` socketpair mode) don't block the
+design. The only cost of host-side mounting is that the `fs-bridge`
+process runs supervisor-side rather than inside the consumer sandbox.
 
 ## What the spike does
 
