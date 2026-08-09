@@ -1,0 +1,25 @@
+# Standalone spike crate (its own workspace — see the empty [workspace]
+# table — so the parent platformd-rs build/CI is untouched). Answers the
+# one make-or-break unknown for the docs/fs-caps.md v2 FUSE consumer
+# plane: can a userspace FUSE server inside a runsc (gVisor) sandbox
+# serve readdir + sequential read + mmap correctly? See README.md.
+[package]
+name = "gvisor-fuse-spike"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[[bin]]
+name = "fuse-spike"
+path = "src/bin/fuse_spike.rs"
+
+[dependencies]
+# fuser with default features OFF: no libfuse / no `fusermount` helper
+# (absent inside the sandbox anyway) — fuser mounts via the mount(2)
+# syscall directly, which is exactly the in-sandbox path gVisor's
+# sentry intercepts. The grain is uid 0 vs the sentry, so it may mount.
+fuser = { version = "0.14", default-features = false }
+libc = "0.2"
+memmap2 = "0.9"

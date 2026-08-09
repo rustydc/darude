@@ -269,8 +269,22 @@ deliberate delegation, stated plainly.
   gang-scheduling constraint, joining the `cluster_id` machinery.
   Volumes carry a node affinity from day one so this isn't a
   migration later.
-- **Open spikes:** gVisor `/dev/fuse` performance for media-read
-  workloads; confirming gofer mounts don't propagate cross-grain
+- **The FUSE consumer plane is crun-tier only — SETTLED** by
+  `platformd-rs/spikes/gvisor-fuse`. A userspace FUSE server inside a
+  sandbox mounts and completes the FUSE INIT handshake under **both**
+  runtimes, but gVisor's sentry does **not** forward VFS operations to
+  the server — `getattr`/`readdir`/`read`/`mmap` all fail ENOSYS/EINVAL
+  at the sentry — while the host kernel (crun tier, verified natively)
+  serves all of them, mmap included. So a grain that *mounts* a
+  grain-served `fs.v1` must run host-kernel (crun) and hold
+  `CAP_SYS_ADMIN` (mounting is a held capability — the `fs-bridge`
+  manifest declares it, like workspace grains declare `CAP_SETUID`);
+  gVisor grains holding an `fs.v1` cap still get the capnp face
+  (list/read/search as agent tools), just not a mountpoint. Platform
+  volumes (v1) are unaffected — they use plain bind mounts, not FUSE.
+  Re-run the spike on runsc upgrades: if gVisor starts serving FUSE VFS
+  ops, gVisor-tier mounts come back on the table.
+- **Open spikes:** confirming gofer mounts don't propagate cross-grain
   inotify (the watch design assumes not).
 
 ## Staging
