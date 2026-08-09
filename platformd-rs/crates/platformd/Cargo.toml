@@ -29,6 +29,7 @@ path = "src/lib.rs"
 [dependencies]
 darude-wire = { path = "../wire" }
 darude-broker = { path = "../broker" }
+darude-fs = { path = "../fs" }
 darude-runtime = { path = "../runtime" }
 darude-sandbox = { path = "../sandbox" }
 # Foundation layer (auth/users/owners/manifest/egress/handoff/share_links),

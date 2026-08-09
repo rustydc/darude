@@ -1,0 +1,33 @@
+# darude-fs — the shared file-tree engine behind every "stuff is files"
+# surface: workspace.v1's read side and the platform-served fs.v1 over
+# volumes (docs/fs-caps.md). Three modules:
+#   search — ripgrep-semantics search/glob (moved from workspace-init)
+#   fileio — ranged/line reads + mime guess (workspace.v1's shapes)
+#   tree   — confined resolution (resolve_beneath), stat/list with
+#            sparse-aware sizes, reflink-ladder copy, hash, du
+# Pure functions over &Path, no capnp, no tokio — callers own the
+# marshaling and the spawn_blocking. Static-musl clean (workspace-init
+# rides inside a foreign devcontainer rootfs).
+[package]
+name = "darude-fs"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[lib]
+name = "darude_fs"
+path = "src/lib.rs"
+
+[dependencies]
+# ripgrep's own engine crates — gitignore-respecting walk, glob
+# overrides, and line matching — so results are exactly `rg` semantics.
+ignore = "0.4"
+grep-regex = "0.1"
+grep-searcher = "0.1"
+libc = "0.2"
+sha2.workspace = true
+hex.workspace = true

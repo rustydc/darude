@@ -98,6 +98,9 @@ pub mod web_search_v1_capnp {
 pub mod workspace_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/workspace_v1_capnp.rs"));
 }
+pub mod fs_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/fs_v1_capnp.rs"));
+}
 
 /// Raw `CodeGeneratorRequest` bytes for each platform .capnp file, one
 /// constant per file. To send a cap as an OpaqueCap, the sender drops the
@@ -163,6 +166,8 @@ pub const WEB_SEARCH_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web-search-v1.schema.bin"));
 pub const WORKSPACE_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/workspace-v1.schema.bin"));
+pub const FS_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/fs-v1.schema.bin"));
 
 // -- Schema registry --------------------------------------------------
 //
@@ -231,6 +236,11 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         // it flows into Self.held()'s stash and lowers as an agent tool.
         compiled!("shelves.v1", shelf_capnp::shelf::Client, SHELF_SCHEMA);
         compiled!("factory.v1", shelf_capnp::factory::Client, SHELF_SCHEMA);
+        // A volume (or any file-tree provider) shared with a user or a
+        // grain (docs/fs-caps.md). Like shelves.v1: ordinary shareable
+        // authority, NOT platform-synth, so a grain-share flows into
+        // Self.held()'s stash and lowers as an agent tool.
+        compiled!("fs.v1", fs_v1_capnp::fs_v1::Client, FS_V1_SCHEMA);
         compiled!("powerbox_request.v1", powerbox_request_capnp::powerbox_request::Client, POWERBOX_REQUEST_SCHEMA);
         compiled!("user-notify.v1", user_notify_v1_capnp::user_notify_v1::Client, USER_NOTIFY_V1_SCHEMA);
         m
@@ -284,6 +294,10 @@ const PLATFORM_SEEDED: &[&str] = &[
     "shelf.v1",
     "shelves.v1",
     "factory.v1",
+    // Platform volumes served as fs.v1 (docs/fs-caps.md): the grants
+    // flow to grains as OpaqueCaps, so the platform must name and
+    // describe the interface.
+    "fs.v1",
     // The consent flow's grain-side door; platform-served.
     "powerbox_request.v1",
     // The attention channel (ping the grain owner's devices);

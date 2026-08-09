@@ -5,6 +5,7 @@ members = [
     "crates/platformd-foundation",
     "crates/platformd-http",
     "crates/broker",
+    "crates/fs",
     "crates/sandbox",
     "crates/wire",
     "crates/runtime",

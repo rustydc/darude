@@ -957,6 +957,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-fs"
+version = "0.0.0"
+dependencies = [
+ "grep-regex",
+ "grep-searcher",
+ "hex",
+ "ignore",
+ "libc",
+ "sha2",
+]
+
+[[package]]
 name = "darude-github-bridge"
 version = "0.0.0"
 dependencies = [
@@ -1322,6 +1334,7 @@ dependencies = [
  "capnp",
  "capnp-rpc",
  "darude-broker",
+ "darude-fs",
  "darude-platformd-foundation",
  "darude-runtime",
  "darude-sandbox",
@@ -1591,11 +1604,9 @@ dependencies = [
  "capnp",
  "capnp-rpc",
  "darude-forgejo-git-shim",
+ "darude-fs",
  "darude-runtime",
  "futures",
- "grep-regex",
- "grep-searcher",
- "ignore",
  "libc",
  "serde",
  "tokio",

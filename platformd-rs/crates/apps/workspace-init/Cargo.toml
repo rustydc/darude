@@ -19,15 +19,13 @@ path = "src/main.rs"
 
 [dependencies]
 darude-forgejo-git-shim = { path = "../forgejo-git-shim" }
+# The shared file-tree engine: ranged/line reads, mime guess, and
+# ripgrep-semantics search/glob (one engine with the platform's fs.v1
+# volume server; pure Rust, musl-ok).
+darude-fs = { path = "../../fs" }
 darude-runtime = { path = "../../runtime" }
 capnp.workspace = true
 capnp-rpc.workspace = true
-# Read-side code navigation (workspace.v1 search/glob): ripgrep's own
-# engine crates — gitignore-respecting walk, glob overrides, and line
-# matching — so results are exactly `rg` semantics, pure Rust (musl-ok).
-ignore = "0.4"
-grep-regex = "0.1"
-grep-searcher = "0.1"
 bytes.workspace = true
 libc = "0.2"
 tokio.workspace = true

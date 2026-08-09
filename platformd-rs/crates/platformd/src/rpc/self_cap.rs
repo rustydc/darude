@@ -139,6 +139,12 @@ impl SelfImpl {
                     // is_platform_synth, so it lands in the stash and
                     // lowers as a tool.
                     self.vend_named_shelf(entry)
+                } else if interface == crate::volumes::FS_IFACE {
+                    // A platform VOLUME shared with this grain
+                    // (docs/fs-caps.md): same doctrine as shelves.v1 —
+                    // platform-served, ordinary shareable authority,
+                    // lowers as an agent tool under the volume's name.
+                    self.vend_volume_fs(entry)
                 } else if super::is_platform_synth(interface) {
                     // Platform-served: vend the same impl the resolver does
                     // (for the caps this handle can build); the rest stay
@@ -173,6 +179,23 @@ impl SelfImpl {
                 holder_instance_id: self.subject_id.clone(),
                 authority_cap_id: entry.cap_id.clone(),
                 session_id: self.session_id.clone(),
+            });
+        Some(c.into_client_hook())
+    }
+
+    /// Vend the volume-rooted fs.v1 server for an `fs.v1` share grant
+    /// (object = the volume id). Needs the SynthCtx for data_dir — a
+    /// context-less handle lists the entry capless, like shelves.
+    fn vend_volume_fs(&self, entry: &darude_broker::CapDetail) -> Option<Box<dyn ClientHook>> {
+        let ctx = self.synth.as_ref()?;
+        let root = crate::volumes::volume_dir(&ctx.data_dir, &entry.object_id);
+        let c: darude_wire::fs_v1_capnp::fs_v1::Client =
+            capnp_rpc::new_client(super::volume::VolumeFsImpl {
+                db: self.db.clone(),
+                broker: self.broker.clone(),
+                root,
+                volume_id: entry.object_id.clone(),
+                authority_cap_id: entry.cap_id.clone(),
             });
         Some(c.into_client_hook())
     }
