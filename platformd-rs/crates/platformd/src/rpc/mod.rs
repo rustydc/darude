@@ -25,6 +25,7 @@ pub mod shelf;
 pub mod spawner;
 pub mod triggers;
 pub mod volume;
+pub mod volume_watch;
 
 /// Platform-synthesized interfaces: served by platformd itself, never
 /// by a grain. Their grant rows encode scopes (spawn allowlists), not

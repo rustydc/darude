@@ -26,6 +26,7 @@
 // mount plane (docs/fs-caps.md, "The mount"), not capnp.
 
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use capnp::capability::Promise;
@@ -49,6 +50,9 @@ pub struct VolumeFsImpl {
     pub volume_id: String,
     /// The fs.v1 grant row — sever anchor + live rights source.
     pub authority_cap_id: String,
+    /// The platform's host-side watch registry, for watch(). None on a
+    /// context-less handle (tests) — watch() then reports unavailable.
+    pub watch_reg: Option<Rc<super::volume_watch::VolumeWatchRegistry>>,
 }
 
 impl VolumeFsImpl {
@@ -92,6 +96,7 @@ impl VolumeFsImpl {
             root,
             volume_id: self.volume_id.clone(),
             authority_cap_id: self.authority_cap_id.clone(),
+            watch_reg: self.watch_reg.clone(),
         }
     }
 }
@@ -599,15 +604,97 @@ impl fs_v1::Server for VolumeFsImpl {
 
     fn watch(
         &mut self,
-        _params: fs_v1::WatchParams,
-        _results: fs_v1::WatchResults,
+        params: fs_v1::WatchParams,
+        mut results: fs_v1::WatchResults,
     ) -> Promise<(), Error> {
-        // Durable push notification. changesSince (the drain half) works
-        // now; the host-side poller + durable fire is the next increment
-        // (docs/fs-caps.md; the machinery is triggers::fire_durable).
-        Promise::err(Error::unimplemented(
-            "fs: watch is not yet wired — poll changesSince for now".into(),
-        ))
+        pry!(self.require(crate::volumes::RIGHT_READ));
+        let Some(reg) = self.watch_reg.clone() else {
+            return Promise::err(Error::unimplemented(
+                "fs: watch is unavailable on this handle".into(),
+            ));
+        };
+        // The caller's persistable Trigger. save()ing it mints a durable
+        // token (the caretaker forwards save() to the Sink for its
+        // recreate key + wakeup policy — docs/durable-held-caps.md), so
+        // fires survive the consumer's hibernation.
+        let notify = pry!((|| {
+            Ok::<darude_runtime::persistent::Client, Error>(
+                params
+                    .get()?
+                    .get_req()?
+                    .get_notify_me()
+                    .get_as_capability::<darude_runtime::persistent::Client>()?,
+            )
+        })());
+        let db = self.db.clone();
+        let volume_id = self.volume_id.clone();
+        let root = self.root.clone();
+        let root_str = root.to_string_lossy().into_owned();
+        Promise::from_future(async move {
+            let saved = notify.save_request().send().promise.await?;
+            let token = std::str::from_utf8(saved.get()?.get_token()?)
+                .map_err(|e| Error::failed(format!("watch: token not utf8: {e}")))?
+                .to_string();
+            // Persist the registration (re-armed across platform restart)
+            // and hand it to the live poller.
+            let now = crate::auth::wall_clock_millis();
+            let row = token.clone();
+            db.with(|c| -> anyhow::Result<()> {
+                c.execute(
+                    "INSERT OR REPLACE INTO volume_watches
+                       (token, volume_id, root_path, created_at) VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![row, volume_id, root_str, now],
+                )?;
+                Ok(())
+            })
+            .map_err(|e| Error::failed(format!("watch: persist: {e}")))?;
+            reg.register(token.clone(), root);
+            let watch_cap: fs_v1::watch::Client = capnp_rpc::new_client(WatchImpl {
+                token,
+                reg,
+                db,
+                notify,
+            });
+            results.get().set_watch(watch_cap);
+            Ok(())
+        })
+    }
+}
+
+/// The `Watch` cap returned by `fs.v1 watch()`: `stop()` forgets the
+/// saved Trigger, drops the platform watch registration, and deletes
+/// the persisted row. Idempotent. (Dropping the cap without stop() does
+/// NOT end the watch — durability is by save/forget, not refcount.)
+pub struct WatchImpl {
+    token: String,
+    reg: Rc<super::volume_watch::VolumeWatchRegistry>,
+    db: Db,
+    notify: darude_runtime::persistent::Client,
+}
+
+impl fs_v1::watch::Server for WatchImpl {
+    fn stop(
+        &mut self,
+        _params: fs_v1::watch::StopParams,
+        _results: fs_v1::watch::StopResults,
+    ) -> Promise<(), Error> {
+        self.reg.deregister(&self.token);
+        let token = self.token.clone();
+        let db = self.db.clone();
+        let notify = self.notify.clone();
+        Promise::from_future(async move {
+            // forget() routes through the caretaker: deletes the
+            // sturdy_ref + saved_cap rows (owner-checked). Idempotent.
+            let mut req = notify.forget_request();
+            req.get().set_token(token.as_bytes());
+            let _ = req.send().promise.await;
+            let t = token.clone();
+            let _ = db.with(|c| -> anyhow::Result<()> {
+                c.execute("DELETE FROM volume_watches WHERE token = ?1", rusqlite::params![t])?;
+                Ok(())
+            });
+            Ok(())
+        })
     }
 }
 
@@ -671,6 +758,7 @@ mod tests {
             root: crate::volumes::volume_dir(data_dir, &vol.id),
             volume_id: vol.id.clone(),
             authority_cap_id: cap_id.into(),
+            watch_reg: None,
         })
     }
 
@@ -888,16 +976,23 @@ mod tests {
             .await;
     }
 
-    // A read grant can drain changes but watch is not yet wired.
+    // A context-less handle (watch_reg = None, as in these tests) reports
+    // watch unavailable rather than half-registering. The wired path (a
+    // real registry + Trigger save) is exercised by the platform, not
+    // unit-testable here without the full membrane/sturdy-ref stack.
     #[tokio::test]
-    async fn volume_fs_watch_unimplemented_for_now() {
+    async fn volume_fs_watch_unavailable_without_context() {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let (broker, db, dir, vol) = setup("watch");
                 let cap = grant(&broker, &vol, &["read"]);
                 let c = client(&broker, &db, &dir, &vol, &cap);
                 let req = c.watch_request();
-                assert!(req.send().promise.await.is_err());
+                let err = match req.send().promise.await {
+                    Ok(_) => panic!("watch without context must error"),
+                    Err(e) => e,
+                };
+                assert!(err.to_string().contains("unavailable"), "{err}");
                 let _ = std::fs::remove_dir_all(&dir);
             })
             .await;

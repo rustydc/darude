@@ -187,6 +187,17 @@ async fn run() -> Result<()> {
         });
     }
 
+    // Volume-watch sweep (docs/fs-caps.md): re-arm persisted fs.v1
+    // watches, then poll data/volumes/ host-side and fire changed
+    // subtrees through the durable trigger path. 2s cadence — a media
+    // rescan doesn't need finer, and it keeps the scan cost trivial.
+    {
+        let sup = supervisor.clone();
+        tokio::task::spawn_local(async move {
+            sup.volume_watch_sweep_loop(std::time::Duration::from_secs(2)).await;
+        });
+    }
+
     // Audit flush + retention. The broker buffers audit rows in memory;
     // drain them to SQLite in one batched transaction every 250ms (the
     // hot path no longer writes through per call), and prune rows past

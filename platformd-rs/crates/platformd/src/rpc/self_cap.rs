@@ -70,6 +70,10 @@ pub struct SynthCtx {
     pub events: Option<crate::events::EventBus>,
     pub public_scheme: String,
     pub public_host: String,
+    /// The platform's host-side fs.v1 watch registry, so a vended
+    /// VolumeFsImpl's watch() can register (docs/fs-caps.md). None on
+    /// context-less handles (tests).
+    pub volume_watch: Option<std::rc::Rc<crate::rpc::volume_watch::VolumeWatchRegistry>>,
 }
 
 impl SelfImpl {
@@ -196,6 +200,7 @@ impl SelfImpl {
                 root,
                 volume_id: entry.object_id.clone(),
                 authority_cap_id: entry.cap_id.clone(),
+                watch_reg: ctx.volume_watch.clone(),
             });
         Some(c.into_client_hook())
     }
@@ -1017,6 +1022,7 @@ mod tests {
                 events: None,
                 public_scheme: "http".into(),
                 public_host: "localhost".into(),
+                volume_watch: None,
             });
             let client2: self_::Client = capnp_rpc::new_client(with_synth);
             let resp2 = client2.held_request().send().promise.await.unwrap();
@@ -1102,6 +1108,7 @@ mod tests {
                 events: None,
                 public_scheme: "http".into(),
                 public_host: "localhost".into(),
+                volume_watch: None,
             });
             let sc: self_::Client = capnp_rpc::new_client(with_synth);
             let resp = sc.held_request().send().promise.await.unwrap();

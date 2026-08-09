@@ -4,6 +4,23 @@
 use super::*;
 
 impl Supervisor {
+    /// The fs.v1 volume-watch loop (docs/fs-caps.md): re-arm persisted
+    /// watches, then poll the host-side registry and fire changed ones
+    /// through the durable trigger path. Runs forever on the LocalSet.
+    pub async fn volume_watch_sweep_loop(self: Rc<Self>, interval: Duration) {
+        crate::rpc::volume_watch::load_persisted(&self.volume_watch, &self.db);
+        let starter = self.starter();
+        crate::rpc::volume_watch::run_poll_loop(
+            self.volume_watch.clone(),
+            self.db.clone(),
+            self.broker.clone(),
+            self.sessions.clone(),
+            starter,
+            interval,
+        )
+        .await;
+    }
+
     pub async fn hibernation_sweep_loop(self: Rc<Self>, check_interval: Duration) {
         loop {
             tokio::time::sleep(check_interval).await;

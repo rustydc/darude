@@ -155,22 +155,41 @@ the bridge/agent side of the grain. **One capability, two planes.**
 5. Torrent keeps seeding from `complete/`; it holds `rw` on the
    whole volume.
 
-## Watch (designed, deferred)
+## Watch (built)
 
 `watch(persistable Trigger)` + idempotent `changesSince(cursor)`,
-the `durable-held-caps.md` pattern — already built and wired on
-eleven sources. The fs-specific points:
+the `durable-held-caps.md` pattern — VolumeFsImpl is the first
+**platform-served** watch source (the eleven existing sources are
+grains). Shipped:
 
-- **For volumes the notifier is host-side inotify.** platformd owns
-  `data/volumes/`, so it watches the real directory. This is
-  load-bearing, not decoration: a grain writing through the
-  bind-mount plane never touches a bridge, so only disk watching
-  sees the change. It also makes deletes and renames observable
-  (real tombstone/rename events in the cursor stream), which
-  poll-based providers like silverbullet's bridge can't offer.
-- **Scope = the Directory cap you hold.** Watch the `complete/`
-  subtree cap, get only those events. Attenuation gives scoping for
-  free; no filter language.
+- **`changesSince(cursor)`** — a stateless mtime scan (`darude-fs`
+  `changes_since`), scoped to the cap's subtree (a cap from
+  `openDir("complete/")` only reports beneath it — attenuation gives
+  scoping free), oldest-first with an idempotent `nextCursor`.
+  Deletes aren't enumerated (mtime-based, like a poll); a watch fire
+  still signals that *something* changed and the holder re-lists.
+- **`watch(Trigger)`** — the platform `save()`s the Trigger (durable
+  token via the caretaker, surviving the consumer's hibernation),
+  records a `volume_watches` row, and registers with a host-side
+  `VolumeWatchRegistry`. A supervisor poll loop (2 s) computes a
+  cheap `change_signature` per watched subtree and fires the changed
+  ones by token through `triggers::deliver` → `restore_for_fire`,
+  which wakes a hibernated consumer. Registrations re-arm from the
+  DB across a platform restart. `Watch.stop()` forgets the token and
+  drops the row.
+- **Host-side is load-bearing, not decoration.** A grain writing
+  through the bind-mount plane never touches the capnp face, so only
+  disk observation host-side can see it — an in-sandbox inotify in
+  the consumer literally can't (the gofer doesn't propagate another
+  grain's writes). Same "only works host-side" character as the FUSE
+  bridge.
+- **Poll, not inotify (v1).** A signature poll is dependency-free and
+  correct for bind-mount writes; inotify is a drop-in latency upgrade
+  behind the same registry. The detection core (`poll_once`) is
+  pure + unit-tested; the durable fire reuses the proven `deliver`
+  path. (What this environment can't yet e2e-test: a real consumer
+  grain hibernating and being woken by a fire — the machinery is
+  the same the eleven grain sources use.)
 - Grain-served providers implement watch however they like; the
   schema contract is just trigger + cursor.
 
