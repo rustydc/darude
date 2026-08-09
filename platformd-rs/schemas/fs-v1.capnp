@@ -155,6 +155,63 @@ interface FsV1 {
   # Overwrites the destination file; creates its parent directories.
   copy @14 (from :Text, to :Text) -> ();
 
+  # === Change notification ('read' rights) — docs/fs-caps.md ===
+  #
+  # The reactive story a torrent→media-server flow needs: the torrent
+  # writes files (through the bind-mount plane, never touching this
+  # capnp face), and the media server learns to rescan. Because the
+  # writer bypasses the cap, only DISK observation sees the change —
+  # the platform watches the volume directory host-side and delivers
+  # here. Scope is this capability's subtree (attenuation = scoping):
+  # a cap from openDir("complete/") only reports changes under it.
+
+  # Idempotent drain: files created or modified since `cursor` (unix
+  # millis; 0 = everything currently present), oldest-first by mtime,
+  # scoped to this capability's root. `maxResults` 0 = the 1000
+  # default, capped at 5000; `truncated` = the cap cut the scan short
+  # (call again with `nextCursor`). `nextCursor` is the millis to pass
+  # next time. Deletes are NOT enumerated in v1 (this is an mtime scan,
+  # like a poll — a `watch` fire still signals that *something*
+  # changed, and a holder that cares about removals re-lists). 'read'-
+  # scoped, like the other observe methods.
+  changesSince @15 (cursor :UInt64, maxResults :UInt32)
+      -> (changes :List(Change), nextCursor :UInt64, truncated :Bool);
+
+  # Durable change notification (docs/durable-held-caps.md, same shape
+  # as workspace.v1 Process.watch). Pass a persistable Trigger the
+  # CALLER owns; the platform save()s it and fires it — coalesced —
+  # whenever this capability's subtree changes on disk, waking a
+  # hibernated holder per its wakeup policy. The fired payload is kind
+  # "fs.changed" with nextCursor = the detection unix millis; the
+  # holder drains specifics via changesSince(cursor). Repeated fires
+  # until Watch.stop(). Registering is idempotent per (holder, subtree)
+  # while live. 'read'-scoped.
+  watch @16 (req :WatchRequest) -> (watch :Watch);
+
+  # Handle to a live subscription from watch().
+  interface Watch {
+    # End it: forget the saved Trigger + drop the platform watch state.
+    # Idempotent.
+    stop @0 ();
+  }
+
+  struct WatchRequest {
+    # The caller's persistable Trigger (a bare Capability so this schema
+    # needn't import trigger.v1; the platform casts it), fired on change.
+    notifyMe @0 :Capability;
+  }
+
+  struct Change {
+    # Path relative to this capability's root.
+    path @0 :Text;
+    # "created" or "modified" (v1 is mtime-based; deletes aren't
+    # enumerated — see changesSince).
+    kind @1 :Text;
+    # Last-modification time, unix millis (the ordering key).
+    modifiedMs @2 :UInt64;
+    sizeBytes @3 :UInt64;
+  }
+
   struct Entry {
     # Name within its directory (list) or the queried path's final
     # segment (stat).

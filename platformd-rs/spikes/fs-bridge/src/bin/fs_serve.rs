@@ -124,6 +124,8 @@ impl fs_v1::Server for FsServe {
     fn remove(&mut self, _: fs_v1::RemoveParams, _: fs_v1::RemoveResults) -> Promise<(), capnp::Error> { unimpl() }
     fn rename(&mut self, _: fs_v1::RenameParams, _: fs_v1::RenameResults) -> Promise<(), capnp::Error> { unimpl() }
     fn copy(&mut self, _: fs_v1::CopyParams, _: fs_v1::CopyResults) -> Promise<(), capnp::Error> { unimpl() }
+    fn changes_since(&mut self, _: fs_v1::ChangesSinceParams, _: fs_v1::ChangesSinceResults) -> Promise<(), capnp::Error> { unimpl() }
+    fn watch(&mut self, _: fs_v1::WatchParams, _: fs_v1::WatchResults) -> Promise<(), capnp::Error> { unimpl() }
 }
 
 async fn run_one(stream: tokio::net::UnixStream, root: PathBuf) -> Result<()> {

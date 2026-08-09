@@ -553,6 +553,62 @@ impl fs_v1::Server for VolumeFsImpl {
             Ok(())
         })
     }
+
+    fn changes_since(
+        &mut self,
+        params: fs_v1::ChangesSinceParams,
+        mut results: fs_v1::ChangesSinceResults,
+    ) -> Promise<(), Error> {
+        pry!(self.require(crate::volumes::RIGHT_READ));
+        let p = pry!(params.get());
+        let cursor = p.get_cursor();
+        let max = match p.get_max_results() {
+            0 => 1000,
+            m => (m as usize).min(5000),
+        };
+        // Scoped to this cap's root, so a subtree cap (openDir) only
+        // reports changes beneath it — attenuation gives scoping free.
+        let root = self.root.clone();
+        Promise::from_future(async move {
+            let (changes, truncated) =
+                tokio::task::spawn_blocking(move || tree::changes_since(&root, cursor, max))
+                    .await
+                    .map_err(|e| Error::failed(format!("changesSince: {e}")))?
+                    .map_err(|e| Error::failed(format!("changesSince: {e}")))?;
+            // nextCursor = newest returned mtime (oldest-first, so on a
+            // truncated page this is a middle mtime and the caller pages
+            // forward); the request cursor unchanged when nothing moved
+            // (idempotent drain, memos convention).
+            let next = changes.last().map(|c| c.modified_ms).unwrap_or(cursor);
+            let mut r = results.get();
+            r.set_next_cursor(next);
+            r.set_truncated(truncated);
+            let mut list = r.init_changes(changes.len() as u32);
+            for (i, c) in changes.iter().enumerate() {
+                let mut b = list.reborrow().get(i as u32);
+                b.set_path(c.rel_path.as_str());
+                // v1 is mtime-based; creation vs modification isn't
+                // distinguished (both bump mtime) — always "modified".
+                b.set_kind("modified");
+                b.set_modified_ms(c.modified_ms);
+                b.set_size_bytes(c.size_bytes);
+            }
+            Ok(())
+        })
+    }
+
+    fn watch(
+        &mut self,
+        _params: fs_v1::WatchParams,
+        _results: fs_v1::WatchResults,
+    ) -> Promise<(), Error> {
+        // Durable push notification. changesSince (the drain half) works
+        // now; the host-side poller + durable fire is the next increment
+        // (docs/fs-caps.md; the machinery is triggers::fire_durable).
+        Promise::err(Error::unimplemented(
+            "fs: watch is not yet wired — poll changesSince for now".into(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -766,6 +822,82 @@ mod tests {
                 rd.get().set_path("../top.txt");
                 assert!(rd.send().promise.await.is_err());
 
+                let _ = std::fs::remove_dir_all(&dir);
+            })
+            .await;
+    }
+
+    // changesSince: the mtime drain — cursor 0 sees new files, the
+    // returned nextCursor filters them out next time, and a subtree cap
+    // only reports its own subtree.
+    #[tokio::test]
+    async fn volume_fs_changes_since() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (broker, db, dir, vol) = setup("changes");
+                let root = crate::volumes::volume_dir(&dir, &vol.id);
+                std::fs::create_dir_all(root.join("complete")).unwrap();
+                std::fs::write(root.join("complete/a.mkv"), b"aaa").unwrap();
+                std::fs::write(root.join("top.txt"), b"t").unwrap();
+                let cap = grant(&broker, &vol, &["read"]);
+                let c = client(&broker, &db, &dir, &vol, &cap);
+
+                // From cursor 0: both files, and a usable nextCursor.
+                let mut req = c.changes_since_request();
+                req.get().set_cursor(0);
+                let resp = req.send().promise.await.unwrap();
+                let r = resp.get().unwrap();
+                let paths: Vec<String> = r
+                    .get_changes()
+                    .unwrap()
+                    .iter()
+                    .map(|c| c.get_path().unwrap().to_str().unwrap().to_string())
+                    .collect();
+                assert!(paths.contains(&"complete/a.mkv".to_string()), "{paths:?}");
+                assert!(paths.contains(&"top.txt".to_string()), "{paths:?}");
+                let next = r.get_next_cursor();
+                assert!(next > 0);
+
+                // From nextCursor: nothing new (idempotent drain).
+                let mut req = c.changes_since_request();
+                req.get().set_cursor(next);
+                let resp = req.send().promise.await.unwrap();
+                assert_eq!(resp.get().unwrap().get_changes().unwrap().len(), 0);
+
+                // A subtree cap (openDir complete/) reports only its subtree.
+                let mut od = c.open_dir_request();
+                od.get().set_path("complete");
+                let sub = od.send().promise.await.unwrap().get().unwrap().get_dir().unwrap();
+                let mut req = sub.changes_since_request();
+                req.get().set_cursor(0);
+                let resp = req.send().promise.await.unwrap();
+                let paths: Vec<String> = resp
+                    .get()
+                    .unwrap()
+                    .get_changes()
+                    .unwrap()
+                    .iter()
+                    .map(|c| c.get_path().unwrap().to_str().unwrap().to_string())
+                    .collect();
+                // Rooted at complete/, so the entry is "a.mkv", and top.txt
+                // is invisible.
+                assert_eq!(paths, vec!["a.mkv".to_string()]);
+
+                let _ = std::fs::remove_dir_all(&dir);
+            })
+            .await;
+    }
+
+    // A read grant can drain changes but watch is not yet wired.
+    #[tokio::test]
+    async fn volume_fs_watch_unimplemented_for_now() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (broker, db, dir, vol) = setup("watch");
+                let cap = grant(&broker, &vol, &["read"]);
+                let c = client(&broker, &db, &dir, &vol, &cap);
+                let req = c.watch_request();
+                assert!(req.send().promise.await.is_err());
                 let _ = std::fs::remove_dir_all(&dir);
             })
             .await;

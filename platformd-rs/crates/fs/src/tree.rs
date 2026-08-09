@@ -196,6 +196,89 @@ pub fn du(path: &Path) -> io::Result<DuSummary> {
     Ok(sum)
 }
 
+/// A file created/modified since a cursor — the payload of fs.v1
+/// changesSince. `rel_path` is relative to the scanned root.
+#[derive(Debug, Clone)]
+pub struct Change {
+    pub rel_path: String,
+    pub modified_ms: u64,
+    pub size_bytes: u64,
+}
+
+/// Files under `root` whose mtime is strictly after `cursor_ms`,
+/// oldest-first, capped at `max` (returns `truncated = true` when the
+/// cap cut it). Symlinks are treated as files (never followed — no
+/// loops, no escape). Deletes are not observable this way (an mtime
+/// scan, like a poll); a `watch` fire signals that something changed
+/// and the holder re-lists if it cares about removals.
+pub fn changes_since(root: &Path, cursor_ms: u64, max: usize) -> io::Result<(Vec<Change>, bool)> {
+    let mut out = Vec::new();
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            let path = ent.path();
+            let Ok(meta) = std::fs::symlink_metadata(&path) else { continue };
+            if meta.is_dir() {
+                stack.push(path);
+                continue;
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            if mtime > cursor_ms {
+                let rel = path
+                    .strip_prefix(root)
+                    .ok()
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                out.push(Change { rel_path: rel, modified_ms: mtime, size_bytes: meta.len() });
+            }
+        }
+    }
+    out.sort_by(|a, b| a.modified_ms.cmp(&b.modified_ms).then(a.rel_path.cmp(&b.rel_path)));
+    let truncated = out.len() > max;
+    out.truncate(max);
+    Ok((out, truncated))
+}
+
+/// A cheap change-signature of a subtree, for a poller to detect "did
+/// anything change since last check" without a full diff: (file count,
+/// newest mtime in millis, total apparent bytes). Any create, delete,
+/// truncate, or in-place write moves at least one component. Cheaper
+/// than hashing every path; false "no change" is impossible for
+/// size/count changes and near-impossible for content writes (mtime
+/// moves). Symlinks counted as files, never followed.
+pub fn change_signature(root: &Path) -> io::Result<(u64, u64, u64)> {
+    let mut count: u64 = 0;
+    let mut newest: u64 = 0;
+    let mut bytes: u64 = 0;
+    let mut stack = vec![root.to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
+        for ent in rd.flatten() {
+            let Ok(meta) = std::fs::symlink_metadata(ent.path()) else { continue };
+            if meta.is_dir() {
+                stack.push(ent.path());
+                continue;
+            }
+            count += 1;
+            bytes += meta.len();
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+            newest = newest.max(mtime);
+        }
+    }
+    Ok((count, newest, bytes))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -270,5 +353,41 @@ mod tests {
 
         copy_file_reflink(&root.join("d/one.txt"), &root.join("copy.txt")).unwrap();
         assert_eq!(std::fs::read(root.join("copy.txt")).unwrap(), b"hello");
+    }
+
+    #[test]
+    fn changes_since_and_signature() {
+        let t = tmp("changes");
+        let root = &t.0;
+        std::fs::create_dir_all(root.join("sub")).unwrap();
+        std::fs::write(root.join("a.txt"), b"a").unwrap();
+        std::fs::write(root.join("sub/b.txt"), b"bb").unwrap();
+
+        // cursor 0 → everything, oldest-first, relative paths.
+        let (ch, trunc) = changes_since(root, 0, 100).unwrap();
+        assert!(!trunc);
+        let names: Vec<&str> = ch.iter().map(|c| c.rel_path.as_str()).collect();
+        assert!(names.contains(&"a.txt") && names.contains(&"sub/b.txt"), "{names:?}");
+        assert!(ch.iter().all(|c| c.modified_ms > 0));
+
+        // A cursor at "now" → nothing (mtimes are <= now).
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64;
+        let (ch2, _) = changes_since(root, now + 1000, 100).unwrap();
+        assert!(ch2.is_empty());
+
+        // maxResults truncates and keeps the oldest.
+        let (ch3, trunc3) = changes_since(root, 0, 1).unwrap();
+        assert_eq!((ch3.len(), trunc3), (1, true));
+
+        // The signature moves when a file is added.
+        let sig0 = change_signature(root).unwrap();
+        std::fs::write(root.join("c.txt"), b"ccc").unwrap();
+        let sig1 = change_signature(root).unwrap();
+        assert_ne!(sig0, sig1);
+        assert_eq!(sig1.0, sig0.0 + 1); // one more file
+        assert_eq!(sig1.2, sig0.2 + 3); // three more bytes
     }
 }
