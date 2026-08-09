@@ -10,17 +10,51 @@ userspace FUSE server work inside our sandboxes** — specifically under
 gVisor (the default untrusted tier), and does the historically shaky
 **mmap-over-FUSE** path survive.
 
-**Result: a clean tier split.**
+**Result (with the honest caveats below): the host kernel serves a full
+FUSE consumer; a naïve `fuser` mount under gVisor does not — but the
+gVisor result is only partly a real gVisor limit.**
 
-| Tier | mount(2) | INIT | getattr / readdir / read / mmap |
-| --- | --- | --- | --- |
-| **crun / host kernel** (`native` leg) | ✅ | ✅ | ✅ **all four, incl. mmap** |
-| **gVisor / runsc** | ✅ | ✅ | ❌ **ENOSYS / EINVAL** |
+| Tier | mount(2) | INIT | getattr / readdir / read | mmap |
+| --- | --- | --- | --- | --- |
+| **crun / host kernel** (`native` leg) | ✅ | ✅ | ✅ | ✅ |
+| **gVisor / runsc** (in-sandbox, via `fuser`) | ✅ | ✅ | ❌ ENOSYS/EINVAL | ❌ (unimplemented upstream) |
 
-So: **grain-served mounts are viable on the host-kernel (crun) tier and
-NOT on the gVisor tier today.** That's exactly the fallback
-`docs/fs-caps.md` anticipated — gVisor consumers use the capnp `fs.v1`
-face (agent-usable, not mountable); real mounts are a crun-tier feature.
+**What is firm.** `mmap`-over-FUSE is **unimplemented in gVisor** —
+upstream issue [#3234](https://github.com/google/gvisor/issues/3234) is
+still open. So a FUSE mount under the gVisor tier can't serve mmap-ing
+consumers (media servers, sqlite) regardless of this spike. The host
+kernel (crun tier, verified by the native leg) serves everything,
+including mmap.
+
+**What is NOT settled — read before citing this.** The gVisor
+getattr/readdir/read failures here are via the Rust `fuser` library,
+and they **contradict gVisor's own docs**, which say in-sandbox FUSE
+"works the same as FUSE on a regular Linux system"
+([gvisor.dev/docs/user_guide/fuse](https://gvisor.dev/docs/user_guide/fuse/)).
+The most likely cause is a `fuser`↔gVisor FUSE **protocol/opcode
+mismatch** (gVisor validates FUSE_INIT and its fusefs has documented
+rough edges — dentry ref leak
+[#4074](https://github.com/google/gvisor/issues/4074), MS_NODEV support
+added late), not a fundamental "gVisor can't readdir." And gVisor has a
+**second FUSE mode this spike does not test** — an external server over
+a `--pass-fd` `SOCK_SEQPACKET` socketpair (raw FUSE protocol, no
+`/dev/fuse`), which may well serve a consumer under gVisor and is a
+better fit for our provider-grain shape besides.
+
+So treat this spike as: (1) proof the host-kernel path works end to end,
+mmap included; (2) confirmation that mmap-over-FUSE is out on gVisor; and
+(3) a **red flag, not a verdict**, on gVisor in-sandbox FUSE for the
+basic ops — the follow-ups below are what would actually settle it.
+
+## Follow-ups that would settle the gVisor question
+
+- Re-run the in-sandbox test with a **gVisor-known-good server**
+  (hanwen/go-fuse, which gVisor's own tests use) or a hand-rolled raw
+  FUSE server, to isolate `fuser` from gVisor. If those pass, the gap is
+  `fuser`, not gVisor, and gVisor grains can mount (minus mmap).
+- Test the **`--pass-fd` socketpair mode** as the gVisor-tier mount
+  path.
+- Either way, mmap stays a gVisor gap until #3234 lands.
 
 ## What the spike does
 
@@ -74,14 +108,18 @@ SPIKE PASS: FUSE consumer works on the host-kernel path (native)
    sentry resolves it as a path and ENOENTs a bare label. Omit it →
    source stays `/dev/fuse`.
 
-4. **gVisor mounts + INITs but does not serve VFS ops.** With
-   `FUSE_TRACE=1` the server prints `init called` and a single mount-time
-   `getattr ino=1`, then **nothing** — the consumer's `stat`/`readdir`/
-   `read`/`mmap` never reach the server; the sentry answers them itself
-   with ENOSYS/EINVAL. gVisor establishes the FUSE connection but its VFS
-   layer doesn't forward the operations a consumer actually makes. The
-   native leg, same binary, drives every callback and passes — proving
-   the server + tests are correct and isolating the gap to gVisor.
+4. **Under gVisor, `fuser`'s mount INITs but the consumer's VFS ops
+   don't reach the server.** With `FUSE_TRACE=1` the server prints `init
+   called` and a single mount-time `getattr ino=1`, then **nothing** —
+   the consumer's `stat`/`readdir`/`read`/`mmap` never reach the server;
+   the sentry answers them itself with ENOSYS/EINVAL. The native leg,
+   same binary, drives every callback and passes — so the server + tests
+   are correct and the gap is on the gVisor side of *this* path. But per
+   "What is NOT settled" above, that gap is probably a `fuser`↔gVisor
+   protocol mismatch, not a blanket "gVisor won't forward FUSE ops":
+   gVisor's docs claim in-sandbox FUSE works like Linux, and the
+   untested socketpair mode and a go-fuse server are the way to tell
+   which. (mmap is the exception — genuinely unimplemented, #3234.)
 
 ## Caveats / notes
 
@@ -101,13 +139,16 @@ SPIKE PASS: FUSE consumer works on the host-kernel path (native)
 
 ## Bearing on the design
 
-`docs/fs-caps.md` staging is unchanged and now evidence-backed:
-
 - **Platform volumes (v1, shipped)** use plain bind mounts and are
   unaffected — they don't touch FUSE.
-- **The v2 FUSE consumer bridge is a crun-tier feature.** A grain that
-  mounts a grain-served `fs.v1` must run host-kernel (crun) and hold
-  `CAP_SYS_ADMIN`. gVisor grains that hold an `fs.v1` cap still get the
-  capnp face (list/read/search as agent tools), just not a mountpoint.
+- **The v2 FUSE consumer bridge works on the crun (host-kernel) tier
+  today** — a grain that mounts a grain-served `fs.v1` there holds
+  `CAP_SYS_ADMIN` and gets a full mount, mmap included.
+- **Whether the gVisor tier can also mount is open**, pending the
+  follow-ups above (go-fuse/raw-protocol retry, and the socketpair
+  mode). Even if it can, **mmap stays out on gVisor** until #3234, so an
+  mmap-ing consumer is crun-tier regardless.
+- In all cases a gVisor grain holding an `fs.v1` cap gets the capnp face
+  (list/read/search as agent tools) whether or not it can also mount.
 - The **provider** side is unaffected in every case — it only serves a
   socket, no FUSE, and already works today.

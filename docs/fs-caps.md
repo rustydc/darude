@@ -269,23 +269,36 @@ deliberate delegation, stated plainly.
   gang-scheduling constraint, joining the `cluster_id` machinery.
   Volumes carry a node affinity from day one so this isn't a
   migration later.
-- **The FUSE consumer plane is crun-tier only — SETTLED** by
-  `platformd-rs/spikes/gvisor-fuse`. A userspace FUSE server inside a
-  sandbox mounts and completes the FUSE INIT handshake under **both**
-  runtimes, but gVisor's sentry does **not** forward VFS operations to
-  the server — `getattr`/`readdir`/`read`/`mmap` all fail ENOSYS/EINVAL
-  at the sentry — while the host kernel (crun tier, verified natively)
-  serves all of them, mmap included. So a grain that *mounts* a
-  grain-served `fs.v1` must run host-kernel (crun) and hold
-  `CAP_SYS_ADMIN` (mounting is a held capability — the `fs-bridge`
-  manifest declares it, like workspace grains declare `CAP_SETUID`);
-  gVisor grains holding an `fs.v1` cap still get the capnp face
-  (list/read/search as agent tools), just not a mountpoint. Platform
-  volumes (v1) are unaffected — they use plain bind mounts, not FUSE.
-  Re-run the spike on runsc upgrades: if gVisor starts serving FUSE VFS
-  ops, gVisor-tier mounts come back on the table.
-- **Open spikes:** confirming gofer mounts don't propagate cross-grain
-  inotify (the watch design assumes not).
+- **The FUSE consumer plane — partially probed, NOT fully settled**
+  (`platformd-rs/spikes/gvisor-fuse`, and web verification against
+  gVisor upstream). What's firm: **`mmap`-over-FUSE is unimplemented in
+  gVisor** (upstream issue #3234, still open), so mmap-ing consumers
+  (media servers, sqlite) can't be served by a FUSE mount under the
+  gVisor tier regardless — that gap is real and independent of our
+  spike. The host-kernel path (crun tier, verified natively) serves a
+  full FUSE consumer, mmap included. What is **unresolved**: our spike's
+  in-sandbox mount (via the Rust `fuser` lib) also failed `getattr`/
+  `readdir`/`read` under gVisor, yet gVisor's own docs say in-sandbox
+  FUSE "works the same as on regular Linux" — so that failure is most
+  likely a `fuser`↔gVisor FUSE-protocol/opcode mismatch (or a partial
+  fusefs in this build), not a fundamental gap. Also **untested**:
+  gVisor's *second* FUSE mode — an external server over a `--pass-fd`
+  `SOCK_SEQPACKET` socketpair (raw FUSE protocol, no `/dev/fuse`) —
+  which is arguably a *better* architectural fit (the FUSE server can
+  live outside the consumer sandbox, closer to the provider grain).
+  Design stance meanwhile: a grain that *mounts* a grain-served `fs.v1`
+  runs host-kernel (crun) and holds `CAP_SYS_ADMIN` (mounting is a held
+  capability — the `fs-bridge` manifest declares it, as workspace grains
+  declare `CAP_SETUID`); gVisor grains holding an `fs.v1` cap always get
+  the capnp face (list/read/search as agent tools) whether or not they
+  can also mount. Platform volumes (v1) are unaffected — plain bind
+  mounts, no FUSE.
+- **Open spikes:** (a) resolve the gVisor in-sandbox FUSE basic-op
+  failure — retry with a gVisor-known-good server (go-fuse) or the raw
+  protocol to isolate `fuser` from gVisor; (b) test the `--pass-fd`
+  socketpair FUSE mode as the possible gVisor-tier mount path; (c)
+  confirm gofer mounts don't propagate cross-grain inotify (the watch
+  design assumes not).
 
 ## Staging
 

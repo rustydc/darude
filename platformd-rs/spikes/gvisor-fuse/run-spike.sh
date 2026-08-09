@@ -123,16 +123,23 @@ gv="$(marker "$WORK/gvisor.log")"; na="$(marker "$WORK/native.log")"; cr="$(mark
 log "verdict"
 printf '  %-8s %s\n' "gvisor:" "${gv:-N/A}" "native:" "${na:-N/A}" "crun:" "${cr:-N/A (skip)}"
 echo
-# PASS = the documented split: the host kernel serves a full FUSE consumer
-# (native, and crun where it can run), gVisor's sentry does not.
+# Expected outcome (see README "What is NOT settled"): the host kernel
+# serves a full FUSE consumer; a naive `fuser` in-sandbox mount under
+# gVisor does not. The gVisor half is a RED FLAG, not a verdict — mmap is
+# genuinely unimplemented upstream (#3234), but the readdir/read/getattr
+# failures may be a fuser<->gVisor protocol mismatch, and gVisor's
+# socketpair FUSE mode is untested. Follow-ups in the README settle it.
 if [ "$na" = "SPIKE_OK" ] && [ "$gv" = "SPIKE_PARTIAL" ] \
    && { [ -z "$cr" ] || [ "$cr" = "SPIKE_OK" ]; }; then
-  echo "SPIKE PASS: FUSE consumer works on the host-kernel path (native$([ "$cr" = SPIKE_OK ] && echo ' + crun'))"
-  echo "            and is NOT served by gVisor's sentry — the documented tier split."
+  echo "SPIKE PASS (expected): host-kernel path serves a full FUSE consumer"
+  echo "  (native$([ "$cr" = SPIKE_OK ] && echo ' + crun'), mmap incl.); the fuser in-sandbox mount FAILS under"
+  echo "  gVisor. NOTE: gVisor half is inconclusive on its own — see README"
+  echo "  'What is NOT settled' (fuser mismatch? socketpair mode? mmap #3234)."
   exit 0
 elif [ "$na" = "SPIKE_OK" ] && [ "$gv" = "SPIKE_OK" ]; then
-  echo "SPIKE NOTE: gVisor now serves a full FUSE consumer too — revisit"
-  echo "            docs/fs-caps.md (gVisor mounts may be viable)."
+  echo "SPIKE NOTE: gVisor served a full FUSE consumer via fuser too —"
+  echo "  the earlier in-sandbox failure was environment/version-specific."
+  echo "  Revisit docs/fs-caps.md; mmap may still be gVisor-gapped (#3234)."
   exit 0
 else
   echo "SPIKE INCONCLUSIVE — see the per-runtime logs above."
