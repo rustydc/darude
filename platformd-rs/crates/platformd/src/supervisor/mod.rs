@@ -92,6 +92,7 @@ const EGRESS_PROXY_PORT: u16 = 3128;
 /// `$DARUDE_SOCKS_PROXY` points here (socks5h: the proxy resolves).
 const EGRESS_SOCKS_PORT: u16 = 3129;
 
+pub mod fs_bridge;
 mod launch;
 mod order;
 mod resolvers;
@@ -147,6 +148,11 @@ pub struct Supervisor {
     /// (FactoryImpl) push StartInstance/OfferCap through it — the same
     /// door the HTTP handlers use.
     cmd_tx: RefCell<Option<tokio::sync::mpsc::UnboundedSender<crate::state::SupervisorCmd>>>,
+    /// Host-side fs.v1 watch registry (docs/fs-caps.md): platform-owned,
+    /// polled by a background loop, fired via the durable trigger path.
+    /// Threaded into VolumeFsImpl through SynthCtx so watch() can
+    /// register; the poll loop is spawned in platformd-http main.
+    volume_watch: Rc<crate::rpc::volume_watch::VolumeWatchRegistry>,
     /// Idle threshold (seconds) applied to grains whose manifest
     /// declares no `hibernate:` policy. Hibernation is the platform
     /// default, not an opt-in: wake-on-HTTP and wake-on-call make it
@@ -248,6 +254,11 @@ pub struct InstanceState {
     /// When this InstanceState was created (the spawn attempt), for
     /// the "ready after N s" marker.
     pub started_at: std::time::Instant,
+    /// Host-side FUSE bridges for this grain's grain-served fs.v1
+    /// `mount:` slots (docs/fs-caps.md). Each handle keeps a mount up;
+    /// the reap task clears the vec after the sandbox exits (so the
+    /// mount doesn't outlive the consumer or double up on restart).
+    pub fuse_bridges: RefCell<Vec<fs_bridge::FsBridgeHandle>>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -283,6 +294,7 @@ impl Supervisor {
             maintenance_holds: RefCell::new(std::collections::HashSet::new()),
             maintenance_released: Notify::new(),
             cmd_tx: RefCell::new(None),
+            volume_watch: crate::rpc::volume_watch::VolumeWatchRegistry::new(),
             default_hibernate_idle_secs: std::cell::Cell::new(
                 std::env::var("DARUDE_HIBERNATE_IDLE_SECS")
                     .ok()
@@ -306,6 +318,13 @@ impl Supervisor {
 
     pub fn data_dir(&self) -> PathBuf {
         self.data_dir.clone()
+    }
+
+    /// The host-side fs.v1 watch registry (docs/fs-caps.md). The
+    /// platformd-http main uses it to re-arm persisted watches at boot
+    /// and spawn the poll loop.
+    pub fn volume_watch(&self) -> Rc<crate::rpc::volume_watch::VolumeWatchRegistry> {
+        self.volume_watch.clone()
     }
 
     /// Install the command-loop sender (main.rs, right after the

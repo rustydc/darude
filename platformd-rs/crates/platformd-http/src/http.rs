@@ -2110,6 +2110,527 @@ async fn route_api_shelf_share_delete(
     json(StatusCode::OK, serde_json::json!({ "ok": true }))
 }
 
+// --- volumes ------------------------------------------------------------
+//
+// Platform volumes (docs/fs-caps.md, migration 0046): named, shareable
+// trees of files, served as fs.v1 platform-side and bind-mounted into
+// consumer grains via manifest `mount:` slots. These routes mutate the
+// rows and caps; the data plane is the kernel's.
+
+use darude_platformd_lib::volumes;
+
+/// The caller's live grant on the volume, or an error response. Admins
+/// pass with no grant for management routes (`admin_ok`), mirroring
+/// require_shelf.
+fn require_volume(
+    state: &AppState,
+    user: &UserRow,
+    volume_id: &str,
+    right: &str,
+    admin_ok: bool,
+) -> Result<(volumes::VolumeRow, Option<volumes::VolumeGrant>), Response> {
+    let Some(vol) = volumes::get_volume(&state.db, volume_id).ok().flatten() else {
+        return Err(err(StatusCode::NOT_FOUND, "no such volume"));
+    };
+    let grant = volumes::volume_grant(&state.broker, &state.db, &user.id, volume_id)
+        .ok()
+        .flatten();
+    match &grant {
+        Some(g) if g.can(right) => Ok((vol, grant)),
+        _ if admin_ok && user.is_admin => Ok((vol, grant)),
+        Some(_) => Err(err(StatusCode::FORBIDDEN, format!("volume grant lacks '{right}'"))),
+        None => Err(err(StatusCode::FORBIDDEN, "no access to volume")),
+    }
+}
+
+/// One volume, rendered for its holder: role, quota, and — for the
+/// owner/admin — the share list (user handle or grain name, plus the
+/// mount slot when the share binds one).
+fn volume_view(
+    state: &AppState,
+    user: &UserRow,
+    vol: &volumes::VolumeRow,
+    grant: Option<&volumes::VolumeGrant>,
+) -> serde_json::Value {
+    let role = match grant {
+        Some(g) if g.is_owner => "owner",
+        Some(g) if g.can(volumes::RIGHT_WRITE) => "write",
+        Some(_) => "read",
+        None => "admin",
+    };
+    let owner_handle = darude_platformd_lib::users::get_user_by_id(&state.db, &vol.owner_id)
+        .ok()
+        .flatten()
+        .map(|u| u.handle);
+    let shares: Option<Vec<serde_json::Value>> = (role == "owner" || user.is_admin).then(|| {
+        volumes::list_shares(&state.broker, &state.db, &vol.id)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(cap_id, subject, rights, _, slot)| {
+                let handle = darude_platformd_lib::users::get_user_by_id(&state.db, &subject)
+                    .ok()
+                    .flatten()
+                    .map(|u| u.handle);
+                let instance_name: Option<String> = handle
+                    .is_none()
+                    .then(|| {
+                        state.db.with(|c| {
+                            c.query_row(
+                                "SELECT name FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
+                                rusqlite::params![subject],
+                                |r| r.get::<_, String>(0),
+                            )
+                            .ok()
+                        })
+                    })
+                    .flatten();
+                serde_json::json!({
+                    "capId": cap_id, "subjectId": subject, "handle": handle,
+                    "instanceName": instance_name, "rights": rights, "slot": slot,
+                })
+            })
+            .collect()
+    });
+    serde_json::json!({
+        "id": vol.id,
+        "name": vol.name,
+        "role": role,
+        "ownerId": vol.owner_id,
+        "ownerHandle": owner_handle,
+        "quotaBytes": vol.quota_bytes,
+        "shares": shares,
+    })
+}
+
+/// GET /api/volumes — every volume the caller holds a live cap on
+/// (owned and shared alike).
+async fn route_api_volumes_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let vols = volumes::list_volumes_for_user(&state.broker, &state.db, &user.id)
+        .unwrap_or_default();
+    let out: Vec<serde_json::Value> = vols
+        .iter()
+        .map(|v| {
+            let grant =
+                volumes::volume_grant(&state.broker, &state.db, &user.id, &v.id).ok().flatten();
+            volume_view(&state, &user, v, grant.as_ref())
+        })
+        .collect();
+    json(StatusCode::OK, serde_json::json!({ "volumes": out }))
+}
+
+#[derive(serde::Deserialize)]
+struct VolumeCreatePayload {
+    name: String,
+}
+
+/// POST /api/volumes — create a volume owned by the caller.
+async fn route_api_volumes_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<VolumeCreatePayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if user.is_anonymous {
+        return err(StatusCode::FORBIDDEN, "anonymous sessions cannot create volumes");
+    }
+    match volumes::create_volume(&state.broker, &state.db, &user, &body.name, &state.data_dir) {
+        Ok(vol) => {
+            state.events.send(darude_platformd_lib::events::BusEvent::Volume);
+            let grant =
+                volumes::volume_grant(&state.broker, &state.db, &user.id, &vol.id).ok().flatten();
+            json(StatusCode::OK, volume_view(&state, &user, &vol, grant.as_ref()))
+        }
+        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct VolumePatchPayload {
+    name: Option<String>,
+    #[serde(rename = "quotaBytes")]
+    quota_bytes: Option<i64>,
+}
+
+/// PATCH /api/volumes/:id — rename and/or set quota (owner or admin).
+async fn route_api_volumes_patch(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(volume_id): axum::extract::Path<String>,
+    Json(body): Json<VolumePatchPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let (vol, grant) = match require_volume(&state, &user, &volume_id, volumes::RIGHT_WRITE, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !grant.as_ref().map(|g| g.is_owner).unwrap_or(false) && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "only the owner may modify a volume");
+    }
+    if let Some(name) = &body.name {
+        if let Err(e) = volumes::rename_volume(&state.db, &vol.id, name) {
+            return err(StatusCode::BAD_REQUEST, e.to_string());
+        }
+    }
+    if let Some(q) = body.quota_bytes {
+        if let Err(e) = volumes::set_quota(&state.db, &vol.id, q) {
+            return err(StatusCode::BAD_REQUEST, e.to_string());
+        }
+    }
+    state.events.send(darude_platformd_lib::events::BusEvent::Volume);
+    let vol = volumes::get_volume(&state.db, &vol.id).ok().flatten().unwrap_or(vol);
+    json(StatusCode::OK, volume_view(&state, &user, &vol, grant.as_ref()))
+}
+
+/// DELETE /api/volumes/:id — sever + drop rows + REMOVE THE BACKING
+/// DIRECTORY (owner or admin). Consumers with a live bind mount keep
+/// the kernel mount until their next restart (docs/fs-caps.md).
+async fn route_api_volumes_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(volume_id): axum::extract::Path<String>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let (vol, grant) = match require_volume(&state, &user, &volume_id, volumes::RIGHT_READ, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !grant.as_ref().map(|g| g.is_owner).unwrap_or(false) && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "only the owner may delete a volume");
+    }
+    match volumes::delete_volume(&state.broker, &state.db, &vol, &state.data_dir) {
+        Ok(()) => {
+            state.events.send(darude_platformd_lib::events::BusEvent::Volume);
+            json(StatusCode::OK, serde_json::json!({ "ok": true }))
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct VolumeSharePayload {
+    /// Share to a user by handle…
+    handle: Option<String>,
+    /// …or to a grain by instance id (the agent leg + mount plane).
+    #[serde(rename = "instanceId")]
+    instance_id: Option<String>,
+    rights: Vec<String>,
+    /// Optional manifest requires slot a grain-share binds (the mount
+    /// plane; ignored for user shares).
+    slot: Option<String>,
+}
+
+/// POST /api/volumes/:id/share — share to a user (handle) or a grain
+/// (instanceId, optionally binding a mount slot).
+async fn route_api_volume_share_post(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(volume_id): axum::extract::Path<String>,
+    Json(body): Json<VolumeSharePayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let Some(vol) = volumes::get_volume(&state.db, &volume_id).ok().flatten() else {
+        return err(StatusCode::NOT_FOUND, "no such volume");
+    };
+    let shared = match (&body.handle, &body.instance_id) {
+        (Some(handle), None) => {
+            let target = match darude_platformd_lib::users::get_user_by_handle(&state.db, handle) {
+                Ok(Some(u)) => u,
+                _ => return err(StatusCode::BAD_REQUEST, "no such user"),
+            };
+            volumes::share_volume(&state.broker, &state.db, &user, &volume_id, &target, &body.rights)
+        }
+        (None, Some(instance_id)) => volumes::share_volume_with_grain(
+            &state.broker,
+            &state.db,
+            &user,
+            &vol,
+            instance_id,
+            &body.rights,
+            body.slot.as_deref(),
+        ),
+        _ => return err(StatusCode::BAD_REQUEST, "pass exactly one of handle / instanceId"),
+    };
+    match shared {
+        Ok(cap_id) => {
+            state.events.send(darude_platformd_lib::events::BusEvent::Volume);
+            json(StatusCode::OK, serde_json::json!({ "ok": true, "capabilityId": cap_id }))
+        }
+        Err(e) => err(StatusCode::FORBIDDEN, e.to_string()),
+    }
+}
+
+/// DELETE /api/volumes/:id/shares/:cap_id — sever one share (owner or
+/// admin). A bind mount backed by the severed grant persists until the
+/// consumer's next restart.
+async fn route_api_volume_share_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path((volume_id, cap_id)): axum::extract::Path<(String, String)>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let (vol, grant) = match require_volume(&state, &user, &volume_id, volumes::RIGHT_READ, true) {
+        Ok(v) => v,
+        Err(r) => return r,
+    };
+    if !grant.map(|g| g.is_owner).unwrap_or(false) && !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "only the owner may revoke shares");
+    }
+    let is_ours = state
+        .broker
+        .get_capability(&cap_id)
+        .ok()
+        .flatten()
+        .map(|c| c.object_id == vol.id)
+        .unwrap_or(false);
+    if !is_ours {
+        return err(StatusCode::NOT_FOUND, "no such share on this volume");
+    }
+    if let Err(e) = state.broker.sever(&cap_id, "volume unshared") {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
+    }
+    state.events.send(darude_platformd_lib::events::BusEvent::Volume);
+    json(StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
+// --- volume file browser -------------------------------------------------
+//
+// The shell's file surface over a volume: the same darude-fs engine the
+// platform-served fs.v1 uses (confined resolve_beneath, sparse-aware
+// listings), spoken over REST for the browser. Deliberately NOT
+// admin_ok: reading someone's files takes a real grant, not the admin
+// bit — admins manage volumes (rename/delete/unshare), they don't read
+// them.
+
+/// Per-request ceiling for a browser download; larger files are for
+/// the mount plane (or a future streaming route), not a Vec in RAM.
+const VOLUME_DOWNLOAD_MAX: u64 = 64 * 1024 * 1024;
+/// Upload ceiling, matching the download's.
+const VOLUME_UPLOAD_MAX: usize = 64 * 1024 * 1024;
+
+#[derive(serde::Deserialize)]
+struct VolumeFsQuery {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    recursive: Option<bool>,
+}
+
+/// Resolve the caller's grant + a confined path, or an error response.
+fn volume_fs_target(
+    state: &AppState,
+    user: &UserRow,
+    volume_id: &str,
+    right: &str,
+    rel: &str,
+) -> Result<std::path::PathBuf, Response> {
+    let (vol, _grant) = require_volume(state, user, volume_id, right, false)?;
+    let root = volumes::volume_dir(&state.data_dir, &vol.id);
+    darude_fs::tree::resolve_beneath(&root, rel).map_err(|e| err(StatusCode::BAD_REQUEST, e))
+}
+
+/// GET /api/volumes/:id/fs?path= — list one directory.
+async fn route_api_volume_fs_list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(volume_id): axum::extract::Path<String>,
+    Query(q): Query<VolumeFsQuery>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let path = match volume_fs_target(&state, &user, &volume_id, volumes::RIGHT_READ, &q.path) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let entries = match tokio::task::spawn_blocking(move || darude_fs::tree::list_dir(&path)).await
+    {
+        Ok(Ok(e)) => e,
+        Ok(Err(e)) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let out: Vec<serde_json::Value> = entries
+        .iter()
+        .map(|e| {
+            serde_json::json!({
+                "name": e.name, "kind": e.kind, "sizeBytes": e.size_bytes,
+                "allocatedBytes": e.allocated_bytes, "modifiedMs": e.modified_ms,
+            })
+        })
+        .collect();
+    json(StatusCode::OK, serde_json::json!({ "path": q.path, "entries": out }))
+}
+
+/// GET /api/volumes/:id/fs/file?path= — download one file (bounded;
+/// the mount plane is the bulk path).
+async fn route_api_volume_fs_download(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(volume_id): axum::extract::Path<String>,
+    Query(q): Query<VolumeFsQuery>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let path = match volume_fs_target(&state, &user, &volume_id, volumes::RIGHT_READ, &q.path) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let read = tokio::task::spawn_blocking(move || -> std::io::Result<(Vec<u8>, String)> {
+        let meta = std::fs::metadata(&path)?;
+        if meta.is_dir() {
+            return Err(std::io::Error::other("is a directory"));
+        }
+        if meta.len() > VOLUME_DOWNLOAD_MAX {
+            return Err(std::io::Error::other(format!(
+                "{} bytes exceeds the {VOLUME_DOWNLOAD_MAX}-byte download ceiling",
+                meta.len()
+            )));
+        }
+        let name =
+            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        Ok((std::fs::read(&path)?, name))
+    })
+    .await;
+    let (bytes, name) = match read {
+        Ok(Ok(v)) => v,
+        Ok(Err(e)) => return err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    };
+    let mime = darude_fs::fileio::guess_mime(&name, &bytes);
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", mime)
+        .header(
+            "content-disposition",
+            format!("attachment; filename=\"{}\"", name.replace('"', "_")),
+        )
+        .header("cache-control", "private, no-store")
+        .body(Body::from(bytes))
+        .unwrap()
+}
+
+/// PUT /api/volumes/:id/fs/file?path= — upload (write rights). Raw
+/// body, parents created, overwrites.
+async fn route_api_volume_fs_upload(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(volume_id): axum::extract::Path<String>,
+    Query(q): Query<VolumeFsQuery>,
+    req: Request<Body>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if q.path.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "path is required");
+    }
+    let path = match volume_fs_target(&state, &user, &volume_id, volumes::RIGHT_WRITE, &q.path) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let bytes = match axum::body::to_bytes(req.into_body(), VOLUME_UPLOAD_MAX).await {
+        Ok(b) => b,
+        Err(_) => return err(StatusCode::PAYLOAD_TOO_LARGE, "file too large (max 64 MiB)"),
+    };
+    let wrote = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        std::fs::write(&path, &bytes)
+    })
+    .await;
+    match wrote {
+        Ok(Ok(())) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
+        Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+/// DELETE /api/volumes/:id/fs?path=&recursive= — remove a file or
+/// directory (write rights).
+async fn route_api_volume_fs_delete(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(volume_id): axum::extract::Path<String>,
+    Query(q): Query<VolumeFsQuery>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if q.path.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "path is required");
+    }
+    let path = match volume_fs_target(&state, &user, &volume_id, volumes::RIGHT_WRITE, &q.path) {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    let recursive = q.recursive.unwrap_or(false);
+    let removed = tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+        let meta = std::fs::symlink_metadata(&path)?;
+        if meta.is_dir() {
+            if recursive {
+                std::fs::remove_dir_all(&path)
+            } else {
+                std::fs::remove_dir(&path)
+            }
+        } else {
+            std::fs::remove_file(&path)
+        }
+    })
+    .await;
+    match removed {
+        Ok(Ok(())) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
+        Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e.to_string()),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct VolumeMkdirPayload {
+    path: String,
+}
+
+/// POST /api/volumes/:id/fs/mkdir {path} — create a directory (write
+/// rights).
+async fn route_api_volume_fs_mkdir(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(volume_id): axum::extract::Path<String>,
+    Json(body): Json<VolumeMkdirPayload>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if body.path.is_empty() {
+        return err(StatusCode::BAD_REQUEST, "path is required");
+    }
+    let path = match volume_fs_target(&state, &user, &volume_id, volumes::RIGHT_WRITE, &body.path)
+    {
+        Ok(p) => p,
+        Err(r) => return r,
+    };
+    if path.is_file() {
+        return err(StatusCode::BAD_REQUEST, "exists as a file");
+    }
+    match std::fs::create_dir_all(&path) {
+        Ok(()) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
+        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
 /// The /api/instances view for one user: live snapshot rows enriched
 /// with ownership + manifest data, plus tombstones for name
 /// resolution. Shared by the REST handler above and the SSE stream
@@ -2178,7 +2699,7 @@ async fn route_api_apps_list(
             .iter()
             .map(|(logical, req)| {
                 let v = match req {
-                    darude_platformd_lib::manifest::Requirement::Interface { interface, rights, many } => {
+                    darude_platformd_lib::manifest::Requirement::Interface { interface, rights, many, .. } => {
                         // `from` is always null now — install-time
                         // sibling wiring is gone. (Key kept for shell
                         // compat; the shell prompts for every unbound
@@ -5885,6 +6406,25 @@ pub fn build_router(state: AppState) -> Router {
             "/api/shelves/:shelf_id/shares/:cap_id",
             axum::routing::delete(route_api_shelf_share_delete),
         )
+        .route("/api/volumes", get(route_api_volumes_get).post(route_api_volumes_post))
+        .route(
+            "/api/volumes/:volume_id",
+            axum::routing::patch(route_api_volumes_patch).delete(route_api_volumes_delete),
+        )
+        .route("/api/volumes/:volume_id/share", post(route_api_volume_share_post))
+        .route(
+            "/api/volumes/:volume_id/shares/:cap_id",
+            axum::routing::delete(route_api_volume_share_delete),
+        )
+        .route(
+            "/api/volumes/:volume_id/fs",
+            get(route_api_volume_fs_list).delete(route_api_volume_fs_delete),
+        )
+        .route(
+            "/api/volumes/:volume_id/fs/file",
+            get(route_api_volume_fs_download).put(route_api_volume_fs_upload),
+        )
+        .route("/api/volumes/:volume_id/fs/mkdir", post(route_api_volume_fs_mkdir))
         .route("/api/capabilities", get(route_api_capabilities))
         .route(
             "/api/capabilities/:cap_id/sever",

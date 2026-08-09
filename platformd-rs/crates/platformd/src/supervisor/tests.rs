@@ -24,6 +24,7 @@ fn ispec_egress(command: &[&str], proxied_egress: bool) -> OciGrainSpec {
         std::path::Path::new("/data/state"),
         proxied_egress,
         &[],
+        &[],
     )
     .unwrap()
 }
@@ -76,6 +77,7 @@ fn image_spec_keeps_manifest_env_over_defaults() {
         std::path::Path::new("/state"),
         false,
         &[],
+        &[],
     )
     .unwrap();
     let get = |k: &str| spec.env.iter().find(|(ek, _)| ek == k).map(|(_, v)| v.clone());
@@ -116,6 +118,43 @@ fn image_spec_egress_binds_and_rewrites_bridge() {
 }
 
 #[test]
+fn image_spec_carries_volume_binds() {
+    // The mount plane (docs/fs-caps.md): resolved volume binds ride the
+    // spec next to run/state, readonly per the grant's rights.
+    let spec = gvisor_oci_spec_image(
+        PathBuf::from("/r"),
+        &["app".into()],
+        &[],
+        std::path::Path::new("/run"),
+        std::path::Path::new("/state"),
+        false,
+        &[],
+        &[
+            OciBind {
+                source: PathBuf::from("/data/volumes/vol-1"),
+                destination: "/media".into(),
+                readonly: true,
+            },
+            OciBind {
+                source: PathBuf::from("/data/volumes/vol-2"),
+                destination: "/downloads".into(),
+                readonly: false,
+            },
+        ],
+    )
+    .unwrap();
+    let media = bind_to(&spec, "/media").expect("media bound");
+    assert!(media.readonly);
+    assert_eq!(media.source, PathBuf::from("/data/volumes/vol-1"));
+    assert!(!bind_to(&spec, "/downloads").unwrap().readonly);
+    // The OCI config renders them with the matching option.
+    let cfg = darude_sandbox::build_oci_config(&spec);
+    let mounts = cfg["mounts"].as_array().unwrap();
+    let m = mounts.iter().find(|m| m["destination"] == "/media").unwrap();
+    assert!(m["options"].as_array().unwrap().iter().any(|o| o == "ro"));
+}
+
+#[test]
 fn image_spec_rejects_empty_command() {
     let err = gvisor_oci_spec_image(
         PathBuf::from("/r"),
@@ -124,6 +163,7 @@ fn image_spec_rejects_empty_command() {
         std::path::Path::new("/run"),
         std::path::Path::new("/state"),
         false,
+        &[],
         &[],
     )
     .unwrap_err();
@@ -305,6 +345,7 @@ fn dummy_grain(hibernate: Option<HibernatePolicy>) -> GrainConfig {
         },
         routes: vec![],
         api: None,
+        exports: vec![],
         hooks: Default::default(),
         requires: BTreeMap::new(),
         rights: vec![],
@@ -373,6 +414,7 @@ fn dummy_state(
             None,
         )),
         started_at: std::time::Instant::now(),
+        fuse_bridges: RefCell::new(Vec::new()),
     })
 }
 

@@ -68,6 +68,18 @@ pub struct GrainConfig {
     /// splits into two grains — independent grant, sever, and audit
     /// per surface). None = not offerable (plumbing- or UI-only).
     pub api: Option<String>,
+    /// SECONDARY offerable interfaces this grain also serves, beyond the
+    /// primary `api:` (manifest `exports:`). The escape valve for the one
+    /// case the "split into two grains" rule can't cover: two faces
+    /// backed by ONE stateful resource — remote-host serving both
+    /// `workspace.v1` and `fs.v1` over a single SSH connection +
+    /// credential (docs/fs-caps.md, "a grain whose stuff is files serves
+    /// fs.v1 as a second face"). Each face still gets its OWN grant,
+    /// interface, rights, sever, and audit trail — only the process is
+    /// shared. Folded into `exports()`, so the offer/powerbox path
+    /// accepts them; `api:` stays the single default an unpinned offer
+    /// delivers. Empty for the ordinary single-face grain.
+    pub exports: Vec<String>,
     /// Platform mechanisms this grain exports (see `Hooks`).
     pub hooks: Hooks,
     pub requires: BTreeMap<String, Requirement>,
@@ -274,6 +286,15 @@ pub enum Requirement {
         /// them with `SessionRequires::take_all`. Singular requires
         /// (`many: false`, the default) keep exactly-one semantics.
         many: bool,
+        /// Mount point for the binding's data plane (docs/fs-caps.md):
+        /// an absolute in-sandbox path. When the slot is bound to a
+        /// platform VOLUME (an fs.v1 grant whose `logical` names this
+        /// slot), the supervisor bind-mounts the volume directory here
+        /// at launch — read-only unless the grant carries 'write'.
+        /// Bindings that aren't volume-backed ignore it (a future FUSE
+        /// consumer bridge is the grain-served story). Incompatible
+        /// with `many` — one path mounts one tree.
+        mount: Option<String>,
     },
     Egress {
         enabled: bool,
@@ -307,6 +328,8 @@ struct RawManifest {
     routes: Vec<HttpRoute>,
     #[serde(default)]
     api: Option<String>,
+    #[serde(default)]
+    exports: Vec<String>,
     #[serde(default)]
     hooks: Option<Hooks>,
     /// Legacy shape, kept only to reject it with a pointer at the new
@@ -382,6 +405,41 @@ fn validate_api(
     Ok(api)
 }
 
+/// Validate the secondary `exports:` list: each entry is a real,
+/// non-empty wire interface, not a platform mechanism (those are
+/// `hooks:`), and not a redundant restatement of the primary `api:`.
+/// A grain declaring `exports:` without any `api:` is fine — a
+/// plumbing grain can still serve an offerable secondary face.
+fn validate_exports(
+    grain_id: &str,
+    exports: &[String],
+    api: Option<&str>,
+) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    for e in exports {
+        let e = e.trim();
+        if e.is_empty() {
+            return Err(anyhow!("manifest: grain `{grain_id}` has an empty `exports:` entry"));
+        }
+        if e == ACCEPT_CAP_IFACE || e == RESTORABLE_IFACE {
+            return Err(anyhow!(
+                "manifest: grain `{grain_id}` lists `{e}` in `exports:` — that's a \
+                 platform mechanism; opt in under `hooks:` instead"
+            ));
+        }
+        if Some(e) == api {
+            return Err(anyhow!(
+                "manifest: grain `{grain_id}` lists its own `api: {e}` in `exports:` — \
+                 the primary interface is offerable already; list only ADDITIONAL faces"
+            ));
+        }
+        if !out.iter().any(|x: &String| x == e) {
+            out.push(e.to_string());
+        }
+    }
+    Ok(out)
+}
+
 pub fn parse(raw: &str) -> Result<Manifest> {
     let yaml: Yaml = serde_yaml::from_str(raw)?;
     let raw_m: RawManifest =
@@ -405,6 +463,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         .ok_or_else(|| anyhow!("manifest: manifest needs a `runtime`"))?;
     let requires = decode_requires(yaml.get("requires"))?;
     let api = validate_api(&raw_m.id, raw_m.provides.as_ref(), raw_m.api.clone())?;
+    let exports = validate_exports(&raw_m.id, &raw_m.exports, api.as_deref())?;
     // The accept_cap push is retired (docs/self-discovery.md step 5):
     // offered caps are durable grants the grain projects out of
     // Self.held(). Reject the opt-in with a pointer instead of
@@ -435,6 +494,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         runtime,
         routes: raw_m.routes.clone(),
         api,
+        exports,
         hooks: raw_m.hooks.clone().unwrap_or_default(),
         requires,
         rights: raw_m.rights.clone(),
@@ -537,6 +597,25 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
                 .get(Yaml::String("many".into()))
                 .and_then(|v| v.as_bool())
                 .unwrap_or(false);
+            let mount = entry
+                .get(Yaml::String("mount".into()))
+                .and_then(|v| v.as_str())
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty());
+            if let Some(m) = &mount {
+                if !m.starts_with('/') {
+                    return Err(anyhow!(
+                        "manifest: requires.{logical}.mount must be an absolute in-sandbox \
+                         path (got {m:?})"
+                    ));
+                }
+                if many {
+                    return Err(anyhow!(
+                        "manifest: requires.{logical}: `mount` is incompatible with \
+                         `many` — one path mounts one tree"
+                    ));
+                }
+            }
             // The platform-synthesized interfaces are singletons by
             // construction — a multi-binding slot of them is meaningless.
             if many
@@ -552,7 +631,7 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
             }
             out.insert(
                 logical,
-                Requirement::Interface { interface: iface.clone(), rights, many },
+                Requirement::Interface { interface: iface.clone(), rights, many, mount },
             );
         } else {
             return Err(anyhow!("manifest: requires.{logical} unrecognized"));
@@ -622,7 +701,13 @@ impl GrainConfig {
         if let Some(a) = &self.api {
             out.push(a.clone());
         }
-        if self.hooks.restore {
+        // Secondary faces (manifest `exports:`), deduped against the api.
+        for e in &self.exports {
+            if !out.contains(e) {
+                out.push(e.clone());
+            }
+        }
+        if self.hooks.restore && !out.iter().any(|i| i == RESTORABLE_IFACE) {
             out.push(RESTORABLE_IFACE.to_string());
         }
         out
@@ -687,6 +772,43 @@ pub fn grain_display_name(manifest: &Manifest, g: &GrainConfig) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // The mount plane (docs/fs-caps.md): a requires slot may declare an
+    // absolute in-sandbox mount point; relative paths and many-slots
+    // are refused at parse time.
+    #[test]
+    fn parses_mount_slots() {
+        let base = r#"
+id: jellyfin
+name: Jellyfin
+version: 0.1.0
+runtime:
+  type: image
+  image: "darude.local/jellyfin"
+  command: ["/start"]
+requires:
+  media:
+    interface: fs.v1
+    rights: [read]
+    mount: MOUNT
+"#;
+        let m = parse(&base.replace("MOUNT", "/media")).unwrap();
+        match m.grain.requires.get("media").unwrap() {
+            Requirement::Interface { interface, mount, .. } => {
+                assert_eq!(interface, "fs.v1");
+                assert_eq!(mount.as_deref(), Some("/media"));
+            }
+            _ => panic!("wrong kind"),
+        }
+
+        let err = parse(&base.replace("MOUNT", "media")).unwrap_err().to_string();
+        assert!(err.contains("absolute"), "got: {err}");
+
+        let err = parse(&base.replace("mount: MOUNT", "mount: /media\n    many: true"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("incompatible with `many`"), "got: {err}");
+    }
 
     #[test]
     fn parses_real_basic_chat_manifest() {
@@ -1089,6 +1211,38 @@ caps: [{caps}]
         assert!(g.hooks.restore);
         assert_eq!(g.exports(), vec!["wave.v1", RESTORABLE_IFACE]);
         assert!(grain_needs_rpc(g));
+    }
+
+    #[test]
+    fn secondary_exports_are_offerable_beyond_the_primary_api() {
+        // The remote-host shape: a primary api plus a secondary fs.v1
+        // face over one connection (docs/fs-caps.md). exports() carries
+        // both, so the offer/powerbox path accepts either.
+        let yaml = "id: rh\nname: RH\nversion: \"0\"\n\
+                    runtime: { type: image, image: darude.local/t, command: [\"./x\"] }\n\
+                    api: workspace.v1\nexports: [fs.v1]\n";
+        let g = &parse(yaml).unwrap().grain;
+        assert_eq!(g.api.as_deref(), Some("workspace.v1"));
+        assert_eq!(g.exports(), vec!["workspace.v1", "fs.v1"]);
+    }
+
+    #[test]
+    fn exports_rejects_platform_mechanisms_and_self_restatement() {
+        let base = "id: x\nname: X\nversion: \"0\"\n\
+                    runtime: { type: image, image: darude.local/t, command: [\"./x\"] }\n";
+        // A platform mechanism belongs under hooks:, not exports:.
+        let err = parse(&format!("{base}api: wave.v1\nexports: [restorable.v1]\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("platform mechanism"), "{err}");
+        // Restating the primary api in exports is an error (it's already offerable).
+        let err = parse(&format!("{base}api: wave.v1\nexports: [wave.v1]\n"))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("already"), "{err}");
+        // A plumbing grain with no api but a secondary export is fine.
+        let g = &parse(&format!("{base}exports: [fs.v1]\n")).unwrap().grain;
+        assert_eq!(g.exports(), vec!["fs.v1"]);
     }
 
     #[test]

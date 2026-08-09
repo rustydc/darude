@@ -17,3 +17,4 @@ pub mod owners;
 pub mod share_links;
 pub mod shelves;
 pub mod users;
+pub mod volumes;

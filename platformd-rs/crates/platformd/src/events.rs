@@ -57,6 +57,9 @@ pub enum BusEvent {
     /// The egress domain ledger moved (new domain, pending prompt,
     /// approve/block, mode flip) — the egress views are stale.
     Egress,
+    /// A volume was created/renamed/deleted or its shares moved — the
+    /// /api/volumes view is stale.
+    Volume,
 }
 
 #[derive(Clone)]
@@ -168,6 +171,7 @@ struct Dirty {
     shelf: bool,
     powerbox: bool,
     egress: bool,
+    volume: bool,
     log: bool,
 }
 
@@ -180,6 +184,7 @@ impl Dirty {
             BusEvent::Shelf => self.shelf = true,
             BusEvent::Powerbox => self.powerbox = true,
             BusEvent::Egress => self.egress = true,
+            BusEvent::Volume => self.volume = true,
             BusEvent::Log(id) => {
                 if log_target == Some(id.as_str()) {
                     self.log = true;
@@ -194,6 +199,7 @@ impl Dirty {
         self.shelf = true;
         self.powerbox = true;
         self.egress = true;
+        self.volume = true;
         self.log = true;
     }
 }
@@ -271,6 +277,9 @@ async fn drive(mut c: SseConn) -> Option<(Result<Event, Infallible>, SseConn)> {
         }
         if dirty.egress {
             c.queue.push_back(Event::default().event("egress").data("{}"));
+        }
+        if dirty.volume {
+            c.queue.push_back(Event::default().event("volume").data("{}"));
         }
         if dirty.log {
             c.push_log().await;

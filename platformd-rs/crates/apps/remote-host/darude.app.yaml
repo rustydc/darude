@@ -46,6 +46,12 @@ routes:
 # "view". owner implies control (the shell console rule).
 rights: [observe, control]
 api: workspace.v1
+# A second offerable face over the SAME SSH connection (docs/fs-caps.md):
+# fs.v1 exposes the remote tree so a consumer can MOUNT it (the
+# supervisor's host-side FUSE bridge drives this face). Sharing an fs.v1
+# grant carries its own rights (read/write) and severs independently of
+# the workspace.v1 grant — one process, two capabilities.
+exports: [fs.v1]
 
 requires:
   # The reflective self-discovery handle: the durable exit-watch

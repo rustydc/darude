@@ -26,6 +26,7 @@ darude-platformd = { path = "../platformd" }
 darude-platformd-foundation = { path = "../platformd-foundation" }
 darude-broker = { path = "../broker" }
 darude-wire = { path = "../wire" }
+darude-fs = { path = "../fs" }
 darude-sandbox = { path = "../sandbox" }
 
 capnp.workspace = true

@@ -210,6 +210,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                                 events: self.sup.snapshot.bus().cloned(),
                                 public_scheme: self.sup.public_scheme.clone(),
                                 public_host: self.sup.public_host.clone(),
+                                volume_watch: Some(self.sup.volume_watch()),
                             }),
                         });
                     out.push(crate::rpc::session_pool::RequiredCap {

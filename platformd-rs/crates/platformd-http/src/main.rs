@@ -187,6 +187,19 @@ async fn run() -> Result<()> {
         });
     }
 
+    // Volume-watch sweep (docs/fs-caps.md): re-arm persisted fs.v1
+    // watches, then watch data/volumes/ host-side (inotify poke +
+    // signature-poll backstop) and fire changed subtrees through the
+    // durable trigger path. inotify gives ~sub-second latency where it
+    // works; the 10s backstop covers the gaps (unsupported fs, exhausted
+    // watch limit) and keeps the scan cost trivial.
+    {
+        let sup = supervisor.clone();
+        tokio::task::spawn_local(async move {
+            sup.volume_watch_sweep_loop(std::time::Duration::from_secs(10)).await;
+        });
+    }
+
     // Audit flush + retention. The broker buffers audit rows in memory;
     // drain them to SQLite in one batched transaction every 250ms (the
     // hot path no longer writes through per call), and prune rows past

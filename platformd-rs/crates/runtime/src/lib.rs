@@ -73,6 +73,7 @@ pub use darude_wire::trigger_v1_capnp::trigger as trigger_iface;
 pub use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
 pub use darude_wire::web_search_v1_capnp::web_search_v1;
 pub use darude_wire::workspace_v1_capnp::workspace_v1;
+pub use darude_wire::fs_v1_capnp::fs_v1;
 /// The reflective self-discovery handle (`requires: self`), re-exported
 /// so a grain using only darude_runtime can take the binding — e.g. the
 /// pull-first watch re-arm (`WatchSet::rearm_from_self`).

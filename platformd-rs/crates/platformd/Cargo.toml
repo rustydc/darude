@@ -29,6 +29,7 @@ path = "src/lib.rs"
 [dependencies]
 darude-wire = { path = "../wire" }
 darude-broker = { path = "../broker" }
+darude-fs = { path = "../fs" }
 darude-runtime = { path = "../runtime" }
 darude-sandbox = { path = "../sandbox" }
 # Foundation layer (auth/users/owners/manifest/egress/handoff/share_links),
@@ -74,6 +75,14 @@ serde_yaml.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 anyhow.workspace = true
+# Host-side fs.v1 volume watch (docs/fs-caps.md): notify wraps inotify on
+# Linux; a low-latency poke over the signature-poll backstop.
+notify = "6"
+# In-process host-side FUSE bridge for grain-served fs.v1 mounts
+# (docs/fs-caps.md): libfuse off → mount(2) syscall path (platformd runs
+# privileged in the deploy). The FUSE session runs on its own worker
+# thread and bridges to the LocalSet via a channel.
+fuser = { version = "0.14", default-features = false }
 thiserror.workspace = true
 uuid.workspace = true
 rand.workspace = true

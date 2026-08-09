@@ -43,7 +43,6 @@
 mod bridge;
 mod process;
 mod pty;
-mod search;
 mod workspace;
 
 use anyhow::{anyhow, Result};

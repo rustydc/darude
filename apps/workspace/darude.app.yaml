@@ -100,6 +100,18 @@ requires:
     # pushes. Declaring write here would make read-only repos
     # unbindable, contradicting "read → clone" above.
     rights: [read]
+  # An optional mounted filesystem (docs/fs-caps.md): bind a platform
+  # volume OR a grain-served fs.v1 (e.g. the remote-host sshfs provider)
+  # and it appears at /mnt inside the shell — the agent reads and edits
+  # real files with ordinary tools, mmap included. Unbound by default
+  # (the fail-closed empty-path shape); bind by hand or via the
+  # powerbox. read → ro mount, write → rw. A volume binds as a plain
+  # kernel bind mount; a grain-served provider rides the supervisor's
+  # host-side FUSE bridge.
+  mnt:
+    interface: fs.v1
+    mount: /mnt
+    rights: [read]
   # Egress for the shell's toolchain (apt/cargo/npm). The image bytes
   # come from the local archive, so the control plane needs no egress
   # to stage.

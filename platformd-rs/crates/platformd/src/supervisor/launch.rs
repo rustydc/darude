@@ -116,6 +116,7 @@ impl Supervisor {
                 self.snapshot.bus().cloned().map(|b| (b, row.id.clone())),
             )),
             started_at: std::time::Instant::now(),
+            fuse_bridges: RefCell::new(Vec::new()),
         });
         self.state.borrow_mut().insert(row.id.clone(), state.clone());
         self.push_snapshot(&row.id);
@@ -434,6 +435,22 @@ impl Supervisor {
             .image_archive()
             .map(|rel| self.workspace_root.join(&app_dir_rel).join(rel));
         let bridged = proxied_egress || image_ingress;
+        // The mount plane (docs/fs-caps.md): each manifest requires slot
+        // that declares `mount:` and is bound to a live volume grant
+        // (the grant's `logical` names the slot) becomes a bind mount —
+        // read-only unless the grant carries 'write'. Resolved at
+        // launch, so a sever applies on the next restart (the
+        // documented bind-mount revocation semantic).
+        let volume_binds = self.volume_binds(&row.id, &grain);
+        // The grain-served leg of the same plane: a `mount:` slot bound
+        // to a provider grain's fs.v1 (not a volume) becomes a host-side
+        // FUSE bridge we bind in the same way (docs/fs-caps.md). The
+        // handles keep those mounts up for the life of the sandbox; the
+        // reap task drops them once the child exits.
+        let (fs_bridge_binds, fs_bridge_handles) = self.fs_bridge_binds(&row.id, &grain).await;
+        *state.fuse_bridges.borrow_mut() = fs_bridge_handles;
+        let mut all_binds = volume_binds;
+        all_binds.extend(fs_bridge_binds);
         let mut cmd = match runtime {
             Runtime::Runsc => self.build_gvisor_command(
                 &row,
@@ -445,6 +462,7 @@ impl Supervisor {
                 grain.runtime.image(),
                 image_archive_abs.as_deref(),
                 &grain.caps,
+                &all_binds,
             ).await?,
             Runtime::Crun => self.build_crun_command(
                 &row,
@@ -456,6 +474,7 @@ impl Supervisor {
                 grain.runtime.image(),
                 image_archive_abs.as_deref(),
                 &grain.caps,
+                &all_binds,
             ).await?,
         };
         let spawn_what = match runtime {
@@ -645,6 +664,13 @@ impl Supervisor {
                 *s.status.borrow_mut() = InstanceStatus::Stopped;
                 *s.pid.borrow_mut() = None;
                 *s.kill_deadline.borrow_mut() = None;
+                // The sandbox (the FUSE client) is gone: drop this grain's
+                // host-side fs.v1 bridges now (docs/fs-caps.md, teardown
+                // invariant). Safe here — no in-flight FUSE op can deadlock
+                // the LocalSet — and before any restart re-mounts. Runs on
+                // the LocalSet, single-threaded w.r.t. start_instance, so
+                // it can't race a re-mount.
+                s.fuse_bridges.borrow_mut().clear();
                 s.status_change.notify_waiters();
                 // Mirror Stopped into the read snapshot so /api/instances
                 // reflects a hibernated/stopped grain (start_instance and
@@ -674,6 +700,208 @@ impl Supervisor {
     /// listens on `127.0.0.1` (gVisor's netstack `lo`, up under
     /// `--network=none`) and splices to the host UDS through `--host-uds=all`.
     /// The grain's `HTTP(S)_PROXY` points at the bridge. (docs/isolation-tiers.md)
+    /// Resolve the mount-plane binds for an instance: manifest requires
+    /// slots with `mount:` matched against the instance's live volume
+    /// grants by slot name. An unbound or severed slot simply doesn't
+    /// mount (the app sees an empty path where it declared one — the
+    /// fail-closed shape); a mount on a non-fs.v1 slot is a manifest
+    /// smell we warn about and skip.
+    fn volume_binds(&self, instance_id: &str, grain: &crate::manifest::GrainConfig) -> Vec<OciBind> {
+        let grants =
+            match crate::volumes::live_volume_grants_for_instance(&self.broker, &self.db, instance_id)
+            {
+                Ok(g) => g,
+                Err(e) => {
+                    tracing::warn!(instance = %instance_id, error = %e, "volume grant lookup failed");
+                    return Vec::new();
+                }
+            };
+        let mut out = Vec::new();
+        for (slot, req) in &grain.requires {
+            let crate::manifest::Requirement::Interface { interface, mount: Some(mount), .. } = req
+            else {
+                continue;
+            };
+            if interface != crate::volumes::FS_IFACE {
+                tracing::warn!(
+                    instance = %instance_id, slot = %slot, interface = %interface,
+                    "mount: declared on a non-fs.v1 slot; ignored"
+                );
+                continue;
+            }
+            let Some(g) = grants.iter().find(|g| g.slot.as_deref() == Some(slot.as_str())) else {
+                tracing::info!(instance = %instance_id, slot = %slot, "mount slot unbound; skipping");
+                continue;
+            };
+            let source = crate::volumes::volume_dir(&self.data_dir, &g.volume_id);
+            if !source.is_dir() {
+                tracing::warn!(
+                    instance = %instance_id, slot = %slot, volume = %g.volume_id,
+                    "volume dir missing; skipping mount"
+                );
+                continue;
+            }
+            let readonly = !g.rights.iter().any(|r| r == crate::volumes::RIGHT_WRITE);
+            tracing::info!(
+                instance = %instance_id, slot = %slot, volume = %g.volume_id,
+                mount = %mount, readonly, "mounting volume"
+            );
+            out.push(OciBind { source, destination: mount.clone(), readonly });
+        }
+        out
+    }
+
+    /// Resolve a grain-served fs.v1 provider's face into a client the
+    /// FUSE bridge drives. The client is a generic caretaker over a
+    /// LazyProvider::direct, so every FUSE op re-resolves the provider —
+    /// waking it if hibernated, surviving its restart — and sever-checks
+    /// + audits like any cross-grain call (the "wake-on-call caretaker"
+    /// the bridge doc-comment expects). Dials the provider as the grant's
+    /// offerer, mirroring self_cap::vend_grant's principal rule.
+    async fn resolve_fs_provider(
+        self: &Rc<Self>,
+        grant: &crate::volumes::InstanceFsGrant,
+        consumer_id: &str,
+    ) -> Result<darude_wire::fs_v1_capnp::fs_v1::Client> {
+        use capnp::capability::FromClientHook;
+        let row = self
+            .broker
+            .get_capability(&grant.cap_id)?
+            .ok_or_else(|| anyhow!("fs.v1 grant {} row is gone", grant.cap_id))?;
+        let principal = match grant.offerer.as_deref() {
+            Some(u) if !u.is_empty() => crate::rpc::session_pool::PrincipalKey {
+                username: u.to_string(),
+                display_name: crate::rpc::offer::lookup_display_name(&self.db, u)
+                    .unwrap_or_default(),
+            },
+            _ => crate::rpc::session_pool::PrincipalKey::anonymous(),
+        };
+        let starter: Rc<dyn InstanceStarter> =
+            Rc::new(SupervisorStarter { sup: self.clone() });
+        let provider = crate::rpc::lazy_provider::LazyProvider::direct(
+            grant.provider_id.clone(),
+            crate::volumes::FS_IFACE.to_string(),
+            starter,
+            self.sessions.clone(),
+            principal,
+            grant.rights.clone(),
+        );
+        let hook = crate::rpc::generic_caretaker::mint_caretaker(
+            &self.broker,
+            &row,
+            crate::volumes::FS_IFACE,
+            consumer_id,
+            "fs-bridge",
+            provider,
+        )
+        .ok_or_else(|| anyhow!("fs.v1 caretaker mint failed for {}", grant.provider_id))?;
+        Ok(FromClientHook::new(hook))
+    }
+
+    /// The grain-served leg of the mount plane (docs/fs-caps.md): the
+    /// complement of `volume_binds`. A `mount:` slot bound to an fs.v1
+    /// grant whose provider is another GRAIN (not a directory-backed
+    /// volume) becomes a host-side FUSE bridge over that provider's
+    /// fs.v1 face, and the mountpoint is bound into the sandbox — the
+    /// gofer then hands a gVisor consumer ordinary file semantics (mmap
+    /// included), the shape the FUSE spikes settled on. Read-only in v1.
+    ///
+    /// Fail-closed per slot, exactly like `volume_binds`: a resolve or
+    /// mount failure logs and skips (the app sees an empty path), never
+    /// blocking the launch — including where the host lacks `/dev/fuse`
+    /// or `CAP_SYS_ADMIN`, so a platform that can't FUSE degrades to "no
+    /// mount" rather than "no boot". Returns the binds plus the live
+    /// handles the caller stashes on InstanceState; the reap task drops
+    /// them once the sandbox (the FUSE client) is gone.
+    async fn fs_bridge_binds(
+        self: &Rc<Self>,
+        instance_id: &str,
+        grain: &crate::manifest::GrainConfig,
+    ) -> (Vec<OciBind>, Vec<super::fs_bridge::FsBridgeHandle>) {
+        let grants = match crate::volumes::live_grain_fs_grants_for_instance(
+            &self.broker,
+            &self.db,
+            instance_id,
+        ) {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::warn!(instance = %instance_id, error = %e, "grain fs.v1 grant lookup failed");
+                return (Vec::new(), Vec::new());
+            }
+        };
+        let mut binds = Vec::new();
+        let mut handles = Vec::new();
+        for (slot, req) in &grain.requires {
+            let crate::manifest::Requirement::Interface { interface, mount: Some(mount), .. } = req
+            else {
+                continue;
+            };
+            if interface != crate::volumes::FS_IFACE {
+                // A non-fs.v1 `mount:` is already warned about in volume_binds.
+                continue;
+            }
+            // Only slots bound to a GRAIN-served grant land here; a slot
+            // bound to a volume (or unbound) is volume_binds' business.
+            let Some(g) = grants.iter().find(|g| g.slot.as_deref() == Some(slot.as_str())) else {
+                continue;
+            };
+            let client = match self.resolve_fs_provider(g, instance_id).await {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(
+                        instance = %instance_id, slot = %slot, provider = %g.provider_id,
+                        error = %e, "fs-bridge: resolve provider failed; skipping mount"
+                    );
+                    continue;
+                }
+            };
+            // Host-side mountpoint, OUTSIDE the run-dir bind: a dedicated
+            // per-instance fs-mounts/<slot> dir we bind into the sandbox
+            // at the manifest's `mount:` path. Clear a stale one from a
+            // prior boot first (the previous mount was already torn down
+            // in that boot's reap).
+            let mountpoint = self
+                .data_dir
+                .join("instances")
+                .join(instance_id)
+                .join("fs-mounts")
+                .join(slot);
+            let _ = std::fs::remove_dir_all(&mountpoint);
+            // The mount's rw/ro mode follows the grant's mutate right,
+            // exactly like a volume bind: a read-only grant mounts ro
+            // (and binds ro), a write grant mounts rw. The bridge serves
+            // the write plane over fs.v1's writeFile/mkdir/remove/rename.
+            // `write` is fs.v1/volume vocabulary; `control` is the mutate
+            // right of a workspace-family provider (remote-host) serving
+            // fs.v1 as a second face — accept either (docs/fs-caps.md).
+            let writable = g
+                .rights
+                .iter()
+                .any(|r| r == crate::volumes::RIGHT_WRITE || r == "control");
+            match super::fs_bridge::mount(client, mountpoint.clone(), writable) {
+                Ok(handle) => {
+                    tracing::info!(
+                        instance = %instance_id, slot = %slot, provider = %g.provider_id,
+                        mount = %mount, writable, "fs-bridge: grain-served fs.v1 mounted"
+                    );
+                    binds.push(OciBind {
+                        source: mountpoint,
+                        destination: mount.clone(),
+                        readonly: !writable,
+                    });
+                    handles.push(handle);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        instance = %instance_id, slot = %slot, error = %e,
+                        "fs-bridge: mount failed; skipping (needs /dev/fuse + CAP_SYS_ADMIN host-side)"
+                    );
+                }
+            }
+        }
+        (binds, handles)
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn build_gvisor_command(
         &self,
@@ -688,6 +916,7 @@ impl Supervisor {
         image: &str,
         image_archive: Option<&std::path::Path>,
         caps: &[String],
+        volume_binds: &[OciBind],
     ) -> Result<tokio::process::Command> {
         // The bundle (config.json + the overlay upper) lives under the
         // instance run dir; the unpacked image is the rootfs.
@@ -713,7 +942,7 @@ impl Supervisor {
             .with_context(|| format!("instance {}: stage image rootfs task", row.id))?
             .with_context(|| format!("instance {}: stage image rootfs", row.id))?
         };
-        let mut spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, bridged, caps)
+        let mut spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, bridged, caps, volume_binds)
             .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
         let overlay =
             std::env::var("DARUDE_RUNSC_OVERLAY").unwrap_or_else(|_| "root:memory".into());
@@ -917,6 +1146,7 @@ impl Supervisor {
         image: &str,
         image_archive: Option<&std::path::Path>,
         caps: &[String],
+        volume_binds: &[OciBind],
     ) -> Result<tokio::process::Command> {
         let bundle = run_dir.join("oci-bundle");
         let _ = std::fs::remove_dir_all(&bundle);
@@ -951,7 +1181,7 @@ impl Supervisor {
                 .with_context(|| format!("instance {}: clone image rootfs", row.id))?;
         }
 
-        let mut spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, bridged, caps)
+        let mut spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, bridged, caps, volume_binds)
             .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
 
         // Resource caps: enforced only where crun can place a cgroup. Mirror the
@@ -1219,6 +1449,7 @@ impl Supervisor {
 /// private storage and `HOME`, so an app's caches/config survive restarts even
 /// though the image root is overlay-ephemeral. Pure but for the bind-source
 /// existence check.
+#[allow(clippy::too_many_arguments)]
 pub(super) fn gvisor_oci_spec_image(
     rootfs: PathBuf,
     command: &[String],
@@ -1227,6 +1458,7 @@ pub(super) fn gvisor_oci_spec_image(
     state_dir: &std::path::Path,
     bridged: bool,
     caps: &[String],
+    volume_binds: &[OciBind],
 ) -> std::result::Result<OciGrainSpec, String> {
     if command.is_empty() {
         return Err(
@@ -1243,6 +1475,10 @@ pub(super) fn gvisor_oci_spec_image(
             readonly: false,
         },
     ];
+    // The mount plane (docs/fs-caps.md): volume-backed requires slots,
+    // resolved by the caller. Under gVisor the gofer mediates these
+    // exactly like the state dir; `readonly` is kernel-enforced.
+    binds.extend_from_slice(volume_binds);
 
     // A bridged image grain (proxied egress and/or http ingress) is launched
     // under the static bridge: the spawn path has already wrapped argv as
