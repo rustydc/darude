@@ -115,6 +115,21 @@ thread_local! {
     static WRAP_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
+/// What the eager crossing-time save learns from the provider
+/// (docs/membrane-completion.md, stage 3): the recreate key plus the
+/// wakeup policy and display name the provider's `save()` response
+/// carries. Armed on the caretaker so (a) a failed captured forward can
+/// restore-and-retry, and (b) a later holder-side `save()` is served
+/// locally — no provider round trip, and it works even after the
+/// captured session died.
+#[derive(Clone)]
+struct EagerSave {
+    key: Vec<u8>,
+    policy_kind: darude_wire::persistent_capnp::wakeup_policy::Kind,
+    interval_ms: u32,
+    name: String,
+}
+
 /// Field name for diagnostics; empty on any error.
 fn field_label(field: Field) -> String {
     field
@@ -225,16 +240,25 @@ fn persistent_type_id() -> u64 {
 fn policy_to_db(
     p: darude_wire::persistent_capnp::wakeup_policy::Reader<'_>,
 ) -> Result<(&'static str, Option<i64>), Error> {
-    use darude_wire::persistent_capnp::wakeup_policy::Kind;
     let kind = p
         .get_kind()
         .map_err(|_| Error::failed("save: unknown wakeup policy kind".into()))?;
-    Ok(match kind {
+    Ok(kind_to_db(kind, p.get_interval_ms()))
+}
+
+/// The value-form core of `policy_to_db`, shared with the armed-cell
+/// save path (which stores the kind, not a reader).
+fn kind_to_db(
+    kind: darude_wire::persistent_capnp::wakeup_policy::Kind,
+    interval_ms: u32,
+) -> (&'static str, Option<i64>) {
+    use darude_wire::persistent_capnp::wakeup_policy::Kind;
+    match kind {
         Kind::Immediate => ("immediate", None),
-        Kind::Debounce => ("debounce", Some(p.get_interval_ms() as i64)),
-        Kind::Digest => ("digest", Some(p.get_interval_ms() as i64)),
+        Kind::Debounce => ("debounce", Some(interval_ms as i64)),
+        Kind::Digest => ("digest", Some(interval_ms as i64)),
         Kind::Piggyback => ("piggyback", None),
-    })
+    }
 }
 
 /// trigger.v1 Trigger type id, for the durable flip: a fire on a
@@ -280,16 +304,17 @@ pub struct GenericCaretaker {
     /// across sessions (`find_or_create_membrane_delegation`).
     delegation_cache: RefCell<HashMap<(String, String), Box<dyn ClientHook>>>,
     /// Stage 3 (docs/membrane-completion.md): the eagerly-fetched
-    /// recreate key for a CAPTURED cap — armed by the background
-    /// `Persistent.save()` the crossing fires at mint, and consulted
-    /// when a captured forward fails: the caretaker then restores the
-    /// sub-object at its host (`restorable.restore(key)`) and retries,
-    /// so provider hibernation is transparent on keyed caps without the
-    /// save dance. `Rc` because the arming task runs after the hook is
-    /// built, and because a delegation/re-mint sibling of the same
-    /// underlying cap shares the same key. None = ephemeral (today's
-    /// captured semantics).
-    eager_restore_key: Rc<RefCell<Option<Vec<u8>>>>,
+    /// recreate key (+ policy/name) for a CAPTURED cap — armed by the
+    /// background `Persistent.save()` the crossing fires at mint.
+    /// Consulted when a captured forward fails (restore the sub-object
+    /// at its host and retry — provider hibernation becomes transparent
+    /// without the save dance) and by `handle_captured_save` (a
+    /// holder-side save is served locally, no provider round trip).
+    /// `Rc` because the arming task runs after the hook is built, and
+    /// because a delegation/re-mint sibling of the same underlying cap
+    /// shares the same key. None = ephemeral (today's captured
+    /// semantics).
+    eager_restore_key: Rc<RefCell<Option<EagerSave>>>,
     /// The durable flip (docs/durable-held-caps.md): once a CAPTURED cap
     /// has been save()d, this holds a `DurableTriggerHook` for the minted
     /// token, and `call` routes trigger.v1 fires + Persistent calls
@@ -516,22 +541,45 @@ impl GenericCaretakerHook {
         use darude_wire::persistent_capnp::persistent;
         let me = self.clone();
         Promise::from_future(async move {
-            let (upstream, _busy) = me.inner.provider.resolve().await.map_err(|e| {
-                Error::failed(format!("captured save: provider resolution failed: {e}"))
-            })?;
-            let client: persistent::Client = FromClientHook::new(upstream);
-            let resp = client.save_request().send().promise.await?;
-            let r = resp.get()?;
-            // The provider returns its sub-object's RECREATE KEY (objectId) in
-            // the `token` Data field — NOT a SturdyRef token. The platform mints
-            // the real token below, binding (provider, interface, objectId).
-            let object_id = r.get_token()?;
-            let policy = r.get_policy()?;
-            // The provider's suggested display name for this sub-object
-            // (advisory; empty if it offered none).
-            let offered_name = r.get_name().ok().and_then(|t| t.to_str().ok()).unwrap_or("").to_string();
-            let (kind, interval) = policy_to_db(policy)?;
-            let object_id_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(object_id);
+            // The armed eager save serves the whole request LOCALLY: the
+            // crossing already asked the provider for (key, policy, name),
+            // so a holder-side save needs no provider round trip — and
+            // succeeds even after the captured session died, which the
+            // forward below cannot. This is the "save() becomes free"
+            // half of docs/membrane-completion.md stage 3.
+            let armed = me.inner.eager_restore_key.borrow().clone();
+            let (key_bytes, kind_enum, interval_ms, offered_name) = match armed {
+                Some(es) => (es.key, es.policy_kind, es.interval_ms, es.name),
+                None => {
+                    let (upstream, _busy) = me.inner.provider.resolve().await.map_err(|e| {
+                        Error::failed(format!("captured save: provider resolution failed: {e}"))
+                    })?;
+                    let client: persistent::Client = FromClientHook::new(upstream);
+                    let resp = client.save_request().send().promise.await?;
+                    let r = resp.get()?;
+                    // The provider returns its sub-object's RECREATE KEY
+                    // (objectId) in the `token` Data field — NOT a SturdyRef
+                    // token. The platform mints the real token below, binding
+                    // (provider, interface, objectId).
+                    let key = r.get_token()?.to_vec();
+                    let policy = r.get_policy()?;
+                    let kind = policy.get_kind().map_err(|_| {
+                        Error::failed("captured save: unknown policy kind".into())
+                    })?;
+                    // The provider's suggested display name for this
+                    // sub-object (advisory; empty if it offered none).
+                    let name = r
+                        .get_name()
+                        .ok()
+                        .and_then(|t| t.to_str().ok())
+                        .unwrap_or("")
+                        .to_string();
+                    (key, kind, policy.get_interval_ms(), name)
+                }
+            };
+            let (kind, interval) = kind_to_db(kind_enum, interval_ms);
+            let object_id_b64 =
+                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&key_bytes);
             // Who HOSTS the captured cap (the grain restore dials, and the
             // token's owner) is the vat the raw hook actually points into,
             // tracked across nested crossings; who HOLDS it (the saved_caps
@@ -583,12 +631,9 @@ impl GenericCaretakerHook {
             // The provider's offered name, so the holder learns the label the
             // platform recorded for its discovery walk.
             out.set_name(&offered_name);
-            let kind_enum = policy
-                .get_kind()
-                .map_err(|_| Error::failed("captured save: unknown policy kind".into()))?;
             let mut pout = out.reborrow().init_policy();
             pout.set_kind(kind_enum);
-            pout.set_interval_ms(policy.get_interval_ms());
+            pout.set_interval_ms(interval_ms);
             Ok(())
         })
     }
@@ -908,29 +953,10 @@ impl GenericCaretakerHook {
                 self.inner.interface
             )));
         }
-        let child_id = self
-            .inner
-            .broker
-            .grant_capability(&GrantParams {
-                subject_id: self.inner.subject_id.clone(),
-                // Best-effort object label: the grain that vended it.
-                object_id: self.inner.provider.provider_id.clone(),
-                rights: Vec::new(),
-                parent_id: Some(self.inner.capability_id.clone()),
-                logical: None,
-                display_tag: None,
-                offerer_username: None,
-                // A cap re-wrapped as it crosses the membrane carries no
-                // powerbox offer label (it isn't a user-driven offer).
-                offer_label: None,
-                offer_interface: None,
-            })
-            .map_err(|e| Error::failed(format!("wrap returned cap: {e}")))?;
-        let raw_for_eager = raw.add_ref();
-        let provider = self.inner.provider.with_captured(interface.clone(), raw);
         // Vat propagation (see the field docs): a results cap comes from
         // this caretaker's upstream vat and is held by its caller; a
-        // params cap is the mirror image.
+        // params cap is the mirror image. Computed before the mint so the
+        // row can record the cap's true HOST.
         let (upstream_vat, caller_vat) = match origin {
             CapOrigin::Provider => {
                 (self.inner.upstream_vat.clone(), self.inner.caller_vat.clone())
@@ -939,6 +965,31 @@ impl GenericCaretakerHook {
                 (self.inner.caller_vat.clone(), self.inner.upstream_vat.clone())
             }
         };
+        let child_id = self
+            .inner
+            .broker
+            .grant_capability(&GrantParams {
+                subject_id: self.inner.subject_id.clone(),
+                // The cap's HOSTING vat — the grain a restore must dial
+                // (NOT the crossing channel's provider, which differs for
+                // a params-crossed cap). What makes the row a complete
+                // rebuild recipe once the eager save lands its key.
+                object_id: upstream_vat.clone(),
+                rights: Vec::new(),
+                parent_id: Some(self.inner.capability_id.clone()),
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                // A cap re-wrapped as it crosses the membrane carries no
+                // powerbox offer label (it isn't a user-driven offer).
+                offer_label: None,
+                // What the row vends, so the holder's discovery walk can
+                // list and re-vend it after a restart.
+                offer_interface: Some(interface.clone()),
+            })
+            .map_err(|e| Error::failed(format!("wrap returned cap: {e}")))?;
+        let raw_for_eager = raw.add_ref();
+        let provider = self.inner.provider.with_captured(interface.clone(), raw);
         // Stage 3 (docs/membrane-completion.md): eagerly ask the crossing
         // cap for its recreate key via the provider's own
         // Persistent.save(), detached so the crossing never waits on it.
@@ -947,13 +998,14 @@ impl GenericCaretakerHook {
         // on the row (the durable rebuild recipe). A cap that doesn't
         // implement Persistent stays captured — the honest escape hatch
         // for genuinely session-bound objects (sinks, cursors).
-        let eager_cell: Rc<RefCell<Option<Vec<u8>>>> = Rc::new(RefCell::new(None));
+        let eager_cell: Rc<RefCell<Option<EagerSave>>> = Rc::new(RefCell::new(None));
         {
             let broker = self.inner.broker.clone();
             let row = child_id.clone();
             let cell = eager_cell.clone();
             tokio::task::spawn_local(async move {
                 use darude_wire::persistent_capnp::persistent;
+                use darude_wire::persistent_capnp::wakeup_policy::Kind;
                 let p: persistent::Client = FromClientHook::new(raw_for_eager);
                 let Ok(resp) = p.save_request().send().promise.await else {
                     return; // unimplemented / refused → ephemeral
@@ -963,7 +1015,23 @@ impl GenericCaretakerHook {
                 if tok.is_empty() {
                     return;
                 }
-                *cell.borrow_mut() = Some(tok.to_vec());
+                let (policy_kind, interval_ms) = reader
+                    .get_policy()
+                    .ok()
+                    .map(|p| (p.get_kind().unwrap_or(Kind::Immediate), p.get_interval_ms()))
+                    .unwrap_or((Kind::Immediate, 0));
+                let name = reader
+                    .get_name()
+                    .ok()
+                    .and_then(|t| t.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                *cell.borrow_mut() = Some(EagerSave {
+                    key: tok.to_vec(),
+                    policy_kind,
+                    interval_ms,
+                    name,
+                });
                 if let Err(e) = broker.set_restore_key(&row, tok) {
                     tracing::warn!(error = %e, "eager restore key: record failed");
                 }
@@ -1099,6 +1167,7 @@ impl GenericCaretakerHook {
                 &passed.inner.capability_id,
                 &destination,
                 &passed.inner.upstream_vat,
+                Some(&passed.inner.interface),
             )
             .map_err(|e| Error::failed(format!("delegate crossing cap: {e}")))?;
         let child = GenericCaretaker {
@@ -1384,10 +1453,10 @@ impl ClientHook for GenericCaretakerHook {
             // and retry once. Direct caretakers never take this path —
             // their resolve() already re-dials fresh sessions.
             if send_result.is_err() && me.inner.provider.captured.is_some() {
-                let key = me.inner.eager_restore_key.borrow().clone();
-                if let Some(restore_key) = key {
+                let armed = me.inner.eager_restore_key.borrow().clone();
+                if let Some(es) = armed {
                     match me
-                        .restore_retry(interface_id, method_id, &*params, param_schema, &restore_key)
+                        .restore_retry(interface_id, method_id, &*params, param_schema, &es.key)
                         .await
                     {
                         Ok(resp) => {
@@ -3093,7 +3162,12 @@ mod tests {
                 provider,
                 wrap_cache: RefCell::new(HashMap::new()),
                 delegation_cache: RefCell::new(HashMap::new()),
-                eager_restore_key: Rc::new(RefCell::new(Some(b"rebuild:tool".to_vec()))),
+                eager_restore_key: Rc::new(RefCell::new(Some(EagerSave {
+                    key: b"rebuild:tool".to_vec(),
+                    policy_kind: darude_wire::persistent_capnp::wakeup_policy::Kind::Immediate,
+                    interval_ms: 0,
+                    name: String::new(),
+                }))),
                 durable: RefCell::new(None),
                 upstream_vat: "toolhost".into(),
                 caller_vat: "chat".into(),
@@ -3114,6 +3188,22 @@ mod tests {
             );
             // One clean invoked/ok pair — the retry is invisible to audit.
             assert_eq!(audit_count(&broker, &root, "llm.chat.v1#"), 2);
+
+            // save() is served from the armed cell — no provider round
+            // trip, so it succeeds even though the captured session is
+            // dead AND DeadLlm never implemented save() ("save() becomes
+            // free", docs/membrane-completion.md).
+            let p: persistent::Client = FromClientHook::new(llm.into_client_hook());
+            let saved = p
+                .save_request()
+                .send()
+                .promise
+                .await
+                .expect("armed save must not need the provider");
+            assert!(
+                !saved.get().unwrap().get_token().unwrap().is_empty(),
+                "armed save mints a real SturdyRef token"
+            );
         });
     }
 

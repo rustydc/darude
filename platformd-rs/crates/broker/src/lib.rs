@@ -776,12 +776,15 @@ impl Broker {
     /// passer. Rights copy verbatim from the parent row: a bare pass
     /// can't widen and doesn't attenuate. Deduped durably: the same
     /// (cap, destination) pair reuses its live row across sessions and
-    /// hibernation cycles.
+    /// hibernation cycles. `offer_interface` records what the row vends
+    /// (the passed caretaker's interface) so the holder's discovery
+    /// walk can list and re-vend it after a restart.
     pub fn find_or_create_membrane_delegation(
         &self,
         parent_cap_id: &str,
         subject_id: &str,
         object_id: &str,
+        offer_interface: Option<&str>,
     ) -> Result<String> {
         let existing: Option<String> = self.db.with(|c| {
             c.query_row(
@@ -823,7 +826,7 @@ impl Broker {
             display_tag: Some(Self::MEMBRANE_PASS_TAG.into()),
             offerer_username: None,
             offer_label: None,
-            offer_interface: None,
+            offer_interface: offer_interface.map(Into::into),
         })
     }
 
@@ -853,6 +856,41 @@ impl Broker {
             .optional()
         })?;
         Ok(key.flatten())
+    }
+
+    /// The recreate key governing `cap_id`: its own, else the nearest
+    /// ancestor's — a delegation row wraps the SAME underlying cap as
+    /// the row it chains under, so an ancestor's key rebuilds it too
+    /// (and the eager save may land on the wrap row after a delegation
+    /// child was minted). The `observer_for` chain pattern.
+    pub fn restore_key_for(&self, cap_id: &str) -> Result<Option<Vec<u8>>> {
+        let chain: Vec<String> = {
+            let inner = self.inner.read().unwrap();
+            let mut chain = Vec::new();
+            let mut seen = HashSet::new();
+            let mut cur = cap_id.to_string();
+            while seen.insert(cur.clone()) && chain.len() < Self::MAX_SEVER_WALK {
+                chain.push(cur.clone());
+                match inner.parent_of.get(&cur) {
+                    Some(p) => cur = p.clone(),
+                    None => break,
+                }
+            }
+            chain
+        };
+        let keys: HashMap<String, Vec<u8>> = self.db.with(|c| -> Result<_> {
+            let placeholders = vec!["?"; chain.len()].join(",");
+            let sql = format!(
+                "SELECT id, restore_key FROM capabilities
+                 WHERE id IN ({placeholders}) AND restore_key IS NOT NULL"
+            );
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chain.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
+        })?;
+        Ok(chain.into_iter().find_map(|id| keys.get(&id).cloned()))
     }
 
     /// Sever a capability. Subsequent calls to caretakers for this cap

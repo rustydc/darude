@@ -1,13 +1,16 @@
 # Membrane completion: every wire cap is a durable row
 
-**Status:** implemented (core), staged in this order: Stage 1
-(sever-time subtree expansion), Stage 2 (delegation rows for branded
-caps crossing the membrane, with the **generalized unwrap** — see
-below), and Stage 3's mechanism (eager recreate keys at crossing +
-restore-and-retry on a dead captured session). Stage 3's tail —
-retention/`save()`-as-flag, holder-side re-vend of keyed rows through
-`Self.held()` after the *holder's* restart, and key-stability guidance
-in grain-authoring.md — is designed here, not yet built.
+**Status:** implemented, staged in this order: Stage 1 (sever-time
+subtree expansion), Stage 2 (delegation rows for branded caps crossing
+the membrane, with the **generalized unwrap** — see below), and Stage
+3 (eager recreate keys at crossing, restore-and-retry on a dead
+captured session, `save()` served locally from the armed key, and
+holder-side re-vend of keyed rows through the discovery walk).
+Key-stability guidance lives in grain-authoring.md §5. Still open:
+pruning keyed rows whose restore fails permanently (today they fail on
+use, like severed caps, but are not GC'd), and folding the saved-token
+vend path into the keyed-row vend path (two restore-backed vends
+remain: `vend_saved` for tokens, `vend_grant` for keyed rows).
 
 The platform's stated invariant (docs/cap-lifecycle.md) is:
 
@@ -181,41 +184,49 @@ The "captured" limitation in `generic_caretaker.rs`'s
 known-limitations block is closed for keyed caps: provider hibernation
 becomes transparent without anyone running the save dance.
 
-The designed-but-not-yet-built tail:
+**`save()` is served from the armed key.** The eager save captures the
+provider's whole answer — key, wakeup policy, display name — so a
+holder-side `Persistent.save()` on an armed caretaker mints its
+SturdyRef and records the saved_cap *locally*: no provider round trip,
+and it succeeds even after the captured session died (the forward
+could not). The forward remains as the fallback for a save that races
+ahead of the arming. The two-lifetimes rule from durable-held-caps.md
+survives untouched: every cap is born *rehydratable*, but retention —
+the saved_caps registry, wake policies, `forget()` — stays an explicit
+act.
 
-- **`save()` becomes a retention flag.** The two-lifetimes rule from
-  durable-held-caps.md survives — it must, because a hibernated
-  holder's dropped wrapper is still indistinguishable from an
-  unsubscribe. Every cap is born *rehydratable*, but a crossing row's
-  default lifetime stays session-ish; `save()` — now a free, local,
-  infallible flag-flip on a row the platform already holds — is what
-  marks "keep this across my naps", and `forget()`/sever end it.
-  Rehydratability is a property of the wire form; retention stays an
-  explicit act.
+**Holder-side re-vend.** A keyed crossing row is a complete rebuild
+recipe: `object_id` records the cap's HOSTING vat (not the crossing
+channel's provider), `offer_interface` records what it vends, and
+`restore_key` how to rebuild it — an ancestor's key counts, since a
+delegation chain wraps one underlying cap
+(`Broker::restore_key_for`). The discovery walk lists such a row like
+any grant, and `vend_grant` vends it RESTORE-BACKED (the saved-cap
+shape), so after the *holder's* restart it re-pulls the cap and the
+first call restores at the host. Both sides of hibernation are now
+symmetric: holder re-pulls, provider re-wakes.
+
+**Retention, decided:** crossing rows are the delegation ledger — they
+live until severed, like offer rows, bounded by distinct
+(cap, destination) pairs via the durable dedup. There is no
+session-scoped sweeping; a row whose restore fails permanently fails
+on use (the same surface as sever) and pruning those is the one open
+lifecycle item.
+
 - **Failure is the existing failure.** Restore already fails (deleted
   object, state gone) and dead tokens are already GC'd on failed
   fires. Eager keys move those failures to arbitrary call sites — but
   call sites already handle exactly this class, because sever surfaces
   there. "Gone" and "severed" become one call-time error family.
 - **Keys are a compatibility surface.** A key minted by package v1
-  must restore under package v2 — keys need the same stability
-  discipline as schemas (stable names, not memory addresses; version
-  them if the shape changes). One paragraph for
-  `grain-authoring.md` when this lands.
+  must restore under package v2 — stability discipline lives in
+  `grain-authoring.md` §5.
 
-- **Holder-side re-vend.** A keyed crossing row is now a complete
-  rebuild recipe (`restore_key` + the row's provenance), so after the
-  *holder's* restart it can be re-vended through `Self.held()` as a
-  restore-backed entry — the same shape saved caps already take. Not
-  wired yet; today the key only powers the in-session retry.
-
-What the full Stage 3 retires: the `save()`-forward RPC
-(Mechanism 1a), the remaining specialness of saved caps in discovery
-(a passed cap, a saved cap, and a granted cap become the same thing —
-a row with a rebuild recipe, listed by `Self.held()`, re-pulled after
-the holder's restart), and — combined with Stage 2 — the asymmetry
-between the two sides of hibernation: holder re-pulls, provider
-re-wakes.
+What Stage 3 retires: the `save()`-forward RPC as the common path
+(Mechanism 1a survives only as the unarmed fallback), and the
+specialness of captured caps — a passed cap, a saved cap, and a
+granted cap are now the same thing: a row with a rebuild recipe,
+listed by the discovery walk, re-pulled after the holder's restart.
 
 ## Hazards, written down
 

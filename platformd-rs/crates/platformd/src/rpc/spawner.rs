@@ -1134,6 +1134,7 @@ async fn do_spawn(
         offer_interface: None,
         created_at: 0,
         expires_at: None,
+        restore_key: None,
         revoked_at: None,
     };
     let lp = LazyProvider::direct(
