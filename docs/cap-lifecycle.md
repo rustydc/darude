@@ -66,7 +66,8 @@ is transitive down `parent_id` chains.
 | Agent share delivery (`http.rs::deliver_to_bound_grain`) | **the agent's share cap** — sever the share, the delivery dies | `offerer_username: agent handle` |
 | Launch-time wiring (`from:` cluster wires, `offer_to:` auto-offers, `install.rs`) | platform-rooted | `display_tag: cluster-wire` / pinned offer |
 | `spawn.v1` (`rpc/spawner.rs::do_spawn`) | **the spawner's authority cap** — severing the spawner cascades to everything it spawned | `display_tag: spawn:<pkg8>` |
-| Membrane crossing (a cap passed through a caretaker call, `generic_caretaker.rs`) | the cap it crossed through; deduped by cap identity | re-wrapped child row |
+| Membrane crossing, raw cap (a grain-local object passed through a caretaker call, `generic_caretaker.rs`) | the cap it crossed through; deduped by cap identity | re-wrapped child row |
+| Membrane crossing, branded cap (an already-caretakered cap handed on to a third grain — docs/membrane-completion.md) | **the passed cap's own row** — re-sharing chains under the sharer; deduped durably by (row, destination) | `display_tag: membrane-pass`, rights copied verbatim; return-home / same-holder passes mint nothing |
 
 Two structural consequences worth stating plainly:
 

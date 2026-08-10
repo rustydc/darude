@@ -718,6 +718,71 @@ impl Broker {
         })
     }
 
+    /// Display tag on membrane delegation rows (a branded cap handed
+    /// grain-to-grain through a caretaker call). One vocabulary word so
+    /// the shell can render the hand-off chain.
+    pub const MEMBRANE_PASS_TAG: &'static str = "membrane-pass";
+
+    /// Find or create the DELEGATION row recording that the holder of
+    /// `parent_cap_id` passed that cap to `subject_id` through the
+    /// membrane (docs/membrane-completion.md). Parent = the passed
+    /// cap's OWN row — "re-sharing chains under the sharer" — so a
+    /// transitive sever of the original grant reaches the delegation,
+    /// and the delegation is severable alone without touching the
+    /// passer. Rights copy verbatim from the parent row: a bare pass
+    /// can't widen and doesn't attenuate. Deduped durably: the same
+    /// (cap, destination) pair reuses its live row across sessions and
+    /// hibernation cycles.
+    pub fn find_or_create_membrane_delegation(
+        &self,
+        parent_cap_id: &str,
+        subject_id: &str,
+        object_id: &str,
+    ) -> Result<String> {
+        let existing: Option<String> = self.db.with(|c| {
+            c.query_row(
+                "SELECT id FROM capabilities
+                 WHERE parent_id = ?1 AND subject_id = ?2 AND display_tag = ?3
+                   AND revoked_at IS NULL
+                 ORDER BY created_at DESC LIMIT 1",
+                params![parent_cap_id, subject_id, Self::MEMBRANE_PASS_TAG],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+        });
+        if let Some(id) = existing {
+            // The row query can't see transitive sever (revoked_at stays
+            // NULL on descendants); the in-memory set can.
+            if !self.is_severed(&id) {
+                return Ok(id);
+            }
+        }
+        let rights: Vec<String> = self
+            .db
+            .with(|c| {
+                c.query_row(
+                    "SELECT rights_json FROM capabilities WHERE id = ?1",
+                    params![parent_cap_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(anyhow::Error::from)
+            })?
+            .map(|j| serde_json::from_str(&j).unwrap_or_default())
+            .unwrap_or_default();
+        self.grant_capability(&GrantParams {
+            subject_id: subject_id.into(),
+            object_id: object_id.into(),
+            rights,
+            parent_id: Some(parent_cap_id.into()),
+            logical: None,
+            display_tag: Some(Self::MEMBRANE_PASS_TAG.into()),
+            offerer_username: None,
+            offer_label: None,
+            offer_interface: None,
+        })
+    }
+
     /// Sever a capability. Subsequent calls to caretakers for this cap
     /// — or any descendant via parent_id — will fail with
     /// CapabilityRevoked. The DATABASE marks only the directly-severed

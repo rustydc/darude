@@ -38,10 +38,17 @@
 // the membrane transitive across both returns and passed-in caps, not
 // just opaque per-call.
 //
-// A cap that is ALREADY a caretaker (a delegated cap a caller passes
-// back, or a platform cap a provider returns) is recognized via the
-// ClientHook::darude_caretaker_id extension and left untouched, so the
-// membrane never double-wraps a cap that's already inside it.
+// A cap that is ALREADY a caretaker is recognized via the
+// ClientHook::darude_caretaker_id extension and never double-wrapped —
+// but it is not always passed as-is. A branded cap handed on to a THIRD
+// grain mints a DELEGATION row (parent = the passed cap's own row,
+// subject = the destination, rights verbatim, `membrane-pass` tag) and
+// crosses as a sibling caretaker on that row forwarding to the same
+// upstream — one interposition, correctly-attributed audit, severable
+// hand-off (see delegate_branded, docs/membrane-completion.md). A cap
+// returning HOME to its hosting grain, or landing back with its current
+// holder (the loop-back shape), passes as-is: nothing to mediate,
+// nothing new to record.
 //
 // Introspection is REQUIRED, not best-effort: a forwarded call on an
 // interface with no registered schema can't be checked for caps, so
@@ -264,6 +271,14 @@ pub struct GenericCaretaker {
     /// broker row instead of minting a fresh one each crossing. Shared
     /// across hook clones via the enclosing `Rc<GenericCaretaker>`.
     wrap_cache: RefCell<HashMap<usize, Box<dyn ClientHook>>>,
+    /// Dedup for BRANDED caps crossing this caretaker (the delegation
+    /// arm — `delegate_branded`, docs/membrane-completion.md): keyed by
+    /// (passed row id, destination subject), so the same handed-on cap
+    /// reuses one delegation caretaker per crossing direction. Row ids
+    /// are UUIDs, so unlike `wrap_cache` there is no allocation-address
+    /// ABA to guard against; the broker row itself dedups durably
+    /// across sessions (`find_or_create_membrane_delegation`).
+    delegation_cache: RefCell<HashMap<(String, String), Box<dyn ClientHook>>>,
     /// The durable flip (docs/durable-held-caps.md): once a CAPTURED cap
     /// has been save()d, this holds a `DurableTriggerHook` for the minted
     /// token, and `call` routes trigger.v1 fires + Persistent calls
@@ -615,6 +630,7 @@ impl GenericCaretakerHook {
             interface: self.inner.interface.clone(),
             provider: self.inner.provider.clone(),
             wrap_cache: RefCell::new(HashMap::new()),
+            delegation_cache: RefCell::new(HashMap::new()),
             durable: RefCell::new(None),
             // A tagged child wraps the same underlying cap, so it keeps
             // the parent's vat bookkeeping.
@@ -693,8 +709,14 @@ impl GenericCaretakerHook {
                 );
                 // Already inside the membrane (e.g. a delegated cap a
                 // caller passed back, or a platform cap a provider
-                // returned): leave it as-is, don't double-wrap.
+                // returned): never double-wrap — but a hand-off to a
+                // THIRD party mints a delegation row (delegate_branded);
+                // None = pass as-is (return-home / same-holder / foreign
+                // branded hook).
                 if has_ct {
+                    if let Some(delegated) = self.delegate_branded(&hook, origin)? {
+                        builder.set_capability(field, delegated)?;
+                    }
                     return Ok(());
                 }
                 let wrapped =
@@ -713,17 +735,23 @@ impl GenericCaretakerHook {
                         brand = hook.get_brand(), has_caretaker = has_ct,
                         "rewrap: cap field"
                     );
-                    if has_ct {
-                        return Ok(());
-                    }
-                    let wrapped = self.wrap_cap(hook, 0, origin)?;
+                    let replacement = if has_ct {
+                        // Branded: a third-party hand-off mints a
+                        // delegation row; None = pass as-is.
+                        match self.delegate_branded(&hook, origin)? {
+                            Some(d) => d,
+                            None => return Ok(()),
+                        }
+                    } else {
+                        self.wrap_cap(hook, 0, origin)?
+                    };
                     // Any variant other than the one the field's type
                     // promises would drop the wrapper on the floor and
                     // leave the raw cap in the message — a silent
                     // membrane bypass. Fail closed, like List(AnyPointer).
                     match builder.reborrow().init(field)? {
                         dynamic_value::Builder::AnyPointer(mut ap) => {
-                            ap.set_as_capability(wrapped);
+                            ap.set_as_capability(replacement);
                         }
                         _ => {
                             return Err(Error::failed(format!(
@@ -804,8 +832,12 @@ impl GenericCaretakerHook {
                         brand = hook.get_brand(), has_caretaker = has_ct,
                         "rewrap: cap list element"
                     );
-                    // Already inside the membrane: don't double-wrap.
+                    // Already inside the membrane: never double-wrap, but
+                    // a third-party hand-off mints a delegation row.
                     if has_ct {
+                        if let Some(delegated) = self.delegate_branded(&hook, origin)? {
+                            list.set_capability(i, delegated)?;
+                        }
                         continue;
                     }
                     let wrapped = self.wrap_cap(hook, 0, origin)?;
@@ -853,6 +885,17 @@ impl GenericCaretakerHook {
             .then(|| darude_wire::interface_name_for_id(cap_interface_id))
             .flatten()
             .unwrap_or_else(|| self.inner.interface.clone());
+        // A cap declared as a platform-synth interface must not cross:
+        // those are launch-granted, scope-carrying managers
+        // (spawn/shelf/self/…), never legitimately handed grain-to-grain.
+        // Only a DECLARED interface id can trip this — the bare-cap
+        // fallback (id 0) names the crossing caretaker's own interface.
+        if cap_interface_id != 0 && super::is_platform_synth(&interface) {
+            return Err(Error::failed(format!(
+                "{}: refusing to pass platform interface {interface} across the membrane",
+                self.inner.interface
+            )));
+        }
         let child_id = self
             .inner
             .broker
@@ -891,6 +934,7 @@ impl GenericCaretakerHook {
             interface,
             provider,
             wrap_cache: RefCell::new(HashMap::new()),
+            delegation_cache: RefCell::new(HashMap::new()),
             durable: RefCell::new(None),
             upstream_vat,
             caller_vat,
@@ -904,6 +948,101 @@ impl GenericCaretakerHook {
             .borrow_mut()
             .insert(key, child_hook.add_ref());
         Ok(child_hook)
+    }
+
+    /// A caretaker-branded cap crossing this caretaker. The membrane
+    /// used to pass these AS-IS ("never double-wrap"), which kept the
+    /// ORIGINAL row — calls at the destination audited under the
+    /// passer's subject, no severable record of the hand-off, and
+    /// nothing for the destination's `Self.held()` to list
+    /// (docs/membrane-completion.md). Instead: mint (or reuse) a
+    /// DELEGATION row — parent = the passed cap's OWN row
+    /// ("re-sharing chains under the sharer"), subject = where the cap
+    /// lands, rights verbatim — and return a sibling caretaker on that
+    /// row that forwards to the SAME upstream as the passed caretaker.
+    /// One interposition and one audit row per call; the delegation
+    /// TREE records the chain, and a sever anywhere on it bites.
+    ///
+    /// Returns Ok(None) to pass the cap as-is, which stays correct for:
+    /// a branded hook that isn't a GenericCaretakerHook (durable
+    /// trigger wrappers, typed caretakers); a cap returning HOME to the
+    /// grain that hosts it (destination == its upstream vat — a grain
+    /// handed its own object has nothing to mediate — the membrane
+    /// unwrap-on-return rule); and a cap landing back with its current
+    /// holder (destination == its caller vat / subject — it already IS
+    /// that holder's handle; the loop-back shape the cross-connection
+    /// tests pin).
+    fn delegate_branded(
+        &self,
+        hook: &Box<dyn ClientHook>,
+        origin: CapOrigin,
+    ) -> Result<Option<Box<dyn ClientHook>>, Error> {
+        let Some(passed) = hook
+            .darude_as_any()
+            .and_then(|a| a.downcast_ref::<GenericCaretakerHook>())
+        else {
+            return Ok(None);
+        };
+        // Where the cap lands: params go to this caretaker's host,
+        // results come back to its caller (the CapOrigin vat rule).
+        let destination = match origin {
+            CapOrigin::Caller => self.inner.upstream_vat.clone(),
+            CapOrigin::Provider => self.inner.caller_vat.clone(),
+        };
+        if destination == passed.inner.upstream_vat // returning home
+            || destination == passed.inner.caller_vat // already the holder
+            || destination == passed.inner.subject_id
+        {
+            return Ok(None);
+        }
+        // Platform-synth machinery is launch-granted, scope-carrying,
+        // and never legitimately handed grain-to-grain. Refuse loudly
+        // rather than record a delegation of a platform manager.
+        if super::is_platform_synth(&passed.inner.interface) {
+            return Err(Error::failed(format!(
+                "{}: refusing to pass platform interface {} across the membrane",
+                self.inner.interface, passed.inner.interface
+            )));
+        }
+        let key = (passed.inner.capability_id.clone(), destination.clone());
+        if let Some(existing) = self.inner.delegation_cache.borrow().get(&key) {
+            return Ok(Some(existing.add_ref()));
+        }
+        WRAP_COUNT.with(|c| c.set(c.get() + 1));
+        let child_id = self
+            .inner
+            .broker
+            .find_or_create_membrane_delegation(
+                &passed.inner.capability_id,
+                &destination,
+                &passed.inner.upstream_vat,
+            )
+            .map_err(|e| Error::failed(format!("delegate crossing cap: {e}")))?;
+        let child = GenericCaretaker {
+            broker: self.inner.broker.clone(),
+            capability_id: child_id,
+            subject_id: destination.clone(),
+            session_id: self.inner.session_id.clone(),
+            interface: passed.inner.interface.clone(),
+            // The SAME LazyProvider: the delegation forwards straight to
+            // the upstream the passed caretaker resolves — never through
+            // the passed caretaker object — so the call path stays one
+            // hop and one audit row (on the delegation's own row).
+            provider: passed.inner.provider.clone(),
+            wrap_cache: RefCell::new(HashMap::new()),
+            delegation_cache: RefCell::new(HashMap::new()),
+            durable: RefCell::new(None),
+            // Same underlying cap: the host is unchanged; the holder is
+            // the destination.
+            upstream_vat: passed.inner.upstream_vat.clone(),
+            caller_vat: destination,
+        };
+        let child_hook = child.into_client_hook();
+        self.inner
+            .delegation_cache
+            .borrow_mut()
+            .insert(key, child_hook.add_ref());
+        Ok(Some(child_hook))
     }
 }
 
@@ -1171,6 +1310,13 @@ impl ClientHook for GenericCaretakerHook {
         Some(self.inner.capability_id.clone())
     }
 
+    fn darude_as_any(&self) -> Option<&dyn std::any::Any> {
+        // Lets `delegate_branded` recover the concrete caretaker when a
+        // branded cap crosses another caretaker, so the delegation child
+        // can forward to the same upstream (one interposition).
+        Some(self)
+    }
+
     fn get_ptr(&self) -> usize {
         // Identity is the Rc's address; clones share it.
         Rc::as_ptr(&self.inner) as usize
@@ -1213,6 +1359,7 @@ pub fn mint_caretaker(
         caller_vat: subject.into(),
         provider,
         wrap_cache: RefCell::new(HashMap::new()),
+        delegation_cache: RefCell::new(HashMap::new()),
         durable: RefCell::new(None),
     };
     Some(g.into_client_hook())
@@ -2325,11 +2472,175 @@ mod tests {
             interface: interface.into(),
             provider,
             wrap_cache: RefCell::new(HashMap::new()),
+            delegation_cache: RefCell::new(HashMap::new()),
             durable: RefCell::new(None),
             upstream_vat: "grain".into(),
             caller_vat: "alice".into(),
         }
         .into_client_hook()
+    }
+
+    /// `caretaker_over` with explicit subject/host labels, for tests that
+    /// need DISTINCT vats (the shared "grain"/"alice" labels make every
+    /// crossing look like return-home / same-holder, which is exactly
+    /// what the delegation tests must not do).
+    fn caretaker_with(
+        broker: &Arc<Broker>,
+        cap_id: &str,
+        interface: &str,
+        captured: Box<dyn ClientHook>,
+        subject: &str,
+        upstream_vat: &str,
+    ) -> Box<dyn ClientHook> {
+        let base = LazyProvider::direct(
+            upstream_vat,
+            interface,
+            Rc::new(NoopStarter),
+            Rc::new(SessionPool::new(std::env::temp_dir())),
+            PrincipalKey::anonymous(),
+            Vec::new(),
+        );
+        let provider = base.with_captured(interface, captured);
+        GenericCaretaker {
+            broker: broker.clone(),
+            capability_id: cap_id.to_string(),
+            subject_id: subject.into(),
+            session_id: Some("sess".into()),
+            interface: interface.into(),
+            provider,
+            wrap_cache: RefCell::new(HashMap::new()),
+            delegation_cache: RefCell::new(HashMap::new()),
+            durable: RefCell::new(None),
+            upstream_vat: upstream_vat.into(),
+            caller_vat: subject.into(),
+        }
+        .into_client_hook()
+    }
+
+    // The delegation arm (docs/membrane-completion.md): a branded cap
+    // handed onward to a THIRD grain is not passed as-is. The crossing
+    // mints a delegation row — parent = the PASSED cap's own row (not
+    // the channel it crossed), subject = the destination, rights
+    // verbatim, tag "membrane-pass" — and the destination calls through
+    // a sibling caretaker on that row: audit lands under the
+    // destination's subject, repeat crossings reuse the row (durably,
+    // across fresh caretakers), and severing the original grant kills
+    // the delegation by chain.
+    #[test]
+    fn branded_cap_handed_to_third_grain_mints_delegation_row() {
+        register_cap_echo();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root = root_cap(&broker);
+
+            // chat's tool grant: hosted by "toolhost", held by "chat".
+            let tool_row = broker
+                .grant_capability(&GrantParams {
+                    subject_id: "chat".into(),
+                    object_id: "toolhost".into(),
+                    rights: vec!["write".into()],
+                    parent_id: Some(root.clone()),
+                    logical: None,
+                    display_tag: None,
+                    offerer_username: None,
+                    offer_label: None,
+                    offer_interface: None,
+                })
+                .unwrap();
+            let raw_tool: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
+            let tool_ct = caretaker_with(
+                &broker,
+                &tool_row,
+                "llm.chat.v1",
+                raw_tool.into_client_hook(),
+                "chat",
+                "toolhost",
+            );
+
+            // chat's channel to the third grain, "code-exec".
+            let exec_row = broker
+                .grant_capability(&GrantParams {
+                    subject_id: "chat".into(),
+                    object_id: "code-exec".into(),
+                    rights: vec![],
+                    parent_id: Some(root.clone()),
+                    logical: None,
+                    display_tag: None,
+                    offerer_username: None,
+                    offer_label: None,
+                    offer_interface: None,
+                })
+                .unwrap();
+            let echo_srv: cap_echo::Client = capnp_rpc::new_client(Echo);
+            let exec: cap_echo::Client = FromClientHook::new(caretaker_with(
+                &broker,
+                &exec_row,
+                "cap_echo.v1",
+                echo_srv.into_client_hook(),
+                "chat",
+                "code-exec",
+            ));
+
+            // chat forwards its tool INTO code-exec, which calls it.
+            let mut e = exec.echo_request();
+            e.get().set_prompt("hi");
+            e.get().set_llm(FromClientHook::new(tool_ct.add_ref()));
+            let resp = e.send().promise.await.expect("echo with branded tool param");
+            assert_eq!(
+                resp.get().unwrap().get_text().unwrap().to_str().unwrap(),
+                "cap-echo[fake-llm-reply]"
+            );
+
+            // Delegation row: under the PASSED cap's row, not the channel.
+            let del = child_of(&broker, &tool_row)
+                .expect("delegation row minted under the passed cap's row");
+            assert_eq!(del.subject_id, "code-exec", "subject = where the cap landed");
+            assert_eq!(del.display_tag.as_deref(), Some("membrane-pass"));
+            assert_eq!(
+                del.rights_json, r#"["write"]"#,
+                "rights copy verbatim from the passed row"
+            );
+            assert!(
+                child_of(&broker, &exec_row).is_none(),
+                "the crossing channel gains no child — the delegation chains under the sharer"
+            );
+            // The tool call audited on the DELEGATION row, not the tool
+            // row (2 = the invoked/ok pair one forward writes).
+            assert_eq!(audit_count(&broker, &del.id, "llm.chat.v1#"), 2);
+            assert_eq!(audit_count(&broker, &tool_row, "llm.chat.v1#"), 0);
+
+            // A FRESH channel caretaker (cold cache — a rebuilt session)
+            // reuses the same delegation row: the dedup is durable.
+            let exec2: cap_echo::Client = FromClientHook::new(caretaker_with(
+                &broker,
+                &exec_row,
+                "cap_echo.v1",
+                capnp_rpc::new_client::<cap_echo::Client, _>(Echo).into_client_hook(),
+                "chat",
+                "code-exec",
+            ));
+            let mut e2 = exec2.echo_request();
+            e2.get().set_prompt("again");
+            e2.get().set_llm(FromClientHook::new(tool_ct.add_ref()));
+            e2.send().promise.await.expect("second crossing");
+            let children: Vec<_> = broker
+                .list_capabilities()
+                .unwrap()
+                .into_iter()
+                .filter(|c| c.parent_id.as_deref() == Some(tool_row.as_str()))
+                .collect();
+            assert_eq!(children.len(), 1, "repeat crossing reuses the delegation row");
+            assert_eq!(audit_count(&broker, &del.id, "llm.chat.v1#"), 4);
+
+            // Severing the tool grant kills the delegation by chain.
+            broker.sever(&tool_row, "test").unwrap();
+            assert!(broker.is_severed(&del.id));
+        });
     }
 
     // cap_echo.v1 isn't platform-seeded; register it so the caretaker
@@ -2600,6 +2911,7 @@ mod tests {
                 interface: "llm.chat.v1".into(),
                 provider,
                 wrap_cache: RefCell::new(HashMap::new()),
+                delegation_cache: RefCell::new(HashMap::new()),
                 durable: RefCell::new(None),
                 upstream_vat: "llm-grain".into(),
                 caller_vat: "alice".into(),
@@ -2647,6 +2959,7 @@ mod tests {
                 interface: "llm.chat.v1".into(),
                 provider,
                 wrap_cache: RefCell::new(HashMap::new()),
+                delegation_cache: RefCell::new(HashMap::new()),
                 durable: RefCell::new(None),
                 upstream_vat: "llm-grain".into(),
                 caller_vat: "alice".into(),
