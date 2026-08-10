@@ -23,6 +23,11 @@ pub struct CapabilityRow {
     /// offers. NULL = pre-0035 row or non-offer grant; readers fall
     /// back to the source grain's declared `api`.
     pub offer_interface: Option<String>,
+    /// Eagerly-fetched recreate key (docs/membrane-completion.md, stage
+    /// 3): the bytes the host grain's `restorable.restore()` rebuilds
+    /// this cap from, recorded at membrane crossing. Rebuild metadata,
+    /// never authorization. NULL = ephemeral (no eager save answered).
+    pub restore_key: Option<Vec<u8>>,
     pub created_at: i64,
     pub expires_at: Option<i64>,
     pub revoked_at: Option<i64>,
@@ -41,6 +46,7 @@ impl CapabilityRow {
             offerer_username: r.get("offerer_username")?,
             offer_label: r.get("offer_label")?,
             offer_interface: r.get("offer_interface")?,
+            restore_key: r.get("restore_key")?,
             created_at: r.get("created_at")?,
             expires_at: r.get("expires_at")?,
             revoked_at: r.get("revoked_at")?,

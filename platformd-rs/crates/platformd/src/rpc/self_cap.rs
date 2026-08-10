@@ -231,14 +231,31 @@ impl SelfImpl {
             },
             _ => self.principal.clone(),
         };
-        let provider = LazyProvider::direct(
-            row.object_id.clone(),
-            interface.to_string(),
-            self.starter.clone(),
-            self.sessions.clone(),
-            source_principal,
-            entry.rights.clone(),
-        );
+        // A crossing-minted row with an eager recreate key (its own, or
+        // an ancestor's — the delegation chain wraps ONE underlying cap)
+        // is a complete rebuild recipe: vend it RESTORE-BACKED, exactly
+        // like a saved cap, so the holder gets the sub-object back after
+        // either side's restart (docs/membrane-completion.md, stage 3
+        // holder-side re-vend). row.object_id is the cap's hosting vat.
+        let provider = match self.broker.restore_key_for(&entry.cap_id).ok().flatten() {
+            Some(key) => LazyProvider::sub_object(
+                row.object_id.clone(),
+                interface.to_string(),
+                key,
+                self.starter.clone(),
+                self.sessions.clone(),
+                source_principal,
+                entry.rights.clone(),
+            ),
+            None => LazyProvider::direct(
+                row.object_id.clone(),
+                interface.to_string(),
+                self.starter.clone(),
+                self.sessions.clone(),
+                source_principal,
+                entry.rights.clone(),
+            ),
+        };
         mint_caretaker(&self.broker, &row, interface, &self.subject_id, &self.session_id, provider)
     }
 
@@ -1363,6 +1380,145 @@ mod tests {
                 Err(e) => e,
             };
             assert!(err.to_string().contains("revoked"), "got: {err}");
+        });
+    }
+
+    // Stage-3 holder-side re-vend fixtures: what the host rebuilds from
+    // the recreate key, and the restorable.v1 face that rebuilds it.
+    struct RevendLlm;
+    impl darude_wire::persistent_capnp::persistent::Server for RevendLlm {}
+    impl darude_wire::llm_chat_v1_capnp::llm_chat_v1::Server for RevendLlm {
+        fn chat(
+            &mut self,
+            _: darude_wire::llm_chat_v1_capnp::llm_chat_v1::ChatParams,
+            mut results: darude_wire::llm_chat_v1_capnp::llm_chat_v1::ChatResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            results.get().init_resp().set_text("revived-reply");
+            capnp::capability::Promise::ok(())
+        }
+    }
+    struct RevendRestorer;
+    impl darude_wire::restorable_capnp::restorable::Server for RevendRestorer {
+        fn restore(
+            &mut self,
+            params: darude_wire::restorable_capnp::restorable::RestoreParams,
+            mut results: darude_wire::restorable_capnp::restorable::RestoreResults,
+        ) -> capnp::capability::Promise<(), capnp::Error> {
+            let key =
+                capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_object_id()).to_vec();
+            if key != b"rebuild:tool" {
+                return capnp::capability::Promise::err(capnp::Error::failed(format!(
+                    "unknown recreate key: {key:?}"
+                )));
+            }
+            let revived: darude_wire::llm_chat_v1_capnp::llm_chat_v1::Client =
+                capnp_rpc::new_client(RevendLlm);
+            results.get().init_cap().set_as_capability(revived.into_client_hook());
+            capnp::capability::Promise::ok(())
+        }
+    }
+
+    // Stage-3 holder-side re-vend (docs/membrane-completion.md): a
+    // crossing-minted row with a recreate key is a complete rebuild
+    // recipe — after the HOLDER's restart, the discovery walk lists it
+    // (interface from offer_interface) and vend_grant returns a
+    // RESTORE-BACKED cap: calling it dials the hosting vat recorded in
+    // object_id, restores the sub-object, and answers. No push, no save
+    // dance, both sides of hibernation symmetric.
+    #[test]
+    fn keyed_crossing_row_revends_restore_backed() {
+        use capnp::capability::FromClientHook;
+        use darude_runtime::sessions::{serve_sessions_at, SessionFactory, SessionProvides};
+        run(async {
+            let b = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+
+            // The host grain serves restorable.v1 on a real session.sock.
+            let data_dir =
+                std::env::temp_dir().join(format!("darude-revend-{}", uuid::Uuid::new_v4()));
+            let run_dir = data_dir.join("instances").join("toolhost").join("run");
+            std::fs::create_dir_all(&run_dir).unwrap();
+            let sock = run_dir.join("session.sock");
+            let factory: SessionFactory = Rc::new(move |_ctx| {
+                Box::pin(async move {
+                    let restorer: darude_wire::restorable_capnp::restorable::Client =
+                        capnp_rpc::new_client(RevendRestorer);
+                    Ok(SessionProvides::new().add("restorable.v1", restorer.into_client_hook()))
+                })
+            });
+            let sock_for_task = sock.clone();
+            tokio::task::spawn_local(async move {
+                let _ = serve_sessions_at(&sock_for_task, factory).await;
+            });
+            for _ in 0..40 {
+                if sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+
+            // The rows a stage-2/3 crossing leaves behind: the channel
+            // grant and, chained under it, the keyed crossing child whose
+            // object_id is the HOSTING vat and whose offer_interface says
+            // what it vends.
+            let chan = mk(&b, "code-exec", "chat", vec![], None, None, None, None);
+            let crossing = b
+                .grant_capability(&GrantParams {
+                    subject_id: "code-exec".into(),
+                    object_id: "toolhost".into(),
+                    rights: vec![],
+                    parent_id: Some(chan.clone()),
+                    logical: None,
+                    display_tag: None,
+                    offerer_username: None,
+                    offer_label: None,
+                    offer_interface: Some("llm.chat.v1".into()),
+                })
+                .unwrap();
+            b.set_restore_key(&crossing, b"rebuild:tool").unwrap();
+
+            // A fresh SelfImpl over the same broker state — the holder's
+            // first handshake after its restart.
+            let si = SelfImpl {
+                db: b.db(),
+                broker: b.clone(),
+                sessions: Rc::new(SessionPool::new(data_dir)),
+                starter: Rc::new(super::super::lazy_provider::NoopStarter),
+                subject_id: "code-exec".into(),
+                principal: PrincipalKey::anonymous(),
+                authority_cap_id: chan.clone(),
+                session_id: "test".into(),
+                rights: vec![],
+                synth: None,
+            };
+            let caps = super::super::discovery::enumerate_held(&si.db, &si.broker, "code-exec", &[])
+                .unwrap();
+            let entry = caps
+                .iter()
+                .find(|c| c.cap_id == crossing)
+                .expect("the keyed crossing row is listed by the walk");
+            assert_eq!(entry.interface.as_deref(), Some("llm.chat.v1"));
+
+            let hook = si.vend_entry(entry).expect("a keyed row vends restore-backed");
+            let llm: darude_wire::llm_chat_v1_capnp::llm_chat_v1::Client =
+                FromClientHook::new(hook);
+            let mut req = llm.chat_request();
+            req.get().init_req().set_model("");
+            let resp = req
+                .send()
+                .promise
+                .await
+                .expect("calling the re-vended cap restores at the host and answers");
+            assert_eq!(
+                resp.get()
+                    .unwrap()
+                    .get_resp()
+                    .unwrap()
+                    .get_text()
+                    .unwrap()
+                    .to_str()
+                    .unwrap(),
+                "revived-reply"
+            );
         });
     }
 }

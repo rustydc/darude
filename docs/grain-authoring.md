@@ -192,6 +192,17 @@ durable caps) and return `SessionProvides`.
   across hibernation, implement `watch` per
   `platformd-rs/docs/durable-held-caps.md`, plus an idempotent
   `changesSince(cursor)` drain.
+- **Recreate keys are a compatibility surface.** Any cap your grain
+  vends may be eagerly `save()`d by the platform the moment it crosses
+  the membrane (docs/membrane-completion.md): your `Persistent.save()`
+  answer — the objectId your `restorable.restore()` rebuilds from — is
+  recorded durably and will be presented back after restarts,
+  hibernation, and package upgrades. Make keys stable *names*
+  (`pad:default`, `watch:<inbox>`), never memory addresses or
+  session-relative handles, and keep `restore(key)` working across
+  versions (version the key format if its shape changes). Refusing or
+  not implementing `save()` just leaves the cap ephemeral — the right
+  answer for genuinely session-bound objects (sinks, cursors).
 - Method-design conventions that keep the LLM lowering sane (flat
   requests, `updateMask` for partial updates, paging, schema-comment
   style — the comments ARE the tool descriptions the model reads):

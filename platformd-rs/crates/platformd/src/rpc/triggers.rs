@@ -94,6 +94,7 @@ pub async fn restore_for_fire(
         offer_interface: None,
         created_at: 0,
         expires_at: None,
+        restore_key: None,
         revoked_at: None,
     };
     Ok(super::generic_caretaker::mint_caretaker(

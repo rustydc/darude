@@ -385,8 +385,104 @@ struct CoalesceAgg {
 
 #[derive(Default)]
 struct Inner {
+    /// TRANSITIVELY severed ids: severing expands the whole subtree into
+    /// this set (see `Broker::sever`), so the call-path check is one
+    /// lookup with no ancestor walk. The database records only the
+    /// directly-severed row (`revoked_at`); this set is the expanded,
+    /// in-memory form, rebuilt by `rehydrate`.
     severed: HashSet<String>,
     parent_of: HashMap<String, String>,
+}
+
+impl Inner {
+    /// Every id in the subtree rooted at `root` (inclusive): one inversion
+    /// of the child→parent map, then a DFS. Cycle-safe (the visited set
+    /// terminates any parent_id cycle). Runs at sever/rehydrate/audit-scope
+    /// time, never on the call path.
+    fn subtree_of(&self, root: &str) -> HashSet<String> {
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (child, parent) in self.parent_of.iter() {
+            children.entry(parent.as_str()).or_default().push(child.as_str());
+        }
+        let mut out = HashSet::new();
+        let mut stack = vec![root];
+        while let Some(cur) = stack.pop() {
+            if !out.insert(cur.to_string()) {
+                continue; // already visited — cycle-safe
+            }
+            if let Some(kids) = children.get(cur) {
+                stack.extend(kids.iter().copied());
+            }
+        }
+        out
+    }
+
+    /// Corrupt parent_id cycles fail closed. A cycle is impossible via
+    /// the API (parent_id is written once, at INSERT, to an existing
+    /// row) but nothing in the schema forbids one; the old per-call
+    /// ancestor walk treated an unresolvable chain as severed, and this
+    /// keeps that posture: every id whose ancestor chain never reaches
+    /// a root is quarantined into the severed set at rehydrate.
+    fn quarantine_cycles(&mut self) {
+        let mut ok: HashSet<String> = HashSet::new();
+        let mut bad: HashSet<String> = HashSet::new();
+        for start in self.parent_of.keys() {
+            if ok.contains(start) || bad.contains(start) {
+                continue;
+            }
+            let mut path: Vec<String> = Vec::new();
+            let mut on_path: HashSet<String> = HashSet::new();
+            let mut cur = start.clone();
+            let path_is_bad = loop {
+                if ok.contains(&cur) {
+                    break false;
+                }
+                if bad.contains(&cur) || !on_path.insert(cur.clone()) {
+                    break true; // known-bad ancestor, or revisit = cycle
+                }
+                path.push(cur.clone());
+                match self.parent_of.get(&cur) {
+                    Some(p) => cur = p.clone(),
+                    None => break false, // reached a root
+                }
+            };
+            if path_is_bad {
+                bad.extend(path);
+            } else {
+                ok.extend(path);
+            }
+        }
+        if !bad.is_empty() {
+            tracing::error!(
+                count = bad.len(),
+                "rehydrate: parent_id cycle detected; failing closed (quarantined as severed)"
+            );
+            self.severed.extend(bad);
+        }
+    }
+
+    /// Expand the severed set to cover every descendant of its current
+    /// members. Used by `rehydrate`, where the set starts as the
+    /// directly-revoked rows; one map inversion, one multi-root DFS.
+    fn expand_severed(&mut self) {
+        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
+        for (child, parent) in self.parent_of.iter() {
+            children.entry(parent.as_str()).or_default().push(child.as_str());
+        }
+        let mut stack: Vec<String> = self.severed.iter().cloned().collect();
+        let mut visited: HashSet<String> = HashSet::new();
+        while let Some(cur) = stack.pop() {
+            if !visited.insert(cur.clone()) {
+                continue;
+            }
+            if let Some(kids) = children.get(cur.as_str()) {
+                for k in kids {
+                    stack.push((*k).to_string());
+                }
+            }
+            self.severed.insert(cur);
+        }
+    }
 }
 
 impl Broker {
@@ -421,7 +517,22 @@ impl Broker {
 
     /// Write a durable capability row. Used at install/wire time and
     /// by transitive delegation. Returns the new capability id.
+    ///
+    /// Refuses a parent that is (transitively) severed: every mint path
+    /// has already sever-checked the authority it mints under, so a
+    /// severed parent here means a racing revocation — fail closed
+    /// rather than grow a dead subtree. (The severed set is expanded at
+    /// sever time, so a mint that slips between this check and the
+    /// parent-map insert is caught below and marked severed in memory;
+    /// rehydrate reaches the same answer by re-expanding.)
     pub fn grant_capability(&self, params: &GrantParams) -> Result<String> {
+        if let Some(p) = &params.parent_id {
+            if self.inner.read().unwrap().severed.contains(p) {
+                return Err(anyhow::anyhow!(
+                    "grant_capability: parent {p} is severed"
+                ));
+            }
+        }
         let id = Uuid::new_v4().to_string();
         let created_at = (self.now)();
         let rights_json = serde_json::to_string(&params.rights)?;
@@ -449,7 +560,15 @@ impl Broker {
             Ok(())
         })?;
         if let Some(p) = &params.parent_id {
-            self.inner.write().unwrap().parent_of.insert(id.clone(), p.clone());
+            let mut inner = self.inner.write().unwrap();
+            inner.parent_of.insert(id.clone(), p.clone());
+            // A sever expanded between the pre-check and this insert
+            // couldn't have seen this row — mark it now so the in-memory
+            // set stays transitively complete (rehydrate agrees: it
+            // re-expands from the direct rows).
+            if inner.severed.contains(p) {
+                inner.severed.insert(id.clone());
+            }
         }
         self.emit(BrokerEvent::Mint {
             capability_id: id.clone(),
@@ -599,10 +718,190 @@ impl Broker {
         })
     }
 
+    /// Display tag on membrane delegation rows (a branded cap handed
+    /// grain-to-grain through a caretaker call). One vocabulary word so
+    /// the shell can render the hand-off chain.
+    pub const MEMBRANE_PASS_TAG: &'static str = "membrane-pass";
+
+    /// The nearest row on `cap_id`'s ancestor chain (inclusive, self
+    /// first) whose subject is `subject` — i.e. the closest node of the
+    /// delegation chain the given principal already IS. The membrane's
+    /// generalized unwrap rule (docs/membrane-completion.md): a cap
+    /// flowing back toward someone on its own chain hands them their
+    /// existing grant instead of minting a copy chained under an
+    /// intermediary. Chain from the in-memory parent map (cycle-safe,
+    /// bounded), subjects resolved in one query — the `observer_for`
+    /// pattern.
+    pub fn nearest_ancestor_with_subject(
+        &self,
+        cap_id: &str,
+        subject: &str,
+    ) -> Result<Option<String>> {
+        let chain: Vec<String> = {
+            let inner = self.inner.read().unwrap();
+            let mut chain = Vec::new();
+            let mut seen = HashSet::new();
+            let mut cur = cap_id.to_string();
+            while seen.insert(cur.clone()) && chain.len() < Self::MAX_SEVER_WALK {
+                chain.push(cur.clone());
+                match inner.parent_of.get(&cur) {
+                    Some(p) => cur = p.clone(),
+                    None => break,
+                }
+            }
+            chain
+        };
+        let subjects: HashMap<String, String> = self.db.with(|c| -> Result<_> {
+            let placeholders = vec!["?"; chain.len()].join(",");
+            let sql = format!(
+                "SELECT id, subject_id FROM capabilities WHERE id IN ({placeholders})"
+            );
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chain.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
+        })?;
+        Ok(chain
+            .into_iter()
+            .find(|id| subjects.get(id).is_some_and(|s| s == subject)))
+    }
+
+    /// Find or create the DELEGATION row recording that the holder of
+    /// `parent_cap_id` passed that cap to `subject_id` through the
+    /// membrane (docs/membrane-completion.md). Parent = the passed
+    /// cap's OWN row — "re-sharing chains under the sharer" — so a
+    /// transitive sever of the original grant reaches the delegation,
+    /// and the delegation is severable alone without touching the
+    /// passer. Rights copy verbatim from the parent row: a bare pass
+    /// can't widen and doesn't attenuate. Deduped durably: the same
+    /// (cap, destination) pair reuses its live row across sessions and
+    /// hibernation cycles. `offer_interface` records what the row vends
+    /// (the passed caretaker's interface) so the holder's discovery
+    /// walk can list and re-vend it after a restart.
+    pub fn find_or_create_membrane_delegation(
+        &self,
+        parent_cap_id: &str,
+        subject_id: &str,
+        object_id: &str,
+        offer_interface: Option<&str>,
+    ) -> Result<String> {
+        let existing: Option<String> = self.db.with(|c| {
+            c.query_row(
+                "SELECT id FROM capabilities
+                 WHERE parent_id = ?1 AND subject_id = ?2 AND display_tag = ?3
+                   AND revoked_at IS NULL
+                 ORDER BY created_at DESC LIMIT 1",
+                params![parent_cap_id, subject_id, Self::MEMBRANE_PASS_TAG],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+        });
+        if let Some(id) = existing {
+            // The row query can't see transitive sever (revoked_at stays
+            // NULL on descendants); the in-memory set can.
+            if !self.is_severed(&id) {
+                return Ok(id);
+            }
+        }
+        let rights: Vec<String> = self
+            .db
+            .with(|c| {
+                c.query_row(
+                    "SELECT rights_json FROM capabilities WHERE id = ?1",
+                    params![parent_cap_id],
+                    |r| r.get::<_, String>(0),
+                )
+                .optional()
+                .map_err(anyhow::Error::from)
+            })?
+            .map(|j| serde_json::from_str(&j).unwrap_or_default())
+            .unwrap_or_default();
+        self.grant_capability(&GrantParams {
+            subject_id: subject_id.into(),
+            object_id: object_id.into(),
+            rights,
+            parent_id: Some(parent_cap_id.into()),
+            logical: None,
+            display_tag: Some(Self::MEMBRANE_PASS_TAG.into()),
+            offerer_username: None,
+            offer_label: None,
+            offer_interface: offer_interface.map(Into::into),
+        })
+    }
+
+    /// Record the eagerly-fetched recreate key on a crossing-minted row
+    /// (docs/membrane-completion.md, stage 3): the bytes the provider's
+    /// `restorable.restore()` rebuilds this cap from. Rebuild metadata,
+    /// never authorization. Idempotent — a re-fetch overwrites.
+    pub fn set_restore_key(&self, cap_id: &str, key: &[u8]) -> Result<()> {
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE capabilities SET restore_key = ?1 WHERE id = ?2",
+                params![key, cap_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The recreate key recorded on a row, if any. None = the cap is
+    /// ephemeral (its provider never answered an eager save).
+    pub fn restore_key(&self, cap_id: &str) -> Result<Option<Vec<u8>>> {
+        let key = self.db.with(|c| {
+            c.query_row(
+                "SELECT restore_key FROM capabilities WHERE id = ?1",
+                params![cap_id],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()
+        })?;
+        Ok(key.flatten())
+    }
+
+    /// The recreate key governing `cap_id`: its own, else the nearest
+    /// ancestor's — a delegation row wraps the SAME underlying cap as
+    /// the row it chains under, so an ancestor's key rebuilds it too
+    /// (and the eager save may land on the wrap row after a delegation
+    /// child was minted). The `observer_for` chain pattern.
+    pub fn restore_key_for(&self, cap_id: &str) -> Result<Option<Vec<u8>>> {
+        let chain: Vec<String> = {
+            let inner = self.inner.read().unwrap();
+            let mut chain = Vec::new();
+            let mut seen = HashSet::new();
+            let mut cur = cap_id.to_string();
+            while seen.insert(cur.clone()) && chain.len() < Self::MAX_SEVER_WALK {
+                chain.push(cur.clone());
+                match inner.parent_of.get(&cur) {
+                    Some(p) => cur = p.clone(),
+                    None => break,
+                }
+            }
+            chain
+        };
+        let keys: HashMap<String, Vec<u8>> = self.db.with(|c| -> Result<_> {
+            let placeholders = vec!["?"; chain.len()].join(",");
+            let sql = format!(
+                "SELECT id, restore_key FROM capabilities
+                 WHERE id IN ({placeholders}) AND restore_key IS NOT NULL"
+            );
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chain.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Vec<u8>>(1)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
+        })?;
+        Ok(chain.into_iter().find_map(|id| keys.get(&id).cloned()))
+    }
+
     /// Sever a capability. Subsequent calls to caretakers for this cap
     /// — or any descendant via parent_id — will fail with
-    /// CapabilityRevoked. Descendants are NOT marked individually; the
-    /// `is_severed` walk does that at call time.
+    /// CapabilityRevoked. The DATABASE marks only the directly-severed
+    /// row (`revoked_at` — descendants stay NULL; the honest check for
+    /// transitive sever is behavioral, docs/cap-lifecycle.md), but the
+    /// IN-MEMORY set is expanded to the whole subtree here, so the
+    /// per-call `is_severed` check is a single lookup. O(subtree) once
+    /// at sever time (rare) instead of an ancestor walk per call
+    /// (common).
     pub fn sever(&self, capability_id: &str, reason: &str) -> Result<()> {
         if self.inner.read().unwrap().severed.contains(capability_id) {
             return Ok(()); // already severed
@@ -624,8 +923,16 @@ impl Broker {
             )?;
             Ok(())
         })?;
-        if !self.inner.write().unwrap().severed.insert(capability_id.to_string()) {
-            return Ok(()); // raced a concurrent sever; that one emitted
+        {
+            let mut inner = self.inner.write().unwrap();
+            if !inner.severed.insert(capability_id.to_string()) {
+                return Ok(()); // raced a concurrent sever; that one emitted
+            }
+            // Expand: every descendant joins the in-memory set under the
+            // same write lock, so no mint can interleave (mints take this
+            // lock to insert parent_of, and re-check the parent there).
+            let subtree = inner.subtree_of(capability_id);
+            inner.severed.extend(subtree);
         }
         self.emit(BrokerEvent::Sever {
             capability_id: capability_id.into(),
@@ -657,34 +964,21 @@ impl Broker {
         })
     }
 
-    /// Ancestor-walk bound for `is_severed`. Real delegation chains are
-    /// a handful of hops; anything near this depth is a corrupt
-    /// parent_id cycle, and the walk holds the read lock on the audited
-    /// hot path, so it must never spin.
+    /// Ancestor-walk bound for the chain walks that still walk
+    /// (`observer_for`, `effective_egress_scope`). Real delegation
+    /// chains are a handful of hops; anything near this depth is a
+    /// corrupt parent_id cycle.
     const MAX_SEVER_WALK: usize = 1024;
 
     /// True iff this capability or any ancestor has been severed.
+    ///
+    /// One set lookup — no walk. The severed set is TRANSITIVELY
+    /// complete: `sever` expands the subtree at sever time, mints under
+    /// a severed parent are refused (or marked, on the race), and
+    /// `rehydrate` re-expands at boot. The walk this used to do lives at
+    /// those (rare) sites now, off the per-call path.
     pub fn is_severed(&self, capability_id: &str) -> bool {
-        let inner = self.inner.read().unwrap();
-        let mut cur = capability_id;
-        for _ in 0..Self::MAX_SEVER_WALK {
-            if inner.severed.contains(cur) {
-                return true;
-            }
-            match inner.parent_of.get(cur) {
-                Some(parent) => cur = parent.as_str(),
-                None => return false,
-            }
-        }
-        // Walk exhausted: a parent_id cycle (nothing in the schema
-        // forbids one). Fail closed — refuse the cap rather than grant
-        // on a chain we couldn't finish checking.
-        tracing::error!(
-            capability_id,
-            "is_severed: parent chain exceeded {} hops (cycle?); treating as severed",
-            Self::MAX_SEVER_WALK
-        );
-        true
+        self.inner.read().unwrap().severed.contains(capability_id)
     }
 
     /// Every capability id in the subtree rooted at `root_id` (inclusive) —
@@ -698,23 +992,7 @@ impl Broker {
     /// Cycle-safe (the visited set terminates any parent_id cycle) and bounded
     /// by the size of the in-memory parent map.
     pub fn subtree_cap_ids(&self, root_id: &str) -> HashSet<String> {
-        let inner = self.inner.read().unwrap();
-        // Invert the child→parent map into parent→children once, then DFS.
-        let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
-        for (child, parent) in inner.parent_of.iter() {
-            children.entry(parent.as_str()).or_default().push(child.as_str());
-        }
-        let mut out = HashSet::new();
-        let mut stack = vec![root_id];
-        while let Some(cur) = stack.pop() {
-            if !out.insert(cur.to_string()) {
-                continue; // already visited — cycle-safe
-            }
-            if let Some(kids) = children.get(cur) {
-                stack.extend(kids.iter().copied());
-            }
-        }
-        out
+        self.inner.read().unwrap().subtree_of(root_id)
     }
 
     // --- Privileged isolation (the admin-controlled host-kernel whitelist) ---
@@ -2886,6 +3164,11 @@ impl Inner {
             }
             Ok(())
         })?;
+        // The DB stamps only directly-severed rows; the in-memory set is
+        // the transitive expansion (one lookup per call). Re-derive it,
+        // quarantining any corrupt parent cycle first (fail closed).
+        inner.quarantine_cycles();
+        inner.expand_severed();
         Ok(inner)
     }
 }
@@ -3383,6 +3666,50 @@ mod tests {
         // And the retried sever is durable.
         let b2 = Broker::new(db).unwrap();
         assert!(b2.is_severed(&id));
+    }
+
+    #[test]
+    fn grant_refuses_severed_parent() {
+        // The severed set is expanded at sever time, so a mint under a
+        // severed chain must be refused — it would otherwise escape the
+        // expansion. A severed parent at mint time means a racing
+        // revocation; fail closed. Transitive: a grandchild mint under
+        // a live child of a severed root is refused too.
+        let b = fresh();
+        let root = grant(&b, None);
+        let child = grant(&b, Some(&root));
+        b.sever(&root, "test").unwrap();
+        assert!(b
+            .grant_capability(&GrantParams {
+                subject_id: "s".into(),
+                object_id: "o".into(),
+                rights: vec![],
+                parent_id: Some(child.clone()),
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .is_err());
+    }
+
+    #[test]
+    fn sever_expands_to_children_minted_before_and_blocks_after() {
+        // A child minted BEFORE the sever is transitively severed (one
+        // set lookup — no walk); the same subtree severs identically
+        // across a rehydrate (expansion re-derived from the direct row).
+        let db = Db::memory().unwrap();
+        let b = Broker::new(db.clone()).unwrap();
+        let root = grant(&b, None);
+        let mid = grant(&b, Some(&root));
+        let leaf = grant(&b, Some(&mid));
+        b.sever(&root, "test").unwrap();
+        assert!(b.is_severed(&mid));
+        assert!(b.is_severed(&leaf));
+        let b2 = Broker::new(db).unwrap();
+        assert!(b2.is_severed(&mid));
+        assert!(b2.is_severed(&leaf));
     }
 
     #[test]

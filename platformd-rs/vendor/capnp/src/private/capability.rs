@@ -92,6 +92,15 @@ pub trait ClientHook {
     fn darude_caretaker_id(&self) -> Option<alloc::string::String> {
         None
     }
+
+    /// Darude membrane extension, sibling of `darude_caretaker_id`: a
+    /// caretaker hook returns itself as `Any` so the platform can
+    /// recover its concrete type when a branded cap crosses another
+    /// caretaker (the delegation-row mint in generic_caretaker.rs).
+    /// Defaulted to `None` so no other `ClientHook` impl needs to care.
+    fn darude_as_any(&self) -> Option<&dyn core::any::Any> {
+        None
+    }
 }
 
 impl Clone for alloc::boxed::Box<dyn ClientHook> {
