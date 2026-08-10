@@ -723,6 +723,50 @@ impl Broker {
     /// the shell can render the hand-off chain.
     pub const MEMBRANE_PASS_TAG: &'static str = "membrane-pass";
 
+    /// The nearest row on `cap_id`'s ancestor chain (inclusive, self
+    /// first) whose subject is `subject` — i.e. the closest node of the
+    /// delegation chain the given principal already IS. The membrane's
+    /// generalized unwrap rule (docs/membrane-completion.md): a cap
+    /// flowing back toward someone on its own chain hands them their
+    /// existing grant instead of minting a copy chained under an
+    /// intermediary. Chain from the in-memory parent map (cycle-safe,
+    /// bounded), subjects resolved in one query — the `observer_for`
+    /// pattern.
+    pub fn nearest_ancestor_with_subject(
+        &self,
+        cap_id: &str,
+        subject: &str,
+    ) -> Result<Option<String>> {
+        let chain: Vec<String> = {
+            let inner = self.inner.read().unwrap();
+            let mut chain = Vec::new();
+            let mut seen = HashSet::new();
+            let mut cur = cap_id.to_string();
+            while seen.insert(cur.clone()) && chain.len() < Self::MAX_SEVER_WALK {
+                chain.push(cur.clone());
+                match inner.parent_of.get(&cur) {
+                    Some(p) => cur = p.clone(),
+                    None => break,
+                }
+            }
+            chain
+        };
+        let subjects: HashMap<String, String> = self.db.with(|c| -> Result<_> {
+            let placeholders = vec!["?"; chain.len()].join(",");
+            let sql = format!(
+                "SELECT id, subject_id FROM capabilities WHERE id IN ({placeholders})"
+            );
+            let mut stmt = c.prepare(&sql)?;
+            let rows = stmt.query_map(rusqlite::params_from_iter(chain.iter()), |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
+        })?;
+        Ok(chain
+            .into_iter()
+            .find(|id| subjects.get(id).is_some_and(|s| s == subject)))
+    }
+
     /// Find or create the DELEGATION row recording that the holder of
     /// `parent_cap_id` passed that cap to `subject_id` through the
     /// membrane (docs/membrane-completion.md). Parent = the passed

@@ -991,7 +991,6 @@ impl GenericCaretakerHook {
         };
         if destination == passed.inner.upstream_vat // returning home
             || destination == passed.inner.caller_vat // already the holder
-            || destination == passed.inner.subject_id
         {
             return Ok(None);
         }
@@ -1007,6 +1006,44 @@ impl GenericCaretakerHook {
         let key = (passed.inner.capability_id.clone(), destination.clone());
         if let Some(existing) = self.inner.delegation_cache.borrow().get(&key) {
             return Ok(Some(existing.add_ref()));
+        }
+        // Generalized unwrap: hand the destination the nearest node of
+        // the passed cap's delegation chain it already IS. The passed
+        // row itself (the loop-back shape) → pass as-is. An ANCESTOR
+        // (the ping-pong shape — a delegated copy flowing back toward
+        // its granter) → re-mint on THAT row, so the destination gets
+        // its own grant back instead of a copy chained under the
+        // intermediary — whose sever would otherwise entangle the
+        // destination's own authority with routing history. Safe by
+        // construction: an ancestor-subject match hands the destination
+        // only authority it already holds. Return-home is the limiting
+        // case (the host "holds" the object beneath every chain) and
+        // was answered above without a lookup.
+        let own_row = self
+            .inner
+            .broker
+            .nearest_ancestor_with_subject(&passed.inner.capability_id, &destination)
+            .map_err(|e| Error::failed(format!("delegate crossing cap: {e}")))?;
+        if let Some(own_row) = own_row {
+            if own_row == passed.inner.capability_id {
+                return Ok(None);
+            }
+            let remint = GenericCaretaker {
+                broker: self.inner.broker.clone(),
+                capability_id: own_row,
+                subject_id: destination.clone(),
+                session_id: self.inner.session_id.clone(),
+                interface: passed.inner.interface.clone(),
+                provider: passed.inner.provider.clone(),
+                wrap_cache: RefCell::new(HashMap::new()),
+                delegation_cache: RefCell::new(HashMap::new()),
+                durable: RefCell::new(None),
+                upstream_vat: passed.inner.upstream_vat.clone(),
+                caller_vat: destination,
+            };
+            let hook = remint.into_client_hook();
+            self.inner.delegation_cache.borrow_mut().insert(key, hook.add_ref());
+            return Ok(Some(hook));
         }
         WRAP_COUNT.with(|c| c.set(c.get() + 1));
         let child_id = self
@@ -2640,6 +2677,116 @@ mod tests {
             // Severing the tool grant kills the delegation by chain.
             broker.sever(&tool_row, "test").unwrap();
             assert!(broker.is_severed(&del.id));
+        });
+    }
+
+    // The generalized unwrap (docs/membrane-completion.md): a delegated
+    // copy flowing BACK toward its granter re-mints on the nearest
+    // ancestor row the destination already owns, instead of minting a
+    // fresh row chained under the intermediary. chat passes its tool to
+    // code-exec (delegation row), code-exec echoes it back — chat must
+    // get a caretaker on its OWN tool grant: calls audit there, no new
+    // row appears, and code-exec's standing never entangles chat's
+    // access to its own cap.
+    #[test]
+    fn cap_returning_to_its_granter_unwraps_to_the_ancestor_row() {
+        register_cap_echo();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root = root_cap(&broker);
+            let tool_row = broker
+                .grant_capability(&GrantParams {
+                    subject_id: "chat".into(),
+                    object_id: "toolhost".into(),
+                    rights: vec!["write".into()],
+                    parent_id: Some(root.clone()),
+                    logical: None,
+                    display_tag: None,
+                    offerer_username: None,
+                    offer_label: None,
+                    offer_interface: None,
+                })
+                .unwrap();
+            let raw_tool: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
+            let tool_ct = caretaker_with(
+                &broker,
+                &tool_row,
+                "llm.chat.v1",
+                raw_tool.into_client_hook(),
+                "chat",
+                "toolhost",
+            );
+            let exec_row = broker
+                .grant_capability(&GrantParams {
+                    subject_id: "chat".into(),
+                    object_id: "code-exec".into(),
+                    rights: vec![],
+                    parent_id: Some(root.clone()),
+                    logical: None,
+                    display_tag: None,
+                    offerer_username: None,
+                    offer_label: None,
+                    offer_interface: None,
+                })
+                .unwrap();
+            let echo_srv: cap_echo::Client = capnp_rpc::new_client(Echo);
+            let exec: cap_echo::Client = FromClientHook::new(caretaker_with(
+                &broker,
+                &exec_row,
+                "cap_echo.v1",
+                echo_srv.into_client_hook(),
+                "chat",
+                "code-exec",
+            ));
+
+            // Out (params: delegation row minted) and straight back
+            // (results: must unwrap to chat's own grant, not re-row).
+            let raw_tool2: llm_chat_v1::Client = FromClientHook::new(tool_ct.add_ref());
+            let mut p = exec.passthru_request();
+            p.get().set_llm(raw_tool2);
+            let returned: llm_chat_v1::Client = p
+                .send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_llm()
+                .unwrap();
+
+            let del = child_of(&broker, &tool_row).expect("outbound delegation row");
+            assert_eq!(del.subject_id, "code-exec");
+            assert!(
+                child_of(&broker, &del.id).is_none(),
+                "the echo back mints NO row under the delegation — it unwraps"
+            );
+
+            // The returned cap is chat's own grant again: a call through
+            // it audits on tool_row (2 = one forward's invoked/ok pair).
+            let mut req = returned.chat_request();
+            req.get().init_req().set_model("");
+            let resp = req.send().promise.await.expect("returned cap must work");
+            assert_eq!(
+                resp.get().unwrap().get_resp().unwrap().get_text().unwrap().to_str().unwrap(),
+                "fake-llm-reply"
+            );
+            assert_eq!(audit_count(&broker, &tool_row, "llm.chat.v1#"), 2);
+            assert_eq!(audit_count(&broker, &del.id, "llm.chat.v1#"), 0);
+
+            // And code-exec's delegation being severed does NOT touch
+            // chat's returned handle — its authority is its own row.
+            broker.sever(&del.id, "test").unwrap();
+            let mut req2 = returned.chat_request();
+            req2.get().init_req().set_model("");
+            req2.send()
+                .promise
+                .await
+                .expect("granter's own cap survives the intermediary's sever");
         });
     }
 
