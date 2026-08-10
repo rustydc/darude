@@ -827,6 +827,34 @@ impl Broker {
         })
     }
 
+    /// Record the eagerly-fetched recreate key on a crossing-minted row
+    /// (docs/membrane-completion.md, stage 3): the bytes the provider's
+    /// `restorable.restore()` rebuilds this cap from. Rebuild metadata,
+    /// never authorization. Idempotent — a re-fetch overwrites.
+    pub fn set_restore_key(&self, cap_id: &str, key: &[u8]) -> Result<()> {
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE capabilities SET restore_key = ?1 WHERE id = ?2",
+                params![key, cap_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// The recreate key recorded on a row, if any. None = the cap is
+    /// ephemeral (its provider never answered an eager save).
+    pub fn restore_key(&self, cap_id: &str) -> Result<Option<Vec<u8>>> {
+        let key = self.db.with(|c| {
+            c.query_row(
+                "SELECT restore_key FROM capabilities WHERE id = ?1",
+                params![cap_id],
+                |r| r.get::<_, Option<Vec<u8>>>(0),
+            )
+            .optional()
+        })?;
+        Ok(key.flatten())
+    }
+
     /// Sever a capability. Subsequent calls to caretakers for this cap
     /// — or any descendant via parent_id — will fail with
     /// CapabilityRevoked. The DATABASE marks only the directly-severed

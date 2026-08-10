@@ -1,9 +1,13 @@
 # Membrane completion: every wire cap is a durable row
 
-**Status:** design of record, staged. Stage 1 (sever-time subtree
-expansion) and Stage 2 (delegation rows for branded caps crossing the
-membrane, return-home unwrap) land together with this note. Stage 3
-(eager durability keys) is designed here, not yet implemented.
+**Status:** implemented (core), staged in this order: Stage 1
+(sever-time subtree expansion), Stage 2 (delegation rows for branded
+caps crossing the membrane, with the **generalized unwrap** — see
+below), and Stage 3's mechanism (eager recreate keys at crossing +
+restore-and-retry on a dead captured session). Stage 3's tail —
+retention/`save()`-as-flag, holder-side re-vend of keyed rows through
+`Self.held()` after the *holder's* restart, and key-stability guidance
+in grain-authoring.md — is designed here, not yet built.
 
 The platform's stated invariant (docs/cap-lifecycle.md) is:
 
@@ -108,20 +112,31 @@ row**:
   call, while the delegation *tree* records the full chain. This is
   how `withTag` children already behave.
 
-### Return-home unwrap
+### The generalized unwrap: the nearest node you already are
 
-A cap passed back to the grain that is its object (the loop-back the
-caretaker tests pin) is not a delegation — it's the cap going home.
-Classic membrane behavior applies: when `destination ==
-row.object_id`, pass without minting a row. The membrane exists to
-mediate between mutually distrusting parties; a grain calling itself
-through its own cap has nothing to mediate.
+Return-home and same-holder turned out to be two special cases of one
+rule: **hand the destination the nearest node of the passed cap's
+delegation chain it already is.**
 
-(We pass the branded cap as-is rather than unwrapping to the raw hook:
-as-is keeps the sever check and audit on the existing row, costs one
-interposition, and avoids handing a grain a raw reference that would
-trip the export tripwire if it ever re-crossed. "Unwrap" here means
-"no new row", not "strip the membrane".)
+- destination == an **ancestor row's subject** → re-mint a caretaker
+  on *that* row (`Broker::nearest_ancestor_with_subject`, the
+  `observer_for` chain-walk pattern). This is the ping-pong shape — a
+  delegated copy flowing back toward its granter — and without it,
+  every bounce would mint a fresh row chained under the intermediary,
+  entangling the granter's access to its *own* cap with the
+  intermediary's standing. Routing history is not authority. Safe by
+  construction: an ancestor-subject match hands the destination only
+  authority it already holds.
+- destination == the **passed row itself** (its holder) → pass as-is;
+  it already *is* that holder's handle (the loop-back shape the
+  cross-connection tests pin).
+- destination == the **hosting vat** at the root of every chain →
+  return-home, pass as-is without a lookup. A grain handed its own
+  object has nothing to mediate.
+
+(In every as-is/re-mint case the cap stays branded: "unwrap" means "no
+new row", never "strip the membrane" — a raw reference would trip the
+export tripwire on the next crossing.)
 
 ### Platform-synth caps refuse to cross
 
@@ -134,31 +149,40 @@ not re-rowed. Nothing legitimate does this today; anything that wants
 to should be an explicit platform feature (spawnMask-style), not an
 accident of forwarding.
 
-## Stage 3 — eager durability keys (designed, not yet implemented)
+## Stage 3 — eager durability keys (mechanism implemented)
 
 `durable-held-caps.md` already names this in miniature: its
 "Mechanism 1b" — the provider tags the recreate key when it *passes*
 the cap, rather than answering a `save()` forward later. Stage 3 is 1b
 promoted from an alternative to the default, for every cap on the
-wire:
+wire.
 
-- **At vend**, the grain-side runtime attaches a rebuild key to each
-  cap it exports — provides caps, result caps, param caps alike. One
-  closure per cap type (`pad:default`, `conversation:42`,
-  `watch:<inbox>`); the Sources wired on `darude_runtime::watch`
-  compute exactly these keys today, just lazily. The export helper
-  takes `Option<key>`: **a cap vended without a key keeps captured
-  (session-bound) semantics** — the honest escape hatch for caps that
-  are truly ephemeral (a streaming sink inside an in-flight
-  `agent_stream`, a mid-iteration cursor).
-- **At the membrane**, the crossing stores the key on the row it mints
-  (Stage 2), so every caretaker is born as what the durable wrapper is
-  today: a restore-backed `LazyProvider::sub_object` that reuses the
-  live session when there is one and otherwise wakes the provider and
-  `restore(key)`s. The "captured" limitation in
-  `generic_caretaker.rs`'s known-limitations block disappears:
-  provider hibernation becomes transparent on every keyed cap, not
-  only ones somebody remembered to `save()`.
+**The wire story is decided and built: the membrane saves eagerly.**
+When a raw cap crosses (`wrap_cap`), the caretaker fires a detached
+`Persistent.save()` at the provider-side hook. On success the recreate
+key is armed in-memory on the caretaker (an `Rc` cell shared by any
+delegation/re-mint siblings of the same underlying cap) and recorded
+on the crossing row (`restore_key`, migration 0048). No wire-format
+change, no grain-side helper needed for the grains that already
+implement `Persistent.save()` — the eleven `darude_runtime::watch`
+sources and the bridges compute exactly these keys today, just lazily.
+A cap whose `save()` is unimplemented stays keyless: **captured,
+session-bound semantics** — the honest escape hatch for caps that are
+truly ephemeral (a streaming sink inside an in-flight `agent_stream`,
+a mid-iteration cursor).
+
+**Survival is a retry, not a resolver change.** A keyed captured cap
+whose forward fails restores the sub-object at its *hosting* vat
+(`upstream_vat` — not the crossing channel's provider, which differs
+for a params-crossed cap), through the ordinary session pool +
+`restorable.restore(key)`, waking the host if needed, then re-issues
+the call — one clean invoked/ok audit pair, invisible to the caller.
+The "captured" limitation in `generic_caretaker.rs`'s
+known-limitations block is closed for keyed caps: provider hibernation
+becomes transparent without anyone running the save dance.
+
+The designed-but-not-yet-built tail:
+
 - **`save()` becomes a retention flag.** The two-lifetimes rule from
   durable-held-caps.md survives — it must, because a hibernated
   holder's dropped wrapper is still indistinguishable from an
@@ -179,12 +203,19 @@ wire:
   them if the shape changes). One paragraph for
   `grain-authoring.md` when this lands.
 
-What Stage 3 retires: the `save()`-forward RPC (Mechanism 1a), the
-remaining specialness of saved caps in discovery (a passed cap, a
-saved cap, and a granted cap become the same thing — a row with a
-rebuild recipe, listed by `Self.held()`, re-pulled after the holder's
-restart), and — combined with Stage 2 — the asymmetry between the two
-sides of hibernation: holder re-pulls, provider re-wakes.
+- **Holder-side re-vend.** A keyed crossing row is now a complete
+  rebuild recipe (`restore_key` + the row's provenance), so after the
+  *holder's* restart it can be re-vended through `Self.held()` as a
+  restore-backed entry — the same shape saved caps already take. Not
+  wired yet; today the key only powers the in-session retry.
+
+What the full Stage 3 retires: the `save()`-forward RPC
+(Mechanism 1a), the remaining specialness of saved caps in discovery
+(a passed cap, a saved cap, and a granted cap become the same thing —
+a row with a rebuild recipe, listed by `Self.held()`, re-pulled after
+the holder's restart), and — combined with Stage 2 — the asymmetry
+between the two sides of hibernation: holder re-pulls, provider
+re-wakes.
 
 ## Hazards, written down
 
@@ -199,10 +230,14 @@ sides of hibernation: holder re-pulls, provider re-wakes.
 - **A racing sever at mint.** Stage 1's refuse-on-severed-parent
   closes the only ordering gap eager expansion opens. The refusal is
   fail-closed and unreachable except mid-revocation.
-- **Stage 3 needs a wire story for keys.** Bare `Capability` fields in
-  typed schemas can't carry inline data; the key travels either as a
-  session-protocol side channel (the export table answers "key for
-  export N", one cheap round trip per first crossing, deduped) or as
-  an eager membrane-side `Persistent.save()` call at crossing time.
-  Decide when implementing; nothing in Stages 1–2 depends on the
-  choice.
+- **The wire story for keys — decided: eager membrane-side save.**
+  Bare `Capability` fields in typed schemas can't carry inline data,
+  so the key never rides the wire at all: the membrane calls the
+  provider's own `Persistent.save()` at crossing time, detached. The
+  key stays membrane metadata — the receiving grain never sees it.
+- **Eager save changes *when* provider-side save effects run.** A
+  provider whose `save()` persists bookkeeping (the watch sources'
+  save/persist/re-arm) now does so at pass time rather than at the
+  holder's save. Those paths are designed idempotent; a provider for
+  which eager save would be wrong can refuse it (an error just leaves
+  the cap ephemeral).

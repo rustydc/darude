@@ -279,6 +279,17 @@ pub struct GenericCaretaker {
     /// ABA to guard against; the broker row itself dedups durably
     /// across sessions (`find_or_create_membrane_delegation`).
     delegation_cache: RefCell<HashMap<(String, String), Box<dyn ClientHook>>>,
+    /// Stage 3 (docs/membrane-completion.md): the eagerly-fetched
+    /// recreate key for a CAPTURED cap — armed by the background
+    /// `Persistent.save()` the crossing fires at mint, and consulted
+    /// when a captured forward fails: the caretaker then restores the
+    /// sub-object at its host (`restorable.restore(key)`) and retries,
+    /// so provider hibernation is transparent on keyed caps without the
+    /// save dance. `Rc` because the arming task runs after the hook is
+    /// built, and because a delegation/re-mint sibling of the same
+    /// underlying cap shares the same key. None = ephemeral (today's
+    /// captured semantics).
+    eager_restore_key: Rc<RefCell<Option<Vec<u8>>>>,
     /// The durable flip (docs/durable-held-caps.md): once a CAPTURED cap
     /// has been save()d, this holds a `DurableTriggerHook` for the minted
     /// token, and `call` routes trigger.v1 fires + Persistent calls
@@ -631,6 +642,7 @@ impl GenericCaretakerHook {
             provider: self.inner.provider.clone(),
             wrap_cache: RefCell::new(HashMap::new()),
             delegation_cache: RefCell::new(HashMap::new()),
+            eager_restore_key: Rc::new(RefCell::new(None)),
             durable: RefCell::new(None),
             // A tagged child wraps the same underlying cap, so it keeps
             // the parent's vat bookkeeping.
@@ -914,6 +926,7 @@ impl GenericCaretakerHook {
                 offer_interface: None,
             })
             .map_err(|e| Error::failed(format!("wrap returned cap: {e}")))?;
+        let raw_for_eager = raw.add_ref();
         let provider = self.inner.provider.with_captured(interface.clone(), raw);
         // Vat propagation (see the field docs): a results cap comes from
         // this caretaker's upstream vat and is held by its caller; a
@@ -926,6 +939,36 @@ impl GenericCaretakerHook {
                 (self.inner.caller_vat.clone(), self.inner.upstream_vat.clone())
             }
         };
+        // Stage 3 (docs/membrane-completion.md): eagerly ask the crossing
+        // cap for its recreate key via the provider's own
+        // Persistent.save(), detached so the crossing never waits on it.
+        // On success the key is armed in-memory (the caretaker can
+        // restore-and-retry after its captured session dies) and recorded
+        // on the row (the durable rebuild recipe). A cap that doesn't
+        // implement Persistent stays captured — the honest escape hatch
+        // for genuinely session-bound objects (sinks, cursors).
+        let eager_cell: Rc<RefCell<Option<Vec<u8>>>> = Rc::new(RefCell::new(None));
+        {
+            let broker = self.inner.broker.clone();
+            let row = child_id.clone();
+            let cell = eager_cell.clone();
+            tokio::task::spawn_local(async move {
+                use darude_wire::persistent_capnp::persistent;
+                let p: persistent::Client = FromClientHook::new(raw_for_eager);
+                let Ok(resp) = p.save_request().send().promise.await else {
+                    return; // unimplemented / refused → ephemeral
+                };
+                let Ok(reader) = resp.get() else { return };
+                let Ok(tok) = reader.get_token() else { return };
+                if tok.is_empty() {
+                    return;
+                }
+                *cell.borrow_mut() = Some(tok.to_vec());
+                if let Err(e) = broker.set_restore_key(&row, tok) {
+                    tracing::warn!(error = %e, "eager restore key: record failed");
+                }
+            });
+        }
         let child = GenericCaretaker {
             broker: self.inner.broker.clone(),
             capability_id: child_id,
@@ -935,6 +978,7 @@ impl GenericCaretakerHook {
             provider,
             wrap_cache: RefCell::new(HashMap::new()),
             delegation_cache: RefCell::new(HashMap::new()),
+            eager_restore_key: eager_cell,
             durable: RefCell::new(None),
             upstream_vat,
             caller_vat,
@@ -1037,6 +1081,8 @@ impl GenericCaretakerHook {
                 provider: passed.inner.provider.clone(),
                 wrap_cache: RefCell::new(HashMap::new()),
                 delegation_cache: RefCell::new(HashMap::new()),
+                // Same underlying cap → same recreate key.
+                eager_restore_key: passed.inner.eager_restore_key.clone(),
                 durable: RefCell::new(None),
                 upstream_vat: passed.inner.upstream_vat.clone(),
                 caller_vat: destination,
@@ -1068,6 +1114,8 @@ impl GenericCaretakerHook {
             provider: passed.inner.provider.clone(),
             wrap_cache: RefCell::new(HashMap::new()),
             delegation_cache: RefCell::new(HashMap::new()),
+            // Same underlying cap → same recreate key.
+            eager_restore_key: passed.inner.eager_restore_key.clone(),
             durable: RefCell::new(None),
             // Same underlying cap: the host is unchanged; the holder is
             // the destination.
@@ -1080,6 +1128,41 @@ impl GenericCaretakerHook {
             .borrow_mut()
             .insert(key, child_hook.add_ref());
         Ok(Some(child_hook))
+    }
+
+    /// Rebuild a keyed captured cap at its host and re-issue the call
+    /// (the stage-3 retry): dial the cap's HOSTING vat (`upstream_vat` —
+    /// the grain restore must reach, which is not the crossing channel's
+    /// provider for a params-crossed cap), `restorable.restore(key)` the
+    /// sub-object, copy the caller's params onto a fresh request, and
+    /// re-run the re-wrap (idempotent — crossing caps resolve through
+    /// the dedup caches to the same children).
+    async fn restore_retry(
+        &self,
+        interface_id: u64,
+        method_id: u16,
+        params: &dyn ParamsHook,
+        param_schema: StructSchema,
+        restore_key: &[u8],
+    ) -> Result<capnp::capability::Response<capnp::any_pointer::Owned>, Error> {
+        let p = &self.inner.provider;
+        let lp = LazyProvider::sub_object(
+            self.inner.upstream_vat.clone(),
+            self.inner.interface.clone(),
+            restore_key.to_vec(),
+            p.starter.clone(),
+            p.session.pool.clone(),
+            p.session.principal.clone(),
+            p.session.rights.clone(),
+        );
+        let (target, _busy) = lp
+            .resolve()
+            .await
+            .map_err(|e| Error::failed(format!("restore-retry resolution failed: {e}")))?;
+        let mut req = target.new_call(interface_id, method_id, None);
+        req.get().set_as(params.get()?)?;
+        self.rewrap_pointer(req.get(), param_schema, CapOrigin::Caller)?;
+        req.send().promise.await
     }
 }
 
@@ -1293,7 +1376,37 @@ impl ClientHook for GenericCaretakerHook {
             // completion). The paired `ok`/`error` below closes it out.
             let started_ms = now_millis();
             me.audit(method_id, AuditStatus::Invoked, None);
-            let send_result = req.send().promise.await;
+            let mut send_result = req.send().promise.await;
+            // Stage 3 (docs/membrane-completion.md): an eagerly-keyed
+            // CAPTURED cap survives its provider session. On a failed
+            // forward with a recreate key armed, rebuild the sub-object
+            // at its host (restorable.restore(key), waking it if needed)
+            // and retry once. Direct caretakers never take this path —
+            // their resolve() already re-dials fresh sessions.
+            if send_result.is_err() && me.inner.provider.captured.is_some() {
+                let key = me.inner.eager_restore_key.borrow().clone();
+                if let Some(restore_key) = key {
+                    match me
+                        .restore_retry(interface_id, method_id, &*params, param_schema, &restore_key)
+                        .await
+                    {
+                        Ok(resp) => {
+                            tracing::debug!(
+                                target: "darude::membrane",
+                                iface = %me.inner.interface,
+                                "captured forward failed; restore-retry succeeded"
+                            );
+                            send_result = Ok(resp);
+                        }
+                        Err(e) => tracing::debug!(
+                            target: "darude::membrane",
+                            iface = %me.inner.interface,
+                            error = %e,
+                            "restore-retry failed; keeping the original error"
+                        ),
+                    }
+                }
+            }
             let ended_ms = now_millis();
             let ok = send_result.is_ok();
             let err_text = send_result
@@ -1397,6 +1510,7 @@ pub fn mint_caretaker(
         provider,
         wrap_cache: RefCell::new(HashMap::new()),
         delegation_cache: RefCell::new(HashMap::new()),
+        eager_restore_key: Rc::new(RefCell::new(None)),
         durable: RefCell::new(None),
     };
     Some(g.into_client_hook())
@@ -2510,6 +2624,7 @@ mod tests {
             provider,
             wrap_cache: RefCell::new(HashMap::new()),
             delegation_cache: RefCell::new(HashMap::new()),
+            eager_restore_key: Rc::new(RefCell::new(None)),
             durable: RefCell::new(None),
             upstream_vat: "grain".into(),
             caller_vat: "alice".into(),
@@ -2547,6 +2662,7 @@ mod tests {
             provider,
             wrap_cache: RefCell::new(HashMap::new()),
             delegation_cache: RefCell::new(HashMap::new()),
+            eager_restore_key: Rc::new(RefCell::new(None)),
             durable: RefCell::new(None),
             upstream_vat: upstream_vat.into(),
             caller_vat: subject.into(),
@@ -2787,6 +2903,217 @@ mod tests {
                 .promise
                 .await
                 .expect("granter's own cap survives the intermediary's sever");
+        });
+    }
+
+    // A tool that answers its provider-side Persistent.save() with a
+    // recreate key — the stage-3 "eagerly durable" shape.
+    struct KeyedTool;
+    impl persistent::Server for KeyedTool {
+        fn save(
+            &mut self,
+            _: persistent::SaveParams,
+            mut results: persistent::SaveResults,
+        ) -> Promise<(), Error> {
+            results.get().set_token(b"rebuild:tool");
+            Promise::ok(())
+        }
+    }
+    impl llm_chat_v1::Server for KeyedTool {
+        fn chat(
+            &mut self,
+            _: llm_chat_v1::ChatParams,
+            mut results: llm_chat_v1::ChatResults,
+        ) -> Promise<(), Error> {
+            results.get().init_resp().set_text("keyed-reply");
+            Promise::ok(())
+        }
+    }
+
+    // Stage 3 (docs/membrane-completion.md): a raw cap crossing the
+    // membrane is eagerly asked for its recreate key (the provider's own
+    // Persistent.save(), fired detached at mint) and the key lands on
+    // the crossing-minted row — the cap is born rehydratable, no save
+    // dance. A cap whose save() is unimplemented stays keyless
+    // (ephemeral), which every other test in this file already proves by
+    // never arming a key.
+    #[test]
+    fn crossing_a_persistent_cap_eagerly_records_its_restore_key() {
+        register_cap_echo();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root = root_cap(&broker);
+            let echo_srv: cap_echo::Client = capnp_rpc::new_client(Echo);
+            let echo: cap_echo::Client = FromClientHook::new(caretaker_over(
+                &broker,
+                &root,
+                "cap_echo.v1",
+                echo_srv.into_client_hook(),
+            ));
+
+            let raw: llm_chat_v1::Client = capnp_rpc::new_client(KeyedTool);
+            let mut p = echo.passthru_request();
+            p.get().set_llm(raw);
+            p.send().promise.await.expect("passthru");
+
+            let child = child_of(&broker, &root).expect("crossing minted a row");
+            // The eager save is detached; give the LocalSet a moment.
+            let mut key = None;
+            for _ in 0..100 {
+                key = broker.restore_key(&child.id).unwrap();
+                if key.is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert_eq!(
+                key.as_deref(),
+                Some(b"rebuild:tool".as_slice()),
+                "the provider's recreate key lands on the crossing row"
+            );
+        });
+    }
+
+    // A captured cap whose session has died: every call errors.
+    struct DeadLlm;
+    impl persistent::Server for DeadLlm {}
+    impl llm_chat_v1::Server for DeadLlm {
+        fn chat(
+            &mut self,
+            _: llm_chat_v1::ChatParams,
+            _: llm_chat_v1::ChatResults,
+        ) -> Promise<(), Error> {
+            Promise::err(Error::disconnected("captured session died".into()))
+        }
+    }
+
+    // What the host rebuilds from the recreate key.
+    struct RevivedLlm;
+    impl persistent::Server for RevivedLlm {}
+    impl llm_chat_v1::Server for RevivedLlm {
+        fn chat(
+            &mut self,
+            _: llm_chat_v1::ChatParams,
+            mut results: llm_chat_v1::ChatResults,
+        ) -> Promise<(), Error> {
+            results.get().init_resp().set_text("revived-reply");
+            Promise::ok(())
+        }
+    }
+
+    struct Restorer;
+    impl darude_wire::restorable_capnp::restorable::Server for Restorer {
+        fn restore(
+            &mut self,
+            params: darude_wire::restorable_capnp::restorable::RestoreParams,
+            mut results: darude_wire::restorable_capnp::restorable::RestoreResults,
+        ) -> Promise<(), Error> {
+            let key = capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_object_id()).to_vec();
+            if key != b"rebuild:tool" {
+                return Promise::err(Error::failed(format!(
+                    "unknown recreate key: {key:?}"
+                )));
+            }
+            let revived: llm_chat_v1::Client = capnp_rpc::new_client(RevivedLlm);
+            results.get().init_cap().set_as_capability(revived.into_client_hook());
+            Promise::ok(())
+        }
+    }
+
+    // Stage 3 end to end: a keyed captured cap survives its provider
+    // session. The captured hook is dead (every call errors), but the
+    // caretaker holds an armed recreate key, so the failed forward
+    // restores the sub-object at the cap's HOSTING vat — through a real
+    // session served on session.sock, restorable.restore(key) — and
+    // retries. The caller sees one successful call and the audit shows
+    // one clean invoked/ok pair; without the key this exact call is the
+    // "captured caps die with the provider session" limitation.
+    #[test]
+    fn keyed_captured_cap_survives_dead_session_via_restore_retry() {
+        use darude_runtime::sessions::{
+            serve_sessions_at, SessionContext, SessionFactory, SessionProvides,
+        };
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let root = root_cap(&broker);
+
+            // The host grain: serves restorable.v1 on a real session.sock.
+            let data_dir = std::env::temp_dir()
+                .join(format!("darude-retry-{}", uuid::Uuid::new_v4()));
+            let run = data_dir.join("instances").join("toolhost").join("run");
+            std::fs::create_dir_all(&run).unwrap();
+            let sock = run.join("session.sock");
+            let factory: SessionFactory = Rc::new(move |_ctx: SessionContext| {
+                Box::pin(async move {
+                    let restorer: darude_wire::restorable_capnp::restorable::Client =
+                        capnp_rpc::new_client(Restorer);
+                    Ok(SessionProvides::new()
+                        .add("restorable.v1", restorer.into_client_hook()))
+                })
+            });
+            let sock_for_task = sock.clone();
+            tokio::task::spawn_local(async move {
+                let _ = serve_sessions_at(&sock_for_task, factory).await;
+            });
+            for _ in 0..40 {
+                if sock.exists() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+            }
+
+            // A caretaker over a DEAD captured hook, key already armed
+            // (as the eager save would have left it).
+            let dead: llm_chat_v1::Client = capnp_rpc::new_client(DeadLlm);
+            let base = LazyProvider::direct(
+                "toolhost",
+                "llm.chat.v1",
+                Rc::new(NoopStarter),
+                Rc::new(SessionPool::new(data_dir)),
+                PrincipalKey::anonymous(),
+                Vec::new(),
+            );
+            let provider = base.with_captured("llm.chat.v1", dead.into_client_hook());
+            let caretaker = GenericCaretaker {
+                broker: broker.clone(),
+                capability_id: root.clone(),
+                subject_id: "chat".into(),
+                session_id: Some("sess".into()),
+                interface: "llm.chat.v1".into(),
+                provider,
+                wrap_cache: RefCell::new(HashMap::new()),
+                delegation_cache: RefCell::new(HashMap::new()),
+                eager_restore_key: Rc::new(RefCell::new(Some(b"rebuild:tool".to_vec()))),
+                durable: RefCell::new(None),
+                upstream_vat: "toolhost".into(),
+                caller_vat: "chat".into(),
+            }
+            .into_client_hook();
+            let llm: llm_chat_v1::Client = FromClientHook::new(caretaker);
+
+            let mut req = llm.chat_request();
+            req.get().init_req().set_model("");
+            let resp = req
+                .send()
+                .promise
+                .await
+                .expect("keyed captured cap must survive its dead session");
+            assert_eq!(
+                resp.get().unwrap().get_resp().unwrap().get_text().unwrap().to_str().unwrap(),
+                "revived-reply"
+            );
+            // One clean invoked/ok pair — the retry is invisible to audit.
+            assert_eq!(audit_count(&broker, &root, "llm.chat.v1#"), 2);
         });
     }
 
@@ -3059,6 +3386,7 @@ mod tests {
                 provider,
                 wrap_cache: RefCell::new(HashMap::new()),
                 delegation_cache: RefCell::new(HashMap::new()),
+                eager_restore_key: Rc::new(RefCell::new(None)),
                 durable: RefCell::new(None),
                 upstream_vat: "llm-grain".into(),
                 caller_vat: "alice".into(),
@@ -3107,6 +3435,7 @@ mod tests {
                 provider,
                 wrap_cache: RefCell::new(HashMap::new()),
                 delegation_cache: RefCell::new(HashMap::new()),
+                eager_restore_key: Rc::new(RefCell::new(None)),
                 durable: RefCell::new(None),
                 upstream_vat: "llm-grain".into(),
                 caller_vat: "alice".into(),
