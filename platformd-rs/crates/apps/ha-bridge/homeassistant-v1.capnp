@@ -39,8 +39,10 @@ interface HomeassistantV1 {
   # probe: errors if the grain is unconfigured or HA is unreachable.
   info @0 () -> (info :Info);
 
-  # The area registry with entity assignments (WebSocket registry
-  # commands). Areas are HA's room model; entities inherit their
+  # List the area registry with entity assignments — areas are HA's
+  # room model.
+  #
+  # Rides the WebSocket registry commands. Entities inherit their
   # device's area unless overridden — entityIds is the resolved join
   # (entity's own area, else its device's), disabled entities omitted.
   listAreas @1 () -> (areas :List(Area));
@@ -51,12 +53,15 @@ interface HomeassistantV1 {
   # calling anything whose data payload you don't already know.
   listServices @2 () -> (domains :List(ServiceDomain));
 
-  # One service's full signature: its description plus the field schema
-  # HA publishes (name, description, required, example, selector), as
-  # raw JSON. This is what lets an agent build a correct callService
-  # data payload instead of guessing key names — fetch the one service
-  # it's about to call, right-sized for the model's context, rather
-  # than dragging every service's schema through listServices. Errors
+  # Fetch one service's full signature: its description plus the
+  # field schema HA publishes, as raw JSON. Call before callService
+  # for any service whose data payload you don't already know.
+  #
+  # The field schema (name, description, required, example, selector)
+  # is what lets an agent build a correct callService data payload
+  # instead of guessing key names — fetch the one service it's about
+  # to call, right-sized for the model's context, rather than
+  # dragging every service's schema through listServices. Errors
   # "not found" for an unknown domain/service.
   describeService @7 (domain :Text, service :Text)
     -> (description :Text, fieldsJson :Text);
@@ -77,18 +82,23 @@ interface HomeassistantV1 {
   # the cursor).
   changesSince @4 (req :ChangesSinceRequest) -> (resp :ChangesSinceResponse);
 
-  # Subscribe durably (docs/durable-held-caps.md). `notifyMe` is a
+  # Subscribe durably to entity state changes — fires the caller's
+  # Trigger (with a cursor) on each coalesced change, surviving
+  # hibernation. Returns a `Watch` to stop.
+  #
+  # Durable subscription (docs/durable-held-caps.md): `notifyMe` is a
   # persistable Trigger the CALLER owns; the bridge `save()`s it once
-  # and fires it (with a cursor) on each coalesced change, waking a
-  # hibernated Sink per its wakeup policy. The optional domain /
-  # entityIds filter is frozen into the subscription — an agent can
-  # watch just the motion sensors without being woken by every
-  # thermostat tick. Returns a `Watch` to stop.
+  # and fires it on each coalesced change, waking a hibernated Sink
+  # per its wakeup policy. The optional domain / entityIds filter is
+  # frozen into the subscription — an agent can watch just the motion
+  # sensors without being woken by every thermostat tick.
   watch @5 (req :WatchRequest) -> (watch :Watch);
 
   # Render a Home Assistant Jinja template (POST /api/template) and
-  # return the text result. Read-gated: HA templates are side-effect
-  # free (they read states/attributes, they can't call services), so
+  # return the text result. Side-effect free and read-gated — use it
+  # to push aggregation to HA instead of fetching many states.
+  #
+  # HA templates read states/attributes, they can't call services, so
   # this is a pure read that pushes aggregation to HA — "how many
   # windows are open" comes back as one token instead of 200 states.
   # A read cap can already see every state, so this widens context
@@ -117,13 +127,16 @@ interface HomeassistantV1 {
   # modify-write). Errors "not found" for an unknown id/kind.
   readConfig @10 (kind :Text, objectId :Text) -> (configJson :Text);
 
-  # Create or replace a stored config item. `configJson` is the full
-  # definition object the editor would submit ({alias, trigger,
-  # condition, action} for an automation). Write-gated; HA reloads the
-  # platform so it takes effect immediately. Severing this cap stops
-  # FURTHER edits — it does not roll back an automation already written
-  # (same as a revoked notebook cap doesn't un-write its prior edits);
-  # the agent can delete what it made while it still holds the cap.
+  # Create or replace a stored config item (automation/script/scene/
+  # helper) from its full JSON definition. Write-gated; takes effect
+  # immediately.
+  #
+  # `configJson` is the full definition object the editor would submit
+  # ({alias, trigger, condition, action} for an automation); HA
+  # reloads the platform on write. Severing this cap stops FURTHER
+  # edits — it does not roll back an automation already written (same
+  # as a revoked notebook cap doesn't un-write its prior edits); the
+  # agent can delete what it made while it still holds the cap.
   writeConfig @11 (kind :Text, objectId :Text, configJson :Text) -> ();
 
   # Delete a stored config item. Write-gated. Errors if absent.
@@ -146,11 +159,13 @@ interface HomeassistantV1 {
   # and the device→area assignment entities inherit.
   listDevices @14 () -> (devices :List(Device));
 
-  # The entity registry: one row per *known* entity, including
-  # disabled/hidden ones REST never shows, with display name, device
-  # and resolved area, category (diagnostic/config vs regular), and
-  # labels. The honest source for "all lights in the kitchen" — filter
-  # by domain/area here, then getStates the survivors.
+  # List the entity registry: one row per *known* entity, including
+  # disabled/hidden ones REST never shows. Filter by domain/area
+  # here, then getStates the survivors.
+  #
+  # Rows carry display name, device and resolved area, category
+  # (diagnostic/config vs regular), and labels. The honest source for
+  # "all lights in the kitchen".
   listEntities @15 (req :EntityRegistryQuery) -> (entries :List(EntityEntry));
 
   # User-defined labels (free-form tags on entities/devices/areas).
@@ -168,9 +183,11 @@ interface HomeassistantV1 {
   # belong to an admin HA user (the config UI's connection test
   # reports this). Reads work with any token.
 
-  # Every dashboard, including a synthesized row for the default
+  # List every dashboard, including a synthesized row for the default
   # dashboard (urlPath ""). `mode` tells the agent what's editable
-  # BEFORE it tries: storage = editable; yaml = read-only (defined in
+  # BEFORE it tries.
+  #
+  # Modes: storage = editable; yaml = read-only (defined in
   # configuration.yaml); autoGenerated = no stored config yet (HA
   # renders it from a strategy) — reading its config errors, and
   # saving one (force=true) converts it to storage mode permanently.
@@ -182,7 +199,9 @@ interface HomeassistantV1 {
   # it.
   listResources @18 () -> (resources :List(Resource));
 
-  # Mint a capability scoped to ONE dashboard ("" = the default).
+  # Mint a capability scoped to ONE dashboard ("" = the default) —
+  # the handle for reading and editing that dashboard's config.
+  #
   # This is the attenuation seam: hand an agent dashboard("tablet")
   # and it can iterate on that layout all afternoon while structurally
   # unable to touch any other dashboard (or anything else). The cap
@@ -201,36 +220,41 @@ interface HomeassistantV1 {
   # auto-generated is Dashboard.save's business, not deletion.
   deleteDashboard @21 (urlPath :Text) -> ();
 
-  # Long-term statistics (WebSocket recorder/statistics_during_period):
-  # HA's downsampled hourly/daily aggregates, kept far beyond raw
-  # history's retention. The right read for "graph last month's
-  # energy" — a handful of points per day instead of dragging raw
-  # history through the model. Read-gated. statisticIds are usually
-  # entity ids ("sensor.energy_meter"); external stats ids ("sensor:
-  # …") work too where HA has them.
+  # Fetch long-term statistics: HA's downsampled hourly/daily
+  # aggregates, kept far beyond raw history's retention. Read-gated —
+  # the right read for "graph last month's energy".
+  #
+  # Rides the WebSocket recorder/statistics_during_period command — a
+  # handful of points per day instead of dragging raw history through
+  # the model. statisticIds are usually entity ids
+  # ("sensor.energy_meter"); external stats ids ("sensor:…") work too
+  # where HA has them.
   statistics @22 (req :StatisticsQuery) -> (resp :StatisticsResponse);
 
-  # Subscribe durably to ONE dashboard's stored config changing —
-  # by anyone: the user in the HA UI, another agent, this cap. Same
-  # Trigger contract as `watch`; the fired payload carries the
+  # Subscribe durably to ONE dashboard's stored config changing — by
+  # anyone: the user in the HA UI, another agent, this cap. Returns a
+  # `Watch` to stop.
+  #
+  # Same Trigger contract as `watch`; the fired payload carries the
   # urlPath as an extra, and the Sink re-reads via dashboard(urlPath).
   # Change detection is a content-hash probe (poll, accelerated to
   # near-instant by a lovelace_updated push subscription while the
   # grain is awake), so edits made during an outage are caught on the
-  # next probe rather than lost. Returns a `Watch` to stop.
+  # next probe rather than lost.
   watchDashboard @23 (urlPath :Text, notifyMe :Capability) -> (watch :Watch);
 
-  # Subscribe durably to a rendered template's RESULT changing — the
-  # aggregation-push counterpart to renderTemplate: "wake me when the
-  # count of open windows changes" is one watch instead of watching
-  # every window sensor and re-deriving. The template is rendered at
-  # registration (a bad template fails here, not later) and the fire
-  # comes when a re-render differs; the Sink re-reads via
-  # renderTemplate. Same probe-plus-push shape as watchDashboard
-  # (HA's streaming render_template subscription accelerates the
-  # poll while the grain is awake). Read-gated, like renderTemplate:
-  # templates read state, they can't call services. Returns a `Watch`
-  # to stop.
+  # Subscribe durably to a rendered template's RESULT changing —
+  # "wake me when the count of open windows changes" as one watch.
+  # Read-gated. Returns a `Watch` to stop.
+  #
+  # The aggregation-push counterpart to renderTemplate: one watch
+  # instead of watching every window sensor and re-deriving. The
+  # template is rendered at registration (a bad template fails here,
+  # not later) and the fire comes when a re-render differs; the Sink
+  # re-reads via renderTemplate. Same probe-plus-push shape as
+  # watchDashboard (HA's streaming render_template subscription
+  # accelerates the poll while the grain is awake). Read-gated, like
+  # renderTemplate: templates read state, they can't call services.
   watchTemplate @24 (template :Text, notifyMe :Capability) -> (watch :Watch);
 
   # One dashboard, held as a capability. All config reads return a
@@ -246,24 +270,27 @@ interface HomeassistantV1 {
   # edit is one revert() away — severing the cap stops future edits,
   # the ring undoes past ones.
   interface Dashboard {
-    # The stored config. summary=true returns a skeleton instead of
-    # the full document: per-view title/path/type/icon, card counts,
+    # Read the stored config (plus its hash). summary=true returns a
+    # compact skeleton instead of the full document — survey first,
+    # fetch full only if a whole-document edit is really needed.
+    #
+    # The skeleton carries per-view title/path/type/icon, card counts,
     # card types, and referenced entity ids — dashboards are unbounded
-    # and a full doc can flood the model's context, so survey first,
-    # then fetch full only if a whole-document edit is really needed
-    # (the card verbs below never need the full doc client-side).
-    # Errors with "auto-generated" for a strategy dashboard that has
-    # no stored config yet.
+    # and a full doc can flood the model's context (the card verbs
+    # below never need the full doc client-side). Errors with
+    # "auto-generated" for a strategy dashboard that has no stored
+    # config yet.
     get @0 (summary :Bool) -> (configJson :Text, hash :Text);
 
-    # Whole-document replace (lovelace/config/save) — the big hammer;
-    # prefer the card verbs for card-level work. Write-gated. The
-    # bridge validates shape (an object with a views list or a
-    # strategy; every card an object with a non-empty type) and trips
-    # a guard if the new document drops more than half the existing
-    # cards — both the "model emitted half a document" tripwire and
-    # the take-control-of-an-auto-generated-dashboard step require
-    # force=true to proceed.
+    # Replace the whole dashboard document — the big hammer; prefer
+    # the card verbs for card-level work. Write-gated.
+    #
+    # Rides lovelace/config/save. The bridge validates shape (an
+    # object with a views list or a strategy; every card an object
+    # with a non-empty type) and trips a guard if the new document
+    # drops more than half the existing cards — both the "model
+    # emitted half a document" tripwire and the take-control-of-an-
+    # auto-generated-dashboard step require force=true to proceed.
     save @1 (configJson :Text, expectedHash :Text, force :Bool)
       -> (hash :Text);
 
@@ -446,11 +473,12 @@ interface HomeassistantV1 {
     area @2 :Text;
     # Max states returned. 0 = bridge default (500), capped at 2000.
     limit @3 :UInt32;
-    # Drop attributesJson (return "{}"): entity attributes are
-    # unbounded — media artwork, whole weather forecasts — and a
-    # full-house survey floods the model's context. Set this for the
-    # cheap "what exists / what's its state" pass, then getStates the
-    # handful you care about with attributes.
+    # Drop attributesJson (return "{}") — the cheap "what exists /
+    # what's its state" pass; then getStates the handful you care
+    # about with attributes.
+    #
+    # Entity attributes are unbounded — media artwork, whole weather
+    # forecasts — and a full-house survey floods the model's context.
     omitAttributes @4 :Bool;
   }
 
@@ -478,11 +506,14 @@ interface HomeassistantV1 {
     # cursor drain stays a single /api/states read).
     domain @2 :Text;
     entityIds @3 :List(Text);
-    # Drop attributesChanged events: HA entities are internally chatty
-    # (a media_player's position, a sensor's signal strength), and most
-    # consumers care that the door OPENED, not that its attributes
-    # wobbled. Skipped events don't advance the cursor and are simply
-    # re-skipped on the next drain — still lossless for what's kept.
+    # Drop attributesChanged events, keeping only state-value changes
+    # — most consumers care that the door OPENED, not that its
+    # attributes wobbled.
+    #
+    # HA entities are internally chatty (a media_player's position, a
+    # sensor's signal strength). Skipped events don't advance the
+    # cursor and are simply re-skipped on the next drain — still
+    # lossless for what's kept.
     stateChangesOnly @4 :Bool;
   }
 
@@ -512,11 +543,14 @@ interface HomeassistantV1 {
     # optional, ANDed — same semantics as ChangesSinceRequest).
     domain @2 :Text;
     entityIds @3 :List(Text);
-    # Frozen too: fire only on state-VALUE changes, sleeping through
-    # attribute-only churn on the watched entities ("wake me when the
-    # door opens, not when its signal strength wobbles"). Pass the same
-    # flag to changesSince when draining, or the drain will show the
-    # attribute events the notification deliberately slept through.
+    # Fire only on state-VALUE changes, sleeping through
+    # attribute-only churn on the watched entities. Frozen into the
+    # subscription; pass the same flag to changesSince when draining.
+    #
+    # "Wake me when the door opens, not when its signal strength
+    # wobbles." Without the matching flag on changesSince, the drain
+    # will show the attribute events the notification deliberately
+    # slept through.
     stateChangesOnly @4 :Bool;
   }
 
