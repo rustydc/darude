@@ -19,4 +19,5 @@ capnp.workspace = true
 capnp-rpc.workspace = true
 
 [build-dependencies]
+darude-schema-docs = { path = "../schema-docs" }
 capnpc.workspace = true

@@ -1351,13 +1351,7 @@ fn tools_json_from<'a>(caps_in: impl Iterator<Item = &'a StashedCap>) -> serde_j
         let mut tools = Vec::new();
         if let Ok(info) = cache.interface(sc.iface_id) {
             for m in &info.methods {
-                let (Some(param), Some(result)) = (
-                    cache.struct_schema(m.param_type_id),
-                    cache.struct_schema(m.result_type_id),
-                ) else {
-                    continue;
-                };
-                if let Ok(Some(def)) = darude_agent_core::lower_method(&prefix, &m.name, param, result)
+                if let Ok(Some(def)) = darude_agent_core::lower_method(&prefix, m, &cache)
                 {
                     tools.push(serde_json::json!({
                         "name": def.name,

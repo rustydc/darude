@@ -211,7 +211,7 @@ pub fn list_methods(provided_interfaces: &[String]) -> Result<Json> {
             }
             methods.push(json!({
                 "name": m.name,
-                "params": tool_schema::lower_struct(param_schema)?,
+                "params": tool_schema::lower_struct(param_schema, Some(&cache))?,
             }));
         }
         interfaces.push(json!({ "interface": interface, "methods": methods }));

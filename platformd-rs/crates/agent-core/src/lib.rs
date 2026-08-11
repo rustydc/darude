@@ -1133,13 +1133,7 @@ fn register_cap_entry(
     let mut additions: Vec<(String, MethodInfo, ToolDef)> = Vec::new();
     if let Ok(info) = st.cache.interface(interface_id) {
         for m in &info.methods {
-            let (Some(param), Some(result)) = (
-                st.cache.struct_schema(m.param_type_id),
-                st.cache.struct_schema(m.result_type_id),
-            ) else {
-                continue;
-            };
-            if let Ok(Some(def)) = lower_method(&handle, &m.name, param, result) {
+            if let Ok(Some(def)) = lower_method(&handle, m, &st.cache) {
                 st.deferred.push(def.clone());
                 additions.push((def.name.clone(), m.clone(), def));
             }
@@ -1409,25 +1403,35 @@ fn builtin_expand(st: &mut AgentState, args: &Value) -> Value {
 // -- tool-def lowering (neutral) -----------------------------------
 
 /// Build the neutral tool definition for one method named
-/// `<prefix>_<method_name>`, or `None` if it can't be lowered (an
-/// AnyPointer somewhere in params/results). The JSON-Schema parameter
-/// lowering is shared (`darude_runtime::tool_schema`); each provider
-/// wraps the result in its own envelope.
-pub fn lower_method(
-    prefix: &str,
-    method_name: &str,
-    param: StructSchema,
-    result: StructSchema,
-) -> Result<Option<ToolDef>> {
+/// `<prefix>_<method.name>`, or `None` if it can't be lowered (an
+/// AnyPointer somewhere in params/results, or schemas not loaded). The
+/// JSON-Schema parameter lowering is shared
+/// (`darude_runtime::tool_schema`); each provider wraps the result in
+/// its own envelope. The description comes from the platform's
+/// hand-tuned prose for the special protocol shapes (subagent spawn/
+/// run, code-exec), else the method's schema doc comment (first
+/// paragraph — the docs ride the schema bytes' sourceInfo), else a
+/// generic fallback; parameter descriptions come from field docs the
+/// same way.
+pub fn lower_method(prefix: &str, m: &MethodInfo, cache: &SchemaCache) -> Result<Option<ToolDef>> {
+    let (Some(param), Some(result)) =
+        (cache.struct_schema(m.param_type_id), cache.struct_schema(m.result_type_id))
+    else {
+        return Ok(None);
+    };
     if lower::struct_has_unsupported(param, &mut HashSet::new())?
         || lower::struct_has_unsupported(result, &mut HashSet::new())?
     {
         return Ok(None);
     }
+    let description = special_description(prefix, &m.name, param).unwrap_or_else(|| match &m.doc {
+        Some(d) => lower::first_paragraph(d),
+        None => format!("{prefix}.{}: capnp method. Returns a dict of result fields.", m.name),
+    });
     Ok(Some(ToolDef {
-        name: format!("{prefix}_{method_name}"),
-        description: describe_method(prefix, method_name, param),
-        parameters: blobify_schema(lower::lower_struct(param)?),
+        name: format!("{prefix}_{}", m.name),
+        description,
+        parameters: blobify_schema(lower::lower_struct(param, Some(cache))?),
     }))
 }
 
@@ -1461,10 +1465,14 @@ fn blobify_schema(v: Value) -> Value {
 /// a "script runner" (params include `script :Text`) and a "cap
 /// forwarder" (params include `tools :List`, typically List(OpaqueCap)).
 /// This guidance is model-agnostic, so it lives in the shared core.
-fn describe_method(prefix: &str, method_name: &str, param: StructSchema) -> String {
+/// Hand-tuned prose for the special protocol shapes the model needs
+/// coached on (subagent spawn/run, code-exec); None for an ordinary
+/// method, whose description then comes from its schema doc.
+fn special_description(prefix: &str, method_name: &str, param: StructSchema) -> Option<String> {
+    let _ = method_name;
     let (has_script, has_tools, has_task, has_blobs, has_conversation) = inspect_params(param);
     if has_task && has_tools {
-        return "Spawn a subagent: a fresh, isolated agent instance that runs one \
+        return Some("Spawn a subagent: a fresh, isolated agent instance that runs one \
             task to completion and returns its final answer.\n\
             \n\
             `task` is the subagent's full instruction — it does NOT see this \
@@ -1481,10 +1489,10 @@ fn describe_method(prefix: &str, method_name: &str, param: StructSchema) -> Stri
             subagent when the work is ongoing; omit `keep` for one-shot \
             delegation. `blobs` hands it binary payloads (blob:// ids you \
             hold) as attachments on the task."
-            .to_string();
+            .to_string());
     }
     if has_task && has_conversation {
-        return format!(
+        return Some(format!(
             "Assign a task to `{prefix}`, a persistent subagent you hold. The \
             call blocks until it finishes and returns its final answer plus a \
             `conversationId`.\n\
@@ -1494,7 +1502,7 @@ fn describe_method(prefix: &str, method_name: &str, param: StructSchema) -> Stri
             pass a prior call's `conversationId` to continue that thread \
             instead, so the subagent sees its earlier work. `blobs` attaches \
             binary payloads (blob:// ids you hold) to the task."
-        );
+        ));
     }
     if has_script {
         let mut desc = "Run a Python script in a Monty sandbox.\n\
@@ -1527,9 +1535,9 @@ fn describe_method(prefix: &str, method_name: &str, param: StructSchema) -> Stri
                 blob:// refs instead of raw bytes.",
             );
         }
-        desc
+        Some(desc)
     } else {
-        format!("{prefix}.{method_name}: capnp method. Returns a dict of result fields.")
+        None
     }
 }
 
@@ -2220,6 +2228,35 @@ mod tests {
     }
 
     #[test]
+    fn tool_description_comes_from_the_schema_doc() {
+        // delegate.v1's delegate() has a doc block in the schema
+        // source; the lowered tool's description must be its first
+        // paragraph (reflowed), not the generic fallback. chat() has
+        // no doc and keeps the fallback.
+        let (iface_id, bytes) =
+            darude_wire::compiled_schema_for_interface("delegate.v1").expect("compiled");
+        let cache = SchemaCache::new();
+        cache.load(bytes).unwrap();
+        let info = cache.interface(iface_id).unwrap();
+        let m = info.method("delegate").unwrap();
+        let def = lower_method("d", m, &cache).unwrap().unwrap();
+        assert!(
+            def.description.contains("Delegate the saved sub-cap"),
+            "description: {}",
+            def.description
+        );
+        assert!(!def.description.contains('\n'), "first paragraph is reflowed");
+
+        let (cid, cbytes) =
+            darude_wire::compiled_schema_for_interface("llm.chat.v1").expect("compiled");
+        cache.load(cbytes).unwrap();
+        let chat = cache.interface(cid).unwrap();
+        let def =
+            lower_method("llm", chat.method("chat").unwrap(), &cache).unwrap().unwrap();
+        assert!(def.description.contains("capnp method"), "fallback: {}", def.description);
+    }
+
+    #[test]
     fn blob_params_lower_to_ref_strings_for_the_model() {
         // photoprism-style upload(req: {blob :Blob, albumUid :Text}) —
         // approximated here by llm.chat.v1's Part (has a blob field).
@@ -2229,8 +2266,7 @@ mod tests {
         cache.load(bytes).unwrap();
         let info = cache.interface(iface_id).unwrap();
         let chat = info.method("chat").unwrap();
-        let params = cache.struct_schema(chat.param_type_id).unwrap();
-        let def = lower_method("chat", "chat", params, params).unwrap().unwrap();
+        let def = lower_method("chat", chat, &cache).unwrap().unwrap();
         let blob = &def.parameters["properties"]["req"]["properties"]["messages"]["items"]
             ["properties"]["parts"]["items"]["properties"]["blob"];
         assert_eq!(blob["type"], "string", "{blob}");

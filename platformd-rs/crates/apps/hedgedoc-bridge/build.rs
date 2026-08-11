@@ -21,4 +21,13 @@ fn main() {
         )
         .run()
         .expect("capnpc hedgedoc-v1.capnp");
+    // Rewrite the CGR's sourceInfo with docs extracted from the schema
+    // source (capnp's native rule can't represent comment-before-decl
+    // style) — the shipped bytes then carry the docs everywhere the
+    // schema travels: agent tool defs, capscript's editor, hover.
+    darude_schema_docs::inject_into_file(
+        &std::path::Path::new(&out_dir).join("hedgedoc-v1.schema.bin"),
+        std::path::Path::new("hedgedoc-v1.capnp"),
+    )
+    .expect("inject schema docs");
 }

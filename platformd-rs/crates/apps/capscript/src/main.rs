@@ -182,8 +182,8 @@ pub struct StashInfo {
     /// The entry's callable surface, introspected from its schema —
     /// what the editor's autocomplete offers after `label.`.
     pub methods: Vec<MethodDoc>,
-    /// The interface's own doc comment (schema-source extracted, via
-    /// the wire crate's build-time table), when known.
+    /// The interface's own doc comment, read off the schema bytes
+    /// (the build step injects source-extracted docs into sourceInfo).
     pub doc: Option<String>,
 }
 
@@ -197,8 +197,8 @@ pub struct MethodDoc {
     /// Result fields, unwrapped the same way — what the returned dict
     /// carries.
     pub results: Vec<FieldDoc>,
-    /// The comment block above the method in the schema source, when
-    /// the wire crate's doc table knows this interface.
+    /// The comment block above the method in the schema source,
+    /// carried by the schema bytes' sourceInfo.
     pub doc: Option<String>,
 }
 
@@ -206,6 +206,8 @@ pub struct MethodDoc {
 pub struct FieldDoc {
     pub name: String,
     pub ty: String,
+    /// The field's own doc comment from the schema, when present.
+    pub doc: Option<String>,
 }
 
 /// Human-readable capnp type name for autocomplete detail strings.
@@ -227,55 +229,56 @@ fn type_name(t: capnp::introspect::TypeVariant) -> String {
     }
 }
 
-/// Struct fields as (name, type) docs.
-fn field_docs(schema: capnp::schema::StructSchema) -> Vec<FieldDoc> {
+/// Struct fields as (name, type, doc) docs; field docs read off the
+/// loaded schema's sourceInfo via the cache.
+fn field_docs(
+    cache: &darude_runtime::introspect::SchemaCache,
+    schema: capnp::schema::StructSchema,
+) -> Vec<FieldDoc> {
     let Ok(fields) = schema.get_fields() else { return Vec::new() };
+    let struct_id = schema.get_proto().get_id();
     let mut out = Vec::new();
     for f in fields.iter() {
         let Ok(name) = f.get_proto().get_name().and_then(|n| Ok(n.to_str()?.to_string())) else {
             continue;
         };
-        out.push(FieldDoc { name, ty: type_name(f.get_type().which()) });
+        let doc = cache.member_doc(struct_id, &name);
+        out.push(FieldDoc { name, ty: type_name(f.get_type().which()), doc });
     }
     out
 }
 
 /// Introspect an interface's callable surface from its schema bytes,
 /// with the single-struct unwrap applied to params and results — the
-/// same shape the driver dispatches and the model's tools see. Doc
-/// comments join in from the wire crate's build-time source-extracted
-/// table via the loaded node's display_name; a foreign interface the
-/// table doesn't know just gets no docs.
+/// same shape the driver dispatches and the model's tools see. Docs
+/// ride the bytes themselves: the build step injects source-extracted
+/// docs into each CGR's sourceInfo (darude-schema-docs), and the
+/// SchemaCache surfaces them — so a foreign interface whose schema
+/// went through the same pass is documented here too, no registry
+/// join needed.
 pub fn method_docs(iface_id: u64, schema_bytes: &[u8]) -> (Vec<MethodDoc>, Option<String>) {
     let cache = darude_runtime::introspect::SchemaCache::new();
     if cache.load(schema_bytes).is_err() {
         return (Vec::new(), None);
     }
     let Ok(iface) = cache.interface(iface_id) else { return (Vec::new(), None) };
-    let display = cache
-        .loader()
-        .get_node(iface_id)
-        .and_then(|n| n.get_display_name().ok())
-        .and_then(|t| t.to_str().ok().map(str::to_string))
-        .unwrap_or_default();
-    let iface_doc = darude_wire::interface_doc(&display).map(str::to_string);
     let mut out = Vec::new();
     for m in &iface.methods {
         let unwrapped = |type_id: u64| -> Vec<FieldDoc> {
             let Some(schema) = cache.struct_schema(type_id) else { return Vec::new() };
             match darude_monty_driver::single_struct_field(schema) {
-                Some((_, inner)) => field_docs(inner),
-                None => field_docs(schema),
+                Some((_, inner)) => field_docs(&cache, inner),
+                None => field_docs(&cache, schema),
             }
         };
         out.push(MethodDoc {
             name: m.name.clone(),
             params: unwrapped(m.param_type_id),
             results: unwrapped(m.result_type_id),
-            doc: darude_wire::method_doc(&display, &m.name).map(str::to_string),
+            doc: m.doc.clone(),
         });
     }
-    (out, iface_doc)
+    (out, iface.doc)
 }
 
 /// Enumerate the stash from `Self.held()`. Entries only (the pure
@@ -653,9 +656,9 @@ mod tests {
     }
 
     #[test]
-    fn method_docs_join_source_comments_via_display_name() {
+    fn method_docs_surface_schema_borne_comments() {
         // self.v1's held() carries a schema-source doc block; it must
-        // arrive on the MethodDoc through the display_name join.
+        // arrive on the MethodDoc off the injected schema bytes.
         let (iface_id, schema) =
             darude_wire::compiled_schema_for_interface("self.v1").expect("registry");
         let (docs, _) = method_docs(iface_id, schema);

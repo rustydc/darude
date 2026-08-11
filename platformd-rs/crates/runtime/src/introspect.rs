@@ -16,7 +16,7 @@
 // `Value` into the dynamically-typed capnp struct the schema describes.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use anyhow::{anyhow, bail, Result};
 use capnp::any_pointer;
@@ -161,6 +161,10 @@ pub struct MethodInfo {
     pub ordinal: u16,
     pub param_type_id: u64,
     pub result_type_id: u64,
+    /// Doc comment from the schema's sourceInfo (the build step
+    /// injects the source-extracted docs there — darude-schema-docs).
+    /// None when the schema carried none for this method.
+    pub doc: Option<String>,
 }
 
 /// An interface introspected from a loaded schema.
@@ -168,6 +172,8 @@ pub struct MethodInfo {
 pub struct InterfaceInfo {
     pub id: u64,
     pub methods: Vec<MethodInfo>,
+    /// The interface's own doc comment, when the schema carried one.
+    pub doc: Option<String>,
 }
 
 impl InterfaceInfo {
@@ -183,6 +189,18 @@ impl InterfaceInfo {
 pub struct SchemaCache {
     loader: SchemaLoader,
     loaded: RefCell<HashSet<u64>>,
+    /// Docs read from loaded CGRs' sourceInfo: node id → (node doc,
+    /// member docs keyed by member NAME). Member indices are joined to
+    /// names at load time against the same CGR's nodes (methods for
+    /// interfaces, fields for structs), so consumers never deal in
+    /// sourceInfo's positional encoding.
+    docs: RefCell<HashMap<u64, NodeDocs>>,
+}
+
+#[derive(Default, Clone)]
+struct NodeDocs {
+    doc: Option<String>,
+    members: HashMap<String, String>,
 }
 
 impl Default for SchemaCache {
@@ -196,13 +214,90 @@ impl SchemaCache {
         Self {
             loader: SchemaLoader::new(),
             loaded: RefCell::new(HashSet::new()),
+            docs: RefCell::new(HashMap::new()),
         }
     }
 
     /// Loads a serialized `CodeGeneratorRequest` (an `OpaqueCap.schema`
     /// payload, or one of `darude_wire`'s `*_SCHEMA` constants).
     pub fn load(&self, cgr_bytes: &[u8]) -> Result<()> {
-        self.loader.load_serialized(cgr_bytes).map_err(ce)
+        self.loader.load_serialized(cgr_bytes).map_err(ce)?;
+        // Best-effort: docs missing or malformed never fail a load —
+        // a schema without sourceInfo is simply undocumented.
+        let _ = self.load_docs(cgr_bytes);
+        Ok(())
+    }
+
+    /// Reads sourceInfo docs out of a CGR, joining member indices to
+    /// member names via the CGR's own nodes.
+    fn load_docs(&self, cgr_bytes: &[u8]) -> Result<()> {
+        use capnp::schema_capnp::{code_generator_request, node};
+        let msg = capnp::serialize::read_message(
+            &mut &cgr_bytes[..],
+            capnp::message::ReaderOptions::new(),
+        )
+        .map_err(ce)?;
+        let cgr: code_generator_request::Reader = msg.get_root().map_err(ce)?;
+        // node id -> member names in sourceInfo order (methods for
+        // interfaces, fields for structs).
+        let mut member_names: HashMap<u64, Vec<String>> = HashMap::new();
+        for n in cgr.get_nodes().map_err(ce)?.iter() {
+            let names: Vec<String> = match n.which().map_err(|e| anyhow!("{e}"))? {
+                node::Interface(i) => i
+                    .get_methods()
+                    .map_err(ce)?
+                    .iter()
+                    .filter_map(|m| m.get_name().ok().and_then(|t| t.to_str().ok().map(String::from)))
+                    .collect(),
+                node::Struct(s) => s
+                    .get_fields()
+                    .map_err(ce)?
+                    .iter()
+                    .filter_map(|f| f.get_name().ok().and_then(|t| t.to_str().ok().map(String::from)))
+                    .collect(),
+                _ => continue,
+            };
+            member_names.insert(n.get_id(), names);
+        }
+        let mut docs = self.docs.borrow_mut();
+        for si in cgr.get_source_info().map_err(ce)?.iter() {
+            let id = si.get_id();
+            let entry = docs.entry(id).or_default();
+            if let Ok(t) = si.get_doc_comment() {
+                if let Ok(s) = t.to_str() {
+                    let s = s.trim_end();
+                    if !s.is_empty() {
+                        entry.doc = Some(s.to_string());
+                    }
+                }
+            }
+            if let (Ok(members), Some(names)) = (si.get_members(), member_names.get(&id)) {
+                for (i, m) in members.iter().enumerate() {
+                    let Some(name) = names.get(i) else { continue };
+                    if let Ok(t) = m.get_doc_comment() {
+                        if let Ok(s) = t.to_str() {
+                            let s = s.trim_end();
+                            if !s.is_empty() {
+                                entry.members.insert(name.clone(), s.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// A node's own doc comment (interface or struct), if any loaded
+    /// schema carried one.
+    pub fn node_doc(&self, id: u64) -> Option<String> {
+        self.docs.borrow().get(&id).and_then(|d| d.doc.clone())
+    }
+
+    /// A member's doc comment — a method of an interface node, or a
+    /// field of a struct node — by name.
+    pub fn member_doc(&self, node_id: u64, member: &str) -> Option<String> {
+        self.docs.borrow().get(&node_id).and_then(|d| d.members.get(member).cloned())
     }
 
     /// Records that `interface_id`'s schema is loaded (so a caller can
@@ -238,14 +333,18 @@ impl SchemaCache {
         let mut out = Vec::with_capacity(methods.len() as usize);
         for i in 0..methods.len() {
             let m = methods.get(i);
+            let name =
+                m.get_name().map_err(ce)?.to_str().map_err(|e| anyhow!("{e}"))?.to_string();
+            let doc = self.member_doc(interface_id, &name);
             out.push(MethodInfo {
-                name: m.get_name().map_err(ce)?.to_str().map_err(|e| anyhow!("{e}"))?.to_string(),
+                name,
                 ordinal: i as u16,
                 param_type_id: m.get_param_struct_type(),
                 result_type_id: m.get_result_struct_type(),
+                doc,
             });
         }
-        Ok(InterfaceInfo { id: interface_id, methods: out })
+        Ok(InterfaceInfo { id: interface_id, methods: out, doc: self.node_doc(interface_id) })
     }
 }
 
@@ -605,6 +704,48 @@ mod tests {
     use super::*;
     use capnp::capability::{FromClientHook, Promise};
     use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
+
+    #[test]
+    fn docs_ride_the_injected_schema_bytes() {
+        // wire's build step injects source-extracted docs into each
+        // CGR's sourceInfo; loading those bytes must surface them on
+        // InterfaceInfo/MethodInfo — the whole join is by name, no
+        // positional coupling.
+        let (id, bytes) = darude_wire::compiled_schema_for_interface("self.v1").unwrap();
+        let cache = SchemaCache::new();
+        cache.load(bytes).unwrap();
+        let iface = cache.interface(id).unwrap();
+        let held = iface.method("held").expect("held");
+        assert!(
+            held.doc.as_deref().is_some_and(|d| d.contains("authority surface")),
+            "held doc: {:?}",
+            held.doc
+        );
+        // Struct docs and field docs come through node_doc/member_doc
+        // on the struct's own node id: Self.Entry's block sits above
+        // `struct Entry`, and its `cap` field has its own adjacent
+        // block in self-v1.capnp.
+        let entry_id = cache
+            .loader()
+            .get_node(id)
+            .and_then(|n| n.get_nested_nodes().ok())
+            .and_then(|nested| {
+                nested.iter().find_map(|nn| {
+                    (nn.get_name().ok()?.to_str().ok()? == "Entry").then(|| nn.get_id())
+                })
+            })
+            .expect("Entry nested under Self");
+        assert!(
+            cache.node_doc(entry_id).is_some_and(|d| d.contains("One held cap")),
+            "Entry doc: {:?}",
+            cache.node_doc(entry_id)
+        );
+        assert!(
+            cache.member_doc(entry_id, "cap").is_some_and(|d| d.contains("LIVE cap")),
+            "Entry.cap doc: {:?}",
+            cache.member_doc(entry_id, "cap")
+        );
+    }
 
     // A real web.fetch.v1 server; the dynamic call must route to it by
     // interface id + method ordinal and marshal params/results purely

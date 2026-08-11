@@ -22,6 +22,7 @@ use capnp::introspect::{Type, TypeVariant};
 use capnp::schema::{EnumSchema, StructSchema};
 use serde_json::{json, Map, Value};
 
+use crate::introspect::SchemaCache;
 use crate::opaque_cap;
 
 /// Schema id of `introspectable.OpaqueCap`. Anywhere this struct appears
@@ -45,9 +46,22 @@ pub fn blob_type_id() -> u64 {
 
 /// JSON Schema for a struct: an object with one property per field, all
 /// listed as required (capnp has no "optional field" concept at this
-/// layer — absent fields take their defaults).
-pub fn lower_struct(schema: StructSchema) -> Result<Value> {
-    lower_struct_guarded(schema, &mut HashSet::new())
+/// layer — absent fields take their defaults). Pass the `SchemaCache`
+/// the struct was loaded from to carry field doc comments (injected
+/// into the schema bytes' sourceInfo at build time) into per-property
+/// `description`s; None lowers without docs.
+pub fn lower_struct(schema: StructSchema, docs: Option<&SchemaCache>) -> Result<Value> {
+    lower_struct_guarded(schema, docs, &mut HashSet::new())
+}
+
+/// First paragraph of a schema doc comment, reflowed: schemas
+/// hard-wrap at source width, and neither tool definitions nor
+/// completion details want the line breaks. Blank line ends the
+/// paragraph — the rest belongs to hover/reference surfaces, not to
+/// every prompt.
+pub fn first_paragraph(doc: &str) -> String {
+    let para = doc.split("\n\n").next().unwrap_or(doc);
+    para.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// `lower_struct` with a cycle guard: `in_progress` tracks the struct
@@ -56,7 +70,11 @@ pub fn lower_struct(schema: StructSchema) -> Result<Value> {
 /// stub instead of recursing forever. The stub only loosens the
 /// advisory JSON Schema — dispatch-side arg coercion walks the real
 /// capnp schema against actual data, which always terminates.
-fn lower_struct_guarded(schema: StructSchema, in_progress: &mut HashSet<u64>) -> Result<Value> {
+fn lower_struct_guarded(
+    schema: StructSchema,
+    docs: Option<&SchemaCache>,
+    in_progress: &mut HashSet<u64>,
+) -> Result<Value> {
     let id = schema.get_proto().get_id();
     if !in_progress.insert(id) {
         return Ok(json!({
@@ -65,19 +83,24 @@ fn lower_struct_guarded(schema: StructSchema, in_progress: &mut HashSet<u64>) ->
                             same shape as its outer definition",
         }));
     }
-    let out = lower_struct_fields(schema, in_progress);
+    let out = lower_struct_fields(schema, docs, in_progress);
     in_progress.remove(&id);
     out
 }
 
-fn lower_struct_fields(schema: StructSchema, in_progress: &mut HashSet<u64>) -> Result<Value> {
+fn lower_struct_fields(
+    schema: StructSchema,
+    docs: Option<&SchemaCache>,
+    in_progress: &mut HashSet<u64>,
+) -> Result<Value> {
+    let struct_id = schema.get_proto().get_id();
     let fields = schema.get_fields()?;
     let mut properties = Map::new();
     let mut required = Vec::new();
     for i in 0..fields.len() {
         let field = fields.get(i);
         let name = field.get_proto().get_name()?.to_str()?.to_string();
-        let mut lowered = lower_type_guarded(field.get_type(), in_progress)?;
+        let mut lowered = lower_type_guarded(field.get_type(), docs, in_progress)?;
         // A typed-cap field knows which interface it wants (the id lives
         // on the field's slot, not the Type), so annotate the cap-ref
         // with the interface name — the console form uses it to offer
@@ -87,6 +110,19 @@ fn lower_struct_fields(schema: StructSchema, in_progress: &mut HashSet<u64>) -> 
                 if let Value::Object(m) = &mut lowered {
                     m.insert("x-cap-interface".into(), Value::String(iface));
                 }
+            }
+        }
+        // Field doc comment (first paragraph) → property description.
+        // A type-level description (the cap-ref/blob protocol notes)
+        // stays — the doc prepends, since both matter to a caller.
+        if let Some(doc) = docs.and_then(|d| d.member_doc(struct_id, &name)) {
+            let para = first_paragraph(&doc);
+            if let Value::Object(m) = &mut lowered {
+                let merged = match m.get("description").and_then(Value::as_str) {
+                    Some(existing) => format!("{para} — {existing}"),
+                    None => para,
+                };
+                m.insert("description".into(), Value::String(merged));
             }
         }
         properties.insert(name.clone(), lowered);
@@ -116,11 +152,15 @@ fn cap_field_interface_name(field: capnp::schema::Field) -> Option<String> {
 }
 
 /// JSON Schema for one field type.
-pub fn lower_type(ty: Type) -> Result<Value> {
-    lower_type_guarded(ty, &mut HashSet::new())
+pub fn lower_type(ty: Type, docs: Option<&SchemaCache>) -> Result<Value> {
+    lower_type_guarded(ty, docs, &mut HashSet::new())
 }
 
-fn lower_type_guarded(ty: Type, in_progress: &mut HashSet<u64>) -> Result<Value> {
+fn lower_type_guarded(
+    ty: Type,
+    docs: Option<&SchemaCache>,
+    in_progress: &mut HashSet<u64>,
+) -> Result<Value> {
     use TypeVariant::*;
     Ok(match ty.which() {
         Void => json!({}),
@@ -131,7 +171,7 @@ fn lower_type_guarded(ty: Type, in_progress: &mut HashSet<u64>) -> Result<Value>
         Float32 | Float64 => json!({ "type": "number" }),
         Text => json!({ "type": "string" }),
         Data => json!({ "type": "string", "contentEncoding": "base64" }),
-        List(el) => json!({ "type": "array", "items": lower_type_guarded(el, in_progress)? }),
+        List(el) => json!({ "type": "array", "items": lower_type_guarded(el, docs, in_progress)? }),
         Enum(es) => {
             let schema: EnumSchema = es.into();
             let enumerants = schema.get_enumerants()?;
@@ -150,7 +190,7 @@ fn lower_type_guarded(ty: Type, in_progress: &mut HashSet<u64>) -> Result<Value>
             if s.get_proto().get_id() == opaque_cap_type_id() {
                 cap_ref_schema("a cap the caller holds")
             } else {
-                let mut lowered = lower_struct_guarded(s, in_progress)?;
+                let mut lowered = lower_struct_guarded(s, docs, in_progress)?;
                 if s.get_proto().get_id() == blob_type_id() {
                     if let Value::Object(m) = &mut lowered {
                         m.insert("x-blob".into(), json!(true));
@@ -223,7 +263,7 @@ mod tests {
         let info = cache.interface(id).unwrap();
         let chat = info.method("chat").expect("chat method");
         let params = cache.struct_schema(chat.param_type_id).unwrap();
-        let j = lower_struct(params).unwrap();
+        let j = lower_struct(params, None).unwrap();
         let blob = &j["properties"]["req"]["properties"]["messages"]["items"]["properties"]
             ["parts"]["items"]["properties"]["blob"];
         assert_eq!(blob["x-blob"], serde_json::json!(true), "blob schema: {blob}");
@@ -247,7 +287,7 @@ mod tests {
         let info = cache.interface(id).unwrap();
         let trig = info.method("trigger").expect("trigger method");
         let params = cache.struct_schema(trig.param_type_id).unwrap();
-        let j = lower_struct(params).unwrap();
+        let j = lower_struct(params, None).unwrap();
         // The outer payloads list lowered with real arms...
         let payload = &j["properties"]["payloads"]["items"];
         assert!(payload["properties"].get("list").is_some(), "schema: {j}");

@@ -972,6 +972,7 @@ dependencies = [
  "capnp",
  "capnp-rpc",
  "capnpc",
+ "darude-schema-docs",
  "darude-wire",
  "futures",
  "http-body-util",
@@ -1026,6 +1027,7 @@ dependencies = [
  "capnp-rpc",
  "capnpc",
  "darude-runtime",
+ "darude-schema-docs",
  "darude-wire",
  "futures",
  "reqwest",
@@ -1061,6 +1063,7 @@ dependencies = [
  "capnp-rpc",
  "capnpc",
  "darude-runtime",
+ "darude-schema-docs",
  "darude-wire",
  "futures",
  "hex",
@@ -1087,6 +1090,7 @@ dependencies = [
  "capnp-rpc",
  "capnpc",
  "darude-runtime",
+ "darude-schema-docs",
  "darude-wire",
  "futures",
  "reqwest",
@@ -1201,6 +1205,7 @@ dependencies = [
  "capnp-rpc",
  "capnpc",
  "darude-runtime",
+ "darude-schema-docs",
  "darude-wire",
  "futures",
  "reqwest",
@@ -1242,6 +1247,7 @@ dependencies = [
  "capnp-rpc",
  "capnpc",
  "darude-runtime",
+ "darude-schema-docs",
  "darude-wire",
  "futures",
  "reqwest",
@@ -1262,6 +1268,7 @@ dependencies = [
  "capnp-rpc",
  "capnpc",
  "darude-runtime",
+ "darude-schema-docs",
  "darude-wire",
  "futures",
  "reqwest",
@@ -1297,6 +1304,7 @@ dependencies = [
  "capnp-rpc",
  "capnpc",
  "darude-runtime",
+ "darude-schema-docs",
  "darude-wire",
  "futures",
  "reqwest",
@@ -1333,6 +1341,7 @@ dependencies = [
  "capnp-rpc",
  "capnpc",
  "darude-runtime",
+ "darude-schema-docs",
  "darude-wire",
  "futures",
  "reqwest",
@@ -1353,6 +1362,7 @@ dependencies = [
  "capnp-rpc",
  "capnpc",
  "darude-runtime",
+ "darude-schema-docs",
  "darude-wire",
  "futures",
  "reqwest",
@@ -1532,6 +1542,7 @@ dependencies = [
  "capnp-rpc",
  "capnpc",
  "darude-runtime",
+ "darude-schema-docs",
  "darude-wire",
  "futures",
  "operational-transform",
@@ -1558,6 +1569,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-schema-docs"
+version = "0.0.0"
+dependencies = [
+ "capnp",
+]
+
+[[package]]
 name = "darude-silverbullet-bridge"
 version = "0.0.0"
 dependencies = [
@@ -1566,6 +1584,7 @@ dependencies = [
  "capnp-rpc",
  "capnpc",
  "darude-runtime",
+ "darude-schema-docs",
  "darude-wire",
  "futures",
  "regex",
@@ -1589,6 +1608,7 @@ dependencies = [
  "capnp-rpc",
  "capnpc",
  "darude-runtime",
+ "darude-schema-docs",
  "darude-wire",
  "futures",
  "reqwest",
@@ -1639,6 +1659,7 @@ dependencies = [
  "capnp",
  "capnp-rpc",
  "capnpc",
+ "darude-schema-docs",
 ]
 
 [[package]]

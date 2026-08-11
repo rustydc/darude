@@ -58,11 +58,23 @@ fn main() {
     }
     cmd.run().expect("capnpc failed");
 
-    // 2. Also drop the raw CodeGeneratorRequest bytes for each file
-    // into OUT_DIR. `capnp compile -o-` writes the binary
+    // 2. Also drop the CodeGeneratorRequest bytes for each file into
+    // OUT_DIR. `capnp compile -o-` writes the binary
     // CodeGeneratorRequest to stdout — we capture it per-file so a
     // sender can ship just the relevant schema (not every interface
-    // in the workspace) when packaging a cap as an OpaqueCap.
+    // in the workspace) when packaging a cap as an OpaqueCap. Before
+    // writing, each CGR's sourceInfo is REBUILT from the schema
+    // sources (darude-schema-docs): capnp's native docComment rule
+    // can't represent this repo's comment-before-declaration style,
+    // so the source text is the doc authority and the emitted bytes
+    // are made self-describing — docs travel wherever the schema
+    // does. Rows cover every schema file, so imported nodes (blob in
+    // llm-chat's CGR, …) get their docs too.
+    let mut doc_rows = Vec::new();
+    for f in files {
+        let src = std::fs::read_to_string(schemas_dir.join(f)).expect("read schema source");
+        darude_schema_docs::extract(f, &src, &mut doc_rows);
+    }
     for f in files {
         let p = schemas_dir.join(f);
         let stem = std::path::Path::new(f)
@@ -84,110 +96,8 @@ fn main() {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        std::fs::write(&dest, output.stdout).expect("write schema bytes");
+        let injected = darude_schema_docs::inject(&output.stdout, &doc_rows)
+            .expect("inject schema docs");
+        std::fs::write(&dest, injected).expect("write schema bytes");
     }
-
-    // 3. Extract doc comments from the schema SOURCE into a generated
-    // lookup table (schema_docs.rs). capnp's own docComment channel
-    // (Node.SourceInfo in the CGR) attaches comments that FOLLOW a
-    // declaration — but this repo's schemas write comment blocks
-    // BEFORE each declaration, which capnp attributes to the previous
-    // member or drops (verified empirically: contiguous before-blocks
-    // land on the preceding method — an off-by-one — and blocks
-    // separated by a blank line vanish). So the source text is the
-    // authority. Keys match the CGR's node display_name
-    // ("<file>.capnp:<Iface>" / "...:<Outer>.<Inner>"), which a
-    // runtime SchemaLoader hands back for any loaded id — that's the
-    // join consumers (capscript's editor) use.
-    let mut rows: Vec<(String, String, String)> = Vec::new();
-    for f in files {
-        let src = std::fs::read_to_string(schemas_dir.join(f)).expect("read schema source");
-        extract_docs(f, &src, &mut rows);
-    }
-    let mut gen = String::from(
-        "/// (display_name, method, doc) — method \"\" is the interface's own doc.\n\
-         pub static SCHEMA_DOCS: &[(&str, &str, &str)] = &[\n",
-    );
-    for (key, method, doc) in &rows {
-        gen.push_str(&format!("    ({key:?}, {method:?}, {doc:?}),\n"));
-    }
-    gen.push_str("];\n");
-    std::fs::write(std::path::Path::new(&out_dir).join("schema_docs.rs"), gen)
-        .expect("write schema_docs.rs");
-}
-
-/// Walk one schema source, collecting the comment block immediately
-/// preceding each `interface` declaration and each method declaration
-/// (`name @N (` — a paren after the ordinal; fields carry `:` instead).
-/// A blank or other non-comment line resets the pending block, so only
-/// directly-attached comments count.
-fn extract_docs(file: &str, src: &str, rows: &mut Vec<(String, String, String)>) {
-    // (interface name, brace depth at which it opened)
-    let mut stack: Vec<(String, usize)> = Vec::new();
-    let mut depth = 0usize;
-    let mut block: Vec<String> = Vec::new();
-    for raw in src.lines() {
-        let line = raw.trim();
-        if let Some(rest) = line.strip_prefix('#') {
-            block.push(rest.strip_prefix(' ').unwrap_or(rest).to_string());
-            continue;
-        }
-        if let Some(rest) = line.strip_prefix("interface ") {
-            let name: String = rest
-                .chars()
-                .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-                .collect();
-            if !name.is_empty() {
-                let path: Vec<&str> =
-                    stack.iter().map(|(n, _)| n.as_str()).chain([name.as_str()]).collect();
-                if !block.is_empty() {
-                    rows.push((format!("{file}:{}", path.join(".")), String::new(), block.join("\n")));
-                }
-                stack.push((name, depth));
-            }
-        } else if !stack.is_empty() {
-            if let Some(method) = method_decl_name(line) {
-                let path: Vec<&str> = stack.iter().map(|(n, _)| n.as_str()).collect();
-                if !block.is_empty() {
-                    rows.push((format!("{file}:{}", path.join(".")), method, block.join("\n")));
-                }
-            }
-        }
-        // Naive brace tracking (schema sources don't put braces in
-        // string literals); pop interfaces whose block closed.
-        depth += line.matches('{').count();
-        for _ in 0..line.matches('}').count() {
-            depth = depth.saturating_sub(1);
-            while stack.last().is_some_and(|(_, d)| *d >= depth) {
-                stack.pop();
-            }
-        }
-        block.clear();
-    }
-}
-
-/// `name @N (` → Some(name); `name @N :Type` (a field) or anything
-/// else → None.
-fn method_decl_name(line: &str) -> Option<String> {
-    let mut chars = line.char_indices().peekable();
-    let mut name = String::new();
-    for (_, c) in chars.by_ref() {
-        if c.is_ascii_alphanumeric() || c == '_' {
-            name.push(c);
-        } else if c == ' ' && !name.is_empty() {
-            break;
-        } else {
-            return None;
-        }
-    }
-    if name.is_empty() || !name.chars().next().is_some_and(|c| c.is_ascii_lowercase()) {
-        return None;
-    }
-    let rest = line[name.len()..].trim_start();
-    let rest = rest.strip_prefix('@')?;
-    let digits = rest.chars().take_while(|c| c.is_ascii_digit()).count();
-    if digits == 0 {
-        return None;
-    }
-    rest[digits..].trim_start().starts_with('(').then_some(name)
 }

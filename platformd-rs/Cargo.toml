@@ -9,6 +9,7 @@ members = [
     "crates/sandbox",
     "crates/wire",
     "crates/runtime",
+    "crates/schema-docs",
     "crates/monty-driver",
     "crates/agent-core",
     "crates/apps/llm-enforcer",
