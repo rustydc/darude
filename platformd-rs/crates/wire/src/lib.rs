@@ -403,9 +403,56 @@ pub fn schema_for_interface_id(id: u64) -> Option<&'static [u8]> {
     reg.id_to_name.get(&id).and_then(|n| reg.by_name.get(n)).map(|e| e.bytes)
 }
 
+// Doc comments extracted from the schema SOURCES at build time (see
+// build.rs step 3 — capnp's own docComment channel can't represent
+// this repo's comment-before-declaration style). Keyed by the CGR
+// node display_name ("llm-chat-v1.capnp:LlmChatV1"), which any
+// runtime SchemaLoader hands back for a loaded interface id — so a
+// consumer holding only schema bytes + an id can join to these.
+include!(concat!(env!("OUT_DIR"), "/schema_docs.rs"));
+
+/// The comment block above `interface <X>` in the schema source, by
+/// the interface node's display_name. None for interfaces without one
+/// or not compiled into this crate.
+pub fn interface_doc(display_name: &str) -> Option<&'static str> {
+    SCHEMA_DOCS
+        .iter()
+        .find(|(k, m, _)| *k == display_name && m.is_empty())
+        .map(|(_, _, d)| *d)
+}
+
+/// The comment block above a method declaration, by the interface
+/// node's display_name + method name.
+pub fn method_doc(display_name: &str, method: &str) -> Option<&'static str> {
+    SCHEMA_DOCS
+        .iter()
+        .find(|(k, m, _)| *k == display_name && *m == method)
+        .map(|(_, _, d)| *d)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn schema_docs_carry_interface_and_method_comments() {
+        // delegate-v1.capnp's header block sits directly above
+        // `interface Delegate`; self-v1.capnp's `held @0` has a block
+        // directly above it — both must survive extraction under the
+        // display_name key the SchemaLoader reports. (Self's own header
+        // is separated from the decl by `using` imports, so it
+        // deliberately does NOT attach — adjacency is the rule.)
+        let iface = interface_doc("delegate-v1.capnp:Delegate").expect("interface doc");
+        assert!(iface.contains("sub-cap"), "iface doc: {iface}");
+        assert!(interface_doc("self-v1.capnp:Self").is_none());
+        let held = method_doc("self-v1.capnp:Self", "held").expect("held doc");
+        assert!(held.contains("authority surface"), "held doc: {held}");
+        // A method with no preceding comment stays undocumented (chat
+        // has none; the block above it belongs to the interface).
+        assert!(method_doc("llm-chat-v1.capnp:LlmChatV1", "chat").is_none());
+        // Fields never produce method rows.
+        assert!(method_doc("llm-chat-v1.capnp:LlmChatV1", "role").is_none());
+    }
 
     #[test]
     fn web_fetch_interface_is_offerable() {

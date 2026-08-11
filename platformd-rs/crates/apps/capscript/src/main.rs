@@ -182,6 +182,9 @@ pub struct StashInfo {
     /// The entry's callable surface, introspected from its schema —
     /// what the editor's autocomplete offers after `label.`.
     pub methods: Vec<MethodDoc>,
+    /// The interface's own doc comment (schema-source extracted, via
+    /// the wire crate's build-time table), when known.
+    pub doc: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -194,6 +197,9 @@ pub struct MethodDoc {
     /// Result fields, unwrapped the same way — what the returned dict
     /// carries.
     pub results: Vec<FieldDoc>,
+    /// The comment block above the method in the schema source, when
+    /// the wire crate's doc table knows this interface.
+    pub doc: Option<String>,
 }
 
 #[derive(Serialize, Clone)]
@@ -236,13 +242,23 @@ fn field_docs(schema: capnp::schema::StructSchema) -> Vec<FieldDoc> {
 
 /// Introspect an interface's callable surface from its schema bytes,
 /// with the single-struct unwrap applied to params and results — the
-/// same shape the driver dispatches and the model's tools see.
-pub fn method_docs(iface_id: u64, schema_bytes: &[u8]) -> Vec<MethodDoc> {
+/// same shape the driver dispatches and the model's tools see. Doc
+/// comments join in from the wire crate's build-time source-extracted
+/// table via the loaded node's display_name; a foreign interface the
+/// table doesn't know just gets no docs.
+pub fn method_docs(iface_id: u64, schema_bytes: &[u8]) -> (Vec<MethodDoc>, Option<String>) {
     let cache = darude_runtime::introspect::SchemaCache::new();
     if cache.load(schema_bytes).is_err() {
-        return Vec::new();
+        return (Vec::new(), None);
     }
-    let Ok(iface) = cache.interface(iface_id) else { return Vec::new() };
+    let Ok(iface) = cache.interface(iface_id) else { return (Vec::new(), None) };
+    let display = cache
+        .loader()
+        .get_node(iface_id)
+        .and_then(|n| n.get_display_name().ok())
+        .and_then(|t| t.to_str().ok().map(str::to_string))
+        .unwrap_or_default();
+    let iface_doc = darude_wire::interface_doc(&display).map(str::to_string);
     let mut out = Vec::new();
     for m in &iface.methods {
         let unwrapped = |type_id: u64| -> Vec<FieldDoc> {
@@ -256,9 +272,10 @@ pub fn method_docs(iface_id: u64, schema_bytes: &[u8]) -> Vec<MethodDoc> {
             name: m.name.clone(),
             params: unwrapped(m.param_type_id),
             results: unwrapped(m.result_type_id),
+            doc: darude_wire::method_doc(&display, &m.name).map(str::to_string),
         });
     }
-    out
+    (out, iface_doc)
 }
 
 /// Enumerate the stash from `Self.held()`. Entries only (the pure
@@ -345,9 +362,9 @@ pub async fn stash_entries(sc: &self_::Client) -> Vec<(StashInfo, Box<dyn capnp:
                 }
             }
         };
-        let methods = method_docs(iface_id, &schema);
+        let (methods, doc) = method_docs(iface_id, &schema);
         out.push((
-            StashInfo { label: row.label, interface: row.interface, rights: row.rights, methods },
+            StashInfo { label: row.label, interface: row.interface, rights: row.rights, methods, doc },
             row.hook,
             iface_id,
             schema,
@@ -624,7 +641,7 @@ mod tests {
         // — the same unwrapped view the dispatch path uses.
         let (iface_id, schema) =
             darude_wire::compiled_schema_for_interface("web.fetch.v1").expect("registry");
-        let docs = method_docs(iface_id, schema);
+        let (docs, _) = method_docs(iface_id, schema);
         let fetch = docs.iter().find(|m| m.name == "fetch").expect("fetch method");
         let param_names: Vec<&str> = fetch.params.iter().map(|p| p.name.as_str()).collect();
         assert!(param_names.contains(&"url"), "params: {param_names:?}");
@@ -633,6 +650,18 @@ mod tests {
         let result_names: Vec<&str> = fetch.results.iter().map(|p| p.name.as_str()).collect();
         assert!(result_names.contains(&"status"), "results: {result_names:?}");
         assert!(result_names.contains(&"body"), "results: {result_names:?}");
+    }
+
+    #[test]
+    fn method_docs_join_source_comments_via_display_name() {
+        // self.v1's held() carries a schema-source doc block; it must
+        // arrive on the MethodDoc through the display_name join.
+        let (iface_id, schema) =
+            darude_wire::compiled_schema_for_interface("self.v1").expect("registry");
+        let (docs, _) = method_docs(iface_id, schema);
+        let held = docs.iter().find(|m| m.name == "held").expect("held");
+        let doc = held.doc.as_deref().expect("held doc");
+        assert!(doc.contains("authority surface"), "doc: {doc}");
     }
 
     #[test]
