@@ -890,10 +890,9 @@ dependencies = [
  "anyhow",
  "capnp",
  "capnp-rpc",
+ "darude-monty-driver",
  "darude-runtime",
  "darude-wire",
- "futures",
- "monty",
  "tokio",
  "tracing",
  "tracing-subscriber",
@@ -1252,6 +1251,21 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "darude-monty-driver"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "darude-runtime",
+ "darude-wire",
+ "futures",
+ "monty",
+ "tokio",
+ "tracing",
 ]
 
 [[package]]
