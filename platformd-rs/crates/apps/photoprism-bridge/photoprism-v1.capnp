@@ -43,11 +43,12 @@ interface PhotoprismV1 {
 
   # === Writes ===
 
-  # Upload one file into the library. The bridge drops the bytes into
-  # the grain's import dir and triggers an import; PhotoPrism moves the
-  # file into originals and indexes it. Indexing is asynchronous —
-  # the photo may take a few seconds to appear in search after this
-  # returns. `albumUid` (optional) files the import into that album.
+  # Upload one file into the library; `albumUid` (optional) files the
+  # import into that album. Indexing is asynchronous — the photo may
+  # take a few seconds to appear in search after this returns.
+  #
+  # The bridge drops the bytes into the grain's import dir and triggers
+  # an import; PhotoPrism moves the file into originals and indexes it.
   uploadPhoto @5 (req :UploadRequest) -> ();
 
   # Update photo metadata. Only fields named in `updateMask` are

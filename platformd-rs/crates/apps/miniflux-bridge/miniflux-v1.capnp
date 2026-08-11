@@ -32,10 +32,12 @@ interface MinifluxV1 {
   # All feeds the principal is subscribed to.
   listFeeds @0 () -> (feeds :List(Feed));
 
-  # Subscribe to a feed. `feedUrl` is fetched *through the forward
-  # proxy* — a blocked host or SSRF target surfaces here as an error and
-  # a denied net.egress audit row, never a connection. `categoryId` 0
-  # means "default category" (Miniflux assigns the user's first).
+  # Subscribe to a feed by URL. `categoryId` 0 means "default category"
+  # (Miniflux assigns the user's first); returns the new feed's id.
+  #
+  # `feedUrl` is fetched *through the forward proxy* — a blocked host
+  # or SSRF target surfaces here as an error and a denied net.egress
+  # audit row, never a connection.
   createFeed @1 (req :CreateFeedRequest) -> (feedId :Int64);
 
   # Re-poll one feed now (another proxied fetch). No-op body on success.
@@ -76,21 +78,27 @@ interface MinifluxV1 {
 
   # === Durable change notifications (docs/durable-held-caps.md) ===
 
-  # Idempotent drain: entries whose `changedAt` is after the cursor
-  # (unix millis), oldest-first — new entries from feed polls plus
-  # read/star transitions. The Sink calls this after a `watch`
-  # notification to learn WHAT changed (the notification carries only
-  # the cursor). Maps onto /v1/entries?changed_after=…. (require: read)
+  # List entries changed after a cursor — new entries from feed polls
+  # plus read/star transitions, oldest-first. Call after a `watch`
+  # notification to learn what changed. (require: read)
+  #
+  # Idempotent drain keyed on `changedAt` (unix millis); the
+  # notification carries only the cursor, so the Sink calls this to
+  # learn WHAT changed. Maps onto /v1/entries?changed_after=….
   changesSince @11 (req :ChangesSinceRequest) -> (resp :ChangesSinceResponse);
 
-  # Subscribe durably. `notifyMe` is a persistable Trigger the CALLER
-  # owns (it implements restorable.v1 so the platform can rebuild it on
-  # wake). The bridge `save()`s it once — getting a durable token + the
-  # caller's wakeup policy — and fires it (with a cursor) on each
-  # coalesced change, waking the caller per that policy. Returns a
-  # `Watch` to stop. NOTE: miniflux polls feeds only while this grain is
-  # awake, so a hibernated reader detects new entries on its next wake —
-  # pair a watch with a schedule.v1 wake (or UI traffic) for freshness.
+  # Subscribe durably to entry change notifications; `notifyMe` fires
+  # (coalesced, with a cursor) on each change until the returned
+  # `Watch` is stopped.
+  #
+  # `notifyMe` is a persistable Trigger the CALLER owns (it implements
+  # restorable.v1 so the platform can rebuild it on wake). The bridge
+  # `save()`s it once — getting a durable token + the caller's wakeup
+  # policy — and fires it (with a cursor) on each coalesced change,
+  # waking the caller per that policy. NOTE: miniflux polls feeds only
+  # while this grain is awake, so a hibernated reader detects new
+  # entries on its next wake — pair a watch with a schedule.v1 wake (or
+  # UI traffic) for freshness.
   watch @12 (req :WatchRequest) -> (watch :Watch);
 
   # Handle to a live subscription from `watch`.

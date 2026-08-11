@@ -61,10 +61,12 @@ interface MealieV1 {
   # created item.
   addItem @4 (req :AddItemRequest) -> (item :Item);
 
-  # Update fields of an existing item. `updateMask` selects which fields
-  # actually change (mirrors the memos bridge): allowed values are
-  # "note", "quantity", "checked", "position", "label". The bridge does
-  # a read-modify-write so Mealie's required-field validation is
+  # Update fields of an existing item. `updateMask` selects which
+  # fields actually change: allowed values are "note", "quantity",
+  # "checked", "position", "label".
+  #
+  # Mirrors the memos bridge's mask semantics. The bridge does a
+  # read-modify-write so Mealie's required-field validation is
   # satisfied without the caller round-tripping a full item.
   updateItem @5 (req :UpdateItemRequest) -> (item :Item);
 
@@ -110,27 +112,32 @@ interface MealieV1 {
 
   # === Durable change notifications (docs/durable-held-caps.md) ===
 
-  # Idempotent drain: shopping-list items whose `updateAt` is after the
-  # cursor (unix millis), oldest-first — adds, edits, checks/unchecks.
-  # The Sink calls this after a `watch` notification to learn WHAT
-  # changed (the notification carries only the cursor). Maps onto the
-  # household items endpoint ordered by update_at, re-filtered at millis
-  # precision client-side. `listId` narrows to one list ("" = every list
-  # in the household). Deletions are invisible to an updateAt poll (the
-  # row just vanishes) — the live `subscribe` tier would be needed for
-  # deletes. (require: read)
+  # List shopping-list items changed after a cursor — adds, edits,
+  # checks/unchecks, oldest-first. Call after a `watch` notification to
+  # learn what changed; `listId` narrows to one list ("" = every list
+  # in the household). (require: read)
+  #
+  # Idempotent drain keyed on item `updateAt` (unix millis); the
+  # notification carries only the cursor, so the Sink calls this to
+  # learn WHAT changed. Maps onto the household items endpoint ordered
+  # by update_at, re-filtered at millis precision client-side.
+  # Deletions are invisible to an updateAt poll (the row just vanishes)
+  # — the live `subscribe` tier would be needed for deletes.
   changesSince @13 (req :ChangesSinceRequest) -> (resp :ChangesSinceResponse);
 
   # Subscribe durably — "wake my agent when someone adds something to
-  # the shopping list". `notifyMe` is a persistable Trigger the CALLER
-  # owns (it implements restorable.v1 so the platform can rebuild it on
-  # wake). The bridge `save()`s it once — getting a durable token + the
-  # caller's wakeup policy — and fires it (with a cursor, plus the
-  # watch's `listId` when one was set) on each coalesced change, waking
-  # the caller per that policy. Returns a `Watch` to stop. NOTE: the
-  # bridge polls Mealie only while this grain is awake, so a hibernated
-  # watcher catches up on the grain's next wake — pair a watch with a
-  # schedule.v1 wake (or UI traffic) for freshness.
+  # the shopping list". `notifyMe` fires (coalesced, with a cursor) on
+  # each change until the returned `Watch` is stopped.
+  #
+  # `notifyMe` is a persistable Trigger the CALLER owns (it implements
+  # restorable.v1 so the platform can rebuild it on wake). The bridge
+  # `save()`s it once — getting a durable token + the caller's wakeup
+  # policy — and fires it (with a cursor, plus the watch's `listId`
+  # when one was set) on each coalesced change, waking the caller per
+  # that policy. NOTE: the bridge polls Mealie only while this grain is
+  # awake, so a hibernated watcher catches up on the grain's next wake
+  # — pair a watch with a schedule.v1 wake (or UI traffic) for
+  # freshness.
   watch @14 (req :WatchRequest) -> (watch :Watch);
 
   # Handle to a live subscription from `watch`.

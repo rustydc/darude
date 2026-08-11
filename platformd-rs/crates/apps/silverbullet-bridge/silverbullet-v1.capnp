@@ -49,35 +49,43 @@ interface SilverbulletV1 {
 
   # === Durable change notifications (docs/durable-held-caps.md) ===
 
-  # Idempotent drain: files changed since a cursor (created/lastModified
-  # millis), oldest-first. The Sink calls this after a `watch`
-  # notification to learn WHAT changed (the notification carries only
-  # the cursor). Polls the /.fs listing, so deletes are not observable
-  # — a deleted file simply stops appearing.
+  # List files changed since a cursor (created/lastModified millis),
+  # oldest-first. Call after a `watch` notification to learn what
+  # changed; deletes are not observable.
+  #
+  # Idempotent drain: the notification carries only the cursor, so the
+  # Sink calls this to learn WHAT changed. Polls the /.fs listing, so a
+  # deleted file simply stops appearing (deletes never surface as
+  # changes).
   changesSince @8 (req :ChangesSinceRequest) -> (resp :ChangesSinceResponse);
 
-  # Subscribe durably. `notifyMe` is a persistable Trigger the CALLER
-  # owns (it implements restorable.v1 so the platform can rebuild it on
-  # wake). The bridge `save()`s it once — getting a durable token + the
-  # caller's wakeup policy — and fires it (with a cursor) on each
-  # coalesced change, waking the caller per that policy. Returns a
-  # `Watch` to stop.
+  # Subscribe durably to space change notifications; `notifyMe` fires
+  # (coalesced, with a cursor) on each change until the returned
+  # `Watch` is stopped.
+  #
+  # `notifyMe` is a persistable Trigger the CALLER owns (it implements
+  # restorable.v1 so the platform can rebuild it on wake). The bridge
+  # `save()`s it once — getting a durable token + the caller's wakeup
+  # policy — and fires it (with a cursor) on each coalesced change,
+  # waking the caller per that policy. Returns a `Watch` to stop.
   watch @9 (req :WatchRequest) -> (watch :Watch);
 
   # === Structured page queries (bridge-side) ===
 
-  # Query pages by tag, frontmatter attributes, and/or content regex.
+  # Query pages by tag, frontmatter attributes, and/or content regex;
+  # all filters are ANDed. Matching lines come back per page when
+  # `pattern` is set.
+  #
   # SilverBullet's own object index lives in connected clients (there
   # is no server-side index without the Chromium runtime API), so the
   # bridge evaluates this itself over the files: it parses YAML
   # frontmatter + inline #tags from every candidate page per call, and
-  # greps the raw text when `pattern` is set. All filters are ANDed.
-  # Deliberately smaller than Space Lua queries — equality-only
-  # attribute filters, pages only (not tasks/items/paragraphs) — and
-  # O(pages read) per call, which is fine at personal-space scale.
-  # The regex engine is linear-time (no backtracking), so caller-
-  # supplied patterns can't wedge the bridge; an invalid or oversized
-  # pattern errors the call.
+  # greps the raw text when `pattern` is set. Deliberately smaller
+  # than Space Lua queries — equality-only attribute filters, pages
+  # only (not tasks/items/paragraphs) — and O(pages read) per call,
+  # which is fine at personal-space scale. The regex engine is
+  # linear-time (no backtracking), so caller-supplied patterns can't
+  # wedge the bridge; an invalid or oversized pattern errors the call.
   queryPages @10 (req :PageQuery) -> (resp :PageQueryResponse);
 
   # Handle to a live subscription from `watch`.

@@ -62,17 +62,24 @@ interface MemosV1 {
 
   # === Durable change notifications (docs/durable-held-caps.md) ===
 
-  # Idempotent drain: the memo events since a cursor (createTime/updateTime
-  # millis), oldest-first. The Sink calls this after a `watch` notification
-  # to learn WHAT changed (the notification carries only the cursor). Maps
-  # onto the same list endpoint, filtered client-side by `updatedAt > since`.
+  # List memo events since a cursor (createTime/updateTime millis),
+  # oldest-first. Call after a `watch` notification to learn what
+  # changed.
+  #
+  # Idempotent drain: the notification carries only the cursor, so the
+  # Sink calls this to learn WHAT changed. Maps onto the same list
+  # endpoint, filtered client-side by `updatedAt > since`.
   changesSince @7 (req :ChangesSinceRequest) -> (resp :ChangesSinceResponse);
 
-  # Subscribe durably. `notifyMe` is a persistable Trigger the CALLER owns
-  # (it implements restorable.v1 so the platform can rebuild it on wake). The
-  # bridge `save()`s it once — getting a durable token + the caller's wakeup
-  # policy — and fires it (with a cursor) on each coalesced change, waking the
-  # caller per that policy. No Deliver/Saver needed. Returns a `Watch` to stop.
+  # Subscribe durably to memo change notifications; `notifyMe` fires
+  # (coalesced, with a cursor) on each change until the returned
+  # `Watch` is stopped.
+  #
+  # `notifyMe` is a persistable Trigger the CALLER owns (it implements
+  # restorable.v1 so the platform can rebuild it on wake). The bridge
+  # `save()`s it once — getting a durable token + the caller's wakeup
+  # policy — and fires it (with a cursor) on each coalesced change,
+  # waking the caller per that policy. No Deliver/Saver needed.
   watch @8 (req :WatchRequest) -> (watch :Watch);
 
   # Handle to a live subscription from `watch`.

@@ -117,14 +117,18 @@ interface RustpadV1 {
 
   # === Durable change notifications (docs/durable-held-caps.md) ===
 
-  # Subscribe durably. `notifyMe` is a persistable Trigger the CALLER
-  # owns (it implements restorable.v1 so the platform can rebuild it on
-  # wake). The bridge `save()`s it once — getting a durable token + the
-  # caller's wakeup policy — and fires it on each coalesced change,
-  # waking the caller per that policy. The pad is one document, so
-  # there is no change feed to drain: the fired payload's `nextCursor`
-  # is opaque (unix millis of detection), and the Sink reacts by
-  # re-reading the pad via getText. Returns a `Watch` to stop.
+  # Subscribe durably to pad change notifications; `notifyMe` fires
+  # (coalesced, with a cursor) on each change until the returned
+  # `Watch` is stopped.
+  #
+  # `notifyMe` is a persistable Trigger the CALLER owns (it implements
+  # restorable.v1 so the platform can rebuild it on wake). The bridge
+  # `save()`s it once — getting a durable token + the caller's wakeup
+  # policy — and fires it on each coalesced change, waking the caller
+  # per that policy. The pad is one document, so there is no change
+  # feed to drain: the fired payload's `nextCursor` is opaque (unix
+  # millis of detection), and the Sink reacts by re-reading the pad via
+  # getText. Returns a `Watch` to stop.
   watch @20 (req :WatchRequest) -> (watch :Watch);
 
   # Handle to a live subscription from `watch`.

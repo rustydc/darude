@@ -42,6 +42,7 @@ interface HedgedocV1 {
   # === Edits — each is one OT op submitted against the live document.
   # === Every method here requires the `write` right; a read-only cap
   # === gets a "read-only cap" error. ===
+
   # Insert `text` at `offset` (clamped to document length). Returns the
   # new document length. Requires `write`.
   insertText  @3 (offset :UInt64, text :Text) -> (length :UInt64);
@@ -67,17 +68,21 @@ interface HedgedocV1 {
 
   # === Durable change notifications (docs/durable-held-caps.md) ===
 
-  # Subscribe durably. `notifyMe` is a persistable Trigger the CALLER
-  # owns (it implements restorable.v1 so the platform can rebuild it on
-  # wake). The bridge `save()`s it once — getting a durable token + the
-  # caller's wakeup policy — and fires it on each coalesced change,
-  # waking the caller per that policy. The durable counterpart to
-  # `listen`, whose socket.io subscription dies when either grain
-  # hibernates. One grain = one note, so there is no cursor feed to
-  # drain: the fired payload's `nextCursor` is just the unix millis of
-  # detection, and the Sink re-reads the document via `getText`.
-  # Detection is a content-hash poll while this grain is awake, so
-  # back-to-back edits coalesce into one fire. Returns a `Watch` to stop.
+  # Subscribe durably to note change notifications; `notifyMe` fires
+  # (coalesced, with a cursor) on each remote change until the returned
+  # `Watch` is stopped.
+  #
+  # `notifyMe` is a persistable Trigger the CALLER owns (it implements
+  # restorable.v1 so the platform can rebuild it on wake). The bridge
+  # `save()`s it once — getting a durable token + the caller's wakeup
+  # policy — and fires it on each coalesced change, waking the caller
+  # per that policy. The durable counterpart to `listen`, whose
+  # socket.io subscription dies when either grain hibernates. One grain
+  # = one note, so there is no cursor feed to drain: the fired
+  # payload's `nextCursor` is just the unix millis of detection, and
+  # the Sink re-reads the document via `getText`. Detection is a
+  # content-hash poll while this grain is awake, so back-to-back edits
+  # coalesce into one fire. Returns a `Watch` to stop.
   watch @9 (req :WatchRequest) -> (watch :Watch);
 
   # Handle to a live subscription from `watch`.

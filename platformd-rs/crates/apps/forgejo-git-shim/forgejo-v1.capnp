@@ -116,23 +116,29 @@ interface ForgejoV1 {
 
   # === Durable change notifications (docs/durable-held-caps.md) ===
 
-  # Idempotent drain: repo activities whose `created` is after the cursor
-  # (unix millis), oldest-first — pushes, issues, comments, and PRs, all
-  # through one feed. The Sink calls this after a `watch` notification to
-  # learn WHAT changed (the notification carries only the cursor). Maps
+  # List repo activities newer than a cursor — pushes, issues, comments,
+  # and PRs, all through one feed, oldest-first. Call after a `watch`
+  # notification to learn what changed. (require: read)
+  #
+  # Idempotent drain: returns activities whose `created` is after the
+  # cursor (unix millis). The Sink calls this after a `watch`
+  # notification because the notification carries only the cursor. Maps
   # onto /repos/{owner}/{repo}/activities/feeds. Read-tier: no write
-  # right needed. (require: read)
+  # right needed.
   changesSince @19 (req :ChangesSinceRequest) -> (resp :ChangesSinceResponse);
 
-  # Subscribe durably. `notifyMe` is a persistable Trigger the CALLER
-  # owns (it implements restorable.v1 so the platform can rebuild it on
-  # wake). The bridge `save()`s it once — getting a durable token + the
-  # caller's wakeup policy — and fires it (with a cursor) on each
-  # coalesced change, waking the caller per that policy. Returns a
-  # `Watch` to stop. NOTE: the bridge probes the activity feed only while
-  # this grain is awake, so a hibernated watcher detects new activity on
-  # its next wake — pair a watch with a schedule.v1 wake (or UI traffic)
-  # for freshness. (require: read)
+  # Subscribe durably to repo change notifications; `notifyMe` fires
+  # (coalesced, with a cursor) on each change until the returned `Watch`
+  # is stopped. (require: read)
+  #
+  # `notifyMe` is a persistable Trigger the CALLER owns (it implements
+  # restorable.v1 so the platform can rebuild it on wake). The bridge
+  # `save()`s it once — getting a durable token + the caller's wakeup
+  # policy — and fires it (with a cursor) on each coalesced change,
+  # waking the caller per that policy. NOTE: the bridge probes the
+  # activity feed only while this grain is awake, so a hibernated
+  # watcher detects new activity on its next wake — pair a watch with a
+  # schedule.v1 wake (or UI traffic) for freshness.
   watch @20 (req :WatchRequest) -> (watch :Watch);
 
   # Handle to a live subscription from `watch`.
