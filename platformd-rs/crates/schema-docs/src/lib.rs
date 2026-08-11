@@ -196,11 +196,13 @@ pub fn lint_first_paragraphs(rows: &[DocRow], max_chars: usize) -> Vec<String> {
             .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ");
-        if para.len() > max_chars {
+        // Count CHARS, not bytes — the schemas are em-dash-rich UTF-8
+        // and the budget is about prompt length, not encoding.
+        let n = para.chars().count();
+        if n > max_chars {
             out.push(format!(
-                "{key}.{member}: first doc paragraph is {} chars (aim ≤{max_chars}) — it \
-                 becomes the LLM tool description; move detail to a later paragraph",
-                para.len()
+                "{key}.{member}: first doc paragraph is {n} chars (aim ≤{max_chars}) — it \
+                 becomes the LLM tool description; move detail to a later paragraph"
             ));
         }
     }
