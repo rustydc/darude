@@ -884,6 +884,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-capscript"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "darude-monty-driver",
+ "darude-runtime",
+ "darude-wire",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "darude-code-exec"
 version = "0.0.0"
 dependencies = [

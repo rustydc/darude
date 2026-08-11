@@ -657,6 +657,10 @@ fn maybe_seed_defaults(
         "platformd-rs/crates/apps/web-fetch",
         "platformd-rs/crates/apps/web-search",
         "platformd-rs/crates/apps/code-exec",
+        // CapsScript — persistent user-editable scripts whose namespace
+        // is the grain's stash (docs/capscript.md): share a cap in, its
+        // label is a script global, every call an audited crossing.
+        "platformd-rs/crates/apps/capscript",
         // Workspace monitor — a read-only process dashboard across every
         // workspace that offers its workspace.v1 cap into the monitor's
         // `workspaces` slot (`many:`).

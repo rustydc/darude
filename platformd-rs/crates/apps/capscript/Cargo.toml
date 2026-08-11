@@ -1,0 +1,29 @@
+[package]
+name = "darude-capscript"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "capscript"
+path = "src/main.rs"
+
+[dependencies]
+darude-monty-driver = { path = "../../monty-driver" }
+darude-runtime = { path = "../../runtime" }
+darude-wire = { path = "../../wire" }
+capnp.workspace = true
+capnp-rpc.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util = "0.1"
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true

@@ -1,0 +1,334 @@
+// CapsScript editor web UI, served on the grain's http.sock behind the
+// shell proxy (identity + permissions arrive as X-Darude-* headers).
+//
+// Reads (files, stash, runs) are open to any accessor of the grain;
+// mutations (save/delete a file) and RUNNING the project need
+// edit/owner — a run exercises the grain's held authority, so a
+// view-only collaborator can read the project and its history but not
+// wield its caps.
+
+use crate::{SelfCell, StashInfo};
+use http_body_util::{BodyExt, Full};
+use hyper::body::{Bytes, Incoming};
+use hyper::server::conn::http1;
+use hyper::service::service_fn;
+use hyper::{Method, Request, Response, StatusCode};
+use hyper_util::rt::TokioIo;
+use std::path::{Path, PathBuf};
+
+fn has_write(req: &Request<Incoming>) -> bool {
+    req.headers()
+        .get("x-darude-permissions")
+        .and_then(|v| v.to_str().ok())
+        .map(|s| {
+            s.split(',')
+                .map(|p| p.trim())
+                .any(|p| p == "owner" || p == "edit" || p == "admin")
+        })
+        .unwrap_or(false)
+}
+
+fn full(b: impl Into<Bytes>) -> Full<Bytes> {
+    Full::new(b.into())
+}
+
+fn resp(status: StatusCode, msg: &str) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(status)
+        .header("content-type", "text/plain; charset=utf-8")
+        .body(full(msg.to_string()))
+        .unwrap()
+}
+
+fn json_resp(body: serde_json::Value) -> Response<Full<Bytes>> {
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/json")
+        .body(full(body.to_string()))
+        .unwrap()
+}
+
+/// `?name=<file>` from a query string, if present.
+fn query_name(req: &Request<Incoming>) -> Option<String> {
+    let q = req.uri().query()?;
+    for pair in q.split('&') {
+        if let Some(v) = pair.strip_prefix("name=") {
+            // Valid project names need no percent-decoding beyond '.'
+            // and '-', which are literal in queries.
+            return Some(v.to_string());
+        }
+    }
+    None
+}
+
+async fn handle(
+    self_cell: SelfCell,
+    state_dir: PathBuf,
+    req: Request<Incoming>,
+) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
+    let method = req.method().clone();
+    let path = req.uri().path().to_string();
+
+    if method == Method::GET && (path == "/" || path == "/index.html") {
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/html; charset=utf-8")
+            .body(full(PAGE))
+            .unwrap());
+    }
+
+    if method == Method::GET && path == "/api/files" {
+        let files = crate::list_files(&state_dir).unwrap_or_default();
+        return Ok(json_resp(serde_json::json!({ "files": files })));
+    }
+
+    if method == Method::GET && path == "/api/file" {
+        let Some(name) = query_name(&req) else {
+            return Ok(resp(StatusCode::BAD_REQUEST, "name required"));
+        };
+        return match crate::read_file(&state_dir, &name) {
+            Some(content) => Ok(json_resp(serde_json::json!({ "name": name, "content": content }))),
+            None => Ok(resp(StatusCode::NOT_FOUND, "no such file")),
+        };
+    }
+
+    if method == Method::PUT && path == "/api/file" {
+        if !has_write(&req) {
+            return Ok(resp(StatusCode::FORBIDDEN, "edit permission required"));
+        }
+        let Some(name) = query_name(&req) else {
+            return Ok(resp(StatusCode::BAD_REQUEST, "name required"));
+        };
+        let body = match req.collect().await {
+            Ok(b) => b.to_bytes(),
+            Err(_) => return Ok(resp(StatusCode::BAD_REQUEST, "bad body")),
+        };
+        let Ok(content) = std::str::from_utf8(&body) else {
+            return Ok(resp(StatusCode::BAD_REQUEST, "not utf-8"));
+        };
+        return match crate::write_file(&state_dir, &name, content) {
+            Ok(()) => Ok(resp(StatusCode::OK, "ok")),
+            Err(e) => Ok(resp(StatusCode::BAD_REQUEST, &format!("save: {e}"))),
+        };
+    }
+
+    if method == Method::DELETE && path == "/api/file" {
+        if !has_write(&req) {
+            return Ok(resp(StatusCode::FORBIDDEN, "edit permission required"));
+        }
+        let Some(name) = query_name(&req) else {
+            return Ok(resp(StatusCode::BAD_REQUEST, "name required"));
+        };
+        return match crate::delete_file(&state_dir, &name) {
+            Ok(()) => Ok(resp(StatusCode::OK, "ok")),
+            Err(e) => Ok(resp(StatusCode::BAD_REQUEST, &format!("delete: {e}"))),
+        };
+    }
+
+    if method == Method::GET && path == "/api/stash" {
+        let sc = self_cell.borrow().clone();
+        let Some(sc) = sc else {
+            return Ok(json_resp(serde_json::json!({ "entries": [], "ready": false })));
+        };
+        let entries: Vec<StashInfo> =
+            crate::stash_entries(&sc).await.into_iter().map(|(info, ..)| info).collect();
+        return Ok(json_resp(serde_json::json!({ "entries": entries, "ready": true })));
+    }
+
+    if method == Method::GET && path == "/api/runs" {
+        let runs = crate::read_runs(&state_dir, 50);
+        return Ok(json_resp(serde_json::json!({ "runs": runs })));
+    }
+
+    if method == Method::POST && path == "/api/run" {
+        if !has_write(&req) {
+            return Ok(resp(StatusCode::FORBIDDEN, "edit permission required"));
+        }
+        let sc = self_cell.borrow().clone();
+        let Some(sc) = sc else {
+            return Ok(resp(StatusCode::SERVICE_UNAVAILABLE, "self not delivered yet"));
+        };
+        let rec = crate::run_project(&sc, &state_dir).await;
+        return Ok(json_resp(serde_json::to_value(&rec).unwrap_or_default()));
+    }
+
+    Ok(resp(StatusCode::NOT_FOUND, "not found"))
+}
+
+pub async fn serve(socket_path: String, self_cell: SelfCell, state_dir: PathBuf) -> anyhow::Result<()> {
+    let _ = std::fs::remove_file(&socket_path);
+    let listener = tokio::net::UnixListener::bind(Path::new(&socket_path))?;
+    println!("capscript: UI on {socket_path}");
+    loop {
+        let (stream, _) = listener.accept().await?;
+        let self_cell = self_cell.clone();
+        let state_dir = state_dir.clone();
+        let io = TokioIo::new(stream);
+        tokio::task::spawn_local(async move {
+            if let Err(e) = http1::Builder::new()
+                .serve_connection(
+                    io,
+                    service_fn(move |req| handle(self_cell.clone(), state_dir.clone(), req)),
+                )
+                .await
+            {
+                tracing::debug!("capscript UI conn: {e}");
+            }
+        });
+    }
+}
+
+const PAGE: &str = r#"<!doctype html>
+<html><head><meta charset="utf-8"><title>CapsScript</title>
+<style>
+  body { font-family: system-ui, sans-serif; margin: 0; display: flex; height: 100vh; }
+  #side { width: 16rem; border-right: 1px solid #ddd; padding: 1rem; overflow-y: auto; flex-shrink: 0; }
+  #main { flex: 1; display: flex; flex-direction: column; padding: 1rem; min-width: 0; }
+  h1 { font-size: 1.1rem; margin: 0 0 .75rem; }
+  h2 { font-size: .85rem; text-transform: uppercase; letter-spacing: .05em; color: #5f6368; margin: 1.25rem 0 .4rem; }
+  #files li { cursor: pointer; padding: .15rem 0; list-style: none; }
+  #files li.active { font-weight: 600; }
+  ul { margin: 0; padding: 0; }
+  #stash li { list-style: none; padding: .15rem 0; }
+  #stash .iface { color: #5f6368; font-size: .8rem; }
+  #editor { flex: 1; width: 100%; font: .9rem/1.4 ui-monospace, monospace; box-sizing: border-box; resize: none; }
+  #bar { margin: .5rem 0; display: flex; gap: .5rem; align-items: center; }
+  button { padding: .4rem .9rem; font: inherit; }
+  #out { height: 11rem; overflow-y: auto; background: #f8f9fa; border: 1px solid #ddd; padding: .5rem; font: .85rem/1.4 ui-monospace, monospace; white-space: pre-wrap; }
+  .err { color: #b3261e; } .ok { color: #137333; } .muted { color: #5f6368; }
+  input#newname { font: inherit; padding: .2rem; width: 9rem; }
+  #runs li { list-style: none; font-size: .8rem; padding: .15rem 0; cursor: pointer; }
+</style></head>
+<body>
+<div id="side">
+  <h1>CapsScript</h1>
+  <h2>Files</h2>
+  <ul id="files"></ul>
+  <div style="margin-top:.4rem"><input id="newname" placeholder="name.py"><button id="add">+</button></div>
+  <h2>Stash</h2>
+  <p class="muted" style="font-size:.8rem;margin:.2rem 0">Caps shared into this grain; each label is a script global.</p>
+  <ul id="stash"></ul>
+  <h2>Runs</h2>
+  <ul id="runs"></ul>
+</div>
+<div id="main">
+  <textarea id="editor" spellcheck="false"></textarea>
+  <div id="bar">
+    <button id="save">Save</button>
+    <button id="run">Save &amp; Run</button>
+    <button id="del">Delete file</button>
+    <span id="status" class="muted"></span>
+  </div>
+  <div id="out" class="muted">No runs yet.</div>
+</div>
+<script>
+let current = null;
+const $ = id => document.getElementById(id);
+
+async function refreshFiles(keep) {
+  const r = await fetch("api/files"); const j = await r.json();
+  const ul = $("files"); ul.innerHTML = "";
+  for (const f of j.files) {
+    const li = document.createElement("li");
+    li.textContent = f;
+    if (f === keep) li.className = "active";
+    li.onclick = () => openFile(f);
+    ul.appendChild(li);
+  }
+  if (!j.files.includes(current)) current = null;
+  if (!current && j.files.length) openFile(keep && j.files.includes(keep) ? keep : j.files[0]);
+}
+
+async function openFile(name) {
+  const r = await fetch("api/file?name=" + encodeURIComponent(name));
+  if (!r.ok) return;
+  const j = await r.json();
+  current = name;
+  $("editor").value = j.content;
+  for (const li of $("files").children) li.className = li.textContent === name ? "active" : "";
+  $("status").textContent = name;
+}
+
+async function saveFile() {
+  if (!current) return false;
+  const r = await fetch("api/file?name=" + encodeURIComponent(current), { method: "PUT", body: $("editor").value });
+  $("status").textContent = r.ok ? current + " saved" : "save failed: " + await r.text();
+  return r.ok;
+}
+
+function showRun(rec) {
+  const out = $("out");
+  const when = new Date(rec.ts_millis).toLocaleTimeString();
+  let text = "[" + when + "] " + (rec.ok ? "ok" : "error") + "\n";
+  if (rec.globals && rec.globals.length) text += "globals: " + rec.globals.join(", ") + "\n";
+  if (rec.stdout) text += "--- stdout ---\n" + rec.stdout;
+  if (rec.result) text += "--- result ---\n" + rec.result + "\n";
+  if (rec.error) text += "--- error ---\n" + rec.error + "\n";
+  out.textContent = text;
+  out.className = rec.ok ? "" : "err";
+}
+
+async function refreshRuns() {
+  const r = await fetch("api/runs"); const j = await r.json();
+  const ul = $("runs"); ul.innerHTML = "";
+  for (const rec of j.runs) {
+    const li = document.createElement("li");
+    li.textContent = new Date(rec.ts_millis).toLocaleString() + " — " + (rec.ok ? "ok" : "error");
+    li.className = rec.ok ? "ok" : "err";
+    li.onclick = () => showRun(rec);
+    ul.appendChild(li);
+  }
+}
+
+async function refreshStash() {
+  const r = await fetch("api/stash"); const j = await r.json();
+  const ul = $("stash"); ul.innerHTML = "";
+  if (!j.entries.length) {
+    const li = document.createElement("li");
+    li.className = "muted";
+    li.textContent = j.ready ? "(empty — share a cap into this grain)" : "(waiting for platform)";
+    ul.appendChild(li);
+    return;
+  }
+  for (const e of j.entries) {
+    const li = document.createElement("li");
+    li.innerHTML = "<b></b> <span class=iface></span>";
+    li.querySelector("b").textContent = e.label;
+    li.querySelector(".iface").textContent = e.interface;
+    ul.appendChild(li);
+  }
+}
+
+$("save").onclick = saveFile;
+$("run").onclick = async () => {
+  if (!(await saveFile())) return;
+  $("status").textContent = "running...";
+  const r = await fetch("api/run", { method: "POST" });
+  if (!r.ok) { $("status").textContent = "run failed: " + await r.text(); return; }
+  const rec = await r.json();
+  $("status").textContent = current + " saved";
+  showRun(rec);
+  refreshRuns();
+};
+$("del").onclick = async () => {
+  if (!current || !confirm("Delete " + current + "?")) return;
+  await fetch("api/file?name=" + encodeURIComponent(current), { method: "DELETE" });
+  current = null;
+  refreshFiles();
+};
+$("add").onclick = async () => {
+  const name = $("newname").value.trim();
+  if (!name) return;
+  const r = await fetch("api/file?name=" + encodeURIComponent(name), { method: "PUT", body: "" });
+  if (!r.ok) { $("status").textContent = "create failed: " + await r.text(); return; }
+  $("newname").value = "";
+  refreshFiles(name);
+};
+
+refreshFiles();
+refreshStash();
+refreshRuns();
+setInterval(refreshStash, 10000);
+</script>
+</body></html>
+"#;

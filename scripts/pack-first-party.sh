@@ -18,7 +18,7 @@ PACK_APP="$ROOT/scripts/pack-app-image.sh"
 # Standalone single-grain apps (binary name == app dir).
 STANDALONE=(basic-chat web-search llm-enforcer llm-router
             llm-openai-provider llm-anthropic-provider cap-echo
-            code-exec github-bridge ha-bridge workspace-monitor
+            code-exec capscript github-bridge ha-bridge workspace-monitor
             remote-host egress-tailscale llm-fake web-fetch observer-probe)
 BUILD=("${STANDALONE[@]}")
 

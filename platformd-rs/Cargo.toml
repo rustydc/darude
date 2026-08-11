@@ -40,6 +40,7 @@ members = [
     "crates/apps/web-fetch",
     "crates/apps/web-search",
     "crates/apps/code-exec",
+    "crates/apps/capscript",
     "crates/apps/cap-echo",
     "crates/apps/observer-probe",
     "crates/egress-bridge",
