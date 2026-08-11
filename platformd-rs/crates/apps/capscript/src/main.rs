@@ -179,6 +179,86 @@ pub struct StashInfo {
     pub label: String,
     pub interface: String,
     pub rights: Vec<String>,
+    /// The entry's callable surface, introspected from its schema —
+    /// what the editor's autocomplete offers after `label.`.
+    pub methods: Vec<MethodDoc>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct MethodDoc {
+    pub name: String,
+    /// Parameters as the script addresses them: the single-struct
+    /// unwrap applied (a `m (req :T)` method lists T's fields), same
+    /// as the dispatch path and every other lowering.
+    pub params: Vec<FieldDoc>,
+    /// Result fields, unwrapped the same way — what the returned dict
+    /// carries.
+    pub results: Vec<FieldDoc>,
+}
+
+#[derive(Serialize, Clone)]
+pub struct FieldDoc {
+    pub name: String,
+    pub ty: String,
+}
+
+/// Human-readable capnp type name for autocomplete detail strings.
+fn type_name(t: capnp::introspect::TypeVariant) -> String {
+    use capnp::introspect::TypeVariant as T;
+    match t {
+        T::Void => "void".into(),
+        T::Bool => "bool".into(),
+        T::Int8 | T::Int16 | T::Int32 | T::Int64 => "int".into(),
+        T::UInt8 | T::UInt16 | T::UInt32 | T::UInt64 => "uint".into(),
+        T::Float32 | T::Float64 => "float".into(),
+        T::Text => "text".into(),
+        T::Data => "data".into(),
+        T::Enum(_) => "enum".into(),
+        T::Struct(_) => "struct".into(),
+        T::List(_) => "list".into(),
+        T::AnyPointer => "any".into(),
+        T::Capability => "cap".into(),
+    }
+}
+
+/// Struct fields as (name, type) docs.
+fn field_docs(schema: capnp::schema::StructSchema) -> Vec<FieldDoc> {
+    let Ok(fields) = schema.get_fields() else { return Vec::new() };
+    let mut out = Vec::new();
+    for f in fields.iter() {
+        let Ok(name) = f.get_proto().get_name().and_then(|n| Ok(n.to_str()?.to_string())) else {
+            continue;
+        };
+        out.push(FieldDoc { name, ty: type_name(f.get_type().which()) });
+    }
+    out
+}
+
+/// Introspect an interface's callable surface from its schema bytes,
+/// with the single-struct unwrap applied to params and results — the
+/// same shape the driver dispatches and the model's tools see.
+pub fn method_docs(iface_id: u64, schema_bytes: &[u8]) -> Vec<MethodDoc> {
+    let cache = darude_runtime::introspect::SchemaCache::new();
+    if cache.load(schema_bytes).is_err() {
+        return Vec::new();
+    }
+    let Ok(iface) = cache.interface(iface_id) else { return Vec::new() };
+    let mut out = Vec::new();
+    for m in &iface.methods {
+        let unwrapped = |type_id: u64| -> Vec<FieldDoc> {
+            let Some(schema) = cache.struct_schema(type_id) else { return Vec::new() };
+            match darude_monty_driver::single_struct_field(schema) {
+                Some((_, inner)) => field_docs(inner),
+                None => field_docs(schema),
+            }
+        };
+        out.push(MethodDoc {
+            name: m.name.clone(),
+            params: unwrapped(m.param_type_id),
+            results: unwrapped(m.result_type_id),
+        });
+    }
+    out
 }
 
 /// Enumerate the stash from `Self.held()`. Entries only (the pure
@@ -265,8 +345,9 @@ pub async fn stash_entries(sc: &self_::Client) -> Vec<(StashInfo, Box<dyn capnp:
                 }
             }
         };
+        let methods = method_docs(iface_id, &schema);
         out.push((
-            StashInfo { label: row.label, interface: row.interface, rights: row.rights },
+            StashInfo { label: row.label, interface: row.interface, rights: row.rights, methods },
             row.hook,
             iface_id,
             schema,
@@ -534,6 +615,24 @@ mod tests {
         });
         assert_eq!(read_runs(&state, 10).len(), 1);
         let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn method_docs_unwrap_the_single_struct_shape() {
+        // web.fetch.v1's fetch(req: FetchRequest) -> (resp: FetchResponse)
+        // must present as fetch(url, maxBytes) -> {status, contentType, ...}
+        // — the same unwrapped view the dispatch path uses.
+        let (iface_id, schema) =
+            darude_wire::compiled_schema_for_interface("web.fetch.v1").expect("registry");
+        let docs = method_docs(iface_id, schema);
+        let fetch = docs.iter().find(|m| m.name == "fetch").expect("fetch method");
+        let param_names: Vec<&str> = fetch.params.iter().map(|p| p.name.as_str()).collect();
+        assert!(param_names.contains(&"url"), "params: {param_names:?}");
+        assert!(param_names.contains(&"maxBytes"), "params: {param_names:?}");
+        assert_eq!(fetch.params.iter().find(|p| p.name == "url").unwrap().ty, "text");
+        let result_names: Vec<&str> = fetch.results.iter().map(|p| p.name.as_str()).collect();
+        assert!(result_names.contains(&"status"), "results: {result_names:?}");
+        assert!(result_names.contains(&"body"), "results: {result_names:?}");
     }
 
     #[test]

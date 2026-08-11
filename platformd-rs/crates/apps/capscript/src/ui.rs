@@ -77,6 +77,14 @@ async fn handle(
             .unwrap());
     }
 
+    if method == Method::GET && path == "/assets/editor.js" {
+        return Ok(Response::builder()
+            .status(StatusCode::OK)
+            .header("content-type", "text/javascript; charset=utf-8")
+            .body(full(EDITOR_BUNDLE))
+            .unwrap());
+    }
+
     if method == Method::GET && path == "/api/files" {
         let files = crate::list_files(&state_dir).unwrap_or_default();
         return Ok(json_resp(serde_json::json!({ "files": files })));
@@ -178,6 +186,10 @@ pub async fn serve(socket_path: String, self_cell: SelfCell, state_dir: PathBuf)
     }
 }
 
+/// CodeMirror 6 + the completion glue, prebuilt by ui/build.sh
+/// (committed — grains serve every asset from their own origin).
+const EDITOR_BUNDLE: &str = include_str!("../ui/editor.bundle.js");
+
 const PAGE: &str = r#"<!doctype html>
 <html><head><meta charset="utf-8"><title>CapsScript</title>
 <style>
@@ -191,7 +203,8 @@ const PAGE: &str = r#"<!doctype html>
   ul { margin: 0; padding: 0; }
   #stash li { list-style: none; padding: .15rem 0; }
   #stash .iface { color: #5f6368; font-size: .8rem; }
-  #editor { flex: 1; width: 100%; font: .9rem/1.4 ui-monospace, monospace; box-sizing: border-box; resize: none; }
+  #editor { flex: 1; min-height: 0; border: 1px solid #ddd; overflow: hidden; }
+  #editor .cm-editor { height: 100%; }
   #bar { margin: .5rem 0; display: flex; gap: .5rem; align-items: center; }
   button { padding: .4rem .9rem; font: inherit; }
   #out { height: 11rem; overflow-y: auto; background: #f8f9fa; border: 1px solid #ddd; padding: .5rem; font: .85rem/1.4 ui-monospace, monospace; white-space: pre-wrap; }
@@ -212,7 +225,7 @@ const PAGE: &str = r#"<!doctype html>
   <ul id="runs"></ul>
 </div>
 <div id="main">
-  <textarea id="editor" spellcheck="false"></textarea>
+  <div id="editor"></div>
   <div id="bar">
     <button id="save">Save</button>
     <button id="run">Save &amp; Run</button>
@@ -221,9 +234,11 @@ const PAGE: &str = r#"<!doctype html>
   </div>
   <div id="out" class="muted">No runs yet.</div>
 </div>
+<script src="assets/editor.js"></script>
 <script>
 let current = null;
 const $ = id => document.getElementById(id);
+const ed = CapsEditor.mount($("editor"), "");
 
 async function refreshFiles(keep) {
   const r = await fetch("api/files"); const j = await r.json();
@@ -244,14 +259,14 @@ async function openFile(name) {
   if (!r.ok) return;
   const j = await r.json();
   current = name;
-  $("editor").value = j.content;
+  ed.setValue(j.content);
   for (const li of $("files").children) li.className = li.textContent === name ? "active" : "";
   $("status").textContent = name;
 }
 
 async function saveFile() {
   if (!current) return false;
-  const r = await fetch("api/file?name=" + encodeURIComponent(current), { method: "PUT", body: $("editor").value });
+  const r = await fetch("api/file?name=" + encodeURIComponent(current), { method: "PUT", body: ed.getValue() });
   $("status").textContent = r.ok ? current + " saved" : "save failed: " + await r.text();
   return r.ok;
 }
@@ -282,6 +297,7 @@ async function refreshRuns() {
 
 async function refreshStash() {
   const r = await fetch("api/stash"); const j = await r.json();
+  CapsEditor.setStash(j.entries);
   const ul = $("stash"); ul.innerHTML = "";
   if (!j.entries.length) {
     const li = document.createElement("li");

@@ -695,8 +695,12 @@ fn collect_struct<T: monty::ResourceTracker>(
 }
 
 /// If `schema` is a struct with exactly one field that is itself a
-/// struct, returns (field name, inner struct schema).
-fn single_struct_field(schema: StructSchema) -> Option<(String, StructSchema)> {
+/// struct, returns (field name, inner struct schema). Public because
+/// the single-struct unwrap is a cross-surface *convention*
+/// (docs/tool-calling-conventions.md) — hosts presenting a method's
+/// parameters (capscript's editor autocomplete) need the same view of
+/// them the dispatch path uses.
+pub fn single_struct_field(schema: StructSchema) -> Option<(String, StructSchema)> {
     let fields = schema.get_fields().ok()?;
     if fields.len() != 1 {
         return None;
