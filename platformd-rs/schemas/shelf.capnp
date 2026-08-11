@@ -30,9 +30,11 @@ interface Shelf extends(Intro.Introspectable) {
   struct Entry {
     id          @0 :Text;
     label       @1 :Text;
-    # The entry's cap as an OpaqueCap (could be a Factory, an instance
-    # grain, another Shelf) — carrier + interfaceId + schema, so the
-    # agent tool layer lowers list() and registers the returned caps as
+    # The entry's cap as an OpaqueCap — could be a Factory, an
+    # instance grain, another Shelf.
+    #
+    # OpaqueCap carries carrier + interfaceId + schema, so the agent
+    # tool layer lowers list() and registers the returned caps as
     # callable cap-refs (a bare Capability is AnyPointer to the
     # introspector and would make list() unlowerable).
     cap         @2 :Intro.OpaqueCap;
@@ -51,11 +53,13 @@ interface Factory extends(Intro.Introspectable) {
   # darude.app.yaml the package was installed from.
   describe @0 () -> (info :Info);
 
-  # Spawn a new instance. Caller becomes the owner (the factory cap is
-  # minted per user; instances land parented to that user's root cap,
-  # NOT to the factory — uninstalling an app never reaps the grains
-  # spawned from it). The new grain's main capability is returned; the
-  # caller will normally then add it to a shelf. `instanceId` names the
+  # Spawn a new instance of this app; the caller becomes the owner
+  # and gets back the new grain's main capability (normally then
+  # added to a shelf).
+  #
+  # The factory cap is minted per user; instances land parented to
+  # that user's root cap, NOT to the factory — uninstalling an app
+  # never reaps the grains spawned from it. `instanceId` names the
   # user-facing (default) grain's instance for shells/tools that
   # address grains by id. `grain` is null for HTTP-only apps (nothing
   # callable to wrap — the shelf entry's url is the surface).

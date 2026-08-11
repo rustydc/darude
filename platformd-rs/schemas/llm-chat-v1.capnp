@@ -25,14 +25,17 @@ interface LlmChatV1 extends(Persistent) {
   # platform caretaker handles it for every interface uniformly, so
   # it no longer needs to be declared per-interface here.
 
-  # Agentic call: a prompt + a bag of capabilities the model may
-  # use as tools. The provider resolves each OpaqueCap's schema
-  # (either inline or from the per-connection SchemaCache), lowers
-  # each interface to a tool-use definition (capnp interface
-  # methods → OpenAI/Anthropic tool list), passes them to the
-  # model, dispatches every tool_call dynamically through the
-  # corresponding cap, and loops until the model returns a final
+  # Agentic call: a prompt plus a bag of capabilities the model may
+  # use as tools; the provider loops, dispatching each tool_call
+  # through the corresponding cap, until the model returns a final
   # text response (or hits `maxSteps`).
+  #
+  # Mechanics: the provider resolves each OpaqueCap's schema (either
+  # inline or from the per-connection SchemaCache), lowers each
+  # interface to a tool-use definition (capnp interface methods →
+  # OpenAI/Anthropic tool list), passes them to the model, and
+  # dispatches every tool_call dynamically through the corresponding
+  # cap.
   #
   # Identity for cap calls: the agent runs UNDER the caller's cap
   # — i.e. the LLM never sees the user, but every dispatched
@@ -43,15 +46,15 @@ interface LlmChatV1 extends(Persistent) {
   # attributing the writes to alice [agent].
   agent @1 (req :AgentRequest) -> (resp :AgentResponse);
 
-  # Streaming variant of agent(). Same semantics — the model loops
-  # through tool calls until it produces final text — but final-text
-  # chunks are emitted to `sink` as they're generated (each call
-  # appears as one TextWriter.append). The non-streaming
-  # AgentResponse is still returned at the end with the full text,
-  # step trace, and token totals so callers can audit + display the
-  # final state. Tool dispatch happens internally; tool calls and
-  # their results are NOT streamed to the sink (they show up in
-  # resp.steps).
+  # Streaming variant of agent(): same tool loop, but final-text
+  # chunks are emitted to `sink` as they're generated; the full
+  # AgentResponse is still returned at the end.
+  #
+  # Each generated chunk appears as one TextWriter.append. The
+  # returned AgentResponse carries the full text, step trace, and
+  # token totals so callers can audit + display the final state.
+  # Tool dispatch happens internally; tool calls and their results
+  # are NOT streamed to the sink (they show up in resp.steps).
   #
   # Why share TextWriter with wave.v1 + rustpad.v1: the chat app
   # passes whatever sink it wants — typically its own HTTP-SSE
@@ -67,12 +70,14 @@ interface LlmChatV1 extends(Persistent) {
   # from different calls can interleave — correlate on callId.
   agentStream @2 (req :AgentRequest, sink :TextWriter, events :AgentEventSink) -> (resp :AgentResponse);
 
-  # List the models this endpoint can serve. A leaf provider returns
-  # its own catalog; an enforcer forwards its upstream's; a router
-  # aggregates the union across its configured providers (stamping each
-  # with the originating provider, so a UI can group by it). The `id`
-  # is what a caller puts in Request.model / AgentRequest.model to
-  # select that model. Optional — implementers that don't override it
+  # List the models this endpoint can serve. The returned `id` is
+  # what a caller puts in Request.model / AgentRequest.model to
+  # select that model.
+  #
+  # A leaf provider returns its own catalog; an enforcer forwards its
+  # upstream's; a router aggregates the union across its configured
+  # providers (stamping each with the originating provider, so a UI
+  # can group by it). Optional — implementers that don't override it
   # return the default "unimplemented", which callers treat as "no
   # catalog" (empty list).
   listModels @3 () -> (models :List(ModelInfo));
@@ -124,12 +129,14 @@ interface LlmChatV1 extends(Persistent) {
 
   struct AgentRequest {
     messages @0 :List(Message);
-    # Each tool is an OpaqueCap. The provider walks each cap's
-    # schema, lowers to a tool definition, calls model.tools=[...].
-    # Caps come and go per-request — the agent doesn't accumulate
-    # state across calls. To share state (e.g. an open BlipWriter
-    # the agent should keep appending to), pass that cap on every
-    # turn.
+    # Capabilities the model may call as tools — each an OpaqueCap
+    # the provider lowers to a tool definition. Caps come and go
+    # per-request; the agent accumulates no state across calls.
+    #
+    # The provider walks each cap's schema, lowers it to a tool
+    # definition, calls model.tools=[...]. To share state (e.g. an
+    # open BlipWriter the agent should keep appending to), pass that
+    # cap on every turn.
     tools    @1 :List(Intro.OpaqueCap);
     # Maximum tool-call iterations before the loop must terminate
     # with text or an error. 0 = provider default (probably 8 —
@@ -140,10 +147,12 @@ interface LlmChatV1 extends(Persistent) {
     temperature     @4 :Float32;
     # Per-model-turn output token cap. 0 = provider default.
     maxOutputTokens @5 :UInt32;
-    # Pre-registered blobs: conversation attachments the caller replays
-    # BY REFERENCE instead of re-inlining their bytes into `messages`
-    # every turn. Each is registered under its `id` in the loop's blob
-    # registry, so the model can `blob_view` it or pass the id into a
+    # Pre-registered blobs: conversation attachments the caller
+    # replays BY REFERENCE instead of re-inlining their bytes into
+    # `messages` every turn.
+    #
+    # Each is registered under its `id` in the loop's blob registry,
+    # so the model can `blob_view` it or pass the id into a
     # Blob-typed tool param. The caller states each id inline in the
     # message text where the attachment originally sat.
     blobs @6 :List(SeedBlob);
@@ -153,14 +162,16 @@ interface LlmChatV1 extends(Persistent) {
       blob @1 :Blob;
     }
 
-    # Handles the model expanded on EARLIER turns of this conversation
-    # (via the loop's `expand` tool). The provider pre-expands these at
-    # loop start, so tool sets stay expanded for the conversation's
+    # Handles the model expanded on EARLIER turns of this
+    # conversation (via the loop's `expand` tool); the provider
+    # pre-expands these at loop start. Unknown handles are ignored.
+    #
+    # Pre-expanding keeps tool sets expanded for the conversation's
     # lifetime instead of re-collapsing behind `expand` every turn —
     # which both saves a round trip and keeps the rendered tool
-    # context stable for prompt caching. Unknown handles are ignored.
-    # The caller learns which handles were expanded from the step
-    # trace (a toolResult step with toolName "expand").
+    # context stable for prompt caching. The caller learns which
+    # handles were expanded from the step trace (a toolResult step
+    # with toolName "expand").
     expandedHandles @7 :List(Text);
   }
 
@@ -203,12 +214,16 @@ interface LlmChatV1 extends(Persistent) {
     # UI can show the user what the model saw — a generated image, a
     # photo thumbnail, a fetched PDF.
     blobs        @6 :List(Blob);
-    # Prompt-cache accounting for kind=modelTurn, NORMALIZED across
-    # vendors by the adapters: `inputTokens` is the TOTAL prompt the
-    # model processed (cache hits included), `cacheReadTokens` the
-    # portion served from cache, `cacheWriteTokens` the portion newly
-    # written to it — so cacheRead + cacheWrite <= inputTokens always,
-    # and (inputTokens - cacheRead) is the full-price input on any
+    # Prompt-cache read tokens for kind=modelTurn, normalized across
+    # vendors: the portion of `inputTokens` served from cache. 0 when
+    # the vendor reports no cache usage.
+    #
+    # Normalization (done by the adapters): `inputTokens` is the
+    # TOTAL prompt the model processed (cache hits included),
+    # `cacheReadTokens` the portion served from cache,
+    # `cacheWriteTokens` the portion newly written to it — so
+    # cacheRead + cacheWrite <= inputTokens always, and
+    # (inputTokens - cacheRead) is the full-price input on any
     # vendor. Adapters translate: Anthropic reports cache traffic
     # OUTSIDE usage.input_tokens, so its adapter adds reads+writes
     # back in; OpenAI already reports inclusively (cached_tokens is a
