@@ -177,6 +177,39 @@ pub fn extract_and_inject(
     inject(cgr_bytes, &rows)
 }
 
+/// Soft lint for the summary convention (docs/grain-authoring.md): a
+/// doc block's FIRST paragraph becomes the LLM tool / param
+/// description, so it should be a 1–2 sentence caller-facing summary.
+/// Returns one message per member whose first paragraph exceeds
+/// `max_chars` when reflowed; build scripts print them as
+/// cargo:warning lines — a nudge, never a failure.
+pub fn lint_first_paragraphs(rows: &[DocRow], max_chars: usize) -> Vec<String> {
+    let mut out = Vec::new();
+    for (key, member, doc) in rows {
+        if member.is_empty() {
+            continue; // interface/struct docs don't feed tool defs
+        }
+        let para: String = doc
+            .split("\n\n")
+            .next()
+            .unwrap_or(doc)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        if para.len() > max_chars {
+            out.push(format!(
+                "{key}.{member}: first doc paragraph is {} chars (aim ≤{max_chars}) — it \
+                 becomes the LLM tool description; move detail to a later paragraph",
+                para.len()
+            ));
+        }
+    }
+    out
+}
+
+/// The summary-convention lint threshold shared by the build scripts.
+pub const LINT_MAX_FIRST_PARAGRAPH: usize = 250;
+
 /// The bridge-crate shape: capnpc already wrote the CGR to
 /// `schema_bin` (`raw_code_generator_request_path`); rewrite it in
 /// place with docs extracted from `capnp_src`. The extraction key is
@@ -196,7 +229,12 @@ pub fn inject_into_file(
         .file_name()
         .and_then(|f| f.to_str())
         .ok_or_else(|| capnp::Error::failed("capnp source has no file name".into()))?;
-    let injected = extract_and_inject(&bytes, &[(file, &src)])?;
+    let mut rows = Vec::new();
+    extract(file, &src, &mut rows);
+    for msg in lint_first_paragraphs(&rows, LINT_MAX_FIRST_PARAGRAPH) {
+        println!("cargo:warning=schema-docs: {msg}");
+    }
+    let injected = inject(&bytes, &rows)?;
     std::fs::write(schema_bin, injected)
         .map_err(|e| capnp::Error::failed(format!("write {}: {e}", schema_bin.display())))
 }

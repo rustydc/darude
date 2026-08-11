@@ -75,6 +75,15 @@ fn main() {
         let src = std::fs::read_to_string(schemas_dir.join(f)).expect("read schema source");
         darude_schema_docs::extract(f, &src, &mut doc_rows);
     }
+    // Summary-convention nudge (docs/grain-authoring.md): the first
+    // paragraph is the LLM-facing description, so it should stay a
+    // 1–2 sentence summary. Warn, never fail.
+    for msg in darude_schema_docs::lint_first_paragraphs(
+        &doc_rows,
+        darude_schema_docs::LINT_MAX_FIRST_PARAGRAPH,
+    ) {
+        println!("cargo:warning=schema-docs: {msg}");
+    }
     for f in files {
         let p = schemas_dir.join(f);
         let stem = std::path::Path::new(f)

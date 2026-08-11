@@ -34,7 +34,23 @@ interface WebFetchV1 {
 }
 ```
 
-## Two conventions shared by *all* surfaces
+## Three conventions shared by *all* surfaces
+
+0. **The first doc paragraph is the description.** Schema doc comments
+   travel in the schema bytes themselves (the build injects the
+   source-extracted comments into each CGR's `sourceInfo` —
+   `crates/schema-docs`), and every lowering reads them: the **first
+   paragraph** of a method's comment block becomes the LLM tool
+   description and the editor-completion detail; the first paragraph of
+   a field's block becomes the param's JSON-Schema `description`. So
+   write it as a 1–2 sentence **caller-facing summary** — what the
+   method does and when to reach for it, ≤250 chars reflowed (the build
+   warns above that) — and demote design rationale, wire mechanics, and
+   edge-case discussion to paragraph two onward, where hover and the
+   source reader still get them but prompts don't pay for them.
+   Paragraph breaks inside a block are a `#`-only line; an *empty
+   source line* detaches the whole block from its declaration, so keep
+   blocks contiguous.
 
 1. **Single-struct unwrap.** A method shaped `m (req :T) -> (resp :U)` is
    addressed by `T`'s **inner fields** directly, and the result reads back
