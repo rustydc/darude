@@ -25,14 +25,19 @@
 # — audited, severable, attenuated to whatever the approver picked.
 
 interface PowerboxRequest {
-  # File a request. `interfaceName` is the platform interface string
-  # (manifest vocabulary, e.g. "llm.chat.v1"). `reason` is shown to the
-  # owner verbatim — the grain making its case. `label` names the
-  # delivery (the accept channel dedups by label; agents lower it to a
-  # tool-name prefix). `slot` optionally names one of the grain's own
-  # `many:` requires slots to bind into instead of the accept channel;
-  # empty = accept channel. Re-requesting while an identical request is
-  # pending returns the existing id (idempotent).
+  # File a consent request for a capability: name an `interfaceName`
+  # (e.g. "llm.chat.v1") and a `reason`; the grain's owner later
+  # approves or denies in the shell. Returns a pending `requestId` —
+  # nothing is granted now, the call never blocks on consent.
+  #
+  # `interfaceName` is the platform interface string (manifest
+  # vocabulary). `reason` is shown to the owner verbatim — the grain
+  # making its case. `label` names the delivery (the accept channel
+  # dedups by label; agents lower it to a tool-name prefix). `slot`
+  # optionally names one of the grain's own `many:` requires slots to
+  # bind into instead of the accept channel; empty = accept channel.
+  # Re-requesting while an identical request is pending returns the
+  # existing id (idempotent).
   request @0 (interfaceName :Text, reason :Text, label :Text, slot :Text)
           -> (requestId :Text);
 }

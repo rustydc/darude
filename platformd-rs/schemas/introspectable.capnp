@@ -59,9 +59,11 @@ struct OpaqueCap {
   label       @2 :Text;
   # Serialized capnp::schema::CodeGeneratorRequest containing the
   # interface identified by `interfaceId` plus every type it
-  # transitively references. Required on first per-connection-
-  # direction send of this interfaceId, MAY be empty thereafter
-  # (the receiver caches). See SchemaCache helper for the
-  # bookkeeping.
+  # transitively references — enough to interpret and call the cap
+  # dynamically.
+  #
+  # Required on first per-connection-direction send of this
+  # interfaceId, MAY be empty thereafter (the receiver caches). See
+  # SchemaCache helper for the bookkeeping.
   schema      @3 :Data;
 }

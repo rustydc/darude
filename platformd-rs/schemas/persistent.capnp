@@ -42,11 +42,13 @@ struct WakeupPolicy {
 }
 
 interface Persistent {
-  # Mint a SturdyRef token for this capability, plus the wakeup policy
-  # the platform should apply when delivering through it. Subsequent
-  # calls return distinct tokens unless the implementation dedupes. The
-  # token itself carries no entropy of meaning — it's an index into
-  # platformd's durable record.
+  # Mint a durable SturdyRef token for this capability — making it
+  # restorable later — plus the wakeup policy the platform should apply
+  # when delivering through it, and an advisory display `name`.
+  #
+  # Subsequent calls return distinct tokens unless the implementation
+  # dedupes. The token itself carries no entropy of meaning — it's an
+  # index into platformd's durable record.
   #
   # Dual role of `token` (docs/durable-held-caps.md, Mechanism 1a): when a
   # holder calls save() on a cap it RECEIVED through the membrane, the
@@ -66,13 +68,15 @@ interface Persistent {
   save @0 () -> (token :Data, policy :WakeupPolicy, name :Text);
 
   # Drop a token minted by save(): delete its sturdy_refs row so the
-  # cap is no longer restorable through it. This is the explicit end
-  # of a cap's DURABLE lifetime — distinct from the cap's LIVE
-  # lifetime (capnp refcount). A cap is live and GC-able as usual
-  # until save() is called; from then on, dropping the wrapper (or
-  # hibernating) does NOT end durability — only forget() (or a sever
-  # of the token's grant) does. This resolves the otherwise-ambiguous
-  # "is the holder gone, or just asleep?" — see
+  # cap is no longer restorable through it — the explicit end of a
+  # cap's DURABLE lifetime. Idempotent, and only the token's owner can
+  # forget it.
+  #
+  # Distinct from the cap's LIVE lifetime (capnp refcount). A cap is
+  # live and GC-able as usual until save() is called; from then on,
+  # dropping the wrapper (or hibernating) does NOT end durability —
+  # only forget() (or a sever of the token's grant) does. This resolves
+  # the otherwise-ambiguous "is the holder gone, or just asleep?" — see
   # platformd-rs/docs/durable-held-caps.md.
   #
   # Authorization: the platform deletes the row only if the caller

@@ -15,10 +15,14 @@ using Trigger = import "trigger-v1.capnp";
 # the scheduler. The platform never learns what the token targets or why
 # it fired — it only sees opaque bytes and a payload.
 interface Deliver {
+  # Fire a saved Trigger: restore `token` (waking the target grain if
+  # needed) and call `trigger(payload)` through it. `delivered = false`
+  # means the token is dead — the caller should drop it from its list.
+  #
   # delivered = false  => token unknown, its parent grant was severed,
-  # or the target couldn't reconstruct the sub-object. The caller should
-  # drop the token from its list. Fire-and-forget otherwise (the bool is
-  # an ack that the call was dispatched, not that the work completed).
+  # or the target couldn't reconstruct the sub-object. Fire-and-forget
+  # otherwise (the bool is an ack that the call was dispatched, not
+  # that the work completed).
   deliver @0 (token :Data, payload :Trigger.TriggerValue) -> (delivered :Bool);
 }
 

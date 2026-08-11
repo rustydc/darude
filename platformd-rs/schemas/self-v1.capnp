@@ -44,23 +44,28 @@ interface Self extends(Intro.Introspectable) {
   # provider ("restored on use, not on list").
   held @0 () -> (slots :List(Slot), entries :List(Entry));
 
-  # Vend a live cap for the entry labelled `label`. This is where a saved
-  # cap is restored (and its provider potentially woken) and a held grant
-  # is wrapped in a fresh caretaker — the cap comes back membraned, dialed
-  # under the grant's own rights, exactly as a handshake binding would.
-  # `interfaceId` + `schema` package it so the caller can lower it into an
-  # agent tool (an OpaqueCap) without compile-time knowledge of the type.
-  # `found` is false (and cap null) when no held entry carries that label.
+  # Vend a live cap for the held entry labelled `label` — use after
+  # held() to actually obtain and call something you hold. `found` is
+  # false (and cap null) when no held entry carries that label.
+  #
+  # This is where a saved cap is restored (and its provider potentially
+  # woken) and a held grant is wrapped in a fresh caretaker — the cap
+  # comes back membraned, dialed under the grant's own rights, exactly
+  # as a handshake binding would. `interfaceId` + `schema` package it so
+  # the caller can lower it into an agent tool (an OpaqueCap) without
+  # compile-time knowledge of the type.
   get @1 (label :Text) -> (cap :Capability, interfaceId :UInt64, schema :Data, found :Bool);
 
   # Subscribe to authority changes: `cb` is fired (coalesced) whenever a
-  # cap is granted to this principal or a cap is revoked node-wide, so the
-  # holder re-runs held() to pick up the change. A LIVE subscription — it
-  # lasts while the caller's session (and this Self cap) does; the callback
-  # dying (grain gone / hibernated) tears the subscription down. It does
-  # NOT wake a hibernated holder (that needs a durable callback — a later
-  # step); a grain that re-enumerates each turn doesn't need it. The fire
-  # carries no payload — it's a "re-enumerate" poke, not a diff.
+  # cap is granted to this principal or a cap is revoked node-wide, so
+  # the holder re-runs held() to pick up the change.
+  #
+  # A LIVE subscription — it lasts while the caller's session (and this
+  # Self cap) does; the callback dying (grain gone / hibernated) tears
+  # the subscription down. It does NOT wake a hibernated holder (that
+  # needs a durable callback — a later step); a grain that re-enumerates
+  # each turn doesn't need it. The fire carries no payload — it's a
+  # "re-enumerate" poke, not a diff.
   watch @2 (cb :Trigger.Trigger) -> ();
 
   # -- The operations half (docs/self-discovery.md, "The Self metacap") --
@@ -78,21 +83,25 @@ interface Self extends(Intro.Introspectable) {
   sever @3 (target :Capability) -> ();
 
   # Re-derive a live cap from a durable saved-cap TOKEN this principal
-  # holds (docs/durable-held-caps.md, docs/self-discovery.md step 5 —
-  # the pull that retires the handshake's `restored` re-vend). Only the
-  # holder's OWN tokens restore (`found` is false for anyone else's, or
-  # for a token whose SturdyRef was severed/forgotten — which is also
-  # GC'd, exactly like the push path did). A trigger token comes back as
-  # the wakeup-policy-aware durable trigger (fire() applies the Sink's
-  # policy — queue vs wake); any other saved cap comes back as a
-  # restore-backed caretaker at its real interface. Lazy either way:
-  # nothing is dialed until the returned cap is called.
+  # holds. Only the holder's OWN tokens restore — `found` is false for
+  # anyone else's, or for a severed/forgotten token. Lazy: nothing is
+  # dialed until the returned cap is called.
+  #
+  # (docs/durable-held-caps.md, docs/self-discovery.md step 5 — the
+  # pull that retires the handshake's `restored` re-vend.) A token
+  # whose SturdyRef was severed/forgotten is also GC'd, exactly like
+  # the push path did. A trigger token comes back as the wakeup-policy-
+  # aware durable trigger (fire() applies the Sink's policy — queue vs
+  # wake); any other saved cap comes back as a restore-backed caretaker
+  # at its real interface. Lazy either way.
   restore @5 (token :Text) -> (cap :Capability, found :Bool);
 
-  # Attach `observer` to `target` (docs/audit.md): every call through the
-  # target grant fires the observer, with optional content `capture` and a
-  # pre-call `gate` veto. The observation is chained under the target grant,
-  # so severing the grant tears it down too. Needs `observe`.
+  # Attach `observer` to `target`: every call through the target grant
+  # fires the observer, with optional content `capture` and a pre-call
+  # `gate` veto. Needs `observe`.
+  #
+  # (docs/audit.md.) The observation is chained under the target grant,
+  # so severing the grant tears it down too.
   observe @4 (target :Capability, observer :Observer.Observer,
               capture :Bool, gate :Bool) -> ();
 
@@ -124,11 +133,13 @@ interface Self extends(Intro.Introspectable) {
     offerer     @5 :Text;
     tag         @6 :Text;
     # The LIVE cap for this entry — a lazy caretaker that dials nothing
-    # until called (a grant forwards to its provider; a SAVED cap wakes the
-    # provider + restore()s the sub-object on first call, at its real
-    # interface). So enumerating still wakes nothing — the "wake" only ever
-    # happens on use, for either kind. Null for a cap the platform can't vend
-    # through Self (a platform-synthesized manager — acquired via requires).
+    # until called. Null for a cap the platform can't vend through Self
+    # (a platform-synthesized manager — acquired via requires).
+    #
+    # (A grant forwards to its provider; a SAVED cap wakes the provider
+    # + restore()s the sub-object on first call, at its real interface.)
+    # So enumerating still wakes nothing — the "wake" only ever happens
+    # on use, for either kind.
     cap         @7 :Capability;
   }
 

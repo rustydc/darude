@@ -25,10 +25,12 @@
 using Intro = import "introspectable.capnp";
 
 interface AcceptCap {
-  # Receive a cap the user is introducing to this grain. The
-  # implementor typically stashes the OpaqueCap somewhere that
-  # subsequent operations can consult — for chat-style apps
-  # holding an LLM tool surface, that's a per-conversation
-  # `Vec<OpaqueCap>` consulted on the next agent() call.
+  # Receive a cap the user is introducing to this grain, delivered as
+  # a self-describing OpaqueCap. The implementor typically stashes it
+  # somewhere that subsequent operations can consult.
+  #
+  # For chat-style apps holding an LLM tool surface, that's a
+  # per-conversation `Vec<OpaqueCap>` consulted on the next agent()
+  # call.
   accept @0 (cap :Intro.OpaqueCap) -> ();
 }

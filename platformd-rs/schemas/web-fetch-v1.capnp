@@ -18,9 +18,10 @@
 using Blob = import "blob.capnp".Blob;
 
 interface WebFetchV1 {
-  # HTTP(S) GET. Returns the response status + a text body,
-  # truncated to keep large pages inside the model's context. A
-  # transport/decode failure comes back as status=0 + a non-empty
+  # HTTP(S) GET of a URL. Returns the response status + a text body,
+  # truncated to keep large pages inside the model's context.
+  #
+  # A transport/decode failure comes back as status=0 + a non-empty
   # `error` (NOT a capnp error) so the agent gets a usable tool
   # result it can reason about rather than an exception.
   fetch @0 (req :FetchRequest) -> (resp :FetchResponse);
@@ -39,10 +40,12 @@ interface WebFetchV1 {
     error       @3 :Text;     # non-empty on transport/decode failure
     truncated   @4 :Bool;     # true if body was cut at maxBytes
     # Binary responses (image/*, application/pdf): `body` stays empty
-    # and the payload rides here as the shared Blob (see blob.capnp),
-    # which the agent loop shows to the model as a vision/document
-    # block. Binary responses aren't truncated — one that exceeds the
-    # size cap errors in-band instead (a cut image is garbage).
+    # and the payload rides here as the shared Blob, which the agent
+    # loop shows to the model as a vision/document block.
+    #
+    # (See blob.capnp.) Binary responses aren't truncated — one that
+    # exceeds the size cap errors in-band instead (a cut image is
+    # garbage).
     blob        @5 :Blob;
   }
 }
