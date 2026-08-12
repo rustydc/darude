@@ -1,0 +1,192 @@
+#!/usr/bin/env bash
+# CapsScript e2e — the script grain end to end (docs/capscript.md).
+#
+# Two capscript grains: "Lib" authors and deploys functions; "App"
+# consumes them. llm-fake supplies a network-free platform cap for the
+# stash leg.
+#
+# Asserts:
+#   - stash-as-namespace: a cap powerbox-offered into a script grain
+#     appears in its stash with introspected methods, and a head run
+#     calls it by its label (llm.chat through the membrane)
+#   - deploy: head's top-level functions freeze into a version and
+#     synthesize a served interface (script.<key>.v1) with docstrings
+#     riding the schema
+#   - offer provenance: pinning the synthesized interface BEFORE the
+#     grain re-handshakes fails with the precise "has not registered"
+#     error; after a stop+wake the pin lands
+#   - cross-grain calls: the consumer's script awaits the deployed
+#     functions as `lib.<fn>(...)` and gets TYPED results back
+#   - the calls audit as per-ordinal rows on the synthesized interface
+#   - live redeploy: a second deploy (deleting one function) takes
+#     effect WITHOUT any restart or re-offer — the deleted function's
+#     placeholder ordinal answers unimplemented, the surviving one
+#     serves the new body — stable interface id + append-only ordinals
+#     are what make that safe
+
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+export DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}"
+
+DATA_DIR=${DARUDE_DATA_DIR:-/tmp/darude-rs-capscript-data}
+PORT=${DARUDE_PORT:-7803}
+LOG=${LOG:-/tmp/darude-rs-capscript.log}
+COOKIES=/tmp/darude-rs-capscript.cookies
+BIN=${BIN:-platformd-rs/target/release/platformd}
+
+# shellcheck source=lib-e2e.sh
+source "$(dirname "$0")/lib-e2e.sh"
+
+for app in capscript llm-fake; do
+  [ -f "platformd-rs/crates/apps/$app/img.tar" ] \
+    || { echo "FAIL: missing $app/img.tar — run scripts/pack-first-party.sh"; exit 1; }
+done
+e2e_reset "$COOKIES"
+start_platformd
+e2e_setup_admin "$COOKIES"
+
+# --- launch: two capscript grains + the fake llm --------------------
+LIB_ID=$(launch_app "$COOKIES" "$PORT" capscript "Lib") || { echo "FAIL: launch Lib"; exit 1; }
+APP_ID=$(launch_app "$COOKIES" "$PORT" capscript "App") || { echo "FAIL: launch App"; exit 1; }
+FAKE_ID=$(launch_app "$COOKIES" "$PORT" llm-fake "Fake") || { echo "FAIL: launch fake"; exit 1; }
+e2e_wait_ready 3
+echo "PASS: two capscript grains + llm-fake up under $DARUDE_DEFAULT_ISOLATION"
+
+lib() { api "http://localhost:$PORT/app/$LIB_ID/api/$1" "${@:2}"; }
+app() { api "http://localhost:$PORT/app/$APP_ID/api/$1" "${@:2}"; }
+
+# --- stash-as-namespace: offer the fake llm into Lib, run head ------
+api -X POST -H 'content-type: application/json' \
+  --data "{\"target\":\"$LIB_ID\",\"source\":\"$FAKE_ID\",\"interface\":\"llm.chat.v1\",\"label\":\"llm\"}" \
+  "http://localhost:$PORT/api/powerbox/offer" >/dev/null || { echo "FAIL: offer llm into Lib"; exit 1; }
+sleep 1
+STASH=$(lib stash)
+echo "$STASH" | python3 -c "
+import json,sys
+e = json.load(sys.stdin)['entries']
+assert any(x['label']=='llm' and x['interface']=='llm.chat.v1' for x in e), e
+assert any(m['name']=='chat' for x in e for m in x['methods']), 'methods introspected'
+" || { echo "FAIL: llm not in Lib's stash with methods"; exit 1; }
+
+lib "file?name=main.py" -X PUT --data-binary 'r = await llm.chat(messages=[{"role": "user", "parts": [{"text": "ping"}]}])
+r["text"]
+' >/dev/null
+RUN=$(lib run -X POST)
+echo "$RUN" | python3 -c "
+import json,sys
+d = json.load(sys.stdin)
+assert d['ok'], d
+assert 'fake-echo: ping' in d['result'], d['result']
+assert d['globals'] == ['llm'], d['globals']
+" || { echo "FAIL: head run against the stash: $RUN"; exit 1; }
+echo "PASS: stash-as-namespace — head run calls the offered cap by label"
+
+# --- deploy two functions -------------------------------------------
+lib "file?name=main.py" -X PUT --data-binary 'def double(n: int) -> int:
+    """Twice the input."""
+    return n * 2
+
+def shout(text: str) -> str:
+    """Uppercase with enthusiasm."""
+    return text.upper() + "!!!"
+' >/dev/null
+DEPLOY=$(lib deploy -X POST)
+IFACE=$(echo "$DEPLOY" | python3 -c "
+import json,sys
+d = json.load(sys.stdin)
+assert d['version'] == 1 and d['firstDeploy'], d
+assert d['functions'] == ['double', 'shout'], d
+assert d['ifaceName'].startswith('script.') and d['ifaceName'].endswith('.v1'), d
+print(d['ifaceName'])
+") || { echo "FAIL: deploy: $DEPLOY"; exit 1; }
+echo "PASS: deployed v1 as $IFACE"
+
+# --- provenance: pin before re-handshake must fail precisely --------
+# (plain curl, not api(): -f would eat the error body we assert on)
+ERR=$(curl -s -b "$COOKIES" -X POST -H 'content-type: application/json' \
+  --data "{\"target\":\"$APP_ID\",\"source\":\"$LIB_ID\",\"label\":\"lib\",\"interface\":\"$IFACE\"}" \
+  "http://localhost:$PORT/api/powerbox/offer")
+echo "$ERR" | grep -q "has not registered it at a handshake" \
+  || { echo "FAIL: pre-registration pin should fail with the provenance error: $ERR"; exit 1; }
+echo "PASS: pre-registration pin fails with the provenance error"
+
+# Stop + wake the lib: the fresh handshake registers the interface.
+api -X POST "http://localhost:$PORT/api/instances/$LIB_ID/stop" >/dev/null
+sleep 1
+lib deployments >/dev/null   # wake (lazy start -> handshake registers)
+sleep 2
+api -X POST -H 'content-type: application/json' \
+  --data "{\"target\":\"$APP_ID\",\"source\":\"$LIB_ID\",\"label\":\"lib\",\"interface\":\"$IFACE\"}" \
+  "http://localhost:$PORT/api/powerbox/offer" >/dev/null \
+  || { echo "FAIL: post-registration pin"; exit 1; }
+sleep 1
+app stash | python3 -c "
+import json,sys
+e = json.load(sys.stdin)['entries']
+lib = next(x for x in e if x['label']=='lib')
+assert lib['interface'] == '$IFACE', lib['interface']
+d = next(m for m in lib['methods'] if m['name']=='double')
+assert d['doc'] == 'Twice the input.', d
+assert [(p['name'], p['ty']) for p in d['params']] == [('n', 'int')], d['params']
+" || { echo "FAIL: consumer stash missing lib methods/docstrings"; exit 1; }
+echo "PASS: pin landed after wake; docstrings ride the synthesized schema"
+
+# --- cross-grain calls with typed results ---------------------------
+app "file?name=main.py" -X PUT --data-binary 'd = await lib.double(n=21)
+s = await lib.shout(text="ok")
+str(d["result"]) + "/" + s["result"]
+' >/dev/null
+RUN=$(app run -X POST)
+echo "$RUN" | python3 -c "
+import json,sys
+d = json.load(sys.stdin)
+assert d['ok'], d
+assert d['result'] == '42/OK!!!', d['result']
+" || { echo "FAIL: cross-grain call: $RUN"; exit 1; }
+echo "PASS: cross-grain calls return typed results (42/OK!!!)"
+
+# --- the calls audit on the synthesized interface -------------------
+AUDIT=$(api "http://localhost:$PORT/api/audit")
+echo "$AUDIT" | python3 -c "
+import json,sys
+rows = [e for e in json.load(sys.stdin) if e.get('interface') == '$IFACE']
+ops = {e.get('operation') for e in rows}
+assert any('#0' in o for o in ops) and any('#1' in o for o in ops), ops
+" || { echo "FAIL: no per-ordinal audit rows on $IFACE"; exit 1; }
+echo "PASS: per-ordinal audit rows on the synthesized interface"
+
+# --- live redeploy: delete double, keep shout — no restart ----------
+lib "file?name=main.py" -X PUT --data-binary 'def shout(text: str) -> str:
+    """Louder now."""
+    return text.upper() + "?!"
+' >/dev/null
+DEPLOY2=$(lib deploy -X POST)
+echo "$DEPLOY2" | python3 -c "
+import json,sys
+d = json.load(sys.stdin)
+assert d['version'] == 2 and not d['firstDeploy'], d
+assert any('\`double\`' in w for w in d['warnings']), d['warnings']
+" || { echo "FAIL: v2 deploy: $DEPLOY2"; exit 1; }
+# The consumer keeps its existing grant: double now errors
+# (placeholder), shout serves the NEW body — no re-offer, no restart.
+RUN=$(app run -X POST)
+echo "$RUN" | python3 -c "
+import json,sys
+d = json.load(sys.stdin)
+assert not d['ok'], d
+assert 'placeholder' in d['error'] or 'placeholder' in d['result'], d
+" || { echo "FAIL: deleted function should error as placeholder: $RUN"; exit 1; }
+app "file?name=main.py" -X PUT --data-binary 's = await lib.shout(text="still here")
+s["result"]
+' >/dev/null
+RUN=$(app run -X POST)
+echo "$RUN" | python3 -c "
+import json,sys
+d = json.load(sys.stdin)
+assert d['ok'], d
+assert d['result'] == 'STILL HERE?!', d['result']
+" || { echo "FAIL: surviving function should serve the v2 body: $RUN"; exit 1; }
+echo "PASS: live redeploy — placeholder errors, surviving function serves v2, zero rewires"
+
+echo "OK: e2e-capscript-rs complete"

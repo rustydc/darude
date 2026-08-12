@@ -8,7 +8,7 @@
     "platformd": "./platformd-rs/target/release/platformd",
     "dev": "cd platformd-rs && cargo run --bin platformd",
     "test": "cd platformd-rs && cargo test --workspace",
-    "e2e": "bash scripts/e2e-mvp-rs.sh && bash scripts/e2e-multiuser-rs.sh && bash scripts/e2e-tags-rs.sh && bash scripts/e2e-observer-rs.sh && bash scripts/e2e-share-link-rs.sh && bash scripts/e2e-share-link-open-rs.sh && bash scripts/e2e-subagent-rs.sh && bash scripts/e2e-subagent-budget-rs.sh && bash scripts/e2e-shelf-rs.sh && bash scripts/e2e-slot-rs.sh && bash scripts/e2e-late-ready-rs.sh && bash scripts/e2e-powerbox-rs.sh && bash scripts/e2e-userkey-rs.sh && bash scripts/e2e-wave-rs.sh && bash scripts/e2e-gvisor-rs.sh && bash scripts/e2e-crun-rs.sh && bash scripts/e2e-workspace-agent-rs.sh",
+    "e2e": "bash scripts/e2e-mvp-rs.sh && bash scripts/e2e-multiuser-rs.sh && bash scripts/e2e-tags-rs.sh && bash scripts/e2e-observer-rs.sh && bash scripts/e2e-share-link-rs.sh && bash scripts/e2e-share-link-open-rs.sh && bash scripts/e2e-subagent-rs.sh && bash scripts/e2e-subagent-budget-rs.sh && bash scripts/e2e-shelf-rs.sh && bash scripts/e2e-slot-rs.sh && bash scripts/e2e-late-ready-rs.sh && bash scripts/e2e-powerbox-rs.sh && bash scripts/e2e-userkey-rs.sh && bash scripts/e2e-wave-rs.sh && bash scripts/e2e-gvisor-rs.sh && bash scripts/e2e-crun-rs.sh && bash scripts/e2e-workspace-agent-rs.sh && bash scripts/e2e-capscript-rs.sh",
     "e2e:basic": "bash scripts/e2e-mvp-rs.sh",
     "e2e:multiuser": "bash scripts/e2e-multiuser-rs.sh",
     "e2e:tags": "bash scripts/e2e-tags-rs.sh",
@@ -21,6 +21,7 @@
     "e2e:wave": "bash scripts/e2e-wave-rs.sh",
     "e2e:gvisor": "bash scripts/e2e-gvisor-rs.sh",
     "e2e:crun": "bash scripts/e2e-crun-rs.sh",
-    "e2e:workspace-agent": "bash scripts/e2e-workspace-agent-rs.sh"
+    "e2e:workspace-agent": "bash scripts/e2e-workspace-agent-rs.sh",
+    "e2e:capscript": "bash scripts/e2e-capscript-rs.sh"
   }
 }
