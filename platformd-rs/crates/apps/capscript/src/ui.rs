@@ -157,11 +157,30 @@ async fn handle(
         return match crate::deploy::deploy(&state_dir) {
             Ok(out) => {
                 // Swap the live serving state; existing sessions pick
-                // up the new bodies (stable id/ordinals). A FIRST
-                // deploy still needs a re-handshake to publish.
+                // up the new bodies (stable id/ordinals).
                 match crate::deploy::load_served(&state_dir) {
                     Ok(s) => *served_cell.borrow_mut() = s.map(std::rc::Rc::new),
                     Err(e) => tracing::warn!("reload served: {e}"),
+                }
+                // Publish immediately: Self.announce registers the
+                // (possibly evolved) interface with the platform, so
+                // the powerbox accepts pins right now — no wake dance.
+                // Await it so the deploy response implies offerable.
+                let mut announced = false;
+                if let (Some(sc), Some(served)) =
+                    (self_cell.borrow().clone(), served_cell.borrow().clone())
+                {
+                    let mut req = sc.announce_request();
+                    {
+                        let mut a = req.get();
+                        a.set_name(&served.iface_name);
+                        a.set_interface_id(served.synth.interface_id);
+                        a.set_schema(&served.synth.cgr);
+                    }
+                    match req.send().promise.await {
+                        Ok(_) => announced = true,
+                        Err(e) => tracing::warn!("announce after deploy: {e}"),
+                    }
                 }
                 Ok(json_resp(serde_json::json!({
                     "version": out.version,
@@ -169,6 +188,7 @@ async fn handle(
                     "warnings": out.warnings,
                     "ifaceName": out.iface_name,
                     "firstDeploy": out.first_deploy,
+                    "announced": announced,
                 })))
             }
             Err(e) => Ok(resp(StatusCode::BAD_REQUEST, &format!("deploy: {e}"))),
@@ -384,7 +404,7 @@ $("deploy").onclick = async () => {
   const d = await r.json();
   let text = "Deployed v" + d.version + " — serving " + d.ifaceName + "\nfunctions: " + d.functions.join(", ") + "\n";
   if (d.warnings.length) text += "--- warnings ---\n" + d.warnings.join("\n") + "\n";
-  if (d.firstDeploy) text += "(first deploy: the interface publishes on the grain's next wake)\n";
+  if (!d.announced) text += "(announce failed — the interface publishes on the grain's next wake)\n";
   $("out").textContent = text; $("out").className = d.warnings.length ? "err" : "ok";
   $("status").textContent = "deployed v" + d.version;
   refreshDeployed();

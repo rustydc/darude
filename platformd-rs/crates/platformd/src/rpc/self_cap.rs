@@ -615,6 +615,47 @@ impl self_::Server for SelfImpl {
         Promise::ok(())
     }
 
+    fn announce(
+        &mut self,
+        params: self_::AnnounceParams,
+        _results: self_::AnnounceResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.check_severed());
+        let p = pry!(params.get());
+        let name = pry!(pry!(p.get_name()).to_str()).to_string();
+        let interface_id = p.get_interface_id();
+        let schema = pry!(p.get_schema());
+        if name.is_empty() || interface_id == 0 || schema.is_empty() {
+            return Promise::err(capnp::Error::failed(
+                "announce needs a name, a non-zero interface id, and schema bytes".into(),
+            ));
+        }
+        // Same registration path as the handshake batch, provenance =
+        // this Self's subject. The broker's first-registrant-wins guard
+        // refuses cross-grain name steals; the live registry replaces
+        // bytes only under the same id (schema evolution on redeploy).
+        pry!(self
+            .broker
+            .record_interface_schema(&name, interface_id, schema, &self.subject_id)
+            .map_err(|e| capnp::Error::failed(format!("announce: {e}"))));
+        if !darude_wire::reregister_schema(&name, interface_id, schema.to_vec()) {
+            return Promise::err(capnp::Error::failed(format!(
+                "announce: {name} already names a different interface"
+            )));
+        }
+        // Freshness nudge: evict + reopen this grain's cached sessions
+        // (the RebindRequires machinery), so a session opened before
+        // the announce can't keep serving a stale provides map. Only
+        // this grain's sessions — self-inflicted, never cross-grain.
+        if let Some(tx) = self.synth.as_ref().and_then(|c| c.cmd_tx.clone()) {
+            let _ = tx.send(crate::state::SupervisorCmd::RebindRequires {
+                instance_id: self.subject_id.clone(),
+            });
+        }
+        tracing::info!(grain = %self.subject_id, interface = %name, "self.announce registered");
+        Promise::ok(())
+    }
+
     fn restore(
         &mut self,
         params: self_::RestoreParams,

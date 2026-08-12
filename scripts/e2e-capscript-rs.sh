@@ -12,9 +12,10 @@
 #   - deploy: head's top-level functions freeze into a version and
 #     synthesize a served interface (script.<key>.v1) with docstrings
 #     riding the schema
-#   - offer provenance: pinning the synthesized interface BEFORE the
-#     grain re-handshakes fails with the precise "has not registered"
-#     error; after a stop+wake the pin lands
+#   - offer provenance: a pin of an interface no grain registered
+#     fails with the precise "has not registered" error, while the
+#     freshly deployed interface pins IMMEDIATELY — deploy calls
+#     Self.announce, so no wake/re-handshake dance exists
 #   - cross-grain calls: the consumer's script awaits the deployed
 #     functions as `lib.<fn>(...)` and gets TYPED results back
 #   - the calls audit as per-ordinal rows on the synthesized interface
@@ -102,24 +103,24 @@ print(d['ifaceName'])
 ") || { echo "FAIL: deploy: $DEPLOY"; exit 1; }
 echo "PASS: deployed v1 as $IFACE"
 
-# --- provenance: pin before re-handshake must fail precisely --------
+# --- provenance: an UNREGISTERED pin fails precisely ----------------
 # (plain curl, not api(): -f would eat the error body we assert on)
 ERR=$(curl -s -b "$COOKIES" -X POST -H 'content-type: application/json' \
-  --data "{\"target\":\"$APP_ID\",\"source\":\"$LIB_ID\",\"label\":\"lib\",\"interface\":\"$IFACE\"}" \
+  --data "{\"target\":\"$APP_ID\",\"source\":\"$LIB_ID\",\"label\":\"bogus\",\"interface\":\"script.zzzzzzzz.v1\"}" \
   "http://localhost:$PORT/api/powerbox/offer")
 echo "$ERR" | grep -q "has not registered it at a handshake" \
-  || { echo "FAIL: pre-registration pin should fail with the provenance error: $ERR"; exit 1; }
-echo "PASS: pre-registration pin fails with the provenance error"
+  || { echo "FAIL: unregistered pin should fail with the provenance error: $ERR"; exit 1; }
+echo "PASS: an unregistered pin fails with the provenance error"
 
-# Stop + wake the lib: the fresh handshake registers the interface.
-api -X POST "http://localhost:$PORT/api/instances/$LIB_ID/stop" >/dev/null
-sleep 1
-lib deployments >/dev/null   # wake (lazy start -> handshake registers)
-sleep 2
+# --- the DEPLOYED interface pins immediately (Self.announce) --------
+echo "$DEPLOY" | python3 -c "
+import json,sys
+assert json.load(sys.stdin)['announced'], 'deploy should announce'
+" || { echo "FAIL: deploy did not announce"; exit 1; }
 api -X POST -H 'content-type: application/json' \
   --data "{\"target\":\"$APP_ID\",\"source\":\"$LIB_ID\",\"label\":\"lib\",\"interface\":\"$IFACE\"}" \
   "http://localhost:$PORT/api/powerbox/offer" >/dev/null \
-  || { echo "FAIL: post-registration pin"; exit 1; }
+  || { echo "FAIL: pin right after deploy (announce path)"; exit 1; }
 sleep 1
 app stash | python3 -c "
 import json,sys
@@ -130,7 +131,7 @@ d = next(m for m in lib['methods'] if m['name']=='double')
 assert d['doc'] == 'Twice the input.', d
 assert [(p['name'], p['ty']) for p in d['params']] == [('n', 'int')], d['params']
 " || { echo "FAIL: consumer stash missing lib methods/docstrings"; exit 1; }
-echo "PASS: pin landed after wake; docstrings ride the synthesized schema"
+echo "PASS: pin landed immediately after deploy; docstrings ride the synthesized schema"
 
 # --- cross-grain calls with typed results ---------------------------
 app "file?name=main.py" -X PUT --data-binary 'd = await lib.double(n=21)
@@ -168,15 +169,20 @@ d = json.load(sys.stdin)
 assert d['version'] == 2 and not d['firstDeploy'], d
 assert any('\`double\`' in w for w in d['warnings']), d['warnings']
 " || { echo "FAIL: v2 deploy: $DEPLOY2"; exit 1; }
-# The consumer keeps its existing grant: double now errors
-# (placeholder), shout serves the NEW body — no re-offer, no restart.
+# The consumer keeps its existing grant: double now errors — either
+# client-side ("field not found": announce re-registered the evolved
+# schema, whose placeholder has empty params) or server-side (the
+# placeholder message, when the marshal happens to succeed). shout
+# serves the NEW body — no re-offer, no restart.
 RUN=$(app run -X POST)
 echo "$RUN" | python3 -c "
 import json,sys
 d = json.load(sys.stdin)
 assert not d['ok'], d
-assert 'placeholder' in d['error'] or 'placeholder' in d['result'], d
-" || { echo "FAIL: deleted function should error as placeholder: $RUN"; exit 1; }
+msg = d['error'] + d['result']
+assert 'placeholder' in msg or 'field not found' in msg, d
+assert 'double' in msg, d
+" || { echo "FAIL: deleted function should error: $RUN"; exit 1; }
 app "file?name=main.py" -X PUT --data-binary 's = await lib.shout(text="still here")
 s["result"]
 ' >/dev/null

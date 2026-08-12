@@ -367,6 +367,28 @@ pub fn register_schema(name: &str, id: u64, bytes: Vec<u8>) {
     reg.id_to_name.insert(id, name.to_string());
 }
 
+/// Re-register an interface whose SCHEMA EVOLVED under the same name
+/// and id — the `Self.announce` path for a redeployed capscript
+/// project (methods appended, id stable). Unlike `register_schema`
+/// (strictly first-wins, so a built-in can't be shadowed), this
+/// REPLACES the stored bytes — but only when the name is new or
+/// already maps to the SAME id, so it can never repoint a name at a
+/// different interface. Returns false (and changes nothing) on an id
+/// mismatch. The replaced bytes leak like all registry bytes: bounded
+/// by deploys, intentional.
+pub fn reregister_schema(name: &str, id: u64, bytes: Vec<u8>) -> bool {
+    let mut reg = registry().write().unwrap();
+    if let Some(existing) = reg.by_name.get(name) {
+        if existing.id != id {
+            return false;
+        }
+    }
+    let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    reg.by_name.insert(name.to_string(), SchemaEntry { id, bytes: leaked });
+    reg.id_to_name.entry(id).or_insert_with(|| name.to_string());
+    true
+}
+
 /// Map an interface name (the same string used in manifest `requires:`
 /// and `provides:`) to its capnp type id and CGR schema bytes. Powerbox
 /// uses this to fill OpaqueCap.interfaceId + OpaqueCap.schema when vending

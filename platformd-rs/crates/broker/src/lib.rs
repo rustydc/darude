@@ -3080,6 +3080,25 @@ impl Broker {
     ) -> Result<()> {
         let now = (self.now)();
         self.db.with(|c| -> Result<()> {
+            // A name already registered by a DIFFERENT grain is not
+            // overwritable — first-registrant-wins keeps one grain from
+            // stealing another's interface name (same rule for the
+            // handshake batch and Self.announce). ''-provenance rows
+            // (pre-migration, platform-seeded) are claimable.
+            let existing: Option<String> = c
+                .query_row(
+                    "SELECT registered_by FROM interface_schemas WHERE name = ?1",
+                    params![name],
+                    |r| r.get(0),
+                )
+                .ok();
+            if let Some(owner) = existing {
+                if !owner.is_empty() && owner != registered_by {
+                    return Err(anyhow::anyhow!(
+                        "interface {name} is registered by {owner}; {registered_by} may not replace it"
+                    ));
+                }
+            }
             // Keyed by interface_id (PK); `name` is a unique-indexed
             // descriptor. OR REPLACE so a re-declaration replaces the row
             // whether it collides on the id or the name.
@@ -4592,10 +4611,13 @@ mod tests {
         assert!(b.grain_registered_interface("g-wave", "wave.v1").unwrap());
         assert!(!b.grain_registered_interface("g-grist", "wave.v1").unwrap());
         assert!(!b.grain_registered_interface("", "wave.v1").unwrap() || false);
+        // Cross-grain name steal refused; same-grain update allowed.
+        assert!(b.record_interface_schema("wave.v1", big_id, &[7], "g-thief").is_err());
+        b.record_interface_schema("wave.v1", big_id, &[8], "g-wave").unwrap();
         let rows = b.list_interface_schemas().unwrap();
         assert_eq!(rows.len(), 2);
         let wave = rows.iter().find(|r| r.0 == "wave.v1").unwrap();
-        assert_eq!(wave.2, vec![4, 5]);
+        assert_eq!(wave.2, vec![8], "same-grain update wins");
 
         // Keyed by interface_id: re-declaring the SAME id under a new
         // name replaces the row (one type id = one schema), it doesn't

@@ -105,6 +105,24 @@ interface Self extends(Intro.Introspectable) {
   observe @4 (target :Capability, observer :Observer.Observer,
               capture :Bool, gate :Bool) -> ();
 
+  # Register an interface this grain NOW serves — the runtime sibling
+  # of the handshake's provides list, for a grain whose served surface
+  # changed after boot (capscript deploying a project's synthesized
+  # interface, docs/capscript.md).
+  #
+  # Same registration path and rules as the handshake batch: provenance
+  # is the CALLER (the Self cap is per-grain, so the claim can't be
+  # forged), a name registered by a different grain is not overwritable
+  # (first-registrant-wins — no shadowing llm.chat.v1), and
+  # re-announcing under the same name and id REPLACES the stored schema
+  # bytes (schema evolution on redeploy). Carries no cap: live impls
+  # still reach consumers only through session handshakes; announce
+  # moves the DURABLE fact ("this grain serves X") the moment it
+  # becomes true. The platform also nudges this grain's cached sessions
+  # to re-open, so a session opened before the announce can't keep
+  # serving a stale provides map.
+  announce @6 (name :Text, interfaceId :UInt64, schema :Data) -> ();
+
   # One declared requires slot, with its live fill state. `name` is the
   # manifest logical; `interface`/`rights`/`many` are the DECLARATION
   # (what may bind here, the minimum rights a binding needs, and the
