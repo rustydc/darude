@@ -3067,18 +3067,43 @@ impl Broker {
     /// interfaces are introspectable/offerable without compiling them in
     /// or contacting the grain first. `interface_id` is a u64 stored in
     /// the i64 column via bit-cast.
-    pub fn record_interface_schema(&self, name: &str, interface_id: u64, schema: &[u8]) -> Result<()> {
+    /// `registered_by` is the grain INSTANCE that declared it — the
+    /// provenance the offer path checks when a pinned interface isn't
+    /// in the source's manifest ("" for platform-seeded rows, which
+    /// never satisfy a provenance check).
+    pub fn record_interface_schema(
+        &self,
+        name: &str,
+        interface_id: u64,
+        schema: &[u8],
+        registered_by: &str,
+    ) -> Result<()> {
         let now = (self.now)();
         self.db.with(|c| -> Result<()> {
             // Keyed by interface_id (PK); `name` is a unique-indexed
             // descriptor. OR REPLACE so a re-declaration replaces the row
             // whether it collides on the id or the name.
             c.execute(
-                "INSERT OR REPLACE INTO interface_schemas (interface_id, name, schema, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![interface_id as i64, name, schema, now],
+                "INSERT OR REPLACE INTO interface_schemas (interface_id, name, schema, updated_at, registered_by)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![interface_id as i64, name, schema, now, registered_by],
             )?;
             Ok(())
+        })
+    }
+
+    /// Did `instance_id` register `name` at a handshake? The offer
+    /// path's acceptance test for pinning an interface the manifest
+    /// doesn't export (a runtime-determined provider — capscript).
+    pub fn grain_registered_interface(&self, instance_id: &str, name: &str) -> Result<bool> {
+        self.db.with(|c| {
+            let n: i64 = c.query_row(
+                "SELECT COUNT(*) FROM interface_schemas
+                 WHERE name = ?1 AND registered_by = ?2",
+                params![name, instance_id],
+                |r| r.get(0),
+            )?;
+            Ok(n > 0)
         })
     }
 
@@ -4556,14 +4581,17 @@ mod tests {
         let b = fresh();
         // u64 type ids round-trip through the i64 column (incl. high bit).
         let big_id = 0x_8000_0000_0000_0001_u64;
-        b.record_interface_schema("wave.v1", big_id, &[1, 2, 3]).unwrap();
-        b.record_interface_schema("grist.v1", 42, &[9]).unwrap();
+        b.record_interface_schema("wave.v1", big_id, &[1, 2, 3], "g-wave").unwrap();
+        b.record_interface_schema("grist.v1", 42, &[9], "g-grist").unwrap();
         let mut rows = b.list_interface_schemas().unwrap();
         rows.sort_by(|a, c| a.0.cmp(&c.0));
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[1], ("wave.v1".to_string(), big_id, vec![1, 2, 3]));
         // Re-record same id upserts (no dup row; new bytes win).
-        b.record_interface_schema("wave.v1", big_id, &[4, 5]).unwrap();
+        b.record_interface_schema("wave.v1", big_id, &[4, 5], "g-wave").unwrap();
+        assert!(b.grain_registered_interface("g-wave", "wave.v1").unwrap());
+        assert!(!b.grain_registered_interface("g-grist", "wave.v1").unwrap());
+        assert!(!b.grain_registered_interface("", "wave.v1").unwrap() || false);
         let rows = b.list_interface_schemas().unwrap();
         assert_eq!(rows.len(), 2);
         let wave = rows.iter().find(|r| r.0 == "wave.v1").unwrap();
@@ -4572,7 +4600,7 @@ mod tests {
         // Keyed by interface_id: re-declaring the SAME id under a new
         // name replaces the row (one type id = one schema), it doesn't
         // add a second.
-        b.record_interface_schema("wave-renamed.v1", big_id, &[6]).unwrap();
+        b.record_interface_schema("wave-renamed.v1", big_id, &[6], "g-wave").unwrap();
         let rows = b.list_interface_schemas().unwrap();
         assert_eq!(rows.len(), 2);
         let by_id = rows.iter().find(|r| r.1 == big_id).unwrap();

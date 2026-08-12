@@ -229,7 +229,7 @@ impl SessionPool {
         let sock_path = self.session_sock_for(grain_id);
         // User sessions carry ONLY principal + rights: requires are
         // platform-channel facts, delivered once above.
-        let entry = open_session(&sock_path, principal, rights, self.broker.as_ref())
+        let entry = open_session(&sock_path, grain_id, principal, rights, self.broker.as_ref())
             .await
             .with_context(|| {
                 format!(
@@ -302,6 +302,7 @@ impl SessionPool {
         let rights = (self.platform_rights.borrow().clone())(grain_id);
         let entry = open_platform_channel(
             &sock_path,
+            grain_id,
             &rights,
             requires,
             self.broker.as_ref(),
@@ -417,6 +418,7 @@ async fn dial(
 /// First-wins in the registry keeps a built-in from being shadowed.
 fn read_provided_list(
     provides_reader: capnp::struct_list::Reader<'_, session_bootstrap::provided::Owned>,
+    grain_id: &str,
     broker: Option<&std::sync::Arc<darude_broker::Broker>>,
 ) -> Result<HashMap<String, Box<dyn ClientHook>>> {
     let mut provides: HashMap<String, Box<dyn ClientHook>> = HashMap::new();
@@ -428,7 +430,7 @@ fn read_provided_list(
         if iface_id != 0 && !schema.is_empty() {
             darude_wire::register_schema(&name, iface_id, schema.to_vec());
             if let Some(b) = broker {
-                if let Err(e) = b.record_interface_schema(&name, iface_id, schema) {
+                if let Err(e) = b.record_interface_schema(&name, iface_id, schema, grain_id) {
                     tracing::warn!(interface = %name, "persist interface schema: {e}");
                 }
             }
@@ -445,6 +447,7 @@ fn read_provided_list(
 /// platform-channel facts and are not sent here.
 async fn open_session(
     sock_path: &Path,
+    grain_id: &str,
     principal: &PrincipalKey,
     rights: &[String],
     broker: Option<&std::sync::Arc<darude_broker::Broker>>,
@@ -464,7 +467,7 @@ async fn open_session(
         }
     }
     let resp = req.send().promise.await.map_err(|e| anyhow!("handshake: {e}"))?;
-    let provides = read_provided_list(resp.get()?.get_provides()?, broker)?;
+    let provides = read_provided_list(resp.get()?.get_provides()?, grain_id, broker)?;
     tracing::info!(
         principal = %principal.username,
         n = provides.len(),
@@ -482,6 +485,7 @@ async fn open_session(
 /// out.
 async fn open_platform_channel(
     sock_path: &Path,
+    grain_id: &str,
     rights: &[String],
     requires: Vec<RequiredCap>,
     broker: Option<&std::sync::Arc<darude_broker::Broker>>,
@@ -509,7 +513,7 @@ async fn open_platform_channel(
         // re-vend is retired; grains Self.restore their own tokens.)
     }
     let resp = req.send().promise.await.map_err(|e| anyhow!("platformHandshake: {e}"))?;
-    let provides = read_provided_list(resp.get()?.get_exports()?, broker)?;
+    let provides = read_provided_list(resp.get()?.get_exports()?, grain_id, broker)?;
     tracing::info!(
         n = provides.len(),
         exports = ?provides.keys().collect::<Vec<_>>(),
