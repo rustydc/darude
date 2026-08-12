@@ -250,6 +250,12 @@ pub struct NamedBlob {
 #[derive(Default)]
 pub struct Outcome {
     pub ok: bool,
+    /// The final value as a neutral `Value`, when it converts (scalars,
+    /// lists, string-keyed dicts). None for cap-carrying or otherwise
+    /// unconvertible values — `result` (the text repr) always exists.
+    /// Serving hosts (capscript's synthesized interface) marshal this
+    /// into their typed result structs.
+    pub result_value: Option<Value>,
     /// Script's return value formatted as text. Caps embedded in the
     /// return value show up as "<cap:N>" placeholders, with N
     /// indexing into `return_caps`; binary payloads as "<blob:N>"
@@ -271,6 +277,19 @@ pub struct Outcome {
 /// the script is resumed with a pending future on each call, and the
 /// in-flight requests are driven when the script blocks awaiting them.
 pub async fn drive(script: String, caps: Rc<CapSet>, blobs: Vec<NamedBlob>) -> Outcome {
+    drive_with(script, caps, blobs, Vec::new()).await
+}
+
+/// `drive` with extra host-injected globals (neutral `Value`s,
+/// converted to Monty objects — caps in them register in the CapSet).
+/// The serving path uses this to hand a called function its arguments
+/// as an `__args` dict.
+pub async fn drive_with(
+    script: String,
+    caps: Rc<CapSet>,
+    blobs: Vec<NamedBlob>,
+    extra_globals: Vec<(String, Value)>,
+) -> Outcome {
     // The `blobs` global: name → {"mimeType", "fileName", "data"} with
     // `data` as bytes — the same dict shape a cap method returning a
     // Blob produces, so payloads pipe between the two unchanged.
@@ -278,6 +297,10 @@ pub async fn drive(script: String, caps: Rc<CapSet>, blobs: Vec<NamedBlob>) -> O
     // it without a NameError.
     let mut names = caps.initial_names();
     let mut objs = caps.initial_dataclasses();
+    for (name, value) in &extra_globals {
+        names.push(name.clone());
+        objs.push(value_to_monty(value, &caps));
+    }
     names.push("blobs".into());
     objs.push(MontyObject::Dict(DictPairs::from(
         blobs
@@ -340,6 +363,7 @@ pub async fn drive(script: String, caps: Rc<CapSet>, blobs: Vec<NamedBlob>) -> O
                     error: String::new(),
                     return_caps,
                     return_blobs,
+                    result_value: monty_to_value(&v).ok(),
                 };
             }
             RunProgress::FunctionCall(call) => match prepare_call(&call, &caps) {

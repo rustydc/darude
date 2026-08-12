@@ -65,6 +65,8 @@ pub struct FnSig {
     pub ret: PyTy,
     /// The function's docstring, if its body opens with one.
     pub doc: Option<String>,
+    /// `async def` vs `def` — the serving call site awaits or not.
+    pub is_async: bool,
 }
 
 /// Parse top-level `def` / `async def` declarations out of Python
@@ -78,9 +80,10 @@ pub fn enumerate_functions(src: &str) -> Vec<FnSig> {
     let mut i = 0;
     while i < lines.len() {
         let line = lines[i];
-        let rest = line
-            .strip_prefix("async def ")
-            .or_else(|| line.strip_prefix("def "));
+        let (rest, is_async) = match line.strip_prefix("async def ") {
+            Some(r) => (Some(r), true),
+            None => (line.strip_prefix("def "), false),
+        };
         let Some(rest) = rest else {
             i += 1;
             continue;
@@ -123,7 +126,7 @@ pub fn enumerate_functions(src: &str) -> Vec<FnSig> {
             .map(|(_, r)| PyTy::from_annotation(r.trim_end_matches(':').trim()))
             .unwrap_or(PyTy::Str);
         let doc = parse_docstring(&lines, end_line + 1);
-        out.push(FnSig { name, params, ret, doc });
+        out.push(FnSig { name, params, ret, doc, is_async });
         i = end_line + 1;
     }
     out

@@ -1,0 +1,543 @@
+// Deployments + the served interface (docs/capscript.md, stage two).
+//
+// A DEPLOY freezes head into `state/deployments/<v>/`, synthesizes the
+// project's capnp interface from its functions (synth.rs), and swaps
+// the active version atomically (deploy.json rewrite). Triggers and
+// the served cap execute the ACTIVE deployment; the editor keeps
+// running head. The ordinal ledger and the project key persist in
+// deploy.json so the interface id and method ordinals stay stable
+// across deploys — the consumer contract.
+//
+// SERVING is the bridges' generic dispatch in reverse: a raw
+// `capnp::capability::Server` receives (interface_id, ordinal), reads
+// the params off the wire via the synthesized schema, assembles the
+// active deployment's source plus a generated call line, runs it
+// through the shared Monty driver against the stash (the same CapSet a
+// head run gets), and marshals the returned value into the typed
+// result struct. Every serving run lands in the runs log like an
+// editor run, tagged with the entry function.
+
+use crate::synth::{self, FnSig, PyTy, Synthesized};
+use crate::SelfCell;
+use anyhow::{anyhow, Context, Result};
+use serde::{Deserialize, Serialize};
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+
+const DEPLOY_FILE: &str = "deploy.json";
+const DEPLOYMENTS_DIR: &str = "deployments";
+
+#[derive(Serialize, Deserialize, Clone, Default)]
+pub struct DeployState {
+    /// Stable id-derivation root, minted at first deploy.
+    pub key: String,
+    /// Platform-facing dotted interface name, minted with the key.
+    pub iface_name: String,
+    /// Active version (1-based); None before the first deploy.
+    pub active: Option<u32>,
+    /// Method name → ordinal, append-only across deploys.
+    pub ledger: BTreeMap<String, u16>,
+    pub history: Vec<VersionRow>,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+pub struct VersionRow {
+    pub version: u32,
+    pub ts_millis: u64,
+    pub functions: Vec<String>,
+    pub warnings: Vec<String>,
+}
+
+pub fn load_state(state_dir: &Path) -> DeployState {
+    std::fs::read_to_string(state_dir.join(DEPLOY_FILE))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+fn save_state(state_dir: &Path, st: &DeployState) -> Result<()> {
+    let tmp = state_dir.join(format!("{DEPLOY_FILE}.tmp"));
+    std::fs::write(&tmp, serde_json::to_string_pretty(st)?)?;
+    std::fs::rename(&tmp, state_dir.join(DEPLOY_FILE))?;
+    Ok(())
+}
+
+fn version_dir(state_dir: &Path, v: u32) -> PathBuf {
+    state_dir.join(DEPLOYMENTS_DIR).join(v.to_string())
+}
+
+/// The active deployment's assembled source (files in name order,
+/// same rule as head).
+pub fn assemble_active(state_dir: &Path, st: &DeployState) -> Result<String> {
+    let v = st.active.ok_or_else(|| anyhow!("no active deployment"))?;
+    let dir = version_dir(state_dir, v);
+    let mut names: Vec<String> = std::fs::read_dir(&dir)?
+        .filter_map(|e| e.ok())
+        .map(|e| e.file_name().to_string_lossy().to_string())
+        .filter(|n| crate::valid_file_name(n))
+        .collect();
+    names.sort();
+    let mut script = String::new();
+    for n in names {
+        script.push_str(&std::fs::read_to_string(dir.join(n))?);
+        if !script.ends_with('\n') {
+            script.push('\n');
+        }
+    }
+    Ok(script)
+}
+
+pub struct DeployOutcome {
+    pub version: u32,
+    pub functions: Vec<String>,
+    pub warnings: Vec<String>,
+    pub iface_name: String,
+    pub first_deploy: bool,
+}
+
+/// Deploy head: enumerate, lint against the active version, synthesize
+/// (extending the ledger), freeze the file-set, swap.
+pub fn deploy(state_dir: &Path) -> Result<DeployOutcome> {
+    let head = crate::assemble(state_dir)?;
+    let fns = synth::enumerate_functions(&head);
+    if fns.is_empty() {
+        return Err(anyhow!(
+            "no entry points: a deployment serves the project's top-level \
+             functions, and this project declares none"
+        ));
+    }
+    let mut st = load_state(state_dir);
+    let first_deploy = st.active.is_none();
+    if st.key.is_empty() {
+        // Mint the stable identity once. The short key doubles as the
+        // interface-name disambiguator (two script grains must not
+        // collide in the platform registry).
+        let mut seed = [0u8; 8];
+        getrandom_fallback(&mut seed);
+        st.key = hex(&seed);
+        st.iface_name = format!("script.{}.v1", &st.key[..8]);
+    }
+    let old_fns = match st.active {
+        Some(_) => synth::enumerate_functions(&assemble_active(state_dir, &st)?),
+        None => Vec::new(),
+    };
+    let warnings = synth::evolution_lint(&st.ledger, &old_fns, &fns);
+    let s = synth::synthesize(&st.key, &st.ledger, &fns)?;
+    st.ledger = s.ordinals;
+
+    let version = st.history.last().map(|r| r.version + 1).unwrap_or(1);
+    let dir = version_dir(state_dir, version);
+    std::fs::create_dir_all(&dir)?;
+    for name in crate::list_files(state_dir)? {
+        if let Some(content) = crate::read_file(state_dir, &name) {
+            std::fs::write(dir.join(&name), content)?;
+        }
+    }
+    let functions: Vec<String> = fns.iter().map(|f| f.name.clone()).collect();
+    st.history.push(VersionRow {
+        version,
+        ts_millis: crate::now_millis(),
+        functions: functions.clone(),
+        warnings: warnings.clone(),
+    });
+    st.active = Some(version);
+    save_state(state_dir, &st)?;
+    Ok(DeployOutcome { version, functions, warnings, iface_name: st.iface_name, first_deploy })
+}
+
+fn hex(b: &[u8]) -> String {
+    b.iter().map(|x| format!("{x:02x}")).collect()
+}
+
+/// Random-ish bytes without a rand dependency: time + pid mixed
+/// through FNV. Uniqueness matters (registry names), not secrecy.
+fn getrandom_fallback(out: &mut [u8]) {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in crate::now_millis()
+        .to_le_bytes()
+        .iter()
+        .chain(std::process::id().to_le_bytes().iter())
+    {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    for (i, o) in out.iter_mut().enumerate() {
+        h = h.wrapping_mul(0x100000001b3) ^ (i as u64);
+        *o = (h >> 24) as u8;
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Serving: the raw dynamic server for the synthesized interface.
+
+/// Everything a dispatch needs about the active deployment, rebuilt on
+/// (re)load: the synthesized schema in a cache, and the signatures by
+/// ordinal.
+pub struct Served {
+    pub synth: Synthesized,
+    pub cache: darude_runtime::introspect::SchemaCache,
+    /// ordinal → signature; None = placeholder (deleted function).
+    pub by_ordinal: Vec<Option<FnSig>>,
+    pub iface_name: String,
+}
+
+/// Build the serving state from the active deployment, or None before
+/// the first deploy.
+pub fn load_served(state_dir: &Path) -> Result<Option<Served>> {
+    let st = load_state(state_dir);
+    if st.active.is_none() {
+        return Ok(None);
+    }
+    let src = assemble_active(state_dir, &st)?;
+    let fns = synth::enumerate_functions(&src);
+    let synth = synth::synthesize(&st.key, &st.ledger, &fns)?;
+    let cache = darude_runtime::introspect::SchemaCache::new();
+    cache.load(&synth.cgr).map_err(|e| anyhow!("load synthesized schema: {e}"))?;
+    let count = synth.ordinals.values().copied().max().map(|m| m as usize + 1).unwrap_or(0);
+    let mut by_ordinal: Vec<Option<FnSig>> = vec![None; count];
+    for f in &fns {
+        by_ordinal[synth.ordinals[&f.name] as usize] = Some(f.clone());
+    }
+    Ok(Some(Served { synth, cache, by_ordinal, iface_name: st.iface_name }))
+}
+
+/// The raw capnp server: dispatches synthesized-interface calls into
+/// deployed function bodies via the Monty driver.
+/// Shared, swappable serving state: None before the first deploy.
+pub type ServedCell = Rc<RefCell<Option<Rc<Served>>>>;
+
+pub struct ScriptServer {
+    pub state_dir: PathBuf,
+    pub self_cell: SelfCell,
+    pub served: ServedCell,
+}
+
+impl capnp::capability::Server for ScriptServer {
+    fn dispatch_call(
+        &mut self,
+        interface_id: u64,
+        method_id: u16,
+        params: capnp::capability::Params<capnp::any_pointer::Owned>,
+        mut results: capnp::capability::Results<capnp::any_pointer::Owned>,
+    ) -> capnp::capability::DispatchCallResult {
+        use capnp::capability::{DispatchCallResult, Promise};
+        let Some(served) = self.served.borrow().clone() else {
+            return DispatchCallResult::new(
+                Promise::err(capnp::Error::failed("no active deployment".into())),
+                false,
+            );
+        };
+        if interface_id != served.synth.interface_id {
+            return DispatchCallResult::new(
+                Promise::err(capnp::Error::unimplemented(format!(
+                    "interface {interface_id:#x} not served"
+                ))),
+                false,
+            );
+        }
+        let Some(Some(sig)) = served.by_ordinal.get(method_id as usize).cloned() else {
+            return DispatchCallResult::new(
+                Promise::err(capnp::Error::unimplemented(
+                    "method removed from this project (placeholder slot)".into(),
+                )),
+                false,
+            );
+        };
+        let state_dir = self.state_dir.clone();
+        let self_cell = self.self_cell.clone();
+        let promise = Promise::from_future(async move {
+            let iface = served
+                .cache
+                .interface(served.synth.interface_id)
+                .map_err(|e| capnp::Error::failed(e.to_string()))?;
+            let m = iface
+                .method(&sig.name)
+                .ok_or_else(|| capnp::Error::failed("method not in schema".into()))?;
+            let param_schema = served
+                .cache
+                .struct_schema(m.param_type_id)
+                .ok_or_else(|| capnp::Error::failed("param schema".into()))?;
+            let result_schema = served
+                .cache
+                .struct_schema(m.result_type_id)
+                .ok_or_else(|| capnp::Error::failed("result schema".into()))?;
+            // Read the wire params into a neutral Value.
+            let args = {
+                let p = params.get()?;
+                let dyn_reader = p.get_dynamic(param_schema)?;
+                darude_runtime::introspect::struct_to_value(dyn_reader)
+                    .map_err(|e| capnp::Error::failed(e.to_string()))?
+            };
+            let rec = run_function(&self_cell, &state_dir, &sig, args).await;
+            if !rec.0.ok {
+                return Err(capnp::Error::failed(format!(
+                    "{}: {}",
+                    sig.name,
+                    if rec.0.error.is_empty() { &rec.0.result } else { &rec.0.error }
+                )));
+            }
+            // Marshal the return into the typed single-field result
+            // struct; on a shape mismatch fall back to the text repr.
+            let value = coerce_result(sig.ret, rec.0.result_value, &rec.0.result);
+            let out = darude_runtime::introspect::Value::struct_of([(
+                "result".to_string(),
+                value,
+            )]);
+            let mut builder = results.get().init_dynamic(result_schema)?;
+            darude_runtime::introspect::value_to_struct(&mut builder, &out)
+                .map_err(|e| capnp::Error::failed(e.to_string()))?;
+            Ok(())
+        });
+        DispatchCallResult::new(promise, false)
+    }
+}
+
+/// Coerce a function's returned value into its annotated result type,
+/// degrading to the formatted text when shapes don't line up.
+fn coerce_result(
+    ret: PyTy,
+    value: Option<darude_runtime::introspect::Value>,
+    formatted: &str,
+) -> darude_runtime::introspect::Value {
+    use darude_runtime::introspect::Value as V;
+    let fallback = || V::Text(formatted.to_string());
+    let Some(v) = value else { return fallback() };
+    match (ret, v) {
+        (PyTy::Str, V::Text(s)) => V::Text(s),
+        (PyTy::Int, V::Int(n)) => V::Int(n),
+        (PyTy::Int, V::UInt(n)) => V::UInt(n),
+        (PyTy::Float, V::Float(f)) => V::Float(f),
+        (PyTy::Float, V::Int(n)) => V::Float(n as f64),
+        (PyTy::Bool, V::Bool(b)) => V::Bool(b),
+        (PyTy::Bytes, V::Data(d)) => V::Data(d),
+        // Unannotated / mismatched: the text repr (schema says Text
+        // for PyTy::Str anyway, and Str is the unannotated default).
+        _ => fallback(),
+    }
+}
+
+/// Run one deployed function with `args` (a struct Value of its
+/// params): assemble the active source, inject `__args`, append the
+/// generated call line, drive, log.
+async fn run_function(
+    self_cell: &SelfCell,
+    state_dir: &Path,
+    sig: &FnSig,
+    args: darude_runtime::introspect::Value,
+) -> (darude_monty_driver::Outcome, Vec<String>) {
+    let st = load_state(state_dir);
+    let src = match assemble_active(state_dir, &st) {
+        Ok(s) => s,
+        Err(e) => {
+            let mut o = darude_monty_driver::Outcome::default();
+            o.error = format!("assemble active deployment: {e}");
+            return (o, Vec::new());
+        }
+    };
+    // The generated call line: explicit kwargs from __args, await only
+    // for async defs.
+    let kwargs: Vec<String> =
+        sig.params.iter().map(|(n, _)| format!("{n}=__args[\"{n}\"]")).collect();
+    let call = format!(
+        "\n__capscript_result = {await_kw}{name}({kwargs})\n__capscript_result\n",
+        await_kw = if sig.is_async { "await " } else { "" },
+        name = sig.name,
+        kwargs = kwargs.join(", ")
+    );
+    let script = format!("{src}{call}");
+
+    let set = darude_monty_driver::CapSet::new();
+    let mut globals = Vec::new();
+    if let Some(sc) = self_cell.borrow().clone() {
+        for (info, hook, iface_id, schema) in crate::stash_entries(&sc).await {
+            match set.add_with_schema(Some(&info.label), iface_id, hook, &schema) {
+                Ok(name) => globals.push(name),
+                Err(e) => tracing::warn!(label = %info.label, "capscript serve: {e}"),
+            }
+        }
+    }
+    let out = darude_monty_driver::drive_with(
+        script,
+        Rc::new(set),
+        Vec::new(),
+        vec![("__args".to_string(), args)],
+    )
+    .await;
+    crate::append_run(
+        state_dir,
+        &crate::RunRecord {
+            ts_millis: crate::now_millis(),
+            ok: out.ok,
+            result: format!("[{}] {}", sig.name, out.result),
+            stdout: out.stdout.clone(),
+            error: out.error.clone(),
+            globals: globals.clone(),
+        },
+    );
+    (out, globals)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use darude_runtime::introspect::{self, Value};
+
+    fn block_on<F: std::future::Future>(fut: F) -> F::Output {
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, fut)
+    }
+
+    fn temp_state() -> PathBuf {
+        static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "capscript-deploy-test-{}-{}",
+            std::process::id(),
+            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn deploy_freezes_and_serves_are_versioned() {
+        let state = temp_state();
+        crate::init_project(&state).unwrap();
+        crate::write_file(
+            &state,
+            "main.py",
+            "def double(n: int) -> int:\n    \"\"\"Twice n.\"\"\"\n    return n * 2\n",
+        )
+        .unwrap();
+        let d1 = deploy(&state).unwrap();
+        assert_eq!(d1.version, 1);
+        assert!(d1.first_deploy);
+        assert_eq!(d1.functions, ["double"]);
+        assert!(d1.warnings.is_empty());
+        // Editing head does not change what's served.
+        crate::write_file(&state, "main.py", "def double(n: int) -> int:\n    return n * 3\n")
+            .unwrap();
+        let served = load_served(&state).unwrap().expect("served");
+        let src = assemble_active(&state, &load_state(&state)).unwrap();
+        assert!(src.contains("n * 2"), "active is the frozen v1");
+        assert_eq!(served.by_ordinal.len(), 1);
+        // Second deploy picks up head; id and ordinals stable.
+        let d2 = deploy(&state).unwrap();
+        assert_eq!(d2.version, 2);
+        assert!(!d2.first_deploy);
+        let served2 = load_served(&state).unwrap().unwrap();
+        assert_eq!(served2.synth.interface_id, served.synth.interface_id);
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    // The full serving round trip, via the SAME dynamic_call machinery
+    // a real consumer (caretaker → dispatch) uses: raw server wrapped
+    // in a local client, called with a dynamic request against the
+    // synthesized schema.
+    #[test]
+    fn dispatch_runs_the_deployed_function() {
+        let state = temp_state();
+        crate::init_project(&state).unwrap();
+        crate::write_file(
+            &state,
+            "main.py",
+            "def greet(name: str, count: int) -> str:\n    \"\"\"Greet.\"\"\"\n    return \"hi \" + name + \" x\" + str(count)\n",
+        )
+        .unwrap();
+        deploy(&state).unwrap();
+        block_on(async {
+            let served = Rc::new(load_served(&state).unwrap().unwrap());
+            let iface_id = served.synth.interface_id;
+            let cache = darude_runtime::introspect::SchemaCache::new();
+            cache.load(&served.synth.cgr).unwrap();
+            let server = ScriptServer {
+                state_dir: state.clone(),
+                self_cell: Rc::new(RefCell::new(None)),
+                served: Rc::new(RefCell::new(Some(served))),
+            };
+            let hook: Box<dyn capnp::private::capability::ClientHook> =
+                Box::new(capnp_rpc::local::Client::new(server));
+            let iface = cache.interface(iface_id).unwrap();
+            let m = iface.method("greet").unwrap();
+            let param_schema = cache.struct_schema(m.param_type_id).unwrap();
+            let result_schema = cache.struct_schema(m.result_type_id).unwrap();
+            let args = Value::struct_of([
+                ("name".to_string(), Value::Text("world".into())),
+                ("count".to_string(), Value::Int(3)),
+            ]);
+            let out = introspect::dynamic_call(
+                &*hook,
+                iface_id,
+                m,
+                param_schema,
+                result_schema,
+                &args,
+            )
+            .await
+            .expect("dispatch");
+            assert_eq!(
+                out.get("result").and_then(|v| v.as_str()),
+                Some("hi world x3"),
+                "{out:?}"
+            );
+            // The serving run landed in the log, tagged.
+            let runs = crate::read_runs(&state, 5);
+            assert!(runs[0].result.contains("[greet]"), "{}", runs[0].result);
+        });
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    #[test]
+    fn placeholder_ordinals_answer_unimplemented() {
+        let state = temp_state();
+        crate::init_project(&state).unwrap();
+        crate::write_file(&state, "main.py", "def a() -> int:\n    return 1\n").unwrap();
+        deploy(&state).unwrap();
+        crate::write_file(&state, "main.py", "def b() -> int:\n    return 2\n").unwrap();
+        let d2 = deploy(&state).unwrap();
+        assert!(d2.warnings.iter().any(|w| w.contains("`a`")), "{:?}", d2.warnings);
+        block_on(async {
+            let served = Rc::new(load_served(&state).unwrap().unwrap());
+            let iface_id = served.synth.interface_id;
+            let cache = darude_runtime::introspect::SchemaCache::new();
+            cache.load(&served.synth.cgr).unwrap();
+            let server = ScriptServer {
+                state_dir: state.clone(),
+                self_cell: Rc::new(RefCell::new(None)),
+                served: Rc::new(RefCell::new(Some(served))),
+            };
+            let hook: Box<dyn capnp::private::capability::ClientHook> =
+                Box::new(capnp_rpc::local::Client::new(server));
+            let iface = cache.interface(iface_id).unwrap();
+            // Ordinal 0 = deleted `a` (placeholder); ordinal 1 = live b.
+            let a = iface.method("a").unwrap();
+            let err = introspect::dynamic_call(
+                &*hook,
+                iface_id,
+                a,
+                cache.struct_schema(a.param_type_id).unwrap(),
+                cache.struct_schema(a.result_type_id).unwrap(),
+                &Value::struct_of([]),
+            )
+            .await
+            .expect_err("placeholder errors");
+            assert!(err.to_string().contains("placeholder"), "{err}");
+            let b = iface.method("b").unwrap();
+            let out = introspect::dynamic_call(
+                &*hook,
+                iface_id,
+                b,
+                cache.struct_schema(b.param_type_id).unwrap(),
+                cache.struct_schema(b.result_type_id).unwrap(),
+                &Value::struct_of([]),
+            )
+            .await
+            .expect("b dispatches");
+            assert_eq!(out.get("result"), Some(&Value::Int(2)));
+        });
+        let _ = std::fs::remove_dir_all(&state);
+    }
+}

@@ -25,6 +25,13 @@ routes:
   - path: /
     type: http
 
+# The served interface is synthesized per project at deploy time and
+# registered at handshake (script.<key>.v1) — there is no static api:
+# to declare. Offers must pin the interface (the deploy panel shows
+# its name); dynamic_api tells the powerbox to accept such pins.
+dynamic_api: true
+rights: [call]
+
 # Fully dynamic — no tool slots, by design (docs/capscript.md, "the
 # stash is the namespace"): authority arrives only by the owner sharing
 # caps into the grain, and the script reaches each by its stash label.

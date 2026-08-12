@@ -7,6 +7,7 @@
 // view-only collaborator can read the project and its history but not
 // wield its caps.
 
+use crate::deploy::ServedCell;
 use crate::{SelfCell, StashInfo};
 use http_body_util::{BodyExt, Full};
 use hyper::body::{Bytes, Incoming};
@@ -63,6 +64,7 @@ fn query_name(req: &Request<Incoming>) -> Option<String> {
 
 async fn handle(
     self_cell: SelfCell,
+    served_cell: ServedCell,
     state_dir: PathBuf,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
@@ -148,6 +150,43 @@ async fn handle(
         return Ok(json_resp(serde_json::json!({ "runs": runs })));
     }
 
+    if method == Method::POST && path == "/api/deploy" {
+        if !has_write(&req) {
+            return Ok(resp(StatusCode::FORBIDDEN, "edit permission required"));
+        }
+        return match crate::deploy::deploy(&state_dir) {
+            Ok(out) => {
+                // Swap the live serving state; existing sessions pick
+                // up the new bodies (stable id/ordinals). A FIRST
+                // deploy still needs a re-handshake to publish.
+                match crate::deploy::load_served(&state_dir) {
+                    Ok(s) => *served_cell.borrow_mut() = s.map(std::rc::Rc::new),
+                    Err(e) => tracing::warn!("reload served: {e}"),
+                }
+                Ok(json_resp(serde_json::json!({
+                    "version": out.version,
+                    "functions": out.functions,
+                    "warnings": out.warnings,
+                    "ifaceName": out.iface_name,
+                    "firstDeploy": out.first_deploy,
+                })))
+            }
+            Err(e) => Ok(resp(StatusCode::BAD_REQUEST, &format!("deploy: {e}"))),
+        };
+    }
+
+    if method == Method::GET && path == "/api/deployments" {
+        let st = crate::deploy::load_state(&state_dir);
+        return Ok(json_resp(serde_json::json!({
+            "active": st.active,
+            "ifaceName": st.iface_name,
+            "history": st.history.iter().rev().take(20).map(|r| serde_json::json!({
+                "version": r.version, "tsMillis": r.ts_millis,
+                "functions": r.functions, "warnings": r.warnings,
+            })).collect::<Vec<_>>(),
+        })));
+    }
+
     if method == Method::POST && path == "/api/run" {
         if !has_write(&req) {
             return Ok(resp(StatusCode::FORBIDDEN, "edit permission required"));
@@ -163,20 +202,28 @@ async fn handle(
     Ok(resp(StatusCode::NOT_FOUND, "not found"))
 }
 
-pub async fn serve(socket_path: String, self_cell: SelfCell, state_dir: PathBuf) -> anyhow::Result<()> {
+pub async fn serve(
+    socket_path: String,
+    self_cell: SelfCell,
+    served_cell: ServedCell,
+    state_dir: PathBuf,
+) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&socket_path);
     let listener = tokio::net::UnixListener::bind(Path::new(&socket_path))?;
     println!("capscript: UI on {socket_path}");
     loop {
         let (stream, _) = listener.accept().await?;
         let self_cell = self_cell.clone();
+        let served_cell = served_cell.clone();
         let state_dir = state_dir.clone();
         let io = TokioIo::new(stream);
         tokio::task::spawn_local(async move {
             if let Err(e) = http1::Builder::new()
                 .serve_connection(
                     io,
-                    service_fn(move |req| handle(self_cell.clone(), state_dir.clone(), req)),
+                    service_fn(move |req| {
+                        handle(self_cell.clone(), served_cell.clone(), state_dir.clone(), req)
+                    }),
                 )
                 .await
             {
@@ -221,6 +268,8 @@ const PAGE: &str = r#"<!doctype html>
   <h2>Stash</h2>
   <p class="muted" style="font-size:.8rem;margin:.2rem 0">Caps shared into this grain; each label is a script global.</p>
   <ul id="stash"></ul>
+  <h2>Deployed</h2>
+  <div id="deployed" class="muted" style="font-size:.8rem">none yet</div>
   <h2>Runs</h2>
   <ul id="runs"></ul>
 </div>
@@ -229,6 +278,7 @@ const PAGE: &str = r#"<!doctype html>
   <div id="bar">
     <button id="save">Save</button>
     <button id="run">Save &amp; Run</button>
+    <button id="deploy">Deploy</button>
     <button id="del">Delete file</button>
     <span id="status" class="muted"></span>
   </div>
@@ -326,6 +376,25 @@ $("run").onclick = async () => {
   showRun(rec);
   refreshRuns();
 };
+$("deploy").onclick = async () => {
+  if (!(await saveFile())) return;
+  $("status").textContent = "deploying...";
+  const r = await fetch("api/deploy", { method: "POST" });
+  if (!r.ok) { $("status").textContent = "deploy failed: " + await r.text(); return; }
+  const d = await r.json();
+  let text = "Deployed v" + d.version + " — serving " + d.ifaceName + "\nfunctions: " + d.functions.join(", ") + "\n";
+  if (d.warnings.length) text += "--- warnings ---\n" + d.warnings.join("\n") + "\n";
+  if (d.firstDeploy) text += "(first deploy: the interface publishes on the grain's next wake)\n";
+  $("out").textContent = text; $("out").className = d.warnings.length ? "err" : "ok";
+  $("status").textContent = "deployed v" + d.version;
+  refreshDeployed();
+};
+async function refreshDeployed() {
+  const r = await fetch("api/deployments"); const j = await r.json();
+  $("deployed").textContent = j.active
+    ? ("v" + j.active + " as " + j.ifaceName + " — " + (j.history[0]?.functions || []).join(", "))
+    : "none yet";
+}
 $("del").onclick = async () => {
   if (!current || !confirm("Delete " + current + "?")) return;
   await fetch("api/file?name=" + encodeURIComponent(current), { method: "DELETE" });
@@ -344,6 +413,7 @@ $("add").onclick = async () => {
 refreshFiles();
 refreshStash();
 refreshRuns();
+refreshDeployed();
 setInterval(refreshStash, 10000);
 </script>
 </body></html>

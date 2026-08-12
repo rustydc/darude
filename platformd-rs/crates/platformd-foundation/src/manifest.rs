@@ -80,6 +80,15 @@ pub struct GrainConfig {
     /// accepts them; `api:` stays the single default an unpinned offer
     /// delivers. Empty for the ordinary single-face grain.
     pub exports: Vec<String>,
+    /// This grain's offerable interface is DETERMINED AT RUNTIME and
+    /// registered at handshake, not declared here (capscript: the
+    /// synthesized per-project interface, docs/capscript.md). An offer
+    /// against such a grain must PIN an interface, and the pin is
+    /// accepted when the platform's schema registry knows it (learned
+    /// from this grain's handshake) rather than requiring a manifest
+    /// export. A mis-pin fails at call time with a clean resolve error
+    /// — same failure shape as a severed cap. Default false.
+    pub dynamic_api: bool,
     /// Platform mechanisms this grain exports (see `Hooks`).
     pub hooks: Hooks,
     pub requires: BTreeMap<String, Requirement>,
@@ -329,6 +338,8 @@ struct RawManifest {
     #[serde(default)]
     api: Option<String>,
     #[serde(default)]
+    dynamic_api: bool,
+    #[serde(default)]
     exports: Vec<String>,
     #[serde(default)]
     hooks: Option<Hooks>,
@@ -495,6 +506,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         routes: raw_m.routes.clone(),
         api,
         exports,
+        dynamic_api: raw_m.dynamic_api,
         hooks: raw_m.hooks.clone().unwrap_or_default(),
         requires,
         rights: raw_m.rights.clone(),

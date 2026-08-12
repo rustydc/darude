@@ -214,7 +214,13 @@ pub async fn offer_cap(
     let source_grain = &manifest.grain;
     let primary_iface = match params.interface.as_deref() {
         Some(iface) => {
-            if !source_grain.exports().iter().any(|a| a == iface) {
+            // A `dynamic_api` grain's offerable interface isn't in the
+            // manifest — it was synthesized and registered at handshake
+            // (capscript). Accept the pin when the registry learned it;
+            // a mis-pin fails at resolve time like a severed cap.
+            let dynamic_ok = source_grain.dynamic_api
+                && darude_wire::schema_for_interface(iface).is_some();
+            if !dynamic_ok && !source_grain.exports().iter().any(|a| a == iface) {
                 return Err(anyhow!(
                     "source grain {source} does not export interface {iface}"
                 ));

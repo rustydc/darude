@@ -15,6 +15,7 @@
 // stash-as-namespace end to end: share a cap in, reference it by
 // label, run, see the audit rows.
 
+mod deploy;
 mod synth;
 mod ui;
 
@@ -420,7 +421,7 @@ pub async fn run_project(sc: &self_::Client, state_dir: &Path) -> RunRecord {
     rec
 }
 
-fn now_millis() -> u64 {
+pub fn now_millis() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
@@ -443,10 +444,22 @@ fn main() -> Result<()> {
         init_project(&state_dir)?;
 
         let self_cell: SelfCell = Rc::new(RefCell::new(None));
+        // The served state: rebuilt on boot from the active deployment
+        // and swapped in place on deploy (interface id and ordinals
+        // are stable, so live sessions' dispatch picks up the new
+        // function bodies without a rewire; only the FIRST deploy
+        // needs a re-handshake to publish the provide).
+        let served_cell: deploy::ServedCell = Rc::new(RefCell::new(
+            deploy::load_served(&state_dir).ok().flatten().map(Rc::new),
+        ));
         let factory_cell = self_cell.clone();
+        let factory_served = served_cell.clone();
+        let factory_state_dir = state_dir.clone();
         let factory: darude_runtime::sessions::SessionFactory =
             Rc::new(move |ctx: SessionContext| {
                 let self_cell = factory_cell.clone();
+                let served_cell = factory_served.clone();
+                let state_dir = factory_state_dir.clone();
                 Box::pin(async move {
                     let mut ctx = ctx;
                     // The stash is pull-only: keep the freshest Self
@@ -456,9 +469,28 @@ fn main() -> Result<()> {
                     if let Some(sc) = ctx.requires.take::<self_::Client>("self") {
                         *self_cell.borrow_mut() = Some(sc);
                     }
-                    // Nothing served yet — the synthesized project
-                    // interface arrives with the deployments stage.
-                    Ok(SessionProvides::new())
+                    // Serve the synthesized project interface once a
+                    // deployment exists.
+                    let served = served_cell.borrow().clone();
+                    let provides = match served {
+                        Some(s) => {
+                            let server = deploy::ScriptServer {
+                                state_dir,
+                                self_cell: self_cell.clone(),
+                                served: served_cell.clone(),
+                            };
+                            let hook: Box<dyn capnp::private::capability::ClientHook> =
+                                Box::new(capnp_rpc::local::Client::new(server));
+                            SessionProvides::new().add_with_schema(
+                                s.iface_name.clone(),
+                                hook,
+                                s.synth.interface_id,
+                                s.synth.cgr.clone(),
+                            )
+                        }
+                        None => SessionProvides::new(),
+                    };
+                    Ok(provides)
                 })
             });
         tokio::task::spawn_local(async move {
@@ -469,7 +501,7 @@ fn main() -> Result<()> {
         tracing::info!("capscript: ready");
 
         if let Ok(socket) = std::env::var("DARUDE_HTTP_SOCKET") {
-            ui::serve(socket, self_cell, state_dir).await?;
+            ui::serve(socket, self_cell, served_cell, state_dir).await?;
         } else {
             std::future::pending::<()>().await;
         }
