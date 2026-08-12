@@ -15,6 +15,7 @@
 // stash-as-namespace end to end: share a cap in, reference it by
 // label, run, see the audit rows.
 
+mod synth;
 mod ui;
 
 use anyhow::Result;
