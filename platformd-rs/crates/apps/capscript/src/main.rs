@@ -505,27 +505,38 @@ fn main() -> Result<()> {
                     if let Some(sc) = ctx.requires.take::<self_::Client>("self") {
                         *self_cell.borrow_mut() = Some(sc);
                     }
+                    // restorable.v1: rebuild vended sub-caps (function
+                    // caps, closures) from their recreate keys after a
+                    // hibernation — the durable half of scripted
+                    // delegation (docs/capscript.md bite three).
+                    let restorer: darude_wire::restorable_capnp::restorable::Client =
+                        capnp_rpc::new_client(deploy::Restorer {
+                            state_dir: state_dir.clone(),
+                            self_cell: self_cell.clone(),
+                            served: served_cell.clone(),
+                        });
+                    let mut provides = SessionProvides::new().add(
+                        "restorable.v1",
+                        capnp::capability::FromClientHook::into_client_hook(restorer),
+                    );
                     // Serve the synthesized project interface once a
                     // deployment exists.
                     let served = served_cell.borrow().clone();
-                    let provides = match served {
-                        Some(s) => {
-                            let server = deploy::ScriptServer {
-                                state_dir,
-                                self_cell: self_cell.clone(),
-                                served: served_cell.clone(),
-                            };
-                            let hook: Box<dyn capnp::private::capability::ClientHook> =
-                                Box::new(capnp_rpc::local::Client::new(server));
-                            SessionProvides::new().add_with_schema(
-                                s.iface_name.clone(),
-                                hook,
-                                s.synth.interface_id,
-                                s.synth.cgr.clone(),
-                            )
-                        }
-                        None => SessionProvides::new(),
-                    };
+                    if let Some(s) = served {
+                        let server = deploy::ScriptServer {
+                            state_dir,
+                            self_cell: self_cell.clone(),
+                            served: served_cell.clone(),
+                        };
+                        let hook: Box<dyn capnp::private::capability::ClientHook> =
+                            Box::new(capnp_rpc::local::Client::new(server));
+                        provides = provides.add_with_schema(
+                            s.iface_name.clone(),
+                            hook,
+                            s.synth.interface_id,
+                            s.synth.cgr.clone(),
+                        );
+                    }
                     Ok(provides)
                 })
             });

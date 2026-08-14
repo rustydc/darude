@@ -368,6 +368,20 @@ holdings panel. Durable function-caps track the **active deployment**
 — upgrading your gate script upgrades every outstanding gate; deploy
 is the consent point, consistently with everything else.
 
+*(As built:)* better than "until save()d" — the membrane's **eager
+crossing probe** calls Persistent.save on every vended sub-cap the
+moment it crosses, so durability is automatic: a function cap answers
+`fn:<name>` (stateless — everything re-derives from the active
+deployment), a closure persists its description to
+`state/closures/<id>.json` (data captures as JSON; each cap capture
+saved through its own Persistent.save into a platform token) and
+answers `closure:<id>`. The grain provides `restorable.v1`; on a
+post-hibernation call the caretaker's restore-retry wakes the grain,
+`restore(key)` rebuilds the server (cap captures re-inflated lazily
+via `Self.restore`), and the original call retries — the holder does
+nothing. A capture that refuses to save fails the closure's save
+loudly: no silently half-durable closures.
+
 ### State: scripted enforcers get durable ledgers for free
 
 The `storage` builtin is grain state, so a budget gate's ledger

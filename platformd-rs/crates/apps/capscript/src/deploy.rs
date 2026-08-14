@@ -294,6 +294,22 @@ impl capnp::capability::Server for FunctionServer {
     ) -> capnp::capability::DispatchCallResult {
         use capnp::capability::{DispatchCallResult, Promise};
         let fail = |e: capnp::Error| DispatchCallResult::new(Promise::err(e), false);
+        // Persistent.save (the membrane's eager durability probe): a
+        // function cap's recreate key is just its name — everything
+        // else re-derives from the active deployment on restore.
+        if interface_id == persistent_type_id() {
+            if method_id != 0 {
+                return fail(capnp::Error::unimplemented("only save is served".into()));
+            }
+            let r = answer_save(results, &format!("fn:{}", self.fn_name), &self.fn_name);
+            return DispatchCallResult::new(
+                match r {
+                    Ok(()) => Promise::ok(()),
+                    Err(e) => Promise::err(e),
+                },
+                false,
+            );
+        }
         let Some(served) = self.served.borrow().clone() else {
             return fail(capnp::Error::failed("no active deployment".into()));
         };
@@ -399,13 +415,32 @@ pub struct ClosureServer {
 impl capnp::capability::Server for ClosureServer {
     fn dispatch_call(
         &mut self,
-        _interface_id: u64,
+        interface_id: u64,
         method_id: u16,
         params: capnp::capability::Params<capnp::any_pointer::Owned>,
         results: capnp::capability::Results<capnp::any_pointer::Owned>,
     ) -> capnp::capability::DispatchCallResult {
         use capnp::capability::{DispatchCallResult, Promise};
         let fail = |e: capnp::Error| DispatchCallResult::new(Promise::err(e), false);
+        // Persistent.save (the membrane's eager durability probe):
+        // persist the description, save every captured cap durably,
+        // answer with the recreate key.
+        if interface_id == persistent_type_id() {
+            if method_id != 0 {
+                return fail(capnp::Error::unimplemented("only save is served".into()));
+            }
+            let env = self.env.clone();
+            let state_dir = self.state_dir.clone();
+            let path = self.path.clone();
+            let promise = Promise::from_future(async move {
+                let name = path.rsplit('.').next().unwrap_or("").to_string();
+                let key = save_closure(&state_dir, &path, &env)
+                    .await
+                    .map_err(|e| capnp::Error::failed(e.to_string()))?;
+                answer_save(results, &key, &name)
+            });
+            return DispatchCallResult::new(promise, false);
+        }
         if method_id != 0 {
             return fail(capnp::Error::unimplemented(
                 "a closure cap serves exactly one function".into(),
@@ -540,6 +575,248 @@ fn serve_closure_call(
         darude_runtime::introspect::value_to_struct(&mut builder, &outv)
             .map_err(|e| capnp::Error::failed(e.to_string()))?;
         Ok(())
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Durability (docs/capscript.md, scripted delegation bite three).
+//
+// The membrane probes every crossing cap with Persistent.save; a
+// sub-object that answers with a recreate key gets a real SturdyRef
+// minted platform-side, and a call after this grain hibernates comes
+// back through restorable.v1 with that key. So durability here is:
+// answer save() with a self-describing key, and rebuild from it.
+//
+//   fn:<name>        — a getFunction sub-cap. Stateless: everything
+//                      re-derives from the active deployment.
+//   closure:<id>     — a capability() closure. The description
+//                      persists in state/closures/<id>.json: the site
+//                      path, data captures as JSON, and cap captures
+//                      as durable tokens (each captured cap saved
+//                      through ITS Persistent.save — the membrane
+//                      answers with a platform token the grain
+//                      re-inflates via Self.restore on wake).
+
+const CLOSURES_DIR: &str = "closures";
+
+fn persistent_type_id() -> u64 {
+    use capnp::traits::HasTypeId;
+    <darude_wire::persistent_capnp::persistent::Client as HasTypeId>::TYPE_ID
+}
+
+/// Answer Persistent.save with `key` as the recreate bytes (the
+/// caretaker mints the real SturdyRef from them) + immediate policy.
+fn answer_save(
+    mut results: capnp::capability::Results<capnp::any_pointer::Owned>,
+    key: &str,
+    name: &str,
+) -> Result<(), capnp::Error> {
+    use darude_wire::persistent_capnp::persistent::save_results;
+    use darude_wire::persistent_capnp::wakeup_policy;
+    let any = results.get();
+    let mut out: save_results::Builder = any.init_as();
+    out.set_token(key.as_bytes());
+    out.set_name(name);
+    let mut p = out.init_policy();
+    p.set_kind(wakeup_policy::Kind::Immediate);
+    p.set_interval_ms(0);
+    Ok(())
+}
+
+/// Persist a closure's description and return its recreate key. Cap
+/// captures are saved through their OWN Persistent.save (the membrane
+/// answers with a durable platform token); a capture that refuses to
+/// save fails the whole save — no silently half-durable closures.
+async fn save_closure(
+    state_dir: &Path,
+    path: &str,
+    env: &[(String, EnvEntry)],
+) -> Result<String> {
+    let mut env_json = Vec::new();
+    for (name, e) in env {
+        match e {
+            EnvEntry::Data(v) => env_json.push(serde_json::json!({
+                "name": name,
+                "data": darude_runtime::json_value::value_to_json(v),
+            })),
+            EnvEntry::Cap { iface_id, schema, hook } => {
+                use capnp::capability::FromClientHook;
+                let client: darude_wire::persistent_capnp::persistent::Client =
+                    FromClientHook::new(hook.add_ref());
+                let resp = client.save_request().send().promise.await.map_err(|e| {
+                    anyhow!("closure capture `{name}` won't persist: {e}")
+                })?;
+                let token = String::from_utf8_lossy(resp.get()?.get_token()?).to_string();
+                if token.is_empty() {
+                    return Err(anyhow!(
+                        "closure capture `{name}`: provider returned no durable token"
+                    ));
+                }
+                env_json.push(serde_json::json!({
+                    "name": name,
+                    "cap": {
+                        "ifaceId": iface_id.to_string(),
+                        "schema": hex(schema),
+                        "token": token,
+                    },
+                }));
+            }
+        }
+    }
+    let doc = serde_json::json!({ "path": path, "env": env_json }).to_string();
+    // Content-addressed id: identical saves dedupe to one file.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for b in doc.as_bytes() {
+        h ^= *b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    let id = format!("{h:016x}");
+    let dir = state_dir.join(CLOSURES_DIR);
+    std::fs::create_dir_all(&dir)?;
+    std::fs::write(dir.join(format!("{id}.json")), &doc)?;
+    Ok(format!("closure:{id}"))
+}
+
+fn from_hex(s: &str) -> Option<Vec<u8>> {
+    if s.len() % 2 != 0 {
+        return None;
+    }
+    (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
+}
+
+/// Schema-less JSON → Value for restored data captures. (The schema-
+/// directed converter needs a struct schema; env data has none. Bytes
+/// captures degrade to base64 Text across a save/restore.)
+fn json_to_value_lossy(j: &serde_json::Value) -> darude_runtime::introspect::Value {
+    use darude_runtime::introspect::Value as V;
+    match j {
+        serde_json::Value::Null => V::Null,
+        serde_json::Value::Bool(b) => V::Bool(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                V::Int(i)
+            } else {
+                V::Float(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        serde_json::Value::String(s) => V::Text(s.clone()),
+        serde_json::Value::Array(a) => V::List(a.iter().map(json_to_value_lossy).collect()),
+        serde_json::Value::Object(o) => {
+            V::Struct(o.iter().map(|(k, v)| (k.clone(), json_to_value_lossy(v))).collect())
+        }
+    }
+}
+
+/// The grain-side restorable.v1 impl: rebuild a vended sub-object from
+/// its recreate key after a hibernation. Registered at every session
+/// handshake (main.rs).
+pub struct Restorer {
+    pub state_dir: PathBuf,
+    pub self_cell: SelfCell,
+    pub served: ServedCell,
+}
+
+impl darude_wire::restorable_capnp::restorable::Server for Restorer {
+    fn restore(
+        &mut self,
+        params: darude_wire::restorable_capnp::restorable::RestoreParams,
+        mut results: darude_wire::restorable_capnp::restorable::RestoreResults,
+    ) -> capnp::capability::Promise<(), capnp::Error> {
+        use capnp::capability::Promise;
+        use capnp_rpc::pry;
+        let oid =
+            String::from_utf8_lossy(pry!(pry!(params.get()).get_object_id())).to_string();
+        if let Some(name) = oid.strip_prefix("fn:") {
+            let hook: Box<dyn capnp::private::capability::ClientHook> =
+                Box::new(capnp_rpc::local::Client::new(FunctionServer {
+                    state_dir: self.state_dir.clone(),
+                    self_cell: self.self_cell.clone(),
+                    served: self.served.clone(),
+                    fn_name: name.to_string(),
+                }));
+            results.get().get_cap().set_as_capability(hook);
+            return Promise::ok(());
+        }
+        let Some(id) = oid.strip_prefix("closure:") else {
+            return Promise::err(capnp::Error::unimplemented(format!(
+                "unknown recreate key `{oid}`"
+            )));
+        };
+        if !id.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Promise::err(capnp::Error::failed("malformed closure id".into()));
+        }
+        let state_dir = self.state_dir.clone();
+        let self_cell = self.self_cell.clone();
+        let id = id.to_string();
+        Promise::from_future(async move {
+            let server = restore_closure(&state_dir, &self_cell, &id)
+                .await
+                .map_err(|e| capnp::Error::failed(e.to_string()))?;
+            let hook: Box<dyn capnp::private::capability::ClientHook> =
+                Box::new(capnp_rpc::local::Client::new(server));
+            results.get().get_cap().set_as_capability(hook);
+            Ok(())
+        })
+    }
+}
+
+/// Reload a persisted closure description: data captures from JSON,
+/// cap captures re-inflated through Self.restore (lazy caretakers —
+/// nothing upstream wakes until the closure actually calls them).
+async fn restore_closure(
+    state_dir: &Path,
+    self_cell: &SelfCell,
+    id: &str,
+) -> Result<ClosureServer> {
+    let raw = std::fs::read_to_string(
+        state_dir.join(CLOSURES_DIR).join(format!("{id}.json")),
+    )
+    .map_err(|_| anyhow!("closure {id}: no persisted description"))?;
+    let doc: serde_json::Value = serde_json::from_str(&raw)?;
+    let path = doc["path"].as_str().unwrap_or_default().to_string();
+    let mut env: Vec<(String, EnvEntry)> = Vec::new();
+    for e in doc["env"].as_array().cloned().unwrap_or_default() {
+        let name = e["name"].as_str().unwrap_or_default().to_string();
+        if let Some(cap) = e.get("cap") {
+            let iface_id: u64 =
+                cap["ifaceId"].as_str().unwrap_or("0").parse().unwrap_or(0);
+            let schema = from_hex(cap["schema"].as_str().unwrap_or("")).unwrap_or_default();
+            let token = cap["token"].as_str().unwrap_or_default();
+            let sc = self_cell
+                .borrow()
+                .clone()
+                .ok_or_else(|| anyhow!("no self handle yet — session not established"))?;
+            let mut req = sc.restore_request();
+            req.get().set_token(token);
+            let resp = req
+                .send()
+                .promise
+                .await
+                .map_err(|e| anyhow!("capture `{name}`: Self.restore: {e}"))?;
+            let r = resp.get()?;
+            if !r.get_found() {
+                return Err(anyhow!(
+                    "capture `{name}` is no longer restorable (severed or forgotten)"
+                ));
+            }
+            use capnp::capability::FromClientHook;
+            let carrier = r
+                .get_cap()
+                .get_as_capability::<darude_runtime::self_::Client>()
+                .map_err(|e| anyhow!("capture `{name}`: {e}"))?;
+            env.push((
+                name,
+                EnvEntry::Cap { iface_id, schema, hook: carrier.into_client_hook() },
+            ));
+        } else {
+            env.push((name, EnvEntry::Data(json_to_value_lossy(&e["data"]))));
+        }
+    }
+    Ok(ClosureServer {
+        state_dir: state_dir.to_path_buf(),
+        self_cell: self_cell.clone(),
+        path,
+        env: Rc::new(env),
     })
 }
 
@@ -1007,6 +1284,95 @@ mod tests {
             .await;
             assert!(out.ok, "error: {}", out.error);
             assert_eq!(out.result, "15/105", "two lenses, distinct frozen envs");
+        });
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    // Bite three: the closure's Persistent.save persists its
+    // description and answers a recreate key; the Restorer rebuilds a
+    // working ClosureServer from it — the round trip a hibernation
+    // forces, minus the membrane (the e2e covers that half).
+    #[test]
+    fn closure_save_then_restore_survives() {
+        let state = temp_state();
+        crate::init_project(&state).unwrap();
+        crate::write_file(
+            &state,
+            "main.py",
+            "def make_adder(n: int) -> callable:\n    def add(x: int) -> int:\n        return x + n\n    return capability(add)\n",
+        )
+        .unwrap();
+        deploy(&state).unwrap();
+        block_on(async {
+            use capnp::capability::FromClientHook;
+            let served = Rc::new(load_served(&state).unwrap().unwrap());
+            let served_cell: ServedCell = Rc::new(RefCell::new(Some(served.clone())));
+            let server = ScriptServer {
+                state_dir: state.clone(),
+                self_cell: Rc::new(RefCell::new(None)),
+                served: served_cell.clone(),
+            };
+            let hook: Box<dyn capnp::private::capability::ClientHook> =
+                Box::new(capnp_rpc::local::Client::new(server));
+            let set = Rc::new(darude_monty_driver::CapSet::new());
+            set.add_with_schema(Some("lib"), served.synth.interface_id, hook, &served.synth.cgr)
+                .unwrap();
+            let out = darude_monty_driver::drive(
+                "await lib.make_adder(n=32)".into(),
+                set.clone(),
+                Vec::new(),
+            )
+            .await;
+            assert!(out.ok, "error: {}", out.error);
+            let parts = set.opaque_parts(out.return_caps[0]).expect("closure cap");
+
+            // save() answers a closure: recreate key and persists the file.
+            let p: darude_wire::persistent_capnp::persistent::Client =
+                FromClientHook::new(parts.hook.add_ref());
+            let resp = p.save_request().send().promise.await.expect("save");
+            let key =
+                String::from_utf8_lossy(resp.get().unwrap().get_token().unwrap()).to_string();
+            assert!(key.starts_with("closure:"), "{key}");
+            let id = key.strip_prefix("closure:").unwrap();
+            assert!(state.join(CLOSURES_DIR).join(format!("{id}.json")).exists());
+
+            // Restore rebuilds a server that still adds 32.
+            let restorer: darude_wire::restorable_capnp::restorable::Client =
+                capnp_rpc::new_client(Restorer {
+                    state_dir: state.clone(),
+                    self_cell: Rc::new(RefCell::new(None)),
+                    served: served_cell,
+                });
+            let mut req = restorer.restore_request();
+            req.get().set_object_id(key.as_bytes());
+            let rresp = req.send().promise.await.expect("restore");
+            let restored = rresp
+                .get()
+                .unwrap()
+                .get_cap()
+                .get_as_capability::<darude_runtime::self_::Client>()
+                .unwrap()
+                .into_client_hook();
+            let (cid, cbytes) = {
+                let site_src = crate::assemble(&state).unwrap();
+                let a = crate::closures::analyze(&site_src).unwrap();
+                synth::synthesize_closure(&load_state(&state).key, &a.sites[0]).unwrap()
+            };
+            let cache = darude_runtime::introspect::SchemaCache::new();
+            cache.load(&cbytes).unwrap();
+            let iface = cache.interface(cid).unwrap();
+            let m = iface.method("add").unwrap();
+            let out = introspect::dynamic_call(
+                &*restored,
+                cid,
+                m,
+                cache.struct_schema(m.param_type_id).unwrap(),
+                cache.struct_schema(m.result_type_id).unwrap(),
+                &Value::struct_of([("x".to_string(), Value::Int(10))]),
+            )
+            .await
+            .expect("restored closure dispatch");
+            assert_eq!(out.get("result"), Some(&Value::Int(42)), "{out:?}");
         });
         let _ = std::fs::remove_dir_all(&state);
     }

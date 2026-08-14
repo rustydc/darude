@@ -204,6 +204,40 @@ assert d['result'] == 'fake-echo: yo ping', d['result']
 " || { echo "FAIL: closure factory leg: $RUN"; exit 1; }
 echo "PASS: factory-vended closure serves across grains (fake-echo: yo ping)"
 
+# --- bite three: the closure SURVIVES its grain dying ---------------
+# The membrane eagerly probed the closure with Persistent.save at the
+# crossing: Lib persisted the description (state/closures/<id>.json,
+# captured llm2 saved as a durable token) and the caretaker armed the
+# recreate key. Now: the consumer mints a lens, parks on a delayed
+# fake call while we STOP Lib outright, then calls the lens again —
+# the dead forward triggers restore-retry: wake Lib, restorable.v1
+# rebuilds the closure (env from disk, llm2 via Self.restore), and
+# the SAME cap answers. Zero consumer-side ceremony.
+api -X POST -H 'content-type: application/json' \
+  --data "{\"target\":\"$APP_ID\",\"source\":\"$FAKE_ID\",\"interface\":\"llm.chat.v1\",\"label\":\"llm\"}" \
+  "http://localhost:$PORT/api/powerbox/offer" >/dev/null || { echo "FAIL: offer llm into App"; exit 1; }
+sleep 1
+app "file?name=main.py" -X PUT --data-binary 'lens = await lib.make_echo(prefix="yo ")
+r1 = await lens.echo(text="ping")
+_ = await llm.chat(messages=[{"role": "user", "parts": [{"text": "delay:6000 hold"}]}])
+r2 = await lens.echo(text="back")
+r1["result"] + "|" + r2["result"]
+' >/dev/null
+RUN_OUT=/tmp/darude-rs-capscript-hib-run.json
+(curl -s -b "$COOKIES" -X POST "http://localhost:$PORT/app/$APP_ID/api/run" > "$RUN_OUT") &
+RUN_PID=$!
+sleep 3   # run is parked on the delayed fake call; lens already minted + eagerly saved
+api -X POST "http://localhost:$PORT/api/instances/$LIB_ID/stop" >/dev/null \
+  || { echo "FAIL: stop Lib"; exit 1; }
+wait "$RUN_PID"
+python3 -c "
+import json,sys
+d = json.load(open('$RUN_OUT'))
+assert d['ok'], d
+assert d['result'] == 'fake-echo: yo ping|fake-echo: yo back', d['result']
+" || { echo "FAIL: closure should survive Lib's death: $(cat "$RUN_OUT")"; exit 1; }
+echo "PASS: closure survived its grain dying — restore-retry rebuilt it on a fresh wake"
+
 # --- live redeploy: delete double, keep shout — no restart ----------
 lib "file?name=main.py" -X PUT --data-binary 'def shout(text: str) -> str:
     """Louder now."""

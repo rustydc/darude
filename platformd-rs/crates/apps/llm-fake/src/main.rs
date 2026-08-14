@@ -249,13 +249,31 @@ impl llm_chat_v1::Server for FakeLlm {
                 break;
             }
         }
+        // Test hook: a prompt starting "delay:<ms> " answers after that
+        // pause — lets e2e scripts hold a run open while the harness
+        // does something out-of-band (stop a grain, revoke a grant).
+        let delay_ms: u64 = last_user
+            .strip_prefix("delay:")
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
         let text = format!("fake-echo: {last_user}");
-        let mut resp = results.get().init_resp();
-        resp.set_text(&text);
-        resp.set_model("gpt-4o-mini-fake");
-        resp.set_input_tokens(last_user.len() as u32);
-        resp.set_output_tokens(last_user.len() as u32 + 11);
-        resp.set_provider_response_id(format!("fake-{}", now_millis()));
+        let fill = move |mut results: llm_chat_v1::ChatResults| {
+            let mut resp = results.get().init_resp();
+            resp.set_text(&text);
+            resp.set_model("gpt-4o-mini-fake");
+            resp.set_input_tokens(last_user.len() as u32);
+            resp.set_output_tokens(last_user.len() as u32 + 11);
+            resp.set_provider_response_id(format!("fake-{}", now_millis()));
+        };
+        if delay_ms > 0 {
+            return Promise::from_future(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms.min(30_000))).await;
+                fill(results);
+                Ok(())
+            });
+        }
+        fill(results);
         Promise::ok(())
     }
 
