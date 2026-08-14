@@ -221,6 +221,41 @@ impl CapSet {
         Some(handle)
     }
 
+    /// Host-side registration of a freshly minted cap (a host fn
+    /// vending a closure server): like `add_with_schema` but returns
+    /// the handle too, so the host fn can answer the script with the
+    /// cap's dataclass.
+    pub fn register_opaque(
+        &self,
+        label: Option<&str>,
+        interface_id: u64,
+        hook: Box<dyn ClientHook>,
+        schema_bytes: &[u8],
+    ) -> Result<(u64, String)> {
+        if !schema_bytes.is_empty() {
+            self.cache.load(schema_bytes)?;
+        }
+        let iface = self.cache.interface(interface_id)?;
+        let name = self.allocator.borrow_mut().assign(label, &self.cache, interface_id);
+        let mut caps = self.caps.borrow_mut();
+        let handle = caps.len() as u64;
+        self.schemas_by_id.borrow_mut().insert(interface_id, schema_bytes.to_vec());
+        caps.push(InjectedCap {
+            name: name.clone(),
+            hook,
+            interface_id,
+            iface,
+            schema_bytes: schema_bytes.to_vec(),
+        });
+        Ok((handle, name))
+    }
+
+    /// The CGR bytes recorded for `interface_id`, if any — what a host
+    /// fn needs to keep a captured cap re-loadable in a later CapSet.
+    pub fn schema_bytes_for(&self, interface_id: u64) -> Option<Vec<u8>> {
+        self.schemas_by_id.borrow().get(&interface_id).cloned()
+    }
+
     /// Try to register a cap returned by a method dispatch. Looks up
     /// its schema bytes (from `schemas_by_id` if a sibling cap of the
     /// same interface was already loaded, otherwise from the
@@ -299,6 +334,21 @@ pub struct Outcome {
     pub return_blobs: Vec<NamedBlob>,
 }
 
+/// What a host function answers the script with: a plain value, or a
+/// cap the host already registered in the CapSet (the script receives
+/// its callable dataclass).
+pub enum HostValue {
+    Value(Value),
+    CapHandle(u64),
+}
+
+/// A synchronous host-side function callable from the script by bare
+/// name (`__capability(...)`) — the same trapdoor mechanism as cap
+/// method calls, minus the async hop. Args arrive as neutral `Value`s
+/// (cap dataclasses become `Value::Cap`); positional only. An Err
+/// raises a catchable RuntimeError at the call site.
+pub type HostFn = Rc<dyn Fn(Vec<Value>) -> Result<HostValue, String>>;
+
 /// Drive the Monty script to completion, routing cap method calls to
 /// capnp. Single-threaded: Monty's pause/resume interleaves with our
 /// `.await`ed capnp calls on the LocalSet. Cap calls run concurrently —
@@ -318,6 +368,17 @@ pub async fn drive_with(
     blobs: Vec<NamedBlob>,
     extra_globals: Vec<(String, Value)>,
 ) -> Outcome {
+    drive_with_hooks(script, caps, blobs, extra_globals, HashMap::new()).await
+}
+
+/// `drive_with` plus named host functions (see [`HostFn`]).
+pub async fn drive_with_hooks(
+    script: String,
+    caps: Rc<CapSet>,
+    blobs: Vec<NamedBlob>,
+    extra_globals: Vec<(String, Value)>,
+    host_fns: HashMap<String, HostFn>,
+) -> Outcome {
     // The `blobs` global: name → {"mimeType", "fileName", "data"} with
     // `data` as bytes — the same dict shape a cap method returning a
     // Blob produces, so payloads pipe between the two unchanged.
@@ -328,6 +389,10 @@ pub async fn drive_with(
     for (name, value) in &extra_globals {
         names.push(name.clone());
         objs.push(value_to_monty(value, &caps));
+    }
+    for name in host_fns.keys() {
+        names.push(name.clone());
+        objs.push(MontyObject::Function { name: name.clone(), docstring: None });
     }
     names.push("blobs".into());
     objs.push(MontyObject::Dict(DictPairs::from(
@@ -392,6 +457,36 @@ pub async fn drive_with(
                     return_caps,
                     return_blobs,
                     result_value: monty_to_value(&v).ok(),
+                };
+            }
+            // A registered host function: synchronous, resolved right
+            // here on the run loop (no pending future needed).
+            RunProgress::FunctionCall(call)
+                if !call.method_call && host_fns.contains_key(&call.function_name) =>
+            {
+                let hf = host_fns[&call.function_name].clone();
+                let args: Result<Vec<Value>, String> =
+                    call.args.iter().map(|a| monty_to_value_in(a, Some(&caps))).collect();
+                let ext = match args.and_then(|a| hf(a)) {
+                    Ok(HostValue::Value(v)) => ExtFunctionResult::Return(value_to_monty(&v, &caps)),
+                    Ok(HostValue::CapHandle(h)) => {
+                        let name = caps
+                            .caps
+                            .borrow()
+                            .get(h as usize)
+                            .map(|c| c.name.clone())
+                            .unwrap_or_else(|| "cap".into());
+                        ExtFunctionResult::Return(cap_dataclass(&name, h))
+                    }
+                    Err(e) => {
+                        ExtFunctionResult::Error(MontyException::new(ExcType::RuntimeError, Some(e)))
+                    }
+                };
+                progress = match call.resume(ext, PrintWriter::CollectString(&mut stdout)) {
+                    Ok(p) => p,
+                    Err(e) => {
+                        return Outcome { ok: false, error: e.to_string(), stdout, ..Default::default() }
+                    }
                 };
             }
             RunProgress::FunctionCall(call) => match prepare_call(&call, &caps) {
@@ -656,7 +751,7 @@ fn prepare_call<T: monty::ResourceTracker>(
         )
     };
 
-    let args = build_args(param_schema, call)?;
+    let args = build_args(param_schema, call, caps)?;
     Ok(PreparedCall {
         cap_name,
         function_name: call.function_name.clone(),
@@ -714,33 +809,36 @@ impl PreparedCall {
 fn build_args<T: monty::ResourceTracker>(
     param_schema: StructSchema,
     call: &monty::FunctionCall<T>,
+    caps: &CapSet,
 ) -> Result<Value, String> {
     if let Some((field, inner)) = single_struct_field(param_schema) {
-        Ok(Value::struct_of([(field, collect_struct(inner, call)?)]))
+        Ok(Value::struct_of([(field, collect_struct(inner, call, caps)?)]))
     } else {
-        collect_struct(param_schema, call)
+        collect_struct(param_schema, call, caps)
     }
 }
 
 /// Collects a call's positional args (mapped to fields in declaration
 /// order, skipping the dataclass `self` at index 0) and kwargs (by name,
-/// overriding) into a struct `Value` against `schema`.
+/// overriding) into a struct `Value` against `schema`. Cap dataclasses
+/// convert to live `Value::Cap`s — a script passing a cap it holds.
 fn collect_struct<T: monty::ResourceTracker>(
     schema: StructSchema,
     call: &monty::FunctionCall<T>,
+    caps: &CapSet,
 ) -> Result<Value, String> {
     let fields = schema.get_fields().map_err(|e| e.to_string())?;
     let mut out: Vec<(String, Value)> = Vec::new();
     for (pos, arg) in call.args.iter().skip(1).enumerate() {
         if (pos as u16) < fields.len() {
             let name = field_name(fields.get(pos as u16))?;
-            out.push((name, monty_to_value(arg)?));
+            out.push((name, monty_to_value_in(arg, Some(caps))?));
         }
     }
     for (k, v) in &call.kwargs {
         if let MontyObject::String(name) = k {
             out.retain(|(n, _)| n != name);
-            out.push((name.clone(), monty_to_value(v)?));
+            out.push((name.clone(), monty_to_value_in(v, Some(caps))?));
         }
     }
     Ok(Value::Struct(out))
@@ -784,6 +882,14 @@ fn field_name(f: capnp::schema::Field) -> Result<String, String> {
 }
 
 fn monty_to_value(o: &MontyObject) -> Result<Value, String> {
+    monty_to_value_in(o, None)
+}
+
+/// `monty_to_value` with cap awareness: when `caps` is given, a cap
+/// dataclass converts to `Value::Cap` — which is how a script passes a
+/// cap it holds as an ARGUMENT (to a cap method, or to a host fn's env
+/// dict).
+fn monty_to_value_in(o: &MontyObject, caps: Option<&CapSet>) -> Result<Value, String> {
     Ok(match o {
         MontyObject::None => Value::Null,
         MontyObject::Bool(b) => Value::Bool(*b),
@@ -792,7 +898,7 @@ fn monty_to_value(o: &MontyObject) -> Result<Value, String> {
         MontyObject::String(s) => Value::Text(s.clone()),
         MontyObject::Bytes(b) => Value::Data(b.clone()),
         MontyObject::List(items) | MontyObject::Tuple(items) => Value::List(
-            items.iter().map(monty_to_value).collect::<Result<Vec<_>, _>>()?,
+            items.iter().map(|x| monty_to_value_in(x, caps)).collect::<Result<Vec<_>, _>>()?,
         ),
         // Dicts marshal as structs (string keys → field names), so a
         // script can pass structured params — including a blob dict
@@ -804,9 +910,22 @@ fn monty_to_value(o: &MontyObject) -> Result<Value, String> {
                 let MontyObject::String(name) = k else {
                     return Err(format!("cap method arg dicts need string keys, got {k:?}"));
                 };
-                fields.push((name.clone(), monty_to_value(v)?));
+                fields.push((name.clone(), monty_to_value_in(v, caps)?));
             }
             Value::Struct(fields)
+        }
+        MontyObject::Dataclass { type_id, name, .. } => {
+            let Some(set) = caps else {
+                return Err(format!("cannot pass {name} (a cap) here"));
+            };
+            let caps_vec = set.caps.borrow();
+            let Some(c) = caps_vec.get(*type_id as usize) else {
+                return Err(format!("cannot pass {name} (unknown cap handle)"));
+            };
+            Value::Cap(darude_runtime::introspect::CapRef::new(
+                c.hook.add_ref(),
+                c.interface_id,
+            ))
         }
         other => return Err(format!("cannot pass {other:?} to a cap method")),
     })

@@ -49,15 +49,20 @@ pub enum PyTy {
     Float,
     Bool,
     Bytes,
+    /// `-> callable`: the function returns a closure cap (a factory).
+    /// Only meaningful as a RETURN type — the result struct becomes
+    /// the OpaqueCap triple. As a param annotation it degrades to Text.
+    Fn,
 }
 
 impl PyTy {
-    fn from_annotation(ann: &str) -> PyTy {
+    pub fn from_annotation(ann: &str) -> PyTy {
         match ann.trim() {
             "int" => PyTy::Int,
             "float" => PyTy::Float,
             "bool" => PyTy::Bool,
             "bytes" => PyTy::Bytes,
+            "callable" | "Callable" => PyTy::Fn,
             // str, unannotated, and anything exotic: Text.
             _ => PyTy::Str,
         }
@@ -245,6 +250,12 @@ pub struct Synthesized {
     /// CGR carries these nodes, so a consumer that loaded the project
     /// schema can already introspect a vended function cap.
     pub fn_ifaces: BTreeMap<String, u64>,
+    /// Closure path ("outer.inner") → its single-method interface id
+    /// (capability() sites, closures.rs). In the project CGR so the
+    /// MEMBRANE can introspect closure caps crossing grain boundaries;
+    /// the mint-time mini-CGR (synthesize_closure) carries the same
+    /// ids for the consumer-side inline load.
+    pub closure_ifaces: BTreeMap<String, u64>,
 }
 
 /// One method's field layout, shared by param and result structs.
@@ -265,7 +276,10 @@ fn layout(fields: &[(String, PyTy)]) -> Layout {
     // Two passes so bools share one trailing word: scalars first.
     for (n, t) in fields {
         match t {
-            PyTy::Str | PyTy::Bytes => {
+            // Fn only means "closure cap" as a RETURN type; in a
+            // field position (a param annotated callable) it degrades
+            // to Text like any exotic annotation.
+            PyTy::Str | PyTy::Bytes | PyTy::Fn => {
                 slots.push((n.clone(), *t, pointers as u32));
                 pointers += 1;
             }
@@ -318,7 +332,7 @@ fn build_struct(mut nb: node::Builder, id: u64, scope: u64, display: &str, field
         {
             let mut tb = slot.reborrow().init_type();
             match ty {
-                PyTy::Str => tb.set_text(()),
+                PyTy::Str | PyTy::Fn => tb.set_text(()),
                 PyTy::Bytes => tb.set_data(()),
                 PyTy::Int => tb.set_int64(()),
                 PyTy::Float => tb.set_float64(()),
@@ -327,7 +341,7 @@ fn build_struct(mut nb: node::Builder, id: u64, scope: u64, display: &str, field
         }
         let mut dv = slot.init_default_value();
         match ty {
-            PyTy::Str => dv.set_text(""),
+            PyTy::Str | PyTy::Fn => dv.set_text(""),
             PyTy::Bytes => dv.set_data(b""),
             PyTy::Int => dv.set_int64(0),
             PyTy::Float => dv.set_float64(0.0),
@@ -339,11 +353,13 @@ fn build_struct(mut nb: node::Builder, id: u64, scope: u64, display: &str, field
 /// Synthesize the project's served interface. `key` is the stable
 /// project key (the id-derivation root — pick once, keep forever);
 /// `ledger` is the persisted name→ordinal map from prior deploys
-/// (empty on first deploy); `fns` the enumerated functions.
+/// (empty on first deploy); `fns` the enumerated functions; `closures`
+/// the capability() sites (closures.rs) whose interfaces ride along.
 pub fn synthesize(
     key: &str,
     ledger: &BTreeMap<String, u16>,
     fns: &[FnSig],
+    closures: &[crate::closures::ClosureSite],
 ) -> capnp::Result<Synthesized> {
     if fns.iter().any(|f| f.name == GET_FUNCTION) {
         return Err(capnp::Error::failed(format!(
@@ -395,12 +411,16 @@ pub fn synthesize(
     // drops out of the CGR (outstanding caps answer the placeholder).
     let fn_ifaces: BTreeMap<String, u64> =
         fns.iter().map(|f| (f.name.clone(), derive_id(&[key, &f.name, "fn"]))).collect();
+    let closure_ifaces: BTreeMap<String, u64> = closures
+        .iter()
+        .map(|s| (s.path.clone(), derive_id(&[key, &s.path, "closure"])))
+        .collect();
 
     let mut msg = capnp::message::Builder::new_default();
     let mut cgr: code_generator_request::Builder = msg.init_root();
     // Nodes: file + interface + 2 structs per method + 1 interface per
-    // live function.
-    let n_nodes = 2 + 2 * count + fn_ifaces.len();
+    // live function + 3 (interface + 2 structs) per closure site.
+    let n_nodes = 2 + 2 * count + fn_ifaces.len() + 3 * closures.len();
     {
         let mut nodes = cgr.reborrow().init_nodes(n_nodes as u32);
         // File node with the interface nested under it.
@@ -465,13 +485,24 @@ pub fn synthesize(
                 &format!("{iface_display}.{name}$params"),
                 &params,
             );
-            build_struct(
-                nodes.reborrow().get((2 + 2 * o + 1) as u32),
-                derive_id(&[key, name, "results"]),
-                iface_id,
-                &format!("{iface_display}.{name}$results"),
-                &ret,
-            );
+            // A factory (`-> callable`) answers the OpaqueCap triple —
+            // the vended closure cap rides the result like getFunction's.
+            if matches!(by_ordinal[o], Some(f) if f.ret == PyTy::Fn) {
+                build_get_function_results(
+                    nodes.reborrow().get((2 + 2 * o + 1) as u32),
+                    derive_id(&[key, name, "results"]),
+                    iface_id,
+                    &format!("{iface_display}.{name}$results"),
+                );
+            } else {
+                build_struct(
+                    nodes.reborrow().get((2 + 2 * o + 1) as u32),
+                    derive_id(&[key, name, "results"]),
+                    iface_id,
+                    &format!("{iface_display}.{name}$results"),
+                    &ret,
+                );
+            }
         }
         // Single-method interfaces, one per live function: the honest
         // "you may call exactly this" schema a vended function cap
@@ -490,13 +521,26 @@ pub fn synthesize(
             m.set_param_struct_type(derive_id(&[key, name, "params"]));
             m.set_result_struct_type(derive_id(&[key, name, "results"]));
         }
+        // Closure interfaces (capability() sites): same single-method
+        // shape, ids derived from the site path.
+        for (i, site) in closures.iter().enumerate() {
+            build_closure_nodes(
+                &mut nodes,
+                (2 + 2 * count + fn_ifaces.len() + 3 * i) as u32,
+                key,
+                file_id,
+                &file_display,
+                site,
+            );
+        }
     }
     // sourceInfo: docstrings as method member docs (the same channel
     // schema-docs injects for .capnp sources — one consumer surface).
-    // The project interface gets one entry; each function interface
-    // repeats its function's docstring on its single method.
+    // The project interface gets one entry; each function/closure
+    // interface repeats its docstring on its single method.
     {
-        let mut si = cgr.init_source_info(1 + fn_ifaces.len() as u32);
+        let mut si =
+            cgr.init_source_info((1 + fn_ifaces.len() + closures.len()) as u32);
         {
             let mut e = si.reborrow().get(0);
             e.set_id(iface_id);
@@ -523,11 +567,103 @@ pub fn synthesize(
                 e.init_members(1).get(0).set_doc_comment(doc);
             }
         }
+        for (i, site) in closures.iter().enumerate() {
+            let mut e = si.reborrow().get((1 + fn_ifaces.len() + i) as u32);
+            e.set_id(closure_ifaces[&site.path]);
+            if let Some(doc) = site.sig.doc.as_deref() {
+                e.init_members(1).get(0).set_doc_comment(doc);
+            }
+        }
     }
 
     let mut bytes = Vec::new();
     serialize::write_message(&mut bytes, &msg)?;
-    Ok(Synthesized { interface_id: iface_id, cgr: bytes, ordinals, fn_ifaces })
+    Ok(Synthesized { interface_id: iface_id, cgr: bytes, ordinals, fn_ifaces, closure_ifaces })
+}
+
+/// Fill 3 consecutive nodes (interface + param struct + result struct)
+/// for one closure site. Ids derive from (key, path): stable across
+/// deploys and identical between the project CGR and the mint-time
+/// mini-CGR.
+fn build_closure_nodes(
+    nodes: &mut capnp::struct_list::Builder<'_, node::Owned>,
+    at: u32,
+    key: &str,
+    file_id: u64,
+    file_display: &str,
+    site: &crate::closures::ClosureSite,
+) {
+    let iface_id = derive_id(&[key, &site.path, "closure"]);
+    let params_id = derive_id(&[key, &site.path, "cparams"]);
+    let results_id = derive_id(&[key, &site.path, "cresults"]);
+    {
+        let mut inode = nodes.reborrow().get(at);
+        inode.set_id(iface_id);
+        inode.set_display_name(&format!("{file_display}:Closure.{}", site.path));
+        inode.set_scope_id(file_id);
+        let iface = inode.init_interface();
+        let mut methods = iface.init_methods(1);
+        let mut m = methods.reborrow().get(0);
+        m.set_name(&site.sig.name);
+        m.set_code_order(0);
+        m.set_param_struct_type(params_id);
+        m.set_result_struct_type(results_id);
+    }
+    build_struct(
+        nodes.reborrow().get(at + 1),
+        params_id,
+        iface_id,
+        &format!("{file_display}:Closure.{}$params", site.path),
+        &site.sig.params,
+    );
+    build_struct(
+        nodes.reborrow().get(at + 2),
+        results_id,
+        iface_id,
+        &format!("{file_display}:Closure.{}$results", site.path),
+        &[("result".to_string(), site.sig.ret)],
+    );
+}
+
+/// The mint-time mini-CGR for one closure cap: file node + the same 3
+/// nodes the project CGR carries for this site (identical ids). This
+/// is what rides the OpaqueCap triple's `schema` field, so a consumer
+/// can introspect the closure even when its project schema predates
+/// the site (a head run) or never reached it.
+pub fn synthesize_closure(
+    key: &str,
+    site: &crate::closures::ClosureSite,
+) -> capnp::Result<(u64, Vec<u8>)> {
+    let iface_id = derive_id(&[key, &site.path, "closure"]);
+    let file_id = derive_id(&[key, &site.path, "closure-file"]);
+    let file_display = format!("capscript:{key}");
+    let mut msg = capnp::message::Builder::new_default();
+    let mut cgr: code_generator_request::Builder = msg.init_root();
+    {
+        let mut nodes = cgr.reborrow().init_nodes(4);
+        {
+            let mut fnode = nodes.reborrow().get(0);
+            fnode.set_id(file_id);
+            fnode.set_display_name(&file_display);
+            fnode.set_file(());
+            let mut nested = fnode.init_nested_nodes(1);
+            let mut nn = nested.reborrow().get(0);
+            nn.set_name(&site.sig.name);
+            nn.set_id(iface_id);
+        }
+        build_closure_nodes(&mut nodes, 1, key, file_id, &file_display, site);
+    }
+    {
+        let mut si = cgr.init_source_info(1);
+        let mut e = si.reborrow().get(0);
+        e.set_id(iface_id);
+        if let Some(doc) = site.sig.doc.as_deref() {
+            e.init_members(1).get(0).set_doc_comment(doc);
+        }
+    }
+    let mut bytes = Vec::new();
+    serialize::write_message(&mut bytes, &msg)?;
+    Ok((iface_id, bytes))
 }
 
 /// The getFunction result struct: the OpaqueCap triple plus `found` —
@@ -687,7 +823,7 @@ def no_doc(data: bytes, ratio: float):
     #[test]
     fn synthesized_schema_loads_lowls_and_marshals() {
         let fns = enumerate_functions(SRC);
-        let s = synthesize("proj-1", &BTreeMap::new(), &fns).unwrap();
+        let s = synthesize("proj-1", &BTreeMap::new(), &fns, &[]).unwrap();
 
         // Loads into the standard cache; methods come back with docs.
         // The reserved getFunction vend claims ordinal 0.
@@ -747,14 +883,14 @@ def no_doc(data: bytes, ratio: float):
     #[test]
     fn ordinals_are_append_only_and_placeholders_hold_slots() {
         let v1 = enumerate_functions("def a():\n    return 1\n\ndef b():\n    return 2\n");
-        let s1 = synthesize("p", &BTreeMap::new(), &v1).unwrap();
+        let s1 = synthesize("p", &BTreeMap::new(), &v1, &[]).unwrap();
         assert_eq!(s1.ordinals[GET_FUNCTION], 0, "the vend reserves ordinal 0");
         assert_eq!(s1.ordinals["a"], 1);
         assert_eq!(s1.ordinals["b"], 2);
         // v2 deletes `a`, adds `c`: b keeps ordinal 2, a's slot survives
         // as a placeholder, c appends at 3.
         let v2 = enumerate_functions("def b():\n    return 2\n\ndef c():\n    return 3\n");
-        let s2 = synthesize("p", &s1.ordinals, &v2).unwrap();
+        let s2 = synthesize("p", &s1.ordinals, &v2, &[]).unwrap();
         assert_eq!(s2.ordinals["b"], 2);
         assert_eq!(s2.ordinals["c"], 3);
         assert_eq!(s2.interface_id, s1.interface_id, "id stable across deploys");
@@ -777,7 +913,7 @@ def no_doc(data: bytes, ratio: float):
     #[test]
     fn get_function_is_a_reserved_name() {
         let fns = enumerate_functions("def getFunction(name: str):\n    return name\n");
-        let err = match synthesize("p", &BTreeMap::new(), &fns) {
+        let err = match synthesize("p", &BTreeMap::new(), &fns, &[]) {
             Err(e) => e,
             Ok(_) => panic!("reserved name must be rejected"),
         };

@@ -15,6 +15,7 @@
 // stash-as-namespace end to end: share a cap in, reference it by
 // label, run, see the audit rows.
 
+mod closures;
 mod deploy;
 mod synth;
 mod ui;
@@ -398,7 +399,24 @@ pub async fn run_project(sc: &self_::Client, state_dir: &Path) -> RunRecord {
             return rec;
         }
     };
-    let set = CapSet::new();
+    // capability() sites: rewrite to the __capability host call (head
+    // runs mint session-scoped closure caps, same as serving).
+    let analysis = match closures::analyze(&script) {
+        Ok(a) => a,
+        Err(e) => {
+            let rec = RunRecord {
+                ts_millis,
+                ok: false,
+                result: String::new(),
+                stdout: String::new(),
+                error: e,
+                globals: Vec::new(),
+            };
+            append_run(state_dir, &rec);
+            return rec;
+        }
+    };
+    let set = Rc::new(CapSet::new());
     let mut globals = Vec::new();
     for (info, hook, iface_id, schema) in stash_entries(sc).await {
         match set.add_with_schema(Some(&info.label), iface_id, hook, &schema) {
@@ -408,7 +426,25 @@ pub async fn run_project(sc: &self_::Client, state_dir: &Path) -> RunRecord {
             }
         }
     }
-    let out = drive(script, Rc::new(set), Vec::new()).await;
+    let sites: std::collections::BTreeMap<String, closures::ClosureSite> =
+        analysis.sites.iter().map(|s| (s.path.clone(), s.clone())).collect();
+    let host = deploy::capability_host(
+        set.clone(),
+        Rc::new(sites),
+        deploy::load_state(state_dir).key,
+        state_dir.to_path_buf(),
+        Rc::new(RefCell::new(Some(sc.clone()))),
+    );
+    let mut hooks = std::collections::HashMap::new();
+    hooks.insert(closures::HOST_FN.to_string(), host);
+    let out = darude_monty_driver::drive_with_hooks(
+        analysis.transformed,
+        set,
+        Vec::new(),
+        Vec::new(),
+        hooks,
+    )
+    .await;
     let rec = RunRecord {
         ts_millis,
         ok: out.ok,

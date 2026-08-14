@@ -91,13 +91,21 @@ lib "file?name=main.py" -X PUT --data-binary 'def double(n: int) -> int:
 def shout(text: str) -> str:
     """Uppercase with enthusiasm."""
     return text.upper() + "!!!"
+
+def make_echo(prefix: str) -> callable:
+    llm2 = llm
+    async def echo(text: str) -> str:
+        """Echo through the captured llm with a frozen prefix."""
+        r = await llm2.chat(messages=[{"role": "user", "parts": [{"text": prefix + text}]}])
+        return r["text"]
+    return capability(echo)
 ' >/dev/null
 DEPLOY=$(lib deploy -X POST)
 IFACE=$(echo "$DEPLOY" | python3 -c "
 import json,sys
 d = json.load(sys.stdin)
 assert d['version'] == 1 and d['firstDeploy'], d
-assert d['functions'] == ['double', 'shout'], d
+assert d['functions'] == ['double', 'shout', 'make_echo'], d
 assert d['ifaceName'].startswith('script.') and d['ifaceName'].endswith('.v1'), d
 print(d['ifaceName'])
 ") || { echo "FAIL: deploy: $DEPLOY"; exit 1; }
@@ -176,6 +184,25 @@ assert d['ok'], d
 assert d['result'] == '16/True', d['result']
 " || { echo "FAIL: getFunction sub-cap leg: $RUN"; exit 1; }
 echo "PASS: getFunction vends a live single-function cap across grains (16/True)"
+
+# --- bite two: a factory vends a CLOSURE across the membrane --------
+# make_echo captures a data value (prefix) and a REBOUND CAP
+# (llm2 = llm — a frame-tier capture, frozen at mint) and returns the
+# closure bare via capability(). The consumer awaits the factory, gets
+# a callable lens, and drives it: the closure body runs in Lib against
+# the captured cap, proving env materialization + cap re-injection.
+app "file?name=main.py" -X PUT --data-binary 'lens = await lib.make_echo(prefix="yo ")
+e = await lens.echo(text="ping")
+e["result"]
+' >/dev/null
+RUN=$(app run -X POST)
+echo "$RUN" | python3 -c "
+import json,sys
+d = json.load(sys.stdin)
+assert d['ok'], d
+assert d['result'] == 'fake-echo: yo ping', d['result']
+" || { echo "FAIL: closure factory leg: $RUN"; exit 1; }
+echo "PASS: factory-vended closure serves across grains (fake-echo: yo ping)"
 
 # --- live redeploy: delete double, keep shout — no restart ----------
 lib "file?name=main.py" -X PUT --data-binary 'def shout(text: str) -> str:

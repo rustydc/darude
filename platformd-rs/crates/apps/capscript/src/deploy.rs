@@ -124,7 +124,10 @@ pub fn deploy(state_dir: &Path) -> Result<DeployOutcome> {
         None => Vec::new(),
     };
     let warnings = synth::evolution_lint(&st.ledger, &old_fns, &fns);
-    let s = synth::synthesize(&st.key, &st.ledger, &fns)?;
+    // Closure analysis: author errors (bad capability() usage) fail
+    // the deploy with the analyzer's message.
+    let analysis = crate::closures::analyze(&head).map_err(|e| anyhow!("{e}"))?;
+    let s = synth::synthesize(&st.key, &st.ledger, &fns, &analysis.sites)?;
     st.ledger = s.ordinals;
 
     let version = st.history.last().map(|r| r.version + 1).unwrap_or(1);
@@ -194,7 +197,8 @@ pub fn load_served(state_dir: &Path) -> Result<Option<Served>> {
     }
     let src = assemble_active(state_dir, &st)?;
     let fns = synth::enumerate_functions(&src);
-    let synth = synth::synthesize(&st.key, &st.ledger, &fns)?;
+    let analysis = crate::closures::analyze(&src).map_err(|e| anyhow!("{e}"))?;
+    let synth = synth::synthesize(&st.key, &st.ledger, &fns, &analysis.sites)?;
     let cache = darude_runtime::introspect::SchemaCache::new();
     cache.load(&synth.cgr).map_err(|e| anyhow!("load synthesized schema: {e}"))?;
     let count = synth.ordinals.values().copied().max().map(|m| m as usize + 1).unwrap_or(0);
@@ -366,6 +370,230 @@ fn get_function(
     })
 }
 
+/// One captured environment entry held by a vended closure cap
+/// (closures.rs): a data value frozen at mint, or a live cap plus the
+/// schema bytes needed to re-inject it into a later run's CapSet.
+pub enum EnvEntry {
+    Data(darude_runtime::introspect::Value),
+    Cap {
+        iface_id: u64,
+        schema: Vec<u8>,
+        hook: Box<dyn capnp::private::capability::ClientHook>,
+    },
+}
+
+/// A vended closure cap (capability() — docs/capscript.md, scripted
+/// delegation bite two). Holds the closure's DESCRIPTION, not a heap:
+/// the site path and the frozen env. Each call re-extracts the inner
+/// def from the ACTIVE deployment (code is late-bound; captures are
+/// not), materializes the env as globals, and drives the shared
+/// executor — so a redeploy upgrades every outstanding closure, and a
+/// factory whose function vanished answers a clean error.
+pub struct ClosureServer {
+    pub state_dir: PathBuf,
+    pub self_cell: SelfCell,
+    pub path: String,
+    pub env: Rc<Vec<(String, EnvEntry)>>,
+}
+
+impl capnp::capability::Server for ClosureServer {
+    fn dispatch_call(
+        &mut self,
+        _interface_id: u64,
+        method_id: u16,
+        params: capnp::capability::Params<capnp::any_pointer::Owned>,
+        results: capnp::capability::Results<capnp::any_pointer::Owned>,
+    ) -> capnp::capability::DispatchCallResult {
+        use capnp::capability::{DispatchCallResult, Promise};
+        let fail = |e: capnp::Error| DispatchCallResult::new(Promise::err(e), false);
+        if method_id != 0 {
+            return fail(capnp::Error::unimplemented(
+                "a closure cap serves exactly one function".into(),
+            ));
+        }
+        let st = load_state(&self.state_dir);
+        let src = match assemble_active(&self.state_dir, &st) {
+            Ok(s) => s,
+            Err(e) => return fail(capnp::Error::failed(format!("active deployment: {e}"))),
+        };
+        let analysis = match crate::closures::analyze(&src) {
+            Ok(a) => a,
+            Err(e) => return fail(capnp::Error::failed(e)),
+        };
+        let Some(site) = analysis.sites.iter().find(|s| s.path == self.path).cloned() else {
+            return fail(capnp::Error::unimplemented(format!(
+                "closure `{}` is no longer in the active deployment",
+                self.path
+            )));
+        };
+        let promise = serve_closure_call(
+            site,
+            analysis.transformed,
+            st.key,
+            self.state_dir.clone(),
+            self.self_cell.clone(),
+            self.env.clone(),
+            params,
+            results,
+        );
+        DispatchCallResult::new(promise, false)
+    }
+}
+
+/// Run one closure call: the transformed active source + the inner def
+/// re-declared at module level + the generated call line, driven with
+/// the env materialized as globals (data via extra_globals, caps into
+/// the CapSet — env names shadow stash labels, per lexical capture).
+#[allow(clippy::too_many_arguments)]
+fn serve_closure_call(
+    site: crate::closures::ClosureSite,
+    transformed_src: String,
+    key: String,
+    state_dir: PathBuf,
+    self_cell: SelfCell,
+    env: Rc<Vec<(String, EnvEntry)>>,
+    params: capnp::capability::Params<capnp::any_pointer::Owned>,
+    mut results: capnp::capability::Results<capnp::any_pointer::Owned>,
+) -> capnp::capability::Promise<(), capnp::Error> {
+    capnp::capability::Promise::from_future(async move {
+        let (iface_id, bytes) =
+            synth::synthesize_closure(&key, &site).map_err(|e| capnp::Error::failed(e.to_string()))?;
+        let cache = darude_runtime::introspect::SchemaCache::new();
+        cache.load(&bytes).map_err(|e| capnp::Error::failed(e.to_string()))?;
+        let iface = cache.interface(iface_id).map_err(|e| capnp::Error::failed(e.to_string()))?;
+        let m = iface
+            .method(&site.sig.name)
+            .ok_or_else(|| capnp::Error::failed("closure method not in schema".into()))?;
+        let param_schema = cache
+            .struct_schema(m.param_type_id)
+            .ok_or_else(|| capnp::Error::failed("param schema".into()))?;
+        let result_schema = cache
+            .struct_schema(m.result_type_id)
+            .ok_or_else(|| capnp::Error::failed("result schema".into()))?;
+        let args = {
+            let p = params.get()?;
+            let dyn_reader = p.get_dynamic(param_schema)?;
+            darude_runtime::introspect::struct_to_value(dyn_reader)
+                .map_err(|e| capnp::Error::failed(e.to_string()))?
+        };
+
+        let kwargs: Vec<String> =
+            site.sig.params.iter().map(|(n, _)| format!("{n}=__args[\"{n}\"]")).collect();
+        let script = format!(
+            "{transformed_src}\n{inner}\n__capscript_result = {await_kw}{name}({kwargs})\n__capscript_result\n",
+            inner = site.inner_src,
+            await_kw = if site.sig.is_async { "await " } else { "" },
+            name = site.sig.name,
+            kwargs = kwargs.join(", ")
+        );
+
+        let set = darude_monty_driver::CapSet::new();
+        let mut extra = vec![("__args".to_string(), args)];
+        // Env FIRST: captured names shadow stash labels, as lexical
+        // capture demands.
+        for (name, e) in env.iter() {
+            match e {
+                EnvEntry::Data(v) => extra.push((name.clone(), v.clone())),
+                EnvEntry::Cap { iface_id, schema, hook } => {
+                    if let Err(e) =
+                        set.add_with_schema(Some(name), *iface_id, hook.add_ref(), schema)
+                    {
+                        tracing::warn!(name = %name, "closure env cap unusable: {e}");
+                    }
+                }
+            }
+        }
+        let mut globals = Vec::new();
+        if let Some(sc) = self_cell.borrow().clone() {
+            for (info, hook, iface_id, schema) in crate::stash_entries(&sc).await {
+                match set.add_with_schema(Some(&info.label), iface_id, hook, &schema) {
+                    Ok(name) => globals.push(name),
+                    Err(e) => tracing::warn!(label = %info.label, "closure serve: {e}"),
+                }
+            }
+        }
+        let out = darude_monty_driver::drive_with(script, Rc::new(set), Vec::new(), extra).await;
+        crate::append_run(
+            &state_dir,
+            &crate::RunRecord {
+                ts_millis: crate::now_millis(),
+                ok: out.ok,
+                result: format!("[{}] {}", site.path, out.result),
+                stdout: out.stdout.clone(),
+                error: out.error.clone(),
+                globals,
+            },
+        );
+        if !out.ok {
+            return Err(capnp::Error::failed(format!(
+                "{}: {}",
+                site.path,
+                if out.error.is_empty() { &out.result } else { &out.error }
+            )));
+        }
+        let value = coerce_result(site.sig.ret, out.result_value, &out.result);
+        let outv = darude_runtime::introspect::Value::struct_of([(
+            "result".to_string(),
+            value,
+        )]);
+        let mut builder = results.get().init_dynamic(result_schema)?;
+        darude_runtime::introspect::value_to_struct(&mut builder, &outv)
+            .map_err(|e| capnp::Error::failed(e.to_string()))?;
+        Ok(())
+    })
+}
+
+/// The `__capability` host function (closures.rs rewrites
+/// `capability(read)` into a call to this): classify the env dict —
+/// data freezes, caps become grant-backed env entries — mint the
+/// ClosureServer, register it in the run's CapSet, and hand the script
+/// the callable.
+pub fn capability_host(
+    set: Rc<darude_monty_driver::CapSet>,
+    sites: Rc<std::collections::BTreeMap<String, crate::closures::ClosureSite>>,
+    key: String,
+    state_dir: PathBuf,
+    self_cell: SelfCell,
+) -> darude_monty_driver::HostFn {
+    use darude_runtime::introspect::Value;
+    Rc::new(move |args: Vec<Value>| {
+        let (path, env_fields) = match args.as_slice() {
+            [Value::Text(p), Value::Struct(f)] => (p.clone(), f.clone()),
+            _ => return Err("capability(): malformed host call".into()),
+        };
+        let site = sites
+            .get(&path)
+            .ok_or_else(|| format!("capability(): unknown closure site `{path}`"))?;
+        let mut env: Vec<(String, EnvEntry)> = Vec::new();
+        for (name, v) in env_fields {
+            match v {
+                Value::Cap(c) => {
+                    let schema = set.schema_bytes_for(c.interface_id()).unwrap_or_default();
+                    env.push((
+                        name,
+                        EnvEntry::Cap { iface_id: c.interface_id(), schema, hook: c.add_ref() },
+                    ));
+                }
+                other => env.push((name, EnvEntry::Data(other))),
+            }
+        }
+        let (iface_id, bytes) =
+            synth::synthesize_closure(&key, site).map_err(|e| e.to_string())?;
+        let server = ClosureServer {
+            state_dir: state_dir.clone(),
+            self_cell: self_cell.clone(),
+            path,
+            env: Rc::new(env),
+        };
+        let hook: Box<dyn capnp::private::capability::ClientHook> =
+            Box::new(capnp_rpc::local::Client::new(server));
+        let (handle, _) = set
+            .register_opaque(Some(&site.sig.name), iface_id, hook, &bytes)
+            .map_err(|e| e.to_string())?;
+        Ok(darude_monty_driver::HostValue::CapHandle(handle))
+    })
+}
+
 /// Param/result schemas for a method of the project interface. Vended
 /// function caps reuse the project method's struct ids, so this serves
 /// both dispatch paths.
@@ -412,23 +640,41 @@ fn serve_function_call(
             darude_runtime::introspect::struct_to_value(dyn_reader)
                 .map_err(|e| capnp::Error::failed(e.to_string()))?
         };
-        let rec = run_function(&self_cell, &state_dir, &sig, args).await;
-        if !rec.0.ok {
+        let (out, _globals, set) = run_function(&self_cell, &state_dir, &sig, args).await;
+        if !out.ok {
             return Err(capnp::Error::failed(format!(
                 "{}: {}",
                 sig.name,
-                if rec.0.error.is_empty() { &rec.0.result } else { &rec.0.error }
+                if out.error.is_empty() { &out.result } else { &out.error }
             )));
         }
-        // Marshal the return into the typed single-field result
-        // struct; on a shape mismatch fall back to the text repr.
-        let value = coerce_result(sig.ret, rec.0.result_value, &rec.0.result);
-        let out = darude_runtime::introspect::Value::struct_of([(
-            "result".to_string(),
-            value,
-        )]);
+        // A factory (`-> callable`): the returned closure cap rides
+        // the OpaqueCap triple, same shape as getFunction's answer.
+        let outv = if sig.ret == PyTy::Fn {
+            use darude_runtime::introspect::{CapRef, Value};
+            let Some(h) = out.return_caps.first() else {
+                return Err(capnp::Error::failed(format!(
+                    "{}: declared `-> callable` but returned {}",
+                    sig.name, out.result
+                )));
+            };
+            let parts = set
+                .opaque_parts(*h)
+                .ok_or_else(|| capnp::Error::failed("returned cap unresolvable".into()))?;
+            Value::struct_of([
+                ("fn".to_string(), Value::Cap(CapRef::new(parts.hook, parts.interface_id))),
+                ("interfaceId".to_string(), Value::UInt(parts.interface_id)),
+                ("schema".to_string(), Value::Data(parts.schema_bytes)),
+                ("found".to_string(), Value::Bool(true)),
+            ])
+        } else {
+            // Marshal the return into the typed single-field result
+            // struct; on a shape mismatch fall back to the text repr.
+            let value = coerce_result(sig.ret, out.result_value, &out.result);
+            darude_runtime::introspect::Value::struct_of([("result".to_string(), value)])
+        };
         let mut builder = results.get().init_dynamic(result_schema)?;
-        darude_runtime::introspect::value_to_struct(&mut builder, &out)
+        darude_runtime::introspect::value_to_struct(&mut builder, &outv)
             .map_err(|e| capnp::Error::failed(e.to_string()))?;
         Ok(())
     })
@@ -459,21 +705,34 @@ fn coerce_result(
 }
 
 /// Run one deployed function with `args` (a struct Value of its
-/// params): assemble the active source, inject `__args`, append the
-/// generated call line, drive, log.
+/// params): assemble the active source (capability() sites rewritten),
+/// inject `__args`, append the generated call line, drive with the
+/// `__capability` host fn wired, log. Returns the CapSet too so the
+/// caller can package script-returned caps (a factory's closure).
 async fn run_function(
     self_cell: &SelfCell,
     state_dir: &Path,
     sig: &FnSig,
     args: darude_runtime::introspect::Value,
-) -> (darude_monty_driver::Outcome, Vec<String>) {
+) -> (darude_monty_driver::Outcome, Vec<String>, Rc<darude_monty_driver::CapSet>) {
+    let set = Rc::new(darude_monty_driver::CapSet::new());
+    let fail = |msg: String| {
+        let o = darude_monty_driver::Outcome { error: msg, ..Default::default() };
+        (o, Vec::new())
+    };
     let st = load_state(state_dir);
     let src = match assemble_active(state_dir, &st) {
         Ok(s) => s,
         Err(e) => {
-            let mut o = darude_monty_driver::Outcome::default();
-            o.error = format!("assemble active deployment: {e}");
-            return (o, Vec::new());
+            let (o, g) = fail(format!("assemble active deployment: {e}"));
+            return (o, g, set);
+        }
+    };
+    let analysis = match crate::closures::analyze(&src) {
+        Ok(a) => a,
+        Err(e) => {
+            let (o, g) = fail(e);
+            return (o, g, set);
         }
     };
     // The generated call line: explicit kwargs from __args, await only
@@ -486,9 +745,8 @@ async fn run_function(
         name = sig.name,
         kwargs = kwargs.join(", ")
     );
-    let script = format!("{src}{call}");
+    let script = format!("{}{call}", analysis.transformed);
 
-    let set = darude_monty_driver::CapSet::new();
     let mut globals = Vec::new();
     if let Some(sc) = self_cell.borrow().clone() {
         for (info, hook, iface_id, schema) in crate::stash_entries(&sc).await {
@@ -498,11 +756,23 @@ async fn run_function(
             }
         }
     }
-    let out = darude_monty_driver::drive_with(
+    let sites: std::collections::BTreeMap<String, crate::closures::ClosureSite> =
+        analysis.sites.iter().map(|s| (s.path.clone(), s.clone())).collect();
+    let host = capability_host(
+        set.clone(),
+        Rc::new(sites),
+        st.key.clone(),
+        state_dir.to_path_buf(),
+        self_cell.clone(),
+    );
+    let mut hooks = std::collections::HashMap::new();
+    hooks.insert(crate::closures::HOST_FN.to_string(), host);
+    let out = darude_monty_driver::drive_with_hooks(
         script,
-        Rc::new(set),
+        set.clone(),
         Vec::new(),
         vec![("__args".to_string(), args)],
+        hooks,
     )
     .await;
     crate::append_run(
@@ -516,7 +786,7 @@ async fn run_function(
             globals: globals.clone(),
         },
     );
-    (out, globals)
+    (out, globals, set)
 }
 
 #[cfg(test)]
@@ -695,6 +965,48 @@ mod tests {
             .await;
             assert!(out.ok, "error: {}", out.error);
             assert!(out.result.contains("denied:"), "result: {}", out.result);
+        });
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    // Bite two: a deployed factory returns a closure via capability(),
+    // the consumer receives it as a callable (the same OpaqueCap
+    // triple), and each call re-runs the inner body with the captured
+    // env frozen at mint — two lenses from one factory stay distinct.
+    #[test]
+    fn factories_vend_closures_with_frozen_captures() {
+        let state = temp_state();
+        crate::init_project(&state).unwrap();
+        crate::write_file(
+            &state,
+            "main.py",
+            "def make_adder(n: int) -> callable:\n    def add(x: int) -> int:\n        \"\"\"Add the frozen offset.\"\"\"\n        return x + n\n    return capability(add)\n",
+        )
+        .unwrap();
+        deploy(&state).unwrap();
+        block_on(async {
+            let served = Rc::new(load_served(&state).unwrap().unwrap());
+            assert_eq!(served.synth.closure_ifaces.len(), 1, "site in the CGR");
+            let served_cell: ServedCell = Rc::new(RefCell::new(Some(served.clone())));
+            let server = ScriptServer {
+                state_dir: state.clone(),
+                self_cell: Rc::new(RefCell::new(None)),
+                served: served_cell,
+            };
+            let hook: Box<dyn capnp::private::capability::ClientHook> =
+                Box::new(capnp_rpc::local::Client::new(server));
+            let set = darude_monty_driver::CapSet::new();
+            set.add_with_schema(Some("lib"), served.synth.interface_id, hook, &served.synth.cgr)
+                .unwrap();
+            let out = darude_monty_driver::drive(
+                "a = await lib.make_adder(n=10)\nb = await lib.make_adder(n=100)\nr1 = await a.add(x=5)\nr2 = await b.add(x=5)\nstr(r1[\"result\"]) + \"/\" + str(r2[\"result\"])\n"
+                    .into(),
+                Rc::new(set),
+                Vec::new(),
+            )
+            .await;
+            assert!(out.ok, "error: {}", out.error);
+            assert_eq!(out.result, "15/105", "two lenses, distinct frozen envs");
         });
         let _ = std::fs::remove_dir_all(&state);
     }

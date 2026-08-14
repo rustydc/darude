@@ -295,6 +295,22 @@ def scoped_notes(prefix):
 `scoped_notes("projects/darude/")` mints a notebook lens narrowed to
 one folder — attenuation as an *expression*, not a grant-row edit.
 
+*(As built:)* reification is a **source-to-source transform**, not
+interpreter surgery — `capability(read)` rewrites at run time to a
+host call carrying the env as a dict literal, computed by static
+free-variable analysis (ruff, the same parser Monty compiles with;
+`closures.rs`). Three semantics follow. **Capture is by value**: only
+names bound in the enclosing function's frame are captured, frozen at
+mint — counters belong in `storage`. **Code is late-bound**: names
+resolving to module scope or the stash re-resolve on every call, and
+a closure call re-extracts its body from the *active* deployment, so
+redeploying the factory upgrades every outstanding closure. **The
+wire shape is bite one's**: a factory declares `-> callable` and
+answers the OpaqueCap triple; the closure's single-method interface
+rides the project CGR, so the membrane introspects it like any vended
+function cap. Deferred: closures minting closures, and capturing a
+sibling nested def (both loud deploy-time errors).
+
 **Transparent middleware** — a project `implements:` a known interface
 and intercepts generically via the executor's `forward` builtin:
 
