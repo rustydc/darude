@@ -148,14 +148,34 @@ assert d['result'] == '42/OK!!!', d['result']
 echo "PASS: cross-grain calls return typed results (42/OK!!!)"
 
 # --- the calls audit on the synthesized interface -------------------
+# (double/shout sit at ordinals 1/2: the reserved getFunction vend
+# holds ordinal 0 on every synthesized interface.)
 AUDIT=$(api "http://localhost:$PORT/api/audit")
 echo "$AUDIT" | python3 -c "
 import json,sys
 rows = [e for e in json.load(sys.stdin) if e.get('interface') == '$IFACE']
 ops = {e.get('operation') for e in rows}
-assert any('#0' in o for o in ops) and any('#1' in o for o in ops), ops
+assert any('#1' in o for o in ops) and any('#2' in o for o in ops), ops
 " || { echo "FAIL: no per-ordinal audit rows on $IFACE"; exit 1; }
 echo "PASS: per-ordinal audit rows on the synthesized interface"
+
+# --- scripted delegation bite one: getFunction sub-caps -------------
+# The vend crosses the membrane as a result cap (child caretaker), the
+# driver reifies the OpaqueCap triple into a callable, and an unknown
+# name answers found=false → None.
+app "file?name=main.py" -X PUT --data-binary 'f = await lib.getFunction(name="double")
+missing = await lib.getFunction(name="nope")
+d = await f.double(n=8)
+str(d["result"]) + "/" + str(missing is None)
+' >/dev/null
+RUN=$(app run -X POST)
+echo "$RUN" | python3 -c "
+import json,sys
+d = json.load(sys.stdin)
+assert d['ok'], d
+assert d['result'] == '16/True', d['result']
+" || { echo "FAIL: getFunction sub-cap leg: $RUN"; exit 1; }
+echo "PASS: getFunction vends a live single-function cap across grains (16/True)"
 
 # --- live redeploy: delete double, keep shout — no restart ----------
 lib "file?name=main.py" -X PUT --data-binary 'def shout(text: str) -> str:
@@ -174,6 +194,10 @@ assert any('\`double\`' in w for w in d['warnings']), d['warnings']
 # schema, whose placeholder has empty params) or server-side (the
 # placeholder message, when the marshal happens to succeed). shout
 # serves the NEW body — no re-offer, no restart.
+app "file?name=main.py" -X PUT --data-binary 'd = await lib.double(n=21)
+s = await lib.shout(text="ok")
+str(d["result"]) + "/" + s["result"]
+' >/dev/null
 RUN=$(app run -X POST)
 echo "$RUN" | python3 -c "
 import json,sys

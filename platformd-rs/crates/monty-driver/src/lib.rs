@@ -193,6 +193,34 @@ impl CapSet {
         })
     }
 
+    /// Register a cap that arrived WITH its schema bytes inline (the
+    /// OpaqueCap result convention — see `opaque_triple_to_monty`):
+    /// load the bytes, name it, store it. Returns the new handle, or
+    /// None when the schema doesn't introspect.
+    fn register_inline(
+        &self,
+        hook: Box<dyn ClientHook>,
+        interface_id: u64,
+        schema_bytes: &[u8],
+    ) -> Option<u64> {
+        if !schema_bytes.is_empty() {
+            self.cache.load(schema_bytes).ok()?;
+        }
+        let iface = self.cache.interface(interface_id).ok()?;
+        let name = self.allocator.borrow_mut().assign(None, &self.cache, interface_id);
+        let mut caps = self.caps.borrow_mut();
+        let handle = caps.len() as u64;
+        self.schemas_by_id.borrow_mut().insert(interface_id, schema_bytes.to_vec());
+        caps.push(InjectedCap {
+            name,
+            hook,
+            interface_id,
+            iface,
+            schema_bytes: schema_bytes.to_vec(),
+        });
+        Some(handle)
+    }
+
     /// Try to register a cap returned by a method dispatch. Looks up
     /// its schema bytes (from `schemas_by_id` if a sibling cap of the
     /// same interface was already loaded, otherwise from the
@@ -825,13 +853,67 @@ fn value_to_monty(v: &Value, caps: &CapSet) -> MontyObject {
                 }
             }
         }
-        Value::Struct(fields) => MontyObject::Dict(DictPairs::from(
-            fields
-                .iter()
-                .map(|(k, v)| (MontyObject::String(k.clone()), value_to_monty(v, caps)))
-                .collect::<Vec<_>>(),
-        )),
+        Value::Struct(fields) => {
+            // The OpaqueCap result convention: a struct of exactly
+            // (one cap field, interfaceId, schema [, found]) is a cap
+            // traveling WITH its schema — reify it into the callable
+            // object itself rather than a dict the script can't use.
+            if let Some(obj) = opaque_triple_to_monty(fields, caps) {
+                return obj;
+            }
+            MontyObject::Dict(DictPairs::from(
+                fields
+                    .iter()
+                    .map(|(k, v)| (MontyObject::String(k.clone()), value_to_monty(v, caps)))
+                    .collect::<Vec<_>>(),
+            ))
+        }
     }
+}
+
+/// Recognize the OpaqueCap RESULT convention
+/// (docs/tool-calling-conventions.md): a struct whose fields are
+/// exactly one capability-valued field plus `interfaceId` (UInt64) and
+/// `schema` (Data), optionally `found` (Bool) — the shape `Self.get`
+/// and capscript's `getFunction` answer. The inline schema is loaded
+/// and the cap registered under `interfaceId`, so the script receives
+/// the callable object directly; `found == false` becomes `None`.
+/// Returns None (no reification) for any other struct shape, including
+/// a triple whose schema won't introspect — those fall through to the
+/// plain dict conversion.
+fn opaque_triple_to_monty(fields: &[(String, Value)], caps: &CapSet) -> Option<MontyObject> {
+    let mut cap: Option<&darude_runtime::introspect::CapRef> = None;
+    let mut iface_id: Option<u64> = None;
+    let mut schema: Option<&[u8]> = None;
+    let mut found = true;
+    for (k, v) in fields {
+        match (k.as_str(), v) {
+            ("interfaceId", Value::UInt(n)) => iface_id = Some(*n),
+            ("interfaceId", Value::Int(n)) => iface_id = Some(*n as u64),
+            ("schema", Value::Data(d)) => schema = Some(d),
+            ("found", Value::Bool(b)) => found = *b,
+            // A null cap slot (the not-found shape) reads as Null.
+            (_, Value::Null) => {}
+            (_, Value::Cap(c)) if cap.is_none() => cap = Some(c),
+            _ => return None,
+        }
+    }
+    // `interfaceId` is the marker field. The not-found shape carries
+    // no cap and no schema at all — null POINTER fields are dropped by
+    // the dynamic struct read — so check `found` before requiring them.
+    let iface_id = iface_id?;
+    if !found {
+        return Some(MontyObject::None);
+    }
+    let (schema, cap) = (schema?, cap?);
+    let handle = caps.register_inline(cap.add_ref(), iface_id, schema)?;
+    let name = caps
+        .caps
+        .borrow()
+        .get(handle as usize)
+        .map(|inj| inj.name.clone())
+        .unwrap_or_else(|| "cap".into());
+    Some(cap_dataclass(&name, handle))
 }
 
 #[cfg(test)]
@@ -1060,6 +1142,47 @@ print("hello from script")
         assert!(out.ok, "error: {}", out.error);
         assert_eq!(out.result, "200");
         assert!(out.stdout.contains("hello from script"), "stdout: {:?}", out.stdout);
+    }
+
+    #[test]
+    fn opaque_triple_results_reify_to_callables() {
+        // The OpaqueCap result convention: (cap, interfaceId, schema,
+        // found) structs become the callable object itself; found=false
+        // becomes None; anything else is left for the dict conversion.
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let set = CapSet::new();
+            let web: web_fetch_v1::Client = capnp_rpc::new_client(StubWeb);
+            let (id, bytes) = darude_wire::schema_for_interface("web.fetch.v1").unwrap();
+            let triple = vec![
+                (
+                    "cap".to_string(),
+                    Value::Cap(darude_runtime::introspect::CapRef::new(
+                        web.into_client_hook(),
+                        0,
+                    )),
+                ),
+                ("interfaceId".to_string(), Value::UInt(id)),
+                ("schema".to_string(), Value::Data(bytes.to_vec())),
+                ("found".to_string(), Value::Bool(true)),
+            ];
+            let obj = opaque_triple_to_monty(&triple, &set).expect("reified");
+            assert!(matches!(obj, MontyObject::Dataclass { .. }), "{obj:?}");
+            assert_eq!(set.caps.borrow().len(), 1, "registered in the cap set");
+
+            let not_found = vec![
+                ("cap".to_string(), Value::Null),
+                ("interfaceId".to_string(), Value::UInt(0)),
+                ("schema".to_string(), Value::Data(Vec::new())),
+                ("found".to_string(), Value::Bool(false)),
+            ];
+            assert!(matches!(opaque_triple_to_monty(&not_found, &set), Some(MontyObject::None)));
+
+            // A plain struct result is NOT the convention shape.
+            let plain = vec![("a".to_string(), Value::Int(1))];
+            assert!(opaque_triple_to_monty(&plain, &set).is_none());
+        });
     }
 
     #[test]

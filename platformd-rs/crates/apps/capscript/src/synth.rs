@@ -35,6 +35,13 @@ use capnp::schema_capnp::{code_generator_request, node, type_, value};
 use capnp::serialize;
 use std::collections::BTreeMap;
 
+/// The reserved delegation method every synthesized interface carries
+/// (docs/capscript.md, "scripted delegation"): `getFunction(name)`
+/// vends a single-function cap. Reserved in the LEDGER like a normal
+/// method (ordinal 0 on a fresh project) so its ordinal is stable
+/// forever; a user function may not take this name.
+pub const GET_FUNCTION: &str = "getFunction";
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum PyTy {
     Str,
@@ -228,11 +235,16 @@ fn derive_id(parts: &[&str]) -> u64 {
 pub struct Synthesized {
     pub interface_id: u64,
     /// Serialized CodeGeneratorRequest: the interface + its
-    /// param/result structs + sourceInfo docs. What
-    /// `SessionProvides::add_with_schema` ships.
+    /// param/result structs + one single-method interface per live
+    /// function (the getFunction vend targets) + sourceInfo docs.
+    /// What `SessionProvides::add_with_schema` ships.
     pub cgr: Vec<u8>,
     /// The updated ordinal ledger to persist (append-only).
     pub ordinals: BTreeMap<String, u16>,
+    /// Live function name → its single-method interface id. The same
+    /// CGR carries these nodes, so a consumer that loaded the project
+    /// schema can already introspect a vended function cap.
+    pub fn_ifaces: BTreeMap<String, u64>,
 }
 
 /// One method's field layout, shared by param and result structs.
@@ -333,11 +345,24 @@ pub fn synthesize(
     ledger: &BTreeMap<String, u16>,
     fns: &[FnSig],
 ) -> capnp::Result<Synthesized> {
+    if fns.iter().any(|f| f.name == GET_FUNCTION) {
+        return Err(capnp::Error::failed(format!(
+            "`{GET_FUNCTION}` is a reserved method name (the delegation vend) — \
+             rename the function"
+        )));
+    }
     // Assign ordinals: existing names keep theirs; new names append in
     // declaration order. Names in the ledger but no longer defined
-    // stay — placeholders keep later ordinals stable.
+    // stay — placeholders keep later ordinals stable. The reserved
+    // getFunction vend claims its slot first (ordinal 0 on a fresh
+    // project; appended like any new method on a pre-reservation
+    // ledger).
     let mut ordinals = ledger.clone();
     let mut next = ordinals.values().copied().max().map(|m| m + 1).unwrap_or(0);
+    if !ordinals.contains_key(GET_FUNCTION) {
+        ordinals.insert(GET_FUNCTION.to_string(), next);
+        next += 1;
+    }
     for f in fns {
         if !ordinals.contains_key(&f.name) {
             ordinals.insert(f.name.clone(), next);
@@ -364,11 +389,18 @@ pub fn synthesize(
     let file_id = derive_id(&[key, "file"]);
     let file_display = format!("capscript:{key}");
     let iface_display = format!("{file_display}:Main");
+    // One single-method interface per LIVE function — what getFunction
+    // vends. Ids derive from (key, name), so a function keeps its
+    // interface id across redeploys; a deleted function's id simply
+    // drops out of the CGR (outstanding caps answer the placeholder).
+    let fn_ifaces: BTreeMap<String, u64> =
+        fns.iter().map(|f| (f.name.clone(), derive_id(&[key, &f.name, "fn"]))).collect();
 
     let mut msg = capnp::message::Builder::new_default();
     let mut cgr: code_generator_request::Builder = msg.init_root();
-    // Nodes: file + interface + 2 structs per method.
-    let n_nodes = 2 + 2 * count;
+    // Nodes: file + interface + 2 structs per method + 1 interface per
+    // live function.
+    let n_nodes = 2 + 2 * count + fn_ifaces.len();
     {
         let mut nodes = cgr.reborrow().init_nodes(n_nodes as u32);
         // File node with the interface nested under it.
@@ -400,6 +432,24 @@ pub fn synthesize(
         }
         // Param/result structs.
         for (o, name) in name_by_ordinal.iter().enumerate() {
+            if name == GET_FUNCTION {
+                // The vend's structs carry types beyond the PyTy
+                // palette (a cap + the OpaqueCap triple): hand-built.
+                build_struct(
+                    nodes.reborrow().get((2 + 2 * o) as u32),
+                    derive_id(&[key, name, "params"]),
+                    iface_id,
+                    &format!("{iface_display}.{name}$params"),
+                    &[("name".to_string(), PyTy::Str)],
+                );
+                build_get_function_results(
+                    nodes.reborrow().get((2 + 2 * o + 1) as u32),
+                    derive_id(&[key, name, "results"]),
+                    iface_id,
+                    &format!("{iface_display}.{name}$results"),
+                );
+                continue;
+            }
             let (params, ret): (Vec<(String, PyTy)>, Vec<(String, PyTy)>) = match by_ordinal[o] {
                 Some(f) => (
                     f.params.clone(),
@@ -423,25 +473,123 @@ pub fn synthesize(
                 &ret,
             );
         }
+        // Single-method interfaces, one per live function: the honest
+        // "you may call exactly this" schema a vended function cap
+        // serves. The method reuses the project method's param/result
+        // struct ids — one layout, two views.
+        for (i, (name, fid)) in fn_ifaces.iter().enumerate() {
+            let mut inode = nodes.reborrow().get((2 + 2 * count + i) as u32);
+            inode.set_id(*fid);
+            inode.set_display_name(&format!("{file_display}:Fn.{name}"));
+            inode.set_scope_id(file_id);
+            let iface = inode.init_interface();
+            let mut methods = iface.init_methods(1);
+            let mut m = methods.reborrow().get(0);
+            m.set_name(name);
+            m.set_code_order(0);
+            m.set_param_struct_type(derive_id(&[key, name, "params"]));
+            m.set_result_struct_type(derive_id(&[key, name, "results"]));
+        }
     }
     // sourceInfo: docstrings as method member docs (the same channel
     // schema-docs injects for .capnp sources — one consumer surface).
+    // The project interface gets one entry; each function interface
+    // repeats its function's docstring on its single method.
     {
-        let mut si = cgr.init_source_info(1);
-        let mut e = si.reborrow().get(0);
-        e.set_id(iface_id);
-        let mut members = e.init_members(count as u32);
-        for (o, name) in name_by_ordinal.iter().enumerate() {
-            if let Some(doc) = by_ordinal[o].and_then(|f| f.doc.as_deref()) {
-                members.reborrow().get(o as u32).set_doc_comment(doc);
+        let mut si = cgr.init_source_info(1 + fn_ifaces.len() as u32);
+        {
+            let mut e = si.reborrow().get(0);
+            e.set_id(iface_id);
+            let mut members = e.init_members(count as u32);
+            for (o, name) in name_by_ordinal.iter().enumerate() {
+                if name == GET_FUNCTION {
+                    members.reborrow().get(o as u32).set_doc_comment(
+                        "Vend a live cap for the single deployed function `name` — \
+                         delegation without sharing the whole project. `found` is \
+                         false when no live function carries that name; \
+                         `interfaceId` + `schema` package the cap for lowering.",
+                    );
+                } else if let Some(doc) = by_ordinal[o].and_then(|f| f.doc.as_deref()) {
+                    members.reborrow().get(o as u32).set_doc_comment(doc);
+                }
             }
-            let _ = name;
+        }
+        for (i, (name, fid)) in fn_ifaces.iter().enumerate() {
+            let mut e = si.reborrow().get(1 + i as u32);
+            e.set_id(*fid);
+            if let Some(doc) =
+                fns.iter().find(|f| &f.name == name).and_then(|f| f.doc.as_deref())
+            {
+                e.init_members(1).get(0).set_doc_comment(doc);
+            }
         }
     }
 
     let mut bytes = Vec::new();
     serialize::write_message(&mut bytes, &msg)?;
-    Ok(Synthesized { interface_id: iface_id, cgr: bytes, ordinals })
+    Ok(Synthesized { interface_id: iface_id, cgr: bytes, ordinals, fn_ifaces })
+}
+
+/// The getFunction result struct: the OpaqueCap triple plus `found` —
+/// the same shape `Self.get` returns, which the Monty driver
+/// recognizes and reifies into a callable object. Layout, hand-
+/// computed like build_struct's: pointers `fn`@0, `schema`@1; data
+/// `interfaceId` word 0, `found` bit 64 (word 1).
+fn build_get_function_results(mut nb: node::Builder, id: u64, scope: u64, display: &str) {
+    nb.set_id(id);
+    nb.set_display_name(display);
+    nb.set_scope_id(scope);
+    let mut st = nb.init_struct();
+    st.set_data_word_count(2);
+    st.set_pointer_count(2);
+    st.set_is_group(false);
+    st.set_discriminant_count(0);
+    let mut fl = st.init_fields(4);
+    // fn :Capability (anyPointer/unconstrained/capability on the wire).
+    {
+        let mut f = fl.reborrow().get(0);
+        f.set_name("fn");
+        f.set_code_order(0);
+        f.reborrow().init_ordinal().set_explicit(0);
+        let mut slot = f.init_slot();
+        slot.set_offset(0);
+        slot.reborrow()
+            .init_type()
+            .init_any_pointer()
+            .init_unconstrained()
+            .set_capability(());
+        slot.init_default_value().init_any_pointer();
+    }
+    {
+        let mut f = fl.reborrow().get(1);
+        f.set_name("interfaceId");
+        f.set_code_order(1);
+        f.reborrow().init_ordinal().set_explicit(1);
+        let mut slot = f.init_slot();
+        slot.set_offset(0);
+        slot.reborrow().init_type().set_uint64(());
+        slot.init_default_value().set_uint64(0);
+    }
+    {
+        let mut f = fl.reborrow().get(2);
+        f.set_name("schema");
+        f.set_code_order(2);
+        f.reborrow().init_ordinal().set_explicit(2);
+        let mut slot = f.init_slot();
+        slot.set_offset(1);
+        slot.reborrow().init_type().set_data(());
+        slot.init_default_value().set_data(b"");
+    }
+    {
+        let mut f = fl.reborrow().get(3);
+        f.set_name("found");
+        f.set_code_order(3);
+        f.reborrow().init_ordinal().set_explicit(3);
+        let mut slot = f.init_slot();
+        slot.set_offset(64);
+        slot.reborrow().init_type().set_bool(());
+        slot.init_default_value().set_bool(false);
+    }
 }
 
 /// Deploy-time evolution lint: warnings for changes that break
@@ -542,12 +690,28 @@ def no_doc(data: bytes, ratio: float):
         let s = synthesize("proj-1", &BTreeMap::new(), &fns).unwrap();
 
         // Loads into the standard cache; methods come back with docs.
+        // The reserved getFunction vend claims ordinal 0.
         let cache = SchemaCache::new();
         cache.load(&s.cgr).unwrap();
         let iface = cache.interface(s.interface_id).unwrap();
-        assert_eq!(iface.methods.len(), 3);
+        assert_eq!(iface.methods.len(), 4);
+        assert_eq!(iface.methods[0].name, GET_FUNCTION);
+        assert!(iface.method(GET_FUNCTION).unwrap().doc.as_deref().unwrap().contains("delegation"));
         let greet = iface.method("greet").expect("greet");
         assert_eq!(greet.doc.as_deref(), Some("Say hello `count` times."));
+
+        // Each live function got its single-method interface in the
+        // SAME CGR, method docs riding along.
+        assert_eq!(s.fn_ifaces.len(), 3);
+        let fn_iface = cache.interface(s.fn_ifaces["greet"]).unwrap();
+        assert_eq!(fn_iface.methods.len(), 1);
+        assert_eq!(fn_iface.methods[0].name, "greet");
+        assert_eq!(fn_iface.methods[0].doc.as_deref(), Some("Say hello `count` times."));
+        assert_eq!(
+            fn_iface.methods[0].param_type_id,
+            greet.param_type_id,
+            "one layout, two views"
+        );
 
         // Lowers to a tool def through the shared path.
         let param_schema = cache.struct_schema(greet.param_type_id).unwrap();
@@ -584,24 +748,39 @@ def no_doc(data: bytes, ratio: float):
     fn ordinals_are_append_only_and_placeholders_hold_slots() {
         let v1 = enumerate_functions("def a():\n    return 1\n\ndef b():\n    return 2\n");
         let s1 = synthesize("p", &BTreeMap::new(), &v1).unwrap();
-        assert_eq!(s1.ordinals["a"], 0);
-        assert_eq!(s1.ordinals["b"], 1);
-        // v2 deletes `a`, adds `c`: b keeps ordinal 1, a's slot survives
-        // as a placeholder, c appends at 2.
+        assert_eq!(s1.ordinals[GET_FUNCTION], 0, "the vend reserves ordinal 0");
+        assert_eq!(s1.ordinals["a"], 1);
+        assert_eq!(s1.ordinals["b"], 2);
+        // v2 deletes `a`, adds `c`: b keeps ordinal 2, a's slot survives
+        // as a placeholder, c appends at 3.
         let v2 = enumerate_functions("def b():\n    return 2\n\ndef c():\n    return 3\n");
         let s2 = synthesize("p", &s1.ordinals, &v2).unwrap();
-        assert_eq!(s2.ordinals["b"], 1);
-        assert_eq!(s2.ordinals["c"], 2);
+        assert_eq!(s2.ordinals["b"], 2);
+        assert_eq!(s2.ordinals["c"], 3);
         assert_eq!(s2.interface_id, s1.interface_id, "id stable across deploys");
         let cache = SchemaCache::new();
         cache.load(&s2.cgr).unwrap();
         let iface = cache.interface(s2.interface_id).unwrap();
-        assert_eq!(iface.methods.len(), 3);
-        assert_eq!(iface.methods[0].name, "a", "placeholder holds ordinal 0");
-        assert_eq!(iface.methods[1].name, "b");
-        assert_eq!(iface.methods[2].name, "c");
+        assert_eq!(iface.methods.len(), 4);
+        assert_eq!(iface.methods[0].name, GET_FUNCTION);
+        assert_eq!(iface.methods[1].name, "a", "placeholder holds its ordinal");
+        assert_eq!(iface.methods[2].name, "b");
+        assert_eq!(iface.methods[3].name, "c");
+        // Deleted `a` vends no function interface; live b/c do.
+        assert!(!s2.fn_ifaces.contains_key("a"));
+        assert!(s2.fn_ifaces.contains_key("b") && s2.fn_ifaces.contains_key("c"));
         // Evolution lint calls out the deletion.
         let warnings = evolution_lint(&s1.ordinals, &v1, &v2);
         assert!(warnings.iter().any(|w| w.contains("`a`")), "{warnings:?}");
+    }
+
+    #[test]
+    fn get_function_is_a_reserved_name() {
+        let fns = enumerate_functions("def getFunction(name: str):\n    return name\n");
+        let err = match synthesize("p", &BTreeMap::new(), &fns) {
+            Err(e) => e,
+            Ok(_) => panic!("reserved name must be rejected"),
+        };
+        assert!(err.to_string().contains("reserved"), "{err}");
     }
 }

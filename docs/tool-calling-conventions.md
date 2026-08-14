@@ -65,6 +65,16 @@ interface WebFetchV1 {
    by `json_to_value`. Caps inside params/results lower to **cap-ref
    strings** (e.g. `cap://rustpad` — handle-named, stable across turns;
    see docs/agent-tool-stability.md), never inline objects.
+3. **The OpaqueCap result shape.** A result struct of exactly one
+   capability field plus `interfaceId :UInt64` and `schema :Data`
+   (optionally `found :Bool`) is a cap traveling *with its schema* —
+   `Self.get` and capscript's `getFunction` both answer it. Surfaces
+   that can hold live caps reify it: the Monty driver loads the inline
+   schema, registers the cap, and hands the script **the callable
+   object itself** (`None` when `found` is false) instead of a dict
+   (`opaque_triple_to_monty`, crates/monty-driver). Note the wire drops
+   null pointer fields, so a not-found answer reads back as just
+   `interfaceId`/`found` — `interfaceId` is the marker field.
 
 ## At a glance
 

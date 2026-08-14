@@ -181,6 +181,8 @@ pub struct Served {
     /// ordinal → signature; None = placeholder (deleted function).
     pub by_ordinal: Vec<Option<FnSig>>,
     pub iface_name: String,
+    /// The reserved delegation vend's ordinal (synth::GET_FUNCTION).
+    pub get_function_ordinal: u16,
 }
 
 /// Build the serving state from the active deployment, or None before
@@ -200,7 +202,10 @@ pub fn load_served(state_dir: &Path) -> Result<Option<Served>> {
     for f in &fns {
         by_ordinal[synth.ordinals[&f.name] as usize] = Some(f.clone());
     }
-    Ok(Some(Served { synth, cache, by_ordinal, iface_name: st.iface_name }))
+    // From synth.ordinals, not st.ledger: synthesize reserves the vend
+    // even on a ledger persisted before it existed.
+    let get_function_ordinal = synth.ordinals[synth::GET_FUNCTION];
+    Ok(Some(Served { synth, cache, by_ordinal, iface_name: st.iface_name, get_function_ordinal }))
 }
 
 /// The raw capnp server: dispatches synthesized-interface calls into
@@ -220,7 +225,7 @@ impl capnp::capability::Server for ScriptServer {
         interface_id: u64,
         method_id: u16,
         params: capnp::capability::Params<capnp::any_pointer::Owned>,
-        mut results: capnp::capability::Results<capnp::any_pointer::Owned>,
+        results: capnp::capability::Results<capnp::any_pointer::Owned>,
     ) -> capnp::capability::DispatchCallResult {
         use capnp::capability::{DispatchCallResult, Promise};
         let Some(served) = self.served.borrow().clone() else {
@@ -237,6 +242,17 @@ impl capnp::capability::Server for ScriptServer {
                 false,
             );
         }
+        if method_id == served.get_function_ordinal {
+            let promise = get_function(
+                served,
+                self.state_dir.clone(),
+                self.self_cell.clone(),
+                self.served.clone(),
+                params,
+                results,
+            );
+            return DispatchCallResult::new(promise, false);
+        }
         let Some(Some(sig)) = served.by_ordinal.get(method_id as usize).cloned() else {
             return DispatchCallResult::new(
                 Promise::err(capnp::Error::unimplemented(
@@ -245,53 +261,177 @@ impl capnp::capability::Server for ScriptServer {
                 false,
             );
         };
-        let state_dir = self.state_dir.clone();
-        let self_cell = self.self_cell.clone();
-        let promise = Promise::from_future(async move {
-            let iface = served
-                .cache
-                .interface(served.synth.interface_id)
-                .map_err(|e| capnp::Error::failed(e.to_string()))?;
-            let m = iface
-                .method(&sig.name)
-                .ok_or_else(|| capnp::Error::failed("method not in schema".into()))?;
-            let param_schema = served
-                .cache
-                .struct_schema(m.param_type_id)
-                .ok_or_else(|| capnp::Error::failed("param schema".into()))?;
-            let result_schema = served
-                .cache
-                .struct_schema(m.result_type_id)
-                .ok_or_else(|| capnp::Error::failed("result schema".into()))?;
-            // Read the wire params into a neutral Value.
-            let args = {
-                let p = params.get()?;
-                let dyn_reader = p.get_dynamic(param_schema)?;
-                darude_runtime::introspect::struct_to_value(dyn_reader)
-                    .map_err(|e| capnp::Error::failed(e.to_string()))?
-            };
-            let rec = run_function(&self_cell, &state_dir, &sig, args).await;
-            if !rec.0.ok {
-                return Err(capnp::Error::failed(format!(
-                    "{}: {}",
-                    sig.name,
-                    if rec.0.error.is_empty() { &rec.0.result } else { &rec.0.error }
-                )));
-            }
-            // Marshal the return into the typed single-field result
-            // struct; on a shape mismatch fall back to the text repr.
-            let value = coerce_result(sig.ret, rec.0.result_value, &rec.0.result);
-            let out = darude_runtime::introspect::Value::struct_of([(
-                "result".to_string(),
-                value,
-            )]);
-            let mut builder = results.get().init_dynamic(result_schema)?;
-            darude_runtime::introspect::value_to_struct(&mut builder, &out)
-                .map_err(|e| capnp::Error::failed(e.to_string()))?;
-            Ok(())
-        });
+        let promise =
+            serve_function_call(served, sig, self.state_dir.clone(), self.self_cell.clone(), params, results);
         DispatchCallResult::new(promise, false)
     }
+}
+
+/// A vended single-function cap (docs/capscript.md, "scripted
+/// delegation" bite one): serves ONE live function under its own
+/// single-method interface id. Holds the shared ServedCell, so a live
+/// redeploy applies immediately — the new body serves, and a function
+/// deleted from the project answers with the placeholder error, same
+/// contract as the project interface.
+pub struct FunctionServer {
+    pub state_dir: PathBuf,
+    pub self_cell: SelfCell,
+    pub served: ServedCell,
+    pub fn_name: String,
+}
+
+impl capnp::capability::Server for FunctionServer {
+    fn dispatch_call(
+        &mut self,
+        interface_id: u64,
+        method_id: u16,
+        params: capnp::capability::Params<capnp::any_pointer::Owned>,
+        results: capnp::capability::Results<capnp::any_pointer::Owned>,
+    ) -> capnp::capability::DispatchCallResult {
+        use capnp::capability::{DispatchCallResult, Promise};
+        let fail = |e: capnp::Error| DispatchCallResult::new(Promise::err(e), false);
+        let Some(served) = self.served.borrow().clone() else {
+            return fail(capnp::Error::failed("no active deployment".into()));
+        };
+        let Some(&fid) = served.synth.fn_ifaces.get(&self.fn_name) else {
+            return fail(capnp::Error::unimplemented(format!(
+                "function `{}` was removed from this project (placeholder slot)",
+                self.fn_name
+            )));
+        };
+        if interface_id != fid || method_id != 0 {
+            return fail(capnp::Error::unimplemented(format!(
+                "this cap serves exactly one function (`{}`)",
+                self.fn_name
+            )));
+        }
+        let ord = served.synth.ordinals[&self.fn_name] as usize;
+        let Some(Some(sig)) = served.by_ordinal.get(ord).cloned() else {
+            return fail(capnp::Error::failed("function not in serving state".into()));
+        };
+        let promise =
+            serve_function_call(served, sig, self.state_dir.clone(), self.self_cell.clone(), params, results);
+        capnp::capability::DispatchCallResult::new(promise, false)
+    }
+}
+
+/// The getFunction vend: look the name up among LIVE functions, mint a
+/// FunctionServer cap, and answer with the OpaqueCap triple (+found) —
+/// the same shape Self.get returns, which the Monty driver reifies
+/// into a callable object. The schema shipped is the project CGR (it
+/// already contains the function's interface node).
+fn get_function(
+    served: Rc<Served>,
+    state_dir: PathBuf,
+    self_cell: SelfCell,
+    served_cell: ServedCell,
+    params: capnp::capability::Params<capnp::any_pointer::Owned>,
+    mut results: capnp::capability::Results<capnp::any_pointer::Owned>,
+) -> capnp::capability::Promise<(), capnp::Error> {
+    use darude_runtime::introspect::{CapRef, Value};
+    capnp::capability::Promise::from_future(async move {
+        let (param_schema, result_schema) =
+            method_schemas(&served, synth::GET_FUNCTION)?;
+        let name = {
+            let p = params.get()?;
+            let dyn_reader = p.get_dynamic(param_schema)?;
+            darude_runtime::introspect::struct_to_value(dyn_reader)
+                .map_err(|e| capnp::Error::failed(e.to_string()))?
+                .get("name")
+                .and_then(|v| v.as_str().map(|s| s.to_string()))
+                .unwrap_or_default()
+        };
+        let out = match served.synth.fn_ifaces.get(&name) {
+            Some(&fid) => {
+                let hook: Box<dyn capnp::private::capability::ClientHook> =
+                    Box::new(capnp_rpc::local::Client::new(FunctionServer {
+                        state_dir,
+                        self_cell,
+                        served: served_cell,
+                        fn_name: name.clone(),
+                    }));
+                Value::struct_of([
+                    ("fn".to_string(), Value::Cap(CapRef::new(hook, fid))),
+                    ("interfaceId".to_string(), Value::UInt(fid)),
+                    ("schema".to_string(), Value::Data(served.synth.cgr.clone())),
+                    ("found".to_string(), Value::Bool(true)),
+                ])
+            }
+            None => Value::struct_of([("found".to_string(), Value::Bool(false))]),
+        };
+        let mut builder = results.get().init_dynamic(result_schema)?;
+        darude_runtime::introspect::value_to_struct(&mut builder, &out)
+            .map_err(|e| capnp::Error::failed(e.to_string()))?;
+        Ok(())
+    })
+}
+
+/// Param/result schemas for a method of the project interface. Vended
+/// function caps reuse the project method's struct ids, so this serves
+/// both dispatch paths.
+fn method_schemas(
+    served: &Served,
+    method: &str,
+) -> Result<(capnp::schema::StructSchema, capnp::schema::StructSchema), capnp::Error> {
+    let iface = served
+        .cache
+        .interface(served.synth.interface_id)
+        .map_err(|e| capnp::Error::failed(e.to_string()))?;
+    let m = iface
+        .method(method)
+        .ok_or_else(|| capnp::Error::failed("method not in schema".into()))?;
+    let param_schema = served
+        .cache
+        .struct_schema(m.param_type_id)
+        .ok_or_else(|| capnp::Error::failed("param schema".into()))?;
+    let result_schema = served
+        .cache
+        .struct_schema(m.result_type_id)
+        .ok_or_else(|| capnp::Error::failed("result schema".into()))?;
+    Ok((param_schema, result_schema))
+}
+
+/// Dispatch one live function: read the wire params via the
+/// synthesized schema, run the body through the Monty driver, marshal
+/// the typed result. Shared by the project server and vended
+/// single-function caps.
+fn serve_function_call(
+    served: Rc<Served>,
+    sig: FnSig,
+    state_dir: PathBuf,
+    self_cell: SelfCell,
+    params: capnp::capability::Params<capnp::any_pointer::Owned>,
+    mut results: capnp::capability::Results<capnp::any_pointer::Owned>,
+) -> capnp::capability::Promise<(), capnp::Error> {
+    capnp::capability::Promise::from_future(async move {
+        let (param_schema, result_schema) = method_schemas(&served, &sig.name)?;
+        // Read the wire params into a neutral Value.
+        let args = {
+            let p = params.get()?;
+            let dyn_reader = p.get_dynamic(param_schema)?;
+            darude_runtime::introspect::struct_to_value(dyn_reader)
+                .map_err(|e| capnp::Error::failed(e.to_string()))?
+        };
+        let rec = run_function(&self_cell, &state_dir, &sig, args).await;
+        if !rec.0.ok {
+            return Err(capnp::Error::failed(format!(
+                "{}: {}",
+                sig.name,
+                if rec.0.error.is_empty() { &rec.0.result } else { &rec.0.error }
+            )));
+        }
+        // Marshal the return into the typed single-field result
+        // struct; on a shape mismatch fall back to the text repr.
+        let value = coerce_result(sig.ret, rec.0.result_value, &rec.0.result);
+        let out = darude_runtime::introspect::Value::struct_of([(
+            "result".to_string(),
+            value,
+        )]);
+        let mut builder = results.get().init_dynamic(result_schema)?;
+        darude_runtime::introspect::value_to_struct(&mut builder, &out)
+            .map_err(|e| capnp::Error::failed(e.to_string()))?;
+        Ok(())
+    })
 }
 
 /// Coerce a function's returned value into its annotated result type,
@@ -423,7 +563,8 @@ mod tests {
         let served = load_served(&state).unwrap().expect("served");
         let src = assemble_active(&state, &load_state(&state)).unwrap();
         assert!(src.contains("n * 2"), "active is the frozen v1");
-        assert_eq!(served.by_ordinal.len(), 1);
+        assert_eq!(served.by_ordinal.len(), 2, "getFunction slot + double");
+        assert_eq!(served.get_function_ordinal, 0);
         // Second deploy picks up head; id and ordinals stable.
         let d2 = deploy(&state).unwrap();
         assert_eq!(d2.version, 2);
@@ -486,6 +627,74 @@ mod tests {
             // The serving run landed in the log, tagged.
             let runs = crate::read_runs(&state, 5);
             assert!(runs[0].result.contains("[greet]"), "{}", runs[0].result);
+        });
+        let _ = std::fs::remove_dir_all(&state);
+    }
+
+    // Bite one of scripted delegation, end to end THROUGH the Monty
+    // driver: a consumer script calls getFunction on the project cap,
+    // receives the single-function cap reified as a callable (the
+    // OpaqueCap result convention), and awaits it. Also proves the
+    // vend answers found=false for unknown names, and that the vended
+    // cap serves exactly its one function.
+    #[test]
+    fn get_function_vends_a_callable_single_function_cap() {
+        let state = temp_state();
+        crate::init_project(&state).unwrap();
+        crate::write_file(
+            &state,
+            "main.py",
+            "def double(n: int) -> int:\n    \"\"\"Twice n.\"\"\"\n    return n * 2\n\ndef shout(text: str) -> str:\n    return text.upper()\n",
+        )
+        .unwrap();
+        deploy(&state).unwrap();
+        block_on(async {
+            let mk_set = || {
+                let served = Rc::new(load_served(&state).unwrap().unwrap());
+                let served_cell: ServedCell = Rc::new(RefCell::new(Some(served.clone())));
+                let server = ScriptServer {
+                    state_dir: state.clone(),
+                    self_cell: Rc::new(RefCell::new(None)),
+                    served: served_cell,
+                };
+                let hook: Box<dyn capnp::private::capability::ClientHook> =
+                    Box::new(capnp_rpc::local::Client::new(server));
+                let set = darude_monty_driver::CapSet::new();
+                set.add_with_schema(Some("lib"), served.synth.interface_id, hook, &served.synth.cgr)
+                    .unwrap();
+                Rc::new(set)
+            };
+            let out = darude_monty_driver::drive(
+                "f = await lib.getFunction(name=\"double\")\n(await f.double(n=21))[\"result\"]\n"
+                    .into(),
+                mk_set(),
+                Vec::new(),
+            )
+            .await;
+            assert!(out.ok, "error: {}", out.error);
+            assert_eq!(out.result, "42");
+
+            let out = darude_monty_driver::drive(
+                "(await lib.getFunction(name=\"nope\")) is None".into(),
+                mk_set(),
+                Vec::new(),
+            )
+            .await;
+            assert!(out.ok, "error: {}", out.error);
+            assert_eq!(out.result, "True", "unknown name answers found=false → None");
+
+            // The vended cap is single-function: calling the OTHER
+            // function through it fails (the schema doesn't even
+            // declare it — the honest single-method interface).
+            let out = darude_monty_driver::drive(
+                "f = await lib.getFunction(name=\"double\")\ntry:\n    await f.shout(text=\"x\")\n    r = \"no error\"\nexcept Exception as e:\n    r = \"denied: \" + str(e)\nr"
+                    .into(),
+                mk_set(),
+                Vec::new(),
+            )
+            .await;
+            assert!(out.ok, "error: {}", out.error);
+            assert!(out.result.contains("denied:"), "result: {}", out.result);
         });
         let _ = std::fs::remove_dir_all(&state);
     }
