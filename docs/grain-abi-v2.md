@@ -1,0 +1,509 @@
+# Grain ABI v2: two subjects, one delivery, five interfaces
+
+Status: design. Written after the scripted-delegation work
+(docs/capscript.md bites one–three) surfaced the same seams from three
+directions — offer provenance, `Self.announce`, and the saved-closure
+attribution wart. This doc is the record of a long design conversation
+that kept *deleting* things; the shape below is what refused to be
+deleted. Companions: docs/self-discovery.md (which this subsumes and
+finishes), docs/durable-held-caps.md and docs/membrane-completion.md
+(whose machinery this keeps, verbatim, behind a smaller surface),
+docs/tool-calling-conventions.md (whose OpaqueCap triple this demotes).
+
+## Why
+
+v1 grew four ways to move the same two facts around:
+
+- **"grain G serves interface N"** travels as a side effect of every
+  session handshake (`read_provided_list` → `interface_schemas`), AND
+  via `Self.announce`, AND implicitly via manifest `api:` — three
+  writers, no retraction, name-keyed with first-registrant-wins
+  provenance that mis-shapes every shared interface (three grains
+  serving `restorable.v1` = one owner and two tolerated "steal"
+  errors).
+- **"principal P holds cap C"** travels as a `requires:` push at every
+  handshake (re-resolved per session, per principal), AND as powerbox
+  offer rows pulled through `Self.held()`, AND as spawn grants
+  re-projected into slots — the same grant rows, projected three ways,
+  with `RebindRequires` nudging cached sessions whenever any
+  projection went stale.
+
+On top of that, the platform's per-cap surfaces (`Introspectable`,
+`Persistent`, `Taggable`) are schema mixins each interface opts into —
+so synthesized interfaces (capscript) fake them or lack them — while
+the membrane actually *implements* them generically anyway. And caps
+that cross the wire hand-carry their schemas (the OpaqueCap triple)
+because a bare cap can't describe itself.
+
+Each mechanism is locally reasonable. Together they are the same few
+ideas, refracted. v2 is those ideas stated once.
+
+## The ontology
+
+Five nouns, one job each:
+
+- A **row** is authority. Grants (who holds what, under which rights,
+  parented how) and claims (who serves what) are broker rows. Rows are
+  durable; everything live is a projection of them and can be rebuilt
+  from them at any time. *The row is the delivery* — nothing is ever
+  "sent" to a grain; rows are written and projections catch up.
+- A **principal** is a node in the authority graph: it holds edges,
+  grants edges onward, has an identity and an owner. Users are
+  principals. Principals explore and prune their tree through the
+  `Principal` interface.
+- A **grain** is a machine: a sandboxed process with wiring (slots),
+  sessions, and served interfaces. Grains are configured, not
+  reflective.
+- A **cap** is one edge in a holder's hand. Every platform-tracked cap
+  answers the membrane-implemented `Cap` interface — describe,
+  attenuate, save, drop — regardless of what its schema declares.
+- An **embodiment** is a grain that embodies a principal — literally:
+  a grain holding a `Principal` cap, requested through an ordinary
+  slot. There is no flag, no mode, no second ABI. Possession of the
+  handle is the mark, and it is grantable, refusable, and severable
+  like any authority.
+
+Grist is a machine without judgment: two slots, no `Principal`, never
+enumerates anything. Basic-chat is both machine and principal: an
+`llm` slot for wiring, a `tools` slot for its working set, and a
+`principal` slot because its whole job is judgment over what it holds.
+A user is a principal without a machine. One ABI covers all three.
+
+## Lifecycle: the grain dials in
+
+One `platform.sock` per grain, bind-mounted into the run dir (the
+established pattern — egress sockets already work this way). The grain
+boots holding exactly one thing: that socket. Possession of it IS the
+bootstrap capability — nothing listens on the grain side, nothing
+trusts a dialer.
+
+When — and only when — its initialization is done, the grain dials and
+registers:
+
+    bootstrap.registerGrain(grain) -> (ctl, slots)
+
+**The register call arriving IS readiness.** Not socket-existence, not
+a handshake retry loop, not `ready_secs` heuristics: the grain
+declares readiness by performing it, at exactly the moment it is true.
+The supervisor's readiness watcher becomes an accept plus a deadline.
+Connection drop is grain-gone; re-dial after a wake is re-registration
+and carries a fresh slot snapshot, which is the entire
+hibernation-resync protocol.
+
+Sessions are **objects, not connections**: the platform calls
+`grain.initSession(...)` over the one registered connection and holds
+the returned `Session` cap. Session churn is object creation; eviction
+is dropping a reference; nothing re-dials. (Trade-off, accepted: a
+wedged grain event loop stalls all its sessions at once — but they
+share the grain's single LocalSet either way, so per-session
+connections were isolation theater.)
+
+## The interfaces
+
+```capnp
+# ---- the dial-in ---------------------------------------------------
+
+interface Bootstrap {
+  # Readiness, by definition. The returned ctl is the MACHINE's
+  # platform handle; the slot list is the current wiring snapshot
+  # (rows projected once, at the sync point — diffs follow as
+  # callbacks while the registration lives).
+  registerGrain @0 (grain :Grain) -> (ctl :GrainCtl, slots :List(SlotBinding));
+}
+
+# ---- grain-implemented ---------------------------------------------
+
+interface Grain {
+  # Serving context. principal/rights are DATA about who is calling —
+  # render their view, enforce app logic — never an authority channel.
+  # Session death = the platform dropping the returned cap.
+  initSession @0 (principal :PrincipalInfo, rights :List(Text)) -> (session :Session);
+
+  # Wiring diffs. Fired while the registration lives; a hibernated
+  # grain misses them and reconciles from the snapshot at its next
+  # registerGrain. Rows are the truth; these are notifications.
+  slotBound   @1 (binding :SlotBinding) -> ();
+  slotRevoked @2 (slot :Text, label :Text) -> ();
+}
+
+interface Session {
+  # The pull that replaced the provides list. Nothing is snapshotted,
+  # so nothing goes stale: an interface announced a moment ago is
+  # servable on the next get. There is no rebind nudge because there
+  # is nothing to re-deliver.
+  get @0 (interface :Text) -> (cap :Capability, found :Bool);
+}
+
+# ---- platform-implemented ------------------------------------------
+
+interface GrainCtl {
+  # The machine's half of the registry: assert / retract what this
+  # grain serves. announce is the claims table's ONLY writer (the
+  # compiled wire schemas are the degenerate case — claims made at
+  # platformd's own build). Same rules as today's Self.announce:
+  # provenance is the caller, same name+id replaces bytes (schema
+  # evolution on redeploy).
+  announce @0 (name :Text, interfaceId :UInt64, schema :Data) -> ();
+  retract  @1 (name :Text) -> ();
+}
+
+interface Principal {
+  # Explore a principal's tree. The SAME interface serves an embodied
+  # grain's judgment loop and the shell's capabilities page — a user
+  # is a principal whose client happens to be the shell.
+  whoami  @0 () -> (info :PrincipalInfo);
+  held    @1 () -> (entries :List(Entry));       # my in-edges, atomically
+  granted @2 () -> (edges :List(GrantedEdge));   # my rooted subtree (NEW: v1
+                                                 # could sever it, never see it)
+  restore @3 (token :Text) -> (cap :Capability, found :Bool);
+  sever   @4 (target :Capability) -> ();         # prune an edge I granted
+  observe @5 (target :Capability, observer :Observer,
+              capture :Bool, gate :Bool) -> ();
+
+  struct Entry { desc @0 :Desc; schema @1 :Data; cap @2 :Capability; }
+}
+
+# ---- membrane-implemented: every platform-tracked cap ---------------
+# No schema ever declares this. The caretaker intercepts the interface
+# id on every wrapped cap, so it is true by construction — synthesized
+# interfaces included, third parties can't get it wrong. Retires the
+# Introspectable / Persistent / Taggable mixins.
+
+interface Cap {
+  # Self-description, answered from the grant row + claims table — no
+  # grain wakes. A bare cap is enough on any wire; the OpaqueCap
+  # triple (cap + interfaceId + schema) survives only as a receiver-
+  # side cache, never as protocol.
+  describe @0 () -> (desc :Desc, schema :Data);
+
+  # Narrowed child of the edge you hold: rights must be a subset of
+  # THIS grant's rights — attenuation never crosses a vocabulary,
+  # because rights only mean anything inside the interface that
+  # declared them. tag is attribution ("alice"), subsuming
+  # Taggable.withTag. Child parents under this grant: severing you
+  # severs it. Declarative attenuation; capscript closures remain the
+  # programmable kind.
+  attenuate @1 (rights :List(Text), tag :Text) -> (cap :Capability);
+
+  # Durability. Holder-facing save always returns a real platform
+  # token; the eager crossing probe, recreate keys, and restorable
+  # rebuild (docs/durable-held-caps.md, capscript bite three) are
+  # unchanged behind it.
+  save   @2 () -> (token :Text, policy :WakeupPolicy, name :Text);
+  forget @3 (token :Text) -> ();
+
+  # Renounce the edge YOU hold. Always safe (authority-reducing),
+  # needs no right. The dual of Principal.sever, which prunes edges
+  # you GRANTED. Two verbs so the audit log never conflates them.
+  drop @4 () -> ();
+}
+
+# ---- shared shapes --------------------------------------------------
+
+# The description of one held edge — the row's projection, whoever is
+# asking. Desc is cheap and inlines everywhere (audit views, powerbox
+# UI); schema bytes ride NEXT to it, big and repeated without apology
+# (no dedup lists, no hashes — see "decisions decided small").
+struct Desc {
+  label       @0 :Text;
+  interface   @1 :Text;
+  interfaceId @2 :UInt64;
+  rights      @3 :List(Text);
+  source      @4 :Source;        # grant | saved
+  offerer     @5 :Text;
+  tag         @6 :Text;
+  slot        @7 :Text;          # "" = unslotted (runtime-acquired)
+}
+enum Source { grant @0; saved @1; }
+
+struct SlotBinding { slot @0 :Text; label @1 :Text; cap @2 :Capability; }
+
+struct PrincipalInfo {
+  id      @0 :Text;    # instance id, or user id
+  name    @1 :Text;    # display
+  kind    @2 :Kind;    # user | grain | anonymous
+  owner   @3 :Text;    # owning user, for grain principals
+  package @4 :Text;    # "" for users
+  enum Kind { user @0; grain @1; anonymous @2; }
+}
+```
+
+Unchanged supporting cast: `Trigger`, `Observer`, `WakeupPolicy`, the
+managers (`Spawn`, `Schedule`, `Shelf`, …), and the grain-side rebuild
+contract — with one cleanup: `persistent.capnp`'s dual-role `token`
+splits. Holder-facing `Cap.save` always returns a platform token;
+the provider-facing recreate contract becomes an explicit
+`Recreatable.key() -> (objectId, policy, name)` that the membrane's
+eager probe calls, and `Restorable.restore(objectId)` rebuilds from.
+"Token sometimes means objectId" ends.
+
+Field typing note: cap-valued fields are declared bare `:Capability`
+everywhere. In capnp a cast is not an operation — pointers are
+untyped, calls carry `(interfaceId, ordinal)`, and the receiver either
+serves or answers unimplemented — so there is no privileged base type
+to downcast from. The membrane guarantee ("every platform cap also
+answers `Cap`") lives in this doc and in client sugar: dynamic
+surfaces (Monty, agent lowering, console) already treat one object as
+many interfaces; typed Rust gets a `Held<T>` wrapper in darude-runtime
+exposing `.client()` (the interface facet) and `.edge()` (the `Cap`
+facet) off one value. No `getInterface` round trip that returns the
+cap you're already holding.
+
+## Slots: the one delivery mechanism
+
+Every user-visible delivery is an offer targeting a **declared slot**:
+pick grain → pick slot → label. A slot is a typed *purpose* — the same
+`llm.chat.v1` cap means different things dropped into grist's `llm`
+slot ("my provider") versus its `tools` slot ("a formula tool"). The
+old stash-share is not removed so much as reified: a `many:` slot
+(conventionally named `tools`, but "tools" is culture, not platform
+magic — the platform knows `many:` slots, never the string) IS the
+stash with a name, a declaration, and the same share flow as
+everything else. `offer.rs`'s existing fork — bind-a-slot vs "the tool
+channel, a plain stash grant" — is deleted by making the second branch
+an instance of the first.
+
+Delivery semantics, in full: an offer writes a grant row carrying
+`(slot, label)`. If the grain is registered, `slotBound` fires — a
+typed diff. If it is hibernated, nothing fires; the next
+`registerGrain` returns the full current snapshot. Snapshot at the
+sync point, diffs while live, rows as truth: no delivery queue, no
+redelivery state, no rebind nudge. Typed slots are validated against
+their declared interface at offer time (the declaration is the
+consent); `many:` untyped slots accept anything (an optional
+offer-review hook is deferred — see open questions).
+
+Spawn-time wiring and cluster `from:` bindings were always rows with
+logical names; they are slot bindings already and change only in
+vocabulary.
+
+**What slots deliver includes the platform's own managers.** Spawn,
+schedule, shelf are platform-served caps wired through slots like any
+dependency — exactly as v1's `requires:` delivered them, minus the
+per-session re-resolution. A backup grain declares a `schedule` slot
+without being an inch more "embodied" for it; a user's principal holds
+spawn with no grain anywhere (installing is spawning).
+
+**The unslotted residue.** Authority a grain *acquired* rather than
+was *given* — a cap returned from a call, a saved token restored, a
+spawned child's handle — has no slot. It appears in `held()` with
+`slot = ""` and is never a share target. Slots organize what others
+put in your hands; `held()` additionally shows what you picked up
+yourself. Only embodiments accumulate this residue, and they
+re-enumerate anyway.
+
+## Two idioms, worked
+
+**Grist (machine only).** Declares `llm` (typed, singular) and `tools`
+(`many:`). Implements `slotBound`/`slotRevoked`: llm binding → swap
+provider; tools binding → register `TOOLS.<label>` for formulas,
+revocation → formulas error cleanly. Needs the callbacks for liveness
+(a formula referencing `TOOLS.summarize` starts resolving the moment
+the binding lands). Never calls `held()`. Never holds a `Principal`.
+The *sharer* curates: placing a cap in the tools slot IS the act of
+making it a tool.
+
+**Basic-chat (machine + principal).** Declares `principal`, `llm`,
+`tools`. The agent re-runs `held()` each turn and *judges* — what it
+holds is not what it exposes; the lowering choice is its intelligence.
+Slot callbacks are optional UX ("a new tool appeared" mid-
+conversation); correctness never depends on them because the pull
+happens per turn. The *grain* curates.
+
+The idioms compose across grains: an embodiment attenuates a cap out
+of its own tree (`sheet.attenuate(rights=["read"], tag="grist")`, or a
+capscript closure lens) and offers it into another grain's tools slot.
+Embodied judgment upstream, mechanical lowering downstream, one grant
+row between them.
+
+## The registry: claims, and who may write them
+
+One table: **claims**, keyed `(grain, name) → (interfaceId, bytes,
+updated_at)`. Multiple grains claiming `restorable.v1` is the normal
+case, not a tolerated error — the first-registrant-wins guard is
+deleted, not patched. The offer-pin check ("does this grain serve
+that name") becomes a primary-key lookup. Wire-known interfaces stop
+being re-registered by every grain that serves them: the compiled
+registry is their claim, made at platformd's build; a grain's runtime
+claim for them carries the serving fact and no bytes.
+
+**`announce` is the only writer.** Claims are authenticated assertions
+by the serving grain (the `GrainCtl` is per-grain; the claim can't be
+forged). Bytes observed in flight — an inline triple, a relayed
+describe — are data someone showed you and never touch the registry.
+`retract` gives the fact a lifecycle; nothing accretes forever.
+
+Everything else is a **read facade over the same rows**: `describe()`
+for one edge in hand; `held()` as *bulk describe* — one atomic
+snapshot, because lowering a tool set from N independent point reads
+can assemble a set that never existed (a concurrent revoke between
+describes); direct table reads for the platform's own internals (the
+membrane resolving a forward is platformd reading its own claims —
+it does not phone itself). Same bytes, three doors, one writer.
+
+The interface id names a **type lineage**, not a bytes version —
+capnp ids are deliberately stable across compatible evolution, which
+is precisely what makes capscript's live redeploy work. So id is for
+dispatch; the bytes on a claim (or frozen onto a sturdy ref at save
+time) are for description; and nothing anywhere compares schemas to
+authorize anything. Schema bytes are description, never authority.
+
+## Attribution
+
+There is no per-session authority projection. The rejected design —
+a session-scoped Principal whose `get` auto-attenuates by the
+session's rights — died on principle: rights are declared per
+interface, so "read" on a notebook and "read" on an LLM share a
+spelling, not a meaning, and automatic cross-cap attenuation would
+require a universal rights vocabulary that does not exist. Attribution
+and attenuation are **explicit acts on one grant's own vocabulary**:
+
+- A grain acting for a session's principal tags the edge it uses:
+  `llm.attenuate(tag = session.principal)` — one visible line, one
+  tagged child row, honest audit. (The `withTag` machinery, renamed.)
+- Ingress-derived acts-as (attributing by the causality the platform
+  can see itself: whose HTTP request, whose session call) remains the
+  planned refinement, unchanged by this doc — it is attribution where
+  it is *verifiable*, which grain self-report never is.
+
+## Invariants
+
+1. **The row is the delivery.** Offers, wiring, spawn grants, saves:
+   all writes; projections (snapshots, callbacks, caretakers) catch
+   up. A hibernated grain misses only notifications, never facts.
+2. **`announce` is the claims table's only writer.** All reads —
+   `describe`, `held`, internal query — are facades over it.
+3. **The membrane implements `Cap` on every tracked cap.** Schemas
+   never declare platform surfaces; synthesized interfaces get the
+   full surface with zero synthesis work.
+4. **Attenuation subsets one grant's own rights.** Never translated,
+   never automatic, never cross-vocabulary.
+5. **Attribution is explicit (tag) or ingress-derived; never
+   ambient.** No API's meaning depends on which invisible binding of
+   it you hold.
+6. **Readiness is registration.** The grain performs it; the platform
+   observes it.
+7. **Dispatch is `(interfaceId, ordinal)`; bytes are description.**
+   No schema comparison ever authorizes anything.
+8. **Embodiment is possession of a `Principal` cap**, requested via a
+   slot, grantable and severable. No flags, no modes, no second ABI.
+9. **Nothing platform-special about "tools".** The platform knows
+   `many:` slots; names are culture.
+10. **Push notifies, pull reads.** Callbacks are diffs over rows;
+    every consumer can reconstruct from a snapshot; correctness never
+    depends on having heard a notification.
+
+## Decisions decided small (so nobody re-litigates them by accident)
+
+- **No schema dedup, no hashes.** `held()` inlines bytes per entry;
+  redundant bytes on a unix socket are cheap, and the protocol stays
+  negotiation-free. The one hot path (capscript re-enumerating per
+  run) is fine today; if profiling ever disagrees, a *private*
+  consumer cache is invisible to the wire. Saved caps freeze the
+  bytes themselves onto the sturdy ref at save time — self-contained,
+  no dangling reference.
+- **No `getInterface` on `Cap`.** A wire method returning the cap you
+  already hold, implying a checked conversion nobody performs. A
+  checked cast is `describe()` + compare — real information, already
+  there.
+- **`drop` vs `sever` stay two verbs.** Renouncing an edge you hold
+  (always safe, no right) and pruning an edge you granted
+  (rights-gated) must never share an audit word.
+- **`Desc` is one struct, used by both doors.** `Entry` is literally
+  `(Desc, schema, cap)`; a field added to `Desc` appears in point and
+  bulk reads automatically. Description is small and repeats; bytes
+  are big and ride alongside.
+
+## Graveyard
+
+Each corpse, with cause of death:
+
+- **`platformHandshake` / `handshake` as distinct methods, and the
+  `platform_channels` side-map** — the platform channel was an
+  ordinary session with the grain as principal, plus policies
+  (eviction exemption) that become predicates on the one pool.
+- **`requires:` end to end** (manifest slots as *delivery*, the
+  resolver, `RequiredCap`, per-session re-push) — rows were already
+  the truth; slots return as declarations + snapshot + diffs, without
+  the second projection.
+- **The provides/exports lists and their reader** — replaced by
+  `Session.get` pull + `announce`. Nothing snapshotted, nothing
+  stale.
+- **`RebindRequires`** — existed to poke stale snapshots. No
+  snapshots, no pokes.
+- **`Self`** — split along its real seam: tree ops to `Principal`
+  (which users share), serving ops to `GrainCtl`, delivery to slots.
+- **"Darude", the everything-cap** — this design's own intermediate
+  junk drawer. Emptied by the split above; deleted before birth.
+- **`Introspectable` / `Persistent` / `Taggable` mixins** — partial,
+  opt-in spellings of what the membrane guarantees universally as
+  `Cap`.
+- **The OpaqueCap triple as protocol** — demoted to receiver-side
+  cache; a bare cap self-describes.
+- **`Self.watch`, then `authorityChanged`** — session-scoped
+  subscription, then its replacement; both obsoleted when slot diffs
+  covered every delivery and embodiments pull per turn anyway.
+- **Stash-share as a distinct flow** — reified as `many:` slots;
+  `offer.rs`'s slot/tool-channel fork closes.
+- **First-registrant-wins provenance** — wrong-shaped for shared
+  names; claims are per-(grain, name).
+- **Socket-existence readiness + `ready_secs` heuristics** —
+  registration is readiness.
+- **`persistent.capnp`'s dual-role token** — split into `Cap.save`
+  (platform token) and `Recreatable.key` (recreate bytes).
+
+## Open questions
+
+- **`granted()`'s shape.** The subtree can be large and the shell
+  wants a tree view; flat list vs. cursor vs. depth-limited walk.
+  Decide when the shell actually moves onto it.
+- **Offer review for `many:` slots.** Typed slots consent by
+  declaration; untyped slots might want a `reviewOffer` hook
+  (validate/rename/refuse at offer time — advisory, row still the
+  delivery). Additive; defer until a grain wants it.
+- **`PrincipalInfo` for `initSession`** — how much identity a serving
+  grain gets about its caller (display name lookup? just id + kind?).
+  Privacy-flavored; decide with a real multi-user consumer.
+- **Saved caps and slots** — should `save()` optionally target a slot
+  ("save into tools"), or is unslotted residue + explicit re-offer
+  enough? Current lean: the residue is fine.
+- **Wedged-grain containment** — sessions-as-objects share one
+  connection; if a pathological grain needs per-session isolation
+  back, that's a supervisor policy (kill + re-register), not an ABI
+  change. Watch, don't pre-build.
+
+## Migration
+
+Five bites, each shippable and testable alone, ordered so every bite
+survives the next. Run v1 and v2 side by side: grain-side, both ABIs
+live behind `darude-runtime`'s `serve_sessions` seam (a v2 grain dials
+and registers; a v1 grain binds and listens); platform-side, the
+supervisor speaks whichever the grain's runtime speaks. Convert
+first-party grains one at a time; delete v1 when the last one moves.
+
+1. **Claims.** Re-key `interface_schemas` → claims `(grain, name)`;
+   `announce`/`retract` become the only writers; `read_provided_list`
+   stops writing (shimmed behind a warning first); wire-known
+   interfaces stop shipping bytes; the steal-guard dies. Capscript
+   announces its fn/closure sub-interfaces under derived names —
+   which fixes the saved-closure attribution wart from bite three as
+   a side effect.
+2. **Membrane `Cap`.** New caretaker interception arm (`describe`,
+   `attenuate` generalizing tagged-children, `save`/`forget`
+   relocating Persistent, `drop`); driver's universal methods on cap
+   dataclasses (`lens.save()` from scripts); `Held<T>` sugar;
+   `Self.get`/`getFunction` results keep the triple as compat cache.
+3. **Dial-in.** `platform.sock` + `Bootstrap.registerGrain`;
+   readiness = registration for v2 grains; `Session.get` pull
+   replaces the provides list; sessions become objects. The
+   supervisor's poll-and-retry readiness path remains only for v1
+   grains.
+4. **Slots.** Slot-targeted offers only; `many:` slots for
+   chat/capscript (`tools`); `slotBound`/`slotRevoked`; the
+   stash-share UI and `offer.rs`'s fork close; managers move from
+   requires-delivery to slot wiring.
+5. **Principal.** `principal.v1` as a slot; `whoami`/`held`/`granted`;
+   the shell's capabilities and audit pages move onto `Principal`
+   (proving the users-are-principals claim); `Self` deleted;
+   graveyard swept (mixins out of schemas, `watch`, the v1 handshake
+   methods, `RebindRequires`) when the last v1 grain converts.
