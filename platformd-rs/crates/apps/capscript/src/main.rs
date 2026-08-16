@@ -566,6 +566,7 @@ fn main() -> Result<()> {
                 many: true,
                 doc: "capabilities scripts can call by label".into(),
             }],
+            ..Default::default()
         };
         tokio::task::spawn_local(async move {
             if let Err(e) = darude_runtime::sessions::serve_grain(factory, profile).await {
