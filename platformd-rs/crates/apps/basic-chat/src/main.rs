@@ -1626,35 +1626,15 @@ fn broadcast_all(subscribers: &Rc<RefCell<Vec<Subscriber>>>, event: &str, data: 
     subscribers.borrow_mut().retain(|s| s.tx.send(frame.clone()).is_ok());
 }
 
-/// AcceptCap server. Each accept() call pushes one StashedCap onto
-/// the shared stash. The chat's send-message handler reads the
-/// stash on every turn and forwards it as the agent() tools list.
-/// The `Self.watch` callback (migration step 5, RebindRequires): fired on an
-/// authority change, it re-pulls the grain's vendable requires bindings from
-/// Self — `llm` and `delegate` (AppCtx::refresh_requires) — instead of waiting
-/// for the platform to evict + re-handshake. A live cap the grain hands to
-/// `Self.watch`; empty Persistent (it is never saved — the platform fires it
-/// directly while connected).
-struct RefreshTrigger {
-    app: AppCtx,
-}
-impl darude_wire::persistent_capnp::persistent::Server for RefreshTrigger {}
-impl darude_wire::trigger_v1_capnp::trigger::Server for RefreshTrigger {
-    fn trigger(
-        &mut self,
-        _: darude_wire::trigger_v1_capnp::trigger::TriggerParams,
-        _: darude_wire::trigger_v1_capnp::trigger::TriggerResults,
-    ) -> Promise<(), capnp::Error> {
-        let app = self.app.clone();
-        Promise::from_future(async move {
-            app.refresh_requires().await;
-            // Authority changed — the tool stash is a projection of
-            // held authority, so re-project it too (new offers appear,
-            // severed tools disappear, SSE keeps the panel live).
-            app.sync_stash_from_self().await;
-            Ok(())
-        })
-    }
+/// Slot wiring changed (slotBound/slotRevoked through the profile) —
+/// re-pull the live bindings and re-project the tool stash. The
+/// panel's SSE liveness; correctness is the per-turn pull either way.
+/// (Self.watch's successor — graveyard stage 2.)
+async fn on_wiring_changed(app: AppCtx) {
+    app.refresh_requires().await;
+    // The tool stash is a projection of held authority — re-project
+    // (new offers appear, severed tools disappear, SSE stays live).
+    app.sync_stash_from_self().await;
 }
 
 /// subagent.v1 server — the CHILD side of a spawn. The parent holds
@@ -3843,22 +3823,10 @@ fn main() -> Result<()> {
                     // per-turn "enumerate Self, lower" tool sourcing.
                     if let Some(sc) = requires.take::<self_::Client>("self") {
                         *ctx_for_factory.self_cap.borrow_mut() = Some(sc.clone());
-                        // Subscribe to authority changes so a severed/rebound
-                        // `llm` backend is re-pulled reactively (migration
-                        // step 5): the platform fires RefreshTrigger, which
-                        // re-pulls the binding via Self. RebindRequires stays
-                        // live as the fallback. Registered per platform
-                        // handshake (self-healing: a stale watch's callback
-                        // dies with its session and deregisters). Best-effort.
-                        let cb: darude_wire::trigger_v1_capnp::trigger::Client =
-                            capnp_rpc::new_client(RefreshTrigger {
-                                app: ctx_for_factory.clone(),
-                            });
-                        let mut wreq = sc.watch_request();
-                        wreq.get().set_cb(cb);
-                        if let Err(e) = wreq.send().promise.await {
-                            tracing::warn!("self.watch register: {e}");
-                        }
+                        // (Self.watch is graveyard — wiring diffs arrive
+                        // as slotBound/slotRevoked through the profile's
+                        // on_slots_changed below, and the per-turn pulls
+                        // are the correctness path regardless.)
                         // Prime the tool stash from Self BEFORE the
                         // handshake completes: a spawned child's tools
                         // (stash grants minted at spawn) must be in
@@ -3892,6 +3860,7 @@ fn main() -> Result<()> {
         // re-runs held() per turn — the pull is correctness, slot
         // callbacks are UX.
         let principal_cell = ctx.principal.clone();
+        let ctx_for_slots = ctx.clone();
         let profile = darude_runtime::sessions::GrainProfile {
             slots: vec![darude_runtime::sessions::SlotDecl {
                 name: "tools".into(),
@@ -3906,6 +3875,15 @@ fn main() -> Result<()> {
                 let embodied = hook.is_some();
                 *principal_cell.borrow_mut() = hook;
                 tracing::info!(embodied, "basic-chat: registered");
+            })),
+            // Self.watch's successor (graveyard stage 2): the platform
+            // pushes slotBound/slotRevoked diffs; each one re-pulls
+            // bindings + re-projects the tool stash for SSE liveness.
+            on_slots_changed: Some(Rc::new(move |ev| {
+                tracing::info!(slot = %ev.slot, label = %ev.label, bound = ev.bound,
+                    "basic-chat: wiring changed");
+                let app = ctx_for_slots.clone();
+                tokio::task::spawn_local(on_wiring_changed(app));
             })),
         };
         tokio::task::spawn_local(async move {

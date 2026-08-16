@@ -308,6 +308,29 @@ impl SessionPool {
         self.v2_grains.borrow().contains_key(grain_id)
     }
 
+    /// Best-effort `Grain.slotRevoked` push to a registered grain —
+    /// the sever-side twin of the offer path's slotBound push. Fire
+    /// and forget: rows are the truth, a missed diff reconciles at
+    /// the next pull; an unregistered grain simply gets nothing.
+    pub fn push_slot_revoked(&self, grain_id: &str, slot: &str, label: &str) {
+        let Some(hook) = self.v2_grain(grain_id) else { return };
+        let grain: darude_wire::grain_v2_capnp::grain::Client =
+            capnp::capability::FromClientHook::new(hook);
+        let mut req = grain.slot_revoked_request();
+        {
+            let mut b = req.get();
+            b.set_slot(slot);
+            b.set_label(label);
+        }
+        let grain_id = grain_id.to_string();
+        let slot = slot.to_string();
+        tokio::task::spawn_local(async move {
+            if let Err(e) = req.send().promise.await {
+                tracing::debug!(grain = %grain_id, slot = %slot, "slotRevoked push: {e}");
+            }
+        });
+    }
+
     /// Get an existing session or open a new one. Ensures the grain
     /// is running first (via `starter`), then dials its session.sock
     /// and performs the SessionBootstrap.handshake.

@@ -381,12 +381,16 @@ async fn run() -> Result<()> {
                         .await;
                         let _ = respond.send(result);
                     }
-                    state::SupervisorCmd::EvictSessions { instance_id } => {
-                        // Evict only — cached sessions ran their
-                        // factory against the old rows and must lapse;
-                        // the next use re-opens LAZILY over the v2
-                        // registration. The v1-era eager re-handshake
-                        // is graveyard (docs/grain-abi-v2.md).
+                    state::SupervisorCmd::EvictSessions { instance_id, revoked_binding } => {
+                        // Push the slotRevoked diff FIRST (the send
+                        // queues on the registered connection before
+                        // eviction touches anything), then evict —
+                        // cached sessions ran their factory against
+                        // the old rows and must lapse; the next use
+                        // re-opens LAZILY over the v2 registration.
+                        if let Some((slot, label)) = revoked_binding {
+                            sup.sessions().push_slot_revoked(&instance_id, &slot, &label);
+                        }
                         sup.sessions().evict_grain(&instance_id);
                     }
                     state::SupervisorCmd::QuiesceInstance { instance_id, respond } => {

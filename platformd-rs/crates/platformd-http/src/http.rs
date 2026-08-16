@@ -5292,15 +5292,17 @@ async fn route_sever_capability(
     if !user.is_admin {
         return err(StatusCode::FORBIDDEN, "admin only");
     }
-    // Requires-bound rows (logical set) feed session handshakes; note
-    // the holder before severing so we can re-handshake it after.
-    let requires_holder: Option<String> = state
+    // Slot-bound rows (logical set) feed live consumers; note the
+    // holder AND the binding (slot, label) before severing so the
+    // handler can push the slotRevoked diff and evict.
+    let bound: Option<(String, String, Option<String>)> = state
         .db
-        .with(|c| -> Result<Option<String>> {
+        .with(|c| -> Result<Option<(String, String, Option<String>)>> {
             Ok(c.query_row(
-                "SELECT subject_id FROM capabilities WHERE id = ?1 AND logical IS NOT NULL",
+                "SELECT subject_id, logical, offer_label
+                 FROM capabilities WHERE id = ?1 AND logical IS NOT NULL",
                 rusqlite::params![cap_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .ok())
         })
@@ -5308,12 +5310,16 @@ async fn route_sever_capability(
         .flatten();
     match state.broker.sever(&cap_id, &format!("by user {}", user.handle)) {
         Ok(_) => {
-            // A severed requires binding must leave the holder's live
-            // sessions, not just its future ones: evict + re-handshake
-            // so the grain's factory re-runs minus the revoked cap.
-            if let (Some(holder), Some(tx)) = (requires_holder, state.supervisor_tx.as_ref()) {
+            // A severed slot binding must leave the holder's live view,
+            // not just its future ones: push the best-effort
+            // slotRevoked diff and evict so the next factory run sees
+            // the broker's current truth.
+            if let (Some((holder, slot, label)), Some(tx)) = (bound, state.supervisor_tx.as_ref())
+            {
+                let label = label.filter(|l| !l.is_empty()).unwrap_or_else(|| slot.clone());
                 let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::EvictSessions {
                     instance_id: holder,
+                    revoked_binding: Some((slot, label)),
                 });
             }
             json(StatusCode::OK, serde_json::json!({"ok": true}))

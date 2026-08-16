@@ -120,7 +120,17 @@ pub enum SupervisorCmd {
     /// current truth. (The v1-era eager re-handshake is graveyard —
     /// docs/grain-abi-v2.md; RebindRequires was this command's name
     /// when it still reopened.) Fire-and-forget; rows are durable.
-    EvictSessions { instance_id: String },
+    ///
+    /// `revoked_binding` — Some((slot, label)) when the change was a
+    /// SEVER of a slot-bound grant: the handler pushes the best-effort
+    /// `Grain.slotRevoked` diff to a registered grain before evicting,
+    /// so a live consumer (a chat's tool list, grist's formula table)
+    /// reacts without polling. Rows stay the truth; a missed push
+    /// reconciles at the next pull.
+    EvictSessions {
+        instance_id: String,
+        revoked_binding: Option<(String, String)>,
+    },
     /// Console: list the introspectable methods (with param JSON
     /// schemas) of the interfaces a grain provides. Pure schema work,
     /// but runs on the LocalSet because SchemaCache is !Send. The HTTP

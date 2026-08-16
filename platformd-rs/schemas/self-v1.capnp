@@ -56,16 +56,12 @@ interface Self extends(Intro.Introspectable) {
   # compile-time knowledge of the type.
   get @1 (label :Text) -> (cap :Capability, interfaceId :UInt64, schema :Data, found :Bool);
 
-  # Subscribe to authority changes: `cb` is fired (coalesced) whenever a
-  # cap is granted to this principal or a cap is revoked node-wide, so
-  # the holder re-runs held() to pick up the change.
-  #
-  # A LIVE subscription — it lasts while the caller's session (and this
-  # Self cap) does; the callback dying (grain gone / hibernated) tears
-  # the subscription down. It does NOT wake a hibernated holder (that
-  # needs a durable callback — a later step); a grain that re-enumerates
-  # each turn doesn't need it. The fire carries no payload — it's a
-  # "re-enumerate" poke, not a diff.
+
+  # GRAVEYARD (docs/grain-abi-v2.md, stage 2): the authority-change
+  # poke is replaced by Grain.slotBound/slotRevoked diffs (every
+  # delivery is a slot binding now that the offer fork closed) plus
+  # the per-turn pulls embodiments do anyway. Ordinal kept as a
+  # tombstone; the platform answers Unimplemented.
   watch @2 (cb :Trigger.Trigger) -> ();
 
   # -- The operations half (docs/self-discovery.md, "The Self metacap") --

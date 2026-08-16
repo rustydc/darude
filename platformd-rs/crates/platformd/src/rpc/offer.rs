@@ -90,6 +90,12 @@ struct MatchingSlot {
     logical: String,
     required_rights: Vec<String>,
     many: bool,
+    /// A runtime-claimed UNTYPED slot (interface = ""). Typed slots
+    /// win auto-routing; an untyped `many:` slot is the fork-closing
+    /// DEFAULT destination when nothing typed matches (docs/
+    /// grain-abi-v2.md graveyard: "stash-share as a distinct flow" —
+    /// the tool channel becomes a binding into the declared slot).
+    untyped: bool,
 }
 
 /// The target grain's requires slots whose interface matches what's
@@ -111,6 +117,7 @@ fn matching_slots(grain: &crate::manifest::GrainConfig, iface: &str) -> Vec<Matc
                     logical: logical.clone(),
                     required_rights: rights.clone(),
                     many: *many,
+                    untyped: false,
                 })
             }
             _ => None,
@@ -121,31 +128,31 @@ fn matching_slots(grain: &crate::manifest::GrainConfig, iface: &str) -> Vec<Matc
 /// Extend the manifest slot candidates with the target's RUNTIME slot
 /// claims (ABI v2 GrainCtl.declareSlot). A TYPED claim joins
 /// auto-route exactly like a manifest slot; an UNTYPED claim
-/// (interface = "") accepts any interface but only an explicit `slot`
-/// pick lands in it — auto-route never guesses into a catch-all. On a
-/// name collision the manifest wins (the more static fact).
+/// (interface = "") accepts anything and joins FLAGGED — typed slots
+/// always win auto-routing, and route_offer falls back to a single
+/// eligible untyped `many:` slot only when nothing typed matched
+/// (the fork close: the tool channel becomes a binding into the
+/// declared slot). On a name collision the manifest wins (the more
+/// static fact).
 fn merge_slot_claims(
     candidates: &mut Vec<MatchingSlot>,
     claims: Vec<darude_broker::SlotClaim>,
-    slot_param: Option<&str>,
     iface: &str,
 ) {
     for c in claims {
         if candidates.iter().any(|m| m.logical == c.name) {
             continue;
         }
-        let matches = if c.interface.is_empty() {
-            slot_param == Some(c.name.as_str())
-        } else {
-            crate::rpc::same_interface(&c.interface, iface)
-        };
-        if matches {
-            candidates.push(MatchingSlot {
-                logical: c.name,
-                required_rights: c.rights,
-                many: c.many,
-            });
+        let untyped = c.interface.is_empty();
+        if !untyped && !crate::rpc::same_interface(&c.interface, iface) {
+            continue;
         }
+        candidates.push(MatchingSlot {
+            logical: c.name,
+            required_rights: c.rights,
+            many: c.many,
+            untyped,
+        });
     }
 }
 
@@ -185,16 +192,32 @@ fn route_offer(
             }
             Ok(Some(slot.logical.clone()))
         }
-        // Auto-route. Only slots whose rights the offer covers count.
+        // Auto-route. TYPED slots (whose rights the offer covers)
+        // decide first; when none matches, a single eligible untyped
+        // `many:` slot is the default destination — the fork close:
+        // what used to be "the tool channel" becomes a binding into
+        // the slot the grain DECLARED for exactly this purpose, so
+        // slotBound/slotRevoked cover tool deliveries too. No
+        // declared untyped slot (or an ambiguity) falls back to the
+        // plain grant.
         None => {
             let eligible: Vec<&MatchingSlot> =
-                candidates.iter().filter(|s| covers(s)).collect();
+                candidates.iter().filter(|s| !s.untyped && covers(s)).collect();
             match eligible.len() {
-                0 => Ok(None),
+                0 => {
+                    let fallback: Vec<&MatchingSlot> = candidates
+                        .iter()
+                        .filter(|s| s.untyped && s.many && covers(s))
+                        .collect();
+                    match fallback.len() {
+                        1 => Ok(Some(fallback[0].logical.clone())),
+                        _ => Ok(None),
+                    }
+                }
                 1 => Ok(Some(eligible[0].logical.clone())),
-                // Several slots: the user decides, not an interface-id
-                // guess. The powerbox UI surfaces this error as an
-                // explicit choice.
+                // Several typed slots: the user decides, not an
+                // interface-id guess. The powerbox UI surfaces this
+                // error as an explicit choice.
                 _ => {
                     let names: Vec<&str> =
                         eligible.iter().map(|s| s.logical.as_str()).collect();
@@ -297,7 +320,6 @@ pub async fn offer_cap(
     merge_slot_claims(
         &mut candidates,
         broker.list_slot_claims(&target).unwrap_or_default(),
-        params.slot.as_deref(),
         &primary_iface,
     );
     let chosen_slot = route_offer(
@@ -597,6 +619,7 @@ mod tests {
             logical: logical.into(),
             required_rights: rights.iter().map(|s| s.to_string()).collect(),
             many: true,
+            untyped: false,
         }
     }
     fn rights(rs: &[&str]) -> Vec<String> {
@@ -700,38 +723,42 @@ requires:
             doc: String::new(),
         };
 
-        // A typed claim joins auto-route like a manifest slot.
+        // A typed claim wins auto-route like a manifest slot, even
+        // with an untyped claim present.
         let mut c = Vec::new();
-        merge_slot_claims(&mut c, vec![typed.clone(), untyped.clone()], None, "llm.chat.v1");
-        assert_eq!(c.len(), 1);
-        assert_eq!(c[0].logical, "llm");
-        assert!(!c[0].many);
+        merge_slot_claims(&mut c, vec![typed.clone(), untyped.clone()], "llm.chat.v1");
+        assert_eq!(c.len(), 2);
         let r = route_offer(None, &c, &rights(&["complete"]), "llm.chat.v1");
         assert_eq!(r.unwrap().as_deref(), Some("llm"));
 
-        // An untyped claim is invisible to auto-route — even when no
-        // typed slot matches, the offer falls to the tool channel.
+        // The fork close: with NO typed match, a single untyped
+        // `many:` claim is the default destination — the tool channel
+        // became a binding into the declared slot.
         let mut c = Vec::new();
-        merge_slot_claims(&mut c, vec![untyped.clone()], None, "wave.v1");
-        assert!(c.is_empty());
-
-        // …but an explicit pick lands in it, whatever the interface.
-        let mut c = Vec::new();
-        merge_slot_claims(&mut c, vec![untyped.clone()], Some("tools"), "wave.v1");
+        merge_slot_claims(&mut c, vec![untyped.clone()], "wave.v1");
         assert_eq!(c.len(), 1);
-        assert!(c[0].many);
+        let r = route_offer(None, &c, &rights(&[]), "wave.v1");
+        assert_eq!(r.unwrap().as_deref(), Some("tools"));
+
+        // Explicit "" still forces the plain grant.
+        let r = route_offer(Some(""), &c, &rights(&[]), "wave.v1");
+        assert_eq!(r.unwrap(), None);
+
+        // An explicit pick lands in it, whatever the interface.
         let r = route_offer(Some("tools"), &c, &rights(&[]), "wave.v1");
         assert_eq!(r.unwrap().as_deref(), Some("tools"));
 
         // A bogus explicit pick still errors hard: no claim, no slot.
-        let mut c = Vec::new();
-        merge_slot_claims(&mut c, vec![untyped.clone()], Some("nope"), "wave.v1");
         let r = route_offer(Some("nope"), &c, &rights(&[]), "wave.v1");
         assert!(r.unwrap_err().to_string().contains("no requires slot"));
 
+        // No declared untyped slot -> the plain grant, as before.
+        let r = route_offer(None, &[], &rights(&[]), "wave.v1");
+        assert_eq!(r.unwrap(), None);
+
         // Manifest wins a name collision.
         let mut c = vec![slot("llm", &["complete"])];
-        merge_slot_claims(&mut c, vec![typed], None, "llm.chat.v1");
+        merge_slot_claims(&mut c, vec![typed], "llm.chat.v1");
         assert_eq!(c.len(), 1);
         assert!(c[0].many, "the manifest slot (many in this fixture) survived");
     }

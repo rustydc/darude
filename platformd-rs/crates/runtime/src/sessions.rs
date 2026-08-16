@@ -339,6 +339,20 @@ pub struct SlotDecl {
     pub doc: String,
 }
 
+/// A slot wiring diff, delivered to `GrainProfile.on_slots_changed`
+/// AFTER the SlotSet already reflects it. Best-effort UX (a chat's
+/// "a new tool appeared", grist's formula table): correctness never
+/// depends on it — rows are the truth and per-factory/per-turn pulls
+/// reconcile. This is `Self.watch`'s replacement (graveyard stage 2):
+/// slot diffs cover every delivery now that the offer fork is closed.
+#[derive(Clone, Debug)]
+pub struct SlotEvent {
+    pub slot: String,
+    pub label: String,
+    /// true = bound; false = revoked.
+    pub bound: bool,
+}
+
 /// What a grain asserts about itself at registration, beyond its
 /// manifest. ABI v1 grains have no registration to carry it, so a
 /// non-empty profile there is a configuration error worth a warning,
@@ -352,6 +366,8 @@ pub struct GrainProfile {
     /// arrives at birth, not through wiring. None for everyone else.
     pub on_registered:
         Option<Rc<dyn Fn(Option<darude_wire::grain_v2_capnp::principal::Client>)>>,
+    /// Called on each slotBound/slotRevoked diff (see SlotEvent).
+    pub on_slots_changed: Option<Rc<dyn Fn(SlotEvent)>>,
 }
 
 /// `serve_sessions` with a GrainProfile: the entry point for grains
@@ -440,8 +456,12 @@ pub async fn serve_grain_v2(
 
     let slots: SlotSet = Rc::new(std::cell::RefCell::new(HashMap::new()));
     let gate = RegGate::new();
-    let grain_impl =
-        GrainV2Impl { factory: factory.clone(), slots: slots.clone(), gate: gate.clone() };
+    let grain_impl = GrainV2Impl {
+        factory: factory.clone(),
+        slots: slots.clone(),
+        gate: gate.clone(),
+        on_slots_changed: profile.on_slots_changed.clone(),
+    };
     let grain_client: darude_wire::grain_v2_capnp::grain::Client =
         capnp_rpc::new_client(grain_impl);
 
@@ -570,6 +590,7 @@ struct GrainV2Impl {
     factory: SessionFactory,
     slots: SlotSet,
     gate: Rc<RegGate>,
+    on_slots_changed: Option<Rc<dyn Fn(SlotEvent)>>,
 }
 
 impl darude_wire::grain_v2_capnp::grain::Server for GrainV2Impl {
@@ -634,20 +655,26 @@ impl darude_wire::grain_v2_capnp::grain::Server for GrainV2Impl {
             pry!(b.get_cap().get_as_capability());
         let slots = self.slots.clone();
         let gate = self.gate.clone();
+        let cb = self.on_slots_changed.clone();
         Promise::from_future(async move {
             // Diffs apply on top of the stored snapshot (RegGate) —
             // otherwise a pre-snapshot diff would duplicate under the
             // snapshot's own entry for the same binding.
             gate.wait().await;
-            let mut map = slots.borrow_mut();
-            let entries = map.entry(slot.clone()).or_default();
-            // Same label = a rebind: replace in place. A new label
-            // accumulates (`many:` slots) — for a singular slot the
-            // platform unbound the old row, and the next registration's
-            // snapshot squares away any drift this best-effort diff left.
-            entries.retain(|(l, _)| l != &label);
-            entries.push((label, cap.into_client_hook()));
+            {
+                let mut map = slots.borrow_mut();
+                let entries = map.entry(slot.clone()).or_default();
+                // Same label = a rebind: replace in place. A new label
+                // accumulates (`many:` slots) — for a singular slot the
+                // platform unbound the old row, and the next registration's
+                // snapshot squares away any drift this best-effort diff left.
+                entries.retain(|(l, _)| l != &label);
+                entries.push((label.clone(), cap.into_client_hook()));
+            }
             tracing::info!(slot = %slot, "grain v2: slot bound");
+            if let Some(cb) = cb {
+                cb(SlotEvent { slot, label, bound: true });
+            }
             Ok(())
         })
     }
@@ -662,20 +689,26 @@ impl darude_wire::grain_v2_capnp::grain::Server for GrainV2Impl {
         let label = pry!(pry!(p.get_label()).to_str()).to_string();
         let slots = self.slots.clone();
         let gate = self.gate.clone();
+        let cb = self.on_slots_changed.clone();
         Promise::from_future(async move {
             gate.wait().await;
-            let mut map = slots.borrow_mut();
-            if let Some(entries) = map.get_mut(&slot) {
-                if label.is_empty() {
-                    entries.clear();
-                } else {
-                    entries.retain(|(l, _)| l != &label);
-                }
-                if entries.is_empty() {
-                    map.remove(&slot);
+            {
+                let mut map = slots.borrow_mut();
+                if let Some(entries) = map.get_mut(&slot) {
+                    if label.is_empty() {
+                        entries.clear();
+                    } else {
+                        entries.retain(|(l, _)| l != &label);
+                    }
+                    if entries.is_empty() {
+                        map.remove(&slot);
+                    }
                 }
             }
             tracing::info!(slot = %slot, label = %label, "grain v2: slot revoked");
+            if let Some(cb) = cb {
+                cb(SlotEvent { slot, label, bound: false });
+            }
             Ok(())
         })
     }
