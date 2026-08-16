@@ -21,6 +21,11 @@ hidden: true
 # honored as a fallback.) Without a key, search() returns an in-band
 # error result. See scripts/dev-setup.sh for a flow that populates it.
 
+# Grain ABI v2 (docs/grain-abi-v2.md): dial platform.sock and
+# register when init is done — registration is readiness; sessions
+# are objects pulled over the registered connection.
+abi: 2
+
 runtime:
   type: image
   image: "darude.local/web-search"

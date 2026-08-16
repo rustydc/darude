@@ -361,6 +361,15 @@ pub async fn offer_cap(
             {
                 tracing::warn!(target = %target, slot = %slot, "slotBound push: {e}");
             }
+            // Cached sessions ran their factory against the OLD
+            // binding set. Evict them (the registration survives) so
+            // the next call's initSession re-runs the factory against
+            // fresh rows — the pull, not the push, is what rewires a
+            // factory-time consumer. E-order note: the push above
+            // travels the registered connection before any re-opened
+            // session's initSession, so a SlotSet-reading factory
+            // sees the new binding too.
+            sessions.evict_grain(&target);
         } else {
             sessions.evict_grain(&target);
             if let Err(e) = sessions.get_or_open_platform(&target, &starter).await {

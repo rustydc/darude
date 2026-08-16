@@ -16,6 +16,11 @@ rights: [complete]
 # are lowered to tool definitions and tool calls reach the underlying
 # caretakers — no compile-time binding to each tool interface.
 
+# Grain ABI v2 (docs/grain-abi-v2.md): dial platform.sock and
+# register when init is done — registration is readiness; sessions
+# are objects pulled over the registered connection.
+abi: 2
+
 runtime:
   type: image
   image: "darude.local/llm-openai-provider"
