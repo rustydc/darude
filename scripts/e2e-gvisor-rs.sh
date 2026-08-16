@@ -447,11 +447,14 @@ YAML
   [ "$LF_READY" = 1 ] || { echo "FAIL: packed llm-fake image never reached ready"; tail -40 "$LOG"; exit 1; }
   echo "PASS: packed first-party grain (llm-fake) ready as a scratch image under runsc"
   # The capnp handshake completed for the *image* instance: a second
-  # platform-channel open exporting llm.chat.v1 beyond the binary
-  # llm-fake at the top (readiness = the platform handshake now).
-  N=$(sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -cE '(session opened|platform channel opened).*llm\.chat\.v1' || true)
+  # llm.chat.v1 surface beyond the catalog llm-fake at the top. The
+  # catalog grain is ABI v2 (registration announce); this uploaded
+  # fixture has no `abi:` so it exercises the v1 handshake — the two
+  # forms together also prove the mixed fleet works.
+  N=$(sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" \
+    | grep -cE '(session opened|platform channel opened|grain v2: announced).*llm\.chat\.v1' || true)
   [ "${N:-0}" -ge 2 ] \
-    || { echo "FAIL: image llm-fake didn't complete session_bootstrap (llm.chat.v1 handshakes=$N)"; tail -20 "$LOG"; exit 1; }
+    || { echo "FAIL: image llm-fake didn't complete its handshake (llm.chat.v1 surfaces=$N)"; tail -20 "$LOG"; exit 1; }
   echo "PASS: uploaded llm-fake image handshakes llm.chat.v1 across the gVisor boundary"
 fi
 
