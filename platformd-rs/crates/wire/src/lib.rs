@@ -350,6 +350,15 @@ fn registry() -> &'static RwLock<Registry> {
     })
 }
 
+/// Is `name` platform-seeded — resolvable from the registry at boot
+/// with no grain's help? The announce bytes-elision keys on THIS, not
+/// on "compiled": an app-defined interface (cap_echo.v1) is compiled
+/// into every workspace binary yet the platform deliberately learns
+/// app schemas only from grains, so its announce must ship the bytes.
+pub fn platform_seeded(name: &str) -> bool {
+    PLATFORM_SEEDED.contains(&name)
+}
+
 /// Register an interface's CGR schema bytes at runtime, keyed by its
 /// capnp type id (with the name as a descriptor). First-wins on EITHER
 /// axis: a grain can't shadow a built-in's name, nor reuse a type id

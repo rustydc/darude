@@ -641,12 +641,13 @@ impl self_::Server for SelfImpl {
         }
         // A CLAIM by this Self's subject (docs/grain-abi-v2.md): keyed
         // (grain, name), so re-announcing upserts and other grains'
-        // claims on the same name coexist. Wire-known interfaces claim
-        // the fact without the bytes — the compiled registry is their
-        // authority. The live registry still replaces bytes only under
+        // claims on the same name coexist. Platform-SEEDED interfaces
+        // claim the fact without the bytes — the boot registry is
+        // their authority; merely-compiled app interfaces still ship
+        // theirs. The live registry still replaces bytes only under
         // the same id (schema evolution on redeploy).
         let claim_bytes: &[u8] =
-            if darude_wire::compiled_schema_for_interface(&name).is_some() { &[] } else { schema };
+            if darude_wire::platform_seeded(&name) { &[] } else { schema };
         pry!(self
             .broker
             .record_interface_claim(&self.subject_id, &name, interface_id, claim_bytes)

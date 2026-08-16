@@ -167,10 +167,12 @@ impl grain_ctl::Server for GrainCtlImpl {
                 "announce needs a name and a non-zero interface id".into(),
             ));
         }
-        // Wire-known interfaces claim the fact without the bytes — the
-        // compiled registry is their authority.
+        // Platform-SEEDED interfaces claim the fact without the bytes
+        // — the boot registry is their authority. Merely-compiled app
+        // interfaces (cap_echo.v1) still ship bytes: the platform
+        // deliberately learns app schemas only from grains.
         let bytes: &[u8] =
-            if darude_wire::compiled_schema_for_interface(&name).is_some() { &[] } else { schema };
+            if darude_wire::platform_seeded(&name) { &[] } else { schema };
         pry!(self
             .broker
             .record_interface_claim(&self.instance_id, &name, interface_id, bytes)
