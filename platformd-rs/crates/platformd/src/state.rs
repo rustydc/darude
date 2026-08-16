@@ -113,12 +113,14 @@ pub enum SupervisorCmd {
         gate: bool,
         respond: oneshot::Sender<Result<(), String>>,
     },
-    /// A requires-bound grant (logical set) changed — typically a
-    /// sever — so the holder's open sessions snapshot a stale binding
-    /// set. Evict them and re-handshake the owner session so the
-    /// grain's factory re-runs against the broker's current truth.
-    /// Fire-and-forget; the grant rows are durable either way.
-    RebindRequires { instance_id: String },
+    /// A grain's rows changed under its open sessions — a severed
+    /// binding, a pre-announce provides map — so cached sessions must
+    /// lapse. Evict only: the next use re-opens LAZILY over the v2
+    /// registration and the factory re-runs against the broker's
+    /// current truth. (The v1-era eager re-handshake is graveyard —
+    /// docs/grain-abi-v2.md; RebindRequires was this command's name
+    /// when it still reopened.) Fire-and-forget; rows are durable.
+    EvictSessions { instance_id: String },
     /// Console: list the introspectable methods (with param JSON
     /// schemas) of the interfaces a grain provides. Pure schema work,
     /// but runs on the LocalSet because SchemaCache is !Send. The HTTP

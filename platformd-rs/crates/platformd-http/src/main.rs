@@ -381,35 +381,13 @@ async fn run() -> Result<()> {
                         .await;
                         let _ = respond.send(result);
                     }
-                    state::SupervisorCmd::RebindRequires { instance_id } => {
-                        let sup = sup.clone();
-                        tokio::task::spawn_local(async move {
-                            // ABI v2: evict only — cached sessions ran
-                            // their factory against the old rows (a
-                            // severed binding, a pre-announce provides
-                            // map) and must lapse, but the next use
-                            // re-opens LAZILY over the registration.
-                            // No eager reopen: that would call back
-                            // into a grain that may be mid-announce.
-                            if sup.sessions().is_v2(&instance_id) {
-                                sup.sessions().evict_grain(&instance_id);
-                                return;
-                            }
-                            sup.sessions().evict_grain(&instance_id);
-                            let principal =
-                                rpc::offer::owner_principal_for(&sup.db(), &instance_id);
-                            let starter: std::rc::Rc<dyn rpc::InstanceStarter> =
-                                std::rc::Rc::new(supervisor::SupervisorStarter {
-                                    sup: sup.clone(),
-                                });
-                            if let Err(e) = sup
-                                .sessions()
-                                .get_or_open(&instance_id, &principal, &[], &starter)
-                                .await
-                            {
-                                tracing::warn!(%instance_id, "rebind requires: {e}");
-                            }
-                        });
+                    state::SupervisorCmd::EvictSessions { instance_id } => {
+                        // Evict only — cached sessions ran their
+                        // factory against the old rows and must lapse;
+                        // the next use re-opens LAZILY over the v2
+                        // registration. The v1-era eager re-handshake
+                        // is graveyard (docs/grain-abi-v2.md).
+                        sup.sessions().evict_grain(&instance_id);
                     }
                     state::SupervisorCmd::QuiesceInstance { instance_id, respond } => {
                         // Spawned: the quiesce awaits a graceful stop

@@ -701,15 +701,14 @@ impl self_::Server for SelfImpl {
                 "announce: {name} already names a different interface"
             )));
         }
-        // Freshness nudge: evict + reopen this grain's cached sessions
-        // (the RebindRequires machinery), so a session opened before
-        // the announce can't keep serving a stale provides map. Only
-        // this grain's sessions — self-inflicted, never cross-grain.
-        if let Some(tx) = self.synth.as_ref().and_then(|c| c.cmd_tx.clone()) {
-            let _ = tx.send(crate::state::SupervisorCmd::RebindRequires {
-                instance_id: self.subject_id.clone(),
-            });
-        }
+        // Freshness: evict this grain's cached sessions DIRECTLY (we
+        // are already on the LocalSet with the pool in hand — no
+        // command hop), so a session opened before the announce can't
+        // keep serving a stale provides map. The next use re-opens
+        // lazily over the v2 registration; the v1-era eager reopen is
+        // graveyard. Only this grain's sessions — self-inflicted,
+        // never cross-grain.
+        self.sessions.evict_grain(&self.subject_id);
         tracing::info!(grain = %self.subject_id, interface = %name, "self.announce registered");
         Promise::ok(())
     }

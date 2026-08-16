@@ -522,6 +522,18 @@ and attenuation are **explicit acts on one grant's own vocabulary**:
 
 ## Graveyard
 
+Sweep status: staged, in coupling order, now that the fleet is v2.
+Stage 1 LANDED — `RebindRequires` is dead (renamed `EvictSessions`,
+evict-only; announce evicts directly on the LocalSet; the v1 eager
+re-handshake deleted). Remaining stages, heaviest coupling last:
+stage 2 `Self.watch` (≈18 grains hold a watch or a WatchSet — needs
+slot-diff callbacks in the runtime and a fleet pass); stage 3 the v1
+handshake + session.sock (mostly a test-harness rewrite — the
+platformd unit tests build fake grains over `serve_sessions_at`);
+stage 4 the mixins + the `persistent.capnp` token split (ripples
+through capscript's deploy/restore arms and the driver's universal
+methods).
+
 Each corpse, with cause of death:
 
 - **`platformHandshake` / `handshake` as distinct methods, and the

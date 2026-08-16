@@ -5312,7 +5312,7 @@ async fn route_sever_capability(
             // sessions, not just its future ones: evict + re-handshake
             // so the grain's factory re-runs minus the revoked cap.
             if let (Some(holder), Some(tx)) = (requires_holder, state.supervisor_tx.as_ref()) {
-                let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::RebindRequires {
+                let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::EvictSessions {
                     instance_id: holder,
                 });
             }
