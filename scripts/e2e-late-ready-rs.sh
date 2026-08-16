@@ -47,7 +47,10 @@ sleep 1
 # The watcher is isolation-agnostic; the fixture is a busybox+socat image
 # (packed by scripts/pack-first-party.sh) and runs on whatever tier the host
 # has — gVisor by default.
+# DARUDE_PATH_PROXY: this suite drives the grain via /app/<id>/ (curl
+# can't do the subdomain cookie handoff), which is opt-in.
 DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_WORKSPACE="$(pwd)" \
+  DARUDE_PATH_PROXY="${DARUDE_PATH_PROXY:-1}" \
   "$BIN" > "$LOG" 2>&1 &
 PID=$!
 trap "kill $PID 2>/dev/null || true; pkill -9 -f /darude/bin/ 2>/dev/null || true" EXIT

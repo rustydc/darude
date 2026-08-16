@@ -256,9 +256,9 @@ done
 [ "$WF_READY" = 1 ] || { echo "FAIL: web-fetch never reached ready under gVisor egress"; tail -40 "$LOG"; exit 1; }
 echo "PASS: egress grain reached ready under gVisor (bridge launched + handshook)"
 
-loggrep '(session opened|platform channel opened).*web\.fetch\.v1' \
-  || { echo "FAIL: web-fetch session_bootstrap didn't complete"; tail -20 "$LOG"; exit 1; }
-echo "PASS: web-fetch session_bootstrap completed across the gVisor boundary"
+loggrep '(session opened|platform channel opened|grain v2: announced).*web\.fetch\.v1' \
+  || { echo "FAIL: web-fetch handshake/registration didn't complete"; tail -20 "$LOG"; exit 1; }
+echo "PASS: web-fetch handshake completed across the gVisor boundary"
 
 # Its OCI bundle proves the egress wiring: argv[0] is the bridge and the host
 # forward-proxy UDS is reachable (the run dir carrying egress.sock is bound rw
