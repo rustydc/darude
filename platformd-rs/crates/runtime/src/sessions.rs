@@ -233,6 +233,8 @@ impl SessionRequires {
                 };
                 entries.push((label, carrier.into_client_hook()));
             }
+            // TEMP-DIAG: budget-e2e spawn pull investigation.
+            tracing::info!(slot = %name, n = entries.len(), "pull_from_self: slot merged");
             if entries.is_empty() {
                 self.inner.remove(&name);
             } else {

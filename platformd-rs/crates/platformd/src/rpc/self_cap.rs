@@ -563,6 +563,14 @@ impl self_::Server for SelfImpl {
             }
         }
 
+        // TEMP-DIAG: budget-e2e spawn pull investigation.
+        tracing::info!(
+            subject = %self.subject_id,
+            slots = ?declared.iter().map(|(n, ..)| n.as_str()).collect::<Vec<_>>(),
+            bindings = ?bindings.iter().map(|(k, v)| (*k, v.len())).collect::<Vec<_>>(),
+            stash = stash.len(),
+            "held() projection"
+        );
         let mut out = results.get();
         {
             let mut slots = out.reborrow().init_slots(declared.len() as u32);
