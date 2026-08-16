@@ -33,7 +33,6 @@ use super::lazy_provider::{InstanceStarter, LazyProvider};
 use super::session_pool::{PrincipalKey, SessionPool};
 use capnp::private::capability::ClientHook;
 use darude_wire::self_v1_capnp::self_;
-use darude_wire::trigger_v1_capnp::trigger;
 
 pub struct SelfImpl {
     pub db: Db,
@@ -844,6 +843,7 @@ impl self_::Server for SelfImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use darude_wire::trigger_v1_capnp::trigger;
     use darude_broker::GrantParams;
 
     fn run<F: std::future::Future>(f: F) -> F::Output {
@@ -1007,12 +1007,14 @@ mod tests {
                 "provider",
                 "id: provider\nname: P\nversion: '0'\n\
                  runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+                 abi: 2\n\
                  api: llm.chat.v1\n",
             );
             let chat_pkg = mk_pkg(
                 "chat",
                 "id: chat\nname: Chat\nversion: '0'\n\
                  runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+                 abi: 2\n\
                  api: subagent.v1\n\
                  requires:\n\
                  \x20\x20llm: { interface: llm.chat.v1, rights: [complete] }\n\
@@ -1157,6 +1159,7 @@ mod tests {
                 "toolprov",
                 "id: toolprov\nname: Tool\nversion: '0'\n\
                  runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+                 abi: 2\n\
                  rights: [complete]\n\
                  api: llm.chat.v1\n",
             );
@@ -1164,6 +1167,7 @@ mod tests {
                 "agent",
                 "id: agent\nname: Agent\nversion: '0'\n\
                  runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+                 abi: 2\n\
                  api: subagent.v1\n",
             );
             let tool_inst = crate::install::launch_auto_start_grains(&db, &b, &tool_pkg, &data_dir, &alice.id)
@@ -1465,33 +1469,27 @@ mod tests {
     #[test]
     fn keyed_crossing_row_revends_restore_backed() {
         use capnp::capability::FromClientHook;
-        use darude_runtime::sessions::{serve_sessions_at, SessionFactory, SessionProvides};
         run(async {
             let b = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
 
-            // The host grain serves restorable.v1 on a real session.sock.
+            // The host grain: a registered v2 grain serving restorable.v1.
             let data_dir =
                 std::env::temp_dir().join(format!("darude-revend-{}", uuid::Uuid::new_v4()));
-            let run_dir = data_dir.join("instances").join("toolhost").join("run");
-            std::fs::create_dir_all(&run_dir).unwrap();
-            let sock = run_dir.join("session.sock");
-            let factory: SessionFactory = Rc::new(move |_ctx| {
-                Box::pin(async move {
+            let pool = Rc::new(SessionPool::new(data_dir));
+            crate::rpc::test_grain::register(
+                &pool,
+                "toolhost",
+                Rc::new(|_args| {
                     let restorer: darude_wire::restorable_capnp::restorable::Client =
                         capnp_rpc::new_client(RevendRestorer);
-                    Ok(SessionProvides::new().add("restorable.v1", restorer.into_client_hook()))
-                })
-            });
-            let sock_for_task = sock.clone();
-            tokio::task::spawn_local(async move {
-                let _ = serve_sessions_at(&sock_for_task, factory).await;
-            });
-            for _ in 0..40 {
-                if sock.exists() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
+                    let mut m: std::collections::HashMap<
+                        String,
+                        Box<dyn capnp::private::capability::ClientHook>,
+                    > = std::collections::HashMap::new();
+                    m.insert("restorable.v1".into(), restorer.into_client_hook());
+                    m
+                }),
+            );
 
             // The rows a stage-2/3 crossing leaves behind: the channel
             // grant and, chained under it, the keyed crossing child whose
@@ -1518,7 +1516,7 @@ mod tests {
             let si = SelfImpl {
                 db: b.db(),
                 broker: b.clone(),
-                sessions: Rc::new(SessionPool::new(data_dir)),
+                sessions: pool,
                 starter: Rc::new(super::super::lazy_provider::NoopStarter),
                 subject_id: "code-exec".into(),
                 principal: PrincipalKey::anonymous(),

@@ -49,7 +49,7 @@ const GRIST_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/grist-v
 use darude_runtime::introspect::{self, InterfaceInfo, SchemaCache, Value};
 use darude_runtime::tool_names::{interface_label, HandleAllocator};
 use darude_runtime::json_value::{json_to_value, value_to_json};
-use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::sessions::{SessionContext, SessionProvides};
 use darude_runtime::watch::{Hit, WatchSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};

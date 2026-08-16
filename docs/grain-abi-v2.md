@@ -525,18 +525,27 @@ and attenuation are **explicit acts on one grant's own vocabulary**:
 Sweep status: staged, in coupling order, now that the fleet is v2.
 Stage 1 LANDED — `RebindRequires` is dead (renamed `EvictSessions`,
 evict-only; announce evicts directly on the LocalSet; the v1 eager
-re-handshake deleted). Remaining stages, heaviest coupling last:
-stage 2 `Self.watch` (≈18 grains hold a watch or a WatchSet — needs
-slot-diff callbacks in the runtime and a fleet pass); stage 3 the v1
-handshake + session.sock (mostly a test-harness rewrite — the
-platformd unit tests build fake grains over `serve_sessions_at`);
-stage 4 the mixins + the `persistent.capnp` token split (ripples
-through capscript's deploy/restore arms and the driver's universal
-methods). Stage 2 LANDED with one noted tail: DIRECT grant mints
-(shelf shares to a grain, delegations, spawn deliveries) don't route
-through the offer path yet, so they emit no slot diff — consumers
-cover them with pull-on-read views + per-turn pulls until those
-deliveries become slot-targeted like everything else.
+re-handshake deleted). Stage 2 LANDED with one noted tail: DIRECT
+grant mints (shelf shares to a grain, delegations, spawn deliveries)
+don't route through the offer path yet, so they emit no slot diff —
+consumers cover them with pull-on-read views + per-turn pulls until
+those deliveries become slot-targeted like everything else. Stage 3
+LANDED — the v1 handshake + session.sock are deleted end to end: the
+runtime's `serve_sessions_at` listener and `SessionBootstrap` server
+are gone (`serve_grain` hard-errors without `DARUDE_PLATFORM_SOCKET`),
+the pool is v2-only (an unregistered grain fails with "no v2
+registration"), the launch watcher no longer polls session.sock or
+opens a v1 platform channel, `DARUDE_SESSION_SOCKET` is no longer
+injected, and the manifest gate makes any capnp surface
+(api/exports/hooks/interface requires) without `abi: 2` a parse
+error. platformd's unit tests build fake grains in-process
+(`rpc::test_grain` registers a local `grain::Server` into the pool —
+no sockets, production semantics). `session.capnp` stays in
+darude-wire only for two v1-era standalone dev tools
+(gvisor-session-spike, forgejo-git-shim's dial binary), each marked
+with a graveyard note. Remaining: stage 4, the mixins + the
+`persistent.capnp` token split (ripples through capscript's
+deploy/restore arms and the driver's universal methods).
 
 Each corpse, with cause of death:
 

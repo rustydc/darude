@@ -427,6 +427,7 @@ runtime:
   archive: "img.tar"
   command: ["/llm-fake"]
 routes: []
+abi: 2
 api: llm.chat.v1
 YAML
   [ -n "$RUN_AS" ] && chmod -R a+rX "$LF_APP"
@@ -446,11 +447,11 @@ YAML
   done
   [ "$LF_READY" = 1 ] || { echo "FAIL: packed llm-fake image never reached ready"; tail -40 "$LOG"; exit 1; }
   echo "PASS: packed first-party grain (llm-fake) ready as a scratch image under runsc"
-  # The capnp handshake completed for the *image* instance: a second
-  # llm.chat.v1 surface beyond the catalog llm-fake at the top. The
-  # catalog grain is ABI v2 (registration announce); this uploaded
-  # fixture has no `abi:` so it exercises the v1 handshake — the two
-  # forms together also prove the mixed fleet works.
+  # The registration announce completed for the *image* instance: a
+  # second llm.chat.v1 surface beyond the catalog llm-fake at the top.
+  # (The mixed-fleet leg died with graveyard stage 3 — the v1 session
+  # ABI is retired, so the uploaded fixture registers v2 like the
+  # catalog grain.)
   N=$(sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" \
     | grep -cE '(session opened|platform channel opened|grain v2: announced).*llm\.chat\.v1' || true)
   [ "${N:-0}" -ge 2 ] \

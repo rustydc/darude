@@ -4,7 +4,7 @@
 // there is no user provisioning and no attribution header dance (the
 // memos/grist bridges' whole job). This bridge has exactly two jobs:
 //
-//   serve session.sock for capnp silverbullet.v1, translating calls to
+//   serve capnp silverbullet.v1 grain sessions, translating calls to
 //   the /.fs endpoints on loopback; and gate mutations by the session's
 //   rights, frozen at handshake (`write`/`owner` unlock writes — the
 //   rustpad rule), so a `read` grant is a genuinely read-only view.

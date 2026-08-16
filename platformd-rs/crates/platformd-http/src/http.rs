@@ -1281,7 +1281,7 @@ async fn route_app_proxy(
     };
     // Proxy only while Ready (docs/grain-templates.md). http.sock
     // is a data plane that may bind before provisioning finishes; Ready
-    // (= session.sock for RPC grains) is the gate that means "fully up." A
+    // (= v2 registration for RPC grains) is the gate that means "fully up." A
     // not-Ready instance hibernated or is mid-provisioning — wake it
     // (ensure_running blocks until Ready) before proxying.
     if !matches!(entry.status, darude_platformd_lib::supervisor::InstanceStatus::Ready) {
@@ -5741,7 +5741,7 @@ async fn route_grain_subdomain(
         return err(StatusCode::SERVICE_UNAVAILABLE, "no http route");
     };
     // Proxy only while Ready (same gate as the path-based proxy above):
-    // http.sock is a data plane; Ready (= session.sock for RPC grains) is
+    // http.sock is a data plane; Ready (= v2 registration for RPC grains) is
     // the readiness signal. A not-Ready instance hibernated or is
     // mid-provisioning — wake it (ensure_running blocks until Ready) first.
     if !matches!(entry.status, darude_platformd_lib::supervisor::InstanceStatus::Ready) {
@@ -5981,7 +5981,7 @@ async fn route_api_powerbox_offer(
             label: body.label,
             parent_id,
             // Threaded into the caretaker so its first resolve dials
-            // the source grain's session.sock as this principal — the
+            // a session on the source grain as this principal — the
             // grain returns a cap already scoped to the offerer
             // (e.g. wave's X-Darude-Username) without a per-interface
             // shim on the platform side.
@@ -7507,6 +7507,7 @@ mod tests {
     const FORGE_LIKE: &str = "id: forge\nname: Forge\nversion: '0'\n\
         runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
         rights: [read, write]\n\
+        abi: 2\n\
         api: forge.v1\n";
 
     /// An agent-share delivery attenuates to the share's rights ∩ the

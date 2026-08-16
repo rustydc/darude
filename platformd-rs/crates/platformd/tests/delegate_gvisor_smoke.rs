@@ -141,7 +141,7 @@ fn delegate_gvisor_smoke() {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let ws = workspace_root();
-        // Short data dir: the dialed session.sock path is SUN_LEN-capped.
+        // Short data dir: the bound platform.sock path is SUN_LEN-capped.
         let data_dir = std::env::temp_dir()
             .join(format!("dg{}", &uuid::Uuid::new_v4().simple().to_string()[..6]));
         std::fs::create_dir_all(&data_dir).unwrap();
@@ -188,6 +188,7 @@ fn delegate_gvisor_smoke() {
              name: Durable Smoke\n\
              version: 0.1.0\n\
              hidden: true\n\
+             abi: 2\n\
              runtime:\n  \
                type: image\n  \
                image: darude.local/durable-smoke\n  \

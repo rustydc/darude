@@ -7,7 +7,7 @@
 // (apps/miniflux/patches/0001-darude-trust-header.patch). So this
 // bridge has exactly one job:
 //
-//   serve session.sock for capnp miniflux.v1, and stamp
+//   serve capnp miniflux.v1 grain sessions, and stamp
 //   `X-Darude-Username: <session principal>` on every outbound REST
 //   call. Miniflux handles auth, user creation, and per-user
 //   attribution / scoping.

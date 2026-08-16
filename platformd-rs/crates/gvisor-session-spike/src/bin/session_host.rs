@@ -5,6 +5,12 @@
 // deterministic reply. Prints SESSION_SPIKE_OK on success.
 //
 //   session-host <socket-path>
+//
+// GRAVEYARD (docs/grain-abi-v2.md, stage 3): this spike proved the v1
+// session.sock handshake across the sandbox boundary; that ABI is now
+// retired (production grains dial platform.sock and register). The spike
+// stays as a self-contained historical artifact — both its halves speak
+// v1 to EACH OTHER, so it still runs, but it models nothing current.
 
 use anyhow::{anyhow, Context, Result};
 use capnp_rpc::{rpc_twoparty_capnp, twoparty, RpcSystem};

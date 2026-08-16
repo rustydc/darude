@@ -114,10 +114,12 @@ interface Principal {
   observe @5 (target :Capability, capture :Bool, gate :Bool) -> ();
 
   # The durable persona, on the principal row — the agent survives
-  # its bodies. `persona` is OWNER-controlled (the shell edits it;
-  # grains inject it as a system prompt); `notes` is the agent's own
-  # brief pinned text ("Humor setting: 75%"), writable here. Small
-  # fields by design: the full memory apparatus is grain territory.
+  # its bodies.
+  #
+  # `persona` is OWNER-controlled (the shell edits it; grains inject
+  # it as a system prompt); `notes` is the agent's own brief pinned
+  # text ("Humor setting: 75%"), writable here. Small fields by
+  # design: the full memory apparatus is grain territory.
   profile     @6 () -> (persona :Text, notes :Text);
   updateNotes @7 (notes :Text) -> ();
 

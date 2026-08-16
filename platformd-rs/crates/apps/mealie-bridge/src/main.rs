@@ -8,7 +8,7 @@
 // (MEALIE_USERNAME / MEALIE_PASSWORD, set by start.sh), caches it, and
 // re-logs-in on a 401. So this bridge's job is:
 //
-//   serve session.sock for capnp mealie.v1, and call Mealie's REST API
+//   serve capnp mealie.v1 grain sessions, and call Mealie's REST API
 //   as the one household account on behalf of every cap-holder.
 //
 // Grain-per-household: the grain is ONE Mealie instance / household, so

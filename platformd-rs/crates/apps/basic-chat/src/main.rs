@@ -39,7 +39,7 @@ use capnp::private::capability::ClientHook;
 use capnp_rpc::pry;
 use darude_agent_core as agent_core;
 use darude_runtime::introspect::{SchemaCache, Value};
-use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::sessions::{SessionContext, SessionProvides};
 use darude_runtime::tool_names::{interface_label, sanitize_handle, HandleAllocator};
 use darude_runtime::{llm_chat_v1, subagent_mgr, subagent_v1, taggable};
 use darude_wire::delegate_v1_capnp::delegate;

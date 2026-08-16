@@ -5,7 +5,7 @@
 // `tokenHeader` ("x-darude-username") pair on the Admin API, and a
 // header Passport strategy for the editor. So this bridge's whole job is:
 //
-//   serve session.sock for capnp nodered.v1, and stamp
+//   serve capnp nodered.v1 grain sessions, and stamp
 //   `X-Darude-Username: <session principal>` on every Admin API call.
 //
 // Node-RED's `tokens` function grants those API calls full runtime
@@ -40,7 +40,7 @@ pub mod nodered_v1_capnp {
 }
 use nodered_v1_capnp::nodered_v1;
 const NODERED_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nodered-v1.schema.bin"));
-use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::sessions::{SessionContext, SessionProvides};
 use darude_runtime::tool_names::{interface_label, HandleAllocator};
 use darude_runtime::watch::{now_millis, Hit, WatchSet};
 use serde::{Deserialize, Serialize};

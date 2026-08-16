@@ -19,7 +19,7 @@ fn ispec_egress(command: &[&str], proxied_egress: bool) -> OciGrainSpec {
     gvisor_oci_spec_image(
         PathBuf::from("/cache/images/sha256-abc/rootfs"),
         &command.iter().map(|s| s.to_string()).collect::<Vec<_>>(),
-        &[("DARUDE_SESSION_SOCKET".into(), "/darude/run/session.sock".into())],
+        &[("DARUDE_PLATFORM_SOCKET".into(), "/darude/run/platform.sock".into())],
         std::path::Path::new("/data/run"),
         std::path::Path::new("/data/state"),
         proxied_egress,

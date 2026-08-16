@@ -3291,16 +3291,13 @@ mod tests {
     // Stage 3 end to end: a keyed captured cap survives its provider
     // session. The captured hook is dead (every call errors), but the
     // caretaker holds an armed recreate key, so the failed forward
-    // restores the sub-object at the cap's HOSTING vat — through a real
-    // session served on session.sock, restorable.restore(key) — and
-    // retries. The caller sees one successful call and the audit shows
-    // one clean invoked/ok pair; without the key this exact call is the
+    // restores the sub-object at the cap's HOSTING vat — through a
+    // fresh v2 session, restorable.restore(key) — and retries. The
+    // caller sees one successful call and the audit shows one clean
+    // invoked/ok pair; without the key this exact call is the
     // "captured caps die with the provider session" limitation.
     #[test]
     fn keyed_captured_cap_survives_dead_session_via_restore_retry() {
-        use darude_runtime::sessions::{
-            serve_sessions_at, SessionContext, SessionFactory, SessionProvides,
-        };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -3310,30 +3307,21 @@ mod tests {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
             let root = root_cap(&broker);
 
-            // The host grain: serves restorable.v1 on a real session.sock.
+            // The host grain: a registered v2 grain serving restorable.v1.
             let data_dir = std::env::temp_dir()
                 .join(format!("darude-retry-{}", uuid::Uuid::new_v4()));
-            let run = data_dir.join("instances").join("toolhost").join("run");
-            std::fs::create_dir_all(&run).unwrap();
-            let sock = run.join("session.sock");
-            let factory: SessionFactory = Rc::new(move |_ctx: SessionContext| {
-                Box::pin(async move {
+            let pool = Rc::new(SessionPool::new(data_dir));
+            crate::rpc::test_grain::register(
+                &pool,
+                "toolhost",
+                Rc::new(|_args| {
                     let restorer: darude_wire::restorable_capnp::restorable::Client =
                         capnp_rpc::new_client(Restorer);
-                    Ok(SessionProvides::new()
-                        .add("restorable.v1", restorer.into_client_hook()))
-                })
-            });
-            let sock_for_task = sock.clone();
-            tokio::task::spawn_local(async move {
-                let _ = serve_sessions_at(&sock_for_task, factory).await;
-            });
-            for _ in 0..40 {
-                if sock.exists() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
+                    let mut m: HashMap<String, Box<dyn ClientHook>> = HashMap::new();
+                    m.insert("restorable.v1".into(), restorer.into_client_hook());
+                    m
+                }),
+            );
 
             // A caretaker over a DEAD captured hook, key already armed
             // (as the eager save would have left it).
@@ -3342,7 +3330,7 @@ mod tests {
                 "toolhost",
                 "llm.chat.v1",
                 Rc::new(NoopStarter),
-                Rc::new(SessionPool::new(data_dir)),
+                pool,
                 PrincipalKey::anonymous(),
                 Vec::new(),
             );

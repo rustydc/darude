@@ -12,11 +12,11 @@
 //
 // This is the one path the in-process component tests can't model: a real
 // process that is SIGTERM'd and then re-launched by the restore, talking to
-// the platform over its real session.sock across the sandbox boundary.
+// the platform over its registered v2 connection across the sandbox boundary.
 //
 // Isolation is selectable via DARUDE_SMOKE_ISOLATION: `hostkernel` (crun) and
 // `gvisor` (runsc, default) both pass — the grain binds the short in-sandbox
-// /darude/run/session.sock and the platform dials the host path it maps to.
+// the host-bound /darude/run/platform.sock and registers across the boundary.
 // (Keep `data_dir` short: a unix socket path is capped at ~108 bytes (SUN_LEN),
 // and the 36-char instance uuid in the dialed path eats most of it.)
 //
@@ -138,10 +138,10 @@ fn durable_gvisor_smoke() {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let ws = workspace_root();
-        // The data dir must be SHORT: the platform dials
-        // <data_dir>/instances/<uuid-36>/run/session.sock, and a unix socket
+        // The data dir must be SHORT: the platform binds
+        // <data_dir>/instances/<uuid-36>/run/platform.sock, and a unix socket
         // path is capped at ~108 bytes (SUN_LEN). The 36-char instance uuid +
-        // "/instances//run/session.sock" already eats ~64, so keep the base
+        // "/instances//run/platform.sock" already eats ~65, so keep the base
         // tiny. (Production data dirs like /var/lib/darude stay well under.)
         let data_dir = std::env::temp_dir()
             .join(format!("dg{}", &uuid::Uuid::new_v4().simple().to_string()[..6]));
@@ -191,6 +191,7 @@ fn durable_gvisor_smoke() {
              name: Durable Smoke\n\
              version: 0.1.0\n\
              hidden: true\n\
+             abi: 2\n\
              runtime:\n  \
                type: image\n  \
                image: darude.local/durable-smoke\n  \

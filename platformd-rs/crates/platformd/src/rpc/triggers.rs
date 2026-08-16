@@ -943,41 +943,30 @@ mod tests {
             .unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
-            use darude_runtime::sessions::{serve_sessions_at, SessionFactory, SessionProvides};
-
             let db = Db::memory().unwrap();
             let broker = Arc::new(Broker::new(db.clone()).unwrap());
 
-            // Fake "sink" grain with a session.sock under the pool's data dir.
+            // Fake "sink" grain: a registered v2 grain serving restorable.v1.
             let data_dir = std::env::temp_dir()
                 .join(format!("darude-deliver-{}", uuid::Uuid::new_v4()));
-            let run = data_dir.join("instances").join("sink").join("run");
-            std::fs::create_dir_all(&run).unwrap();
-            let sock = run.join("session.sock");
-
             let got: Rc<std::cell::RefCell<Option<String>>> =
                 Rc::new(std::cell::RefCell::new(None));
+            let sessions = Rc::new(SessionPool::new(data_dir));
             let got_f = got.clone();
-            let factory: SessionFactory = Rc::new(move |_ctx| {
-                let got_f = got_f.clone();
-                Box::pin(async move {
+            crate::rpc::test_grain::register(
+                &sessions,
+                "sink",
+                Rc::new(move |_args| {
                     let r: restorable::Client =
                         capnp_rpc::new_client(Restorer { got: got_f.clone() });
-                    Ok(SessionProvides::new().add("restorable.v1", r.into_client_hook()))
-                })
-            });
-            let sock_for_task = sock.clone();
-            tokio::task::spawn_local(async move {
-                let _ = serve_sessions_at(&sock_for_task, factory).await;
-            });
-            for _ in 0..40 {
-                if sock.exists() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-
-            let sessions = Rc::new(SessionPool::new(data_dir));
+                    let mut m: std::collections::HashMap<
+                        String,
+                        Box<dyn capnp::private::capability::ClientHook>,
+                    > = std::collections::HashMap::new();
+                    m.insert("restorable.v1".into(), r.into_client_hook());
+                    m
+                }),
+            );
             let starter: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
 
             // A sub-object SturdyRef on the sink grain (objectId set => restore
@@ -1096,41 +1085,32 @@ mod tests {
             .unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
-            use darude_runtime::sessions::{serve_sessions_at, SessionFactory, SessionProvides};
             use darude_wire::delegate_v1_capnp::delegate;
 
             let db = Db::memory().unwrap();
             let broker = Arc::new(Broker::new(db.clone()).unwrap());
 
-            // Fake "sink" grain with a real session.sock under the pool dir.
+            // Fake "sink" grain: a registered v2 grain serving restorable.v1.
             let data_dir =
                 std::env::temp_dir().join(format!("darude-deleg-{}", uuid::Uuid::new_v4()));
-            let run = data_dir.join("instances").join("sink").join("run");
-            std::fs::create_dir_all(&run).unwrap();
-            let sock = run.join("session.sock");
             let got: Rc<std::cell::RefCell<Option<String>>> =
                 Rc::new(std::cell::RefCell::new(None));
+            let sessions = Rc::new(SessionPool::new(data_dir));
             let got_f = got.clone();
-            let factory: SessionFactory = Rc::new(move |_ctx| {
-                let got_f = got_f.clone();
-                Box::pin(async move {
+            crate::rpc::test_grain::register(
+                &sessions,
+                "sink",
+                Rc::new(move |_args| {
                     let r: restorable::Client =
                         capnp_rpc::new_client(DelegRestorer { got: got_f.clone() });
-                    Ok(SessionProvides::new().add("restorable.v1", r.into_client_hook()))
-                })
-            });
-            let sock_for_task = sock.clone();
-            tokio::task::spawn_local(async move {
-                let _ = serve_sessions_at(&sock_for_task, factory).await;
-            });
-            for _ in 0..40 {
-                if sock.exists() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
-
-            let sessions = Rc::new(SessionPool::new(data_dir));
+                    let mut m: std::collections::HashMap<
+                        String,
+                        Box<dyn capnp::private::capability::ClientHook>,
+                    > = std::collections::HashMap::new();
+                    m.insert("restorable.v1".into(), r.into_client_hook());
+                    m
+                }),
+            );
             let starter: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
 
             // The holder's saved sub-cap on the sink grain (objectId set =>

@@ -269,11 +269,11 @@ mod tests {
         }
     }
 
-    /// Direct LazyProvider with no session.sock bound surfaces a
+    /// Direct LazyProvider over an unregistered grain surfaces a
     /// clean error instead of hanging. Proves the resolve flow
-    /// reaches the SessionPool dial and bubbles its failure.
+    /// reaches the SessionPool and bubbles its failure.
     #[test]
-    fn resolve_errors_when_session_sock_missing() {
+    fn resolve_errors_when_grain_never_registers() {
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -282,8 +282,8 @@ mod tests {
         local.block_on(&rt, async {
             let starter = Rc::new(CountingStarter { calls: RefCell::new(0) });
             let counted = starter.clone();
-            // SessionPool over a temp dir with no instances/.../session.sock
-            // present, so get_or_open's poll loop will time out.
+            // SessionPool with no v2 registration for the grain, so
+            // get_or_open's registration wait times out.
             let pool = Rc::new(SessionPool::new(std::env::temp_dir()));
             let lp = LazyProvider::direct(
                 "missing-grain",
@@ -294,12 +294,12 @@ mod tests {
                 Vec::new(),
             );
             let err = match lp.resolve().await {
-                Ok(_) => panic!("expected session.sock-missing error, got Ok"),
+                Ok(_) => panic!("expected no-registration error, got Ok"),
                 Err(e) => e,
             };
             assert!(
-                err.to_string().contains("session.sock"),
-                "unexpected error: {err}"
+                format!("{err:#}").contains("no v2 registration"),
+                "unexpected error: {err:#}"
             );
             assert_eq!(*counted.calls.borrow(), 1, "ensure_running fired");
         });

@@ -1079,7 +1079,7 @@ fn main() -> Result<()> {
             ));
         }
 
-        // platformd dials our session.sock per (principal, rights).
+        // platformd opens a session per (principal, rights).
         // The factory builds a fresh WaveBridge bound to the
         // principal's username so every call attributes to the
         // right user.

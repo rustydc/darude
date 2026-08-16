@@ -11,7 +11,7 @@
 //
 // Two jobs:
 //
-//   serve session.sock for capnp homeassistant.v1, translating calls
+//   serve capnp homeassistant.v1 grain sessions, translating calls
 //   to HA's REST API (states/services/history/stored-config) and its
 //   WebSocket API (registries + Lovelace dashboards — surfaces REST
 //   simply doesn't have; see ws.rs); and gate mutations by the

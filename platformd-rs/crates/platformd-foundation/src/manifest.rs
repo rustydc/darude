@@ -525,6 +525,22 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         egress_provider: raw_m.egress_provider,
     };
 
+    // The v1 session ABI is retired (docs/grain-abi-v2.md, graveyard
+    // stage 3): platformd no longer dials session.sock, so a grain with
+    // any capnp surface — an api, exports, a restore hook, or interface
+    // requires — that isn't on the dial-in registration ABI can never
+    // wire. Make that a parse error with the migration pointer instead
+    // of a grain that launches and silently never becomes reachable.
+    if grain_needs_rpc(&grain) && grain.abi != Some(2) {
+        return Err(anyhow!(
+            "manifest: grain `{}` declares a capnp surface (api/exports/hooks/\
+             interface requires) without `abi: 2` — the v1 session.sock ABI is \
+             retired. Add `abi: 2` and register over DARUDE_PLATFORM_SOCKET \
+             (docs/grain-abi-v2.md)",
+            grain.id
+        ));
+    }
+
     // Reject any self-declared capability outside the safe, self-service set.
     // A manifest may take the privilege-drop essentials (to run a bundled
     // daemon as a non-root uid — all contained within the gVisor sandbox), but
@@ -682,11 +698,12 @@ pub fn grain_egress_allow(g: &GrainConfig) -> Vec<String> {
     }
 }
 
-/// True iff the grain needs a capnp handshake (exports an api or a
-/// hook, or requires an interface). Pure-HTTP grains get readiness
-/// from http.sock.
+/// True iff the grain has a capnp surface (an api, secondary exports,
+/// a hook, or an interface require) — which now implies `abi: 2` (the
+/// parse gate below; the v1 session ABI is retired). Pure-HTTP grains
+/// get readiness from http.sock.
 pub fn grain_needs_rpc(g: &GrainConfig) -> bool {
-    if g.api.is_some() || g.hooks.restore {
+    if g.api.is_some() || !g.exports.is_empty() || g.hooks.restore {
         return true;
     }
     g.requires
@@ -822,6 +839,7 @@ runtime:
   type: image
   image: "darude.local/jellyfin"
   command: ["/start"]
+abi: 2
 requires:
   media:
     interface: fs.v1
@@ -859,6 +877,7 @@ runtime:
 routes:
   - path: /
     type: http
+abi: 2
 api: llm.chat.v1
 requires:
   llm:
@@ -896,6 +915,7 @@ requires:
             "id: forgejo\nname: Forgejo\nversion: '0'\n\
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
              rights: [read, write]\n\
+             abi: 2\n\
              api: forgejo.v1\n",
         )
         .unwrap();
@@ -928,6 +948,7 @@ requires:
         let m = parse(
             "id: x\nname: X\nversion: '0'\n\
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+             abi: 2\n\
              api: llm.chat.v1\n",
         )
         .unwrap();
@@ -1051,6 +1072,7 @@ id: router
 name: Router
 version: 0.1.0
 runtime: { type: image, image: darude.local/t, command: ["./router"] }
+abi: 2
 requires:
   providers:
     interface: llm.chat.v1
@@ -1233,6 +1255,31 @@ caps: [{caps}]
     }
 
     #[test]
+    fn capnp_surface_without_abi2_is_a_parse_error() {
+        // Graveyard stage 3: the v1 session ABI is retired, so a capnp
+        // surface of any kind demands `abi: 2` — otherwise the grain
+        // could never wire. Each surface kind trips the gate; a pure
+        // HTTP grain (no surface) still parses without `abi:`.
+        let base = "id: x\nname: X\nversion: '0'\n\
+                    runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n";
+        for surface in [
+            "api: llm.chat.v1\n",
+            "exports: [fs.v1]\n",
+            "hooks: { restore: true }\n",
+            "requires:\n  llm: { interface: llm.chat.v1 }\n",
+        ] {
+            let err = parse(&format!("{base}{surface}")).unwrap_err().to_string();
+            assert!(err.contains("abi: 2"), "surface {surface:?}: {err}");
+            assert!(parse(&format!("{base}abi: 2\n{surface}")).is_ok(), "{surface:?}");
+        }
+        assert!(parse(base).is_ok(), "surfaceless grain needs no abi");
+        assert!(
+            parse(&format!("{base}requires:\n  net: {{ egress: true }}\n")).is_ok(),
+            "egress require is not a capnp surface"
+        );
+    }
+
+    #[test]
     fn unknown_hook_key_is_a_parse_error() {
         let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: image, image: darude.local/t, command: [\"./x\"] }\nhooks: { accept_capz: true }\n";
         assert!(parse(yaml).is_err(), "typo'd hook must fail at parse");
@@ -1240,7 +1287,7 @@ caps: [{caps}]
 
     #[test]
     fn hooks_map_to_exports() {
-        let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: image, image: darude.local/t, command: [\"./x\"] }\napi: wave.v1\nhooks: { restore: true }\n";
+        let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: image, image: darude.local/t, command: [\"./x\"] }\nabi: 2\napi: wave.v1\nhooks: { restore: true }\n";
         let m = parse(yaml).unwrap();
         let g = &m.grain;
         assert_eq!(g.api.as_deref(), Some("wave.v1"));
@@ -1256,7 +1303,7 @@ caps: [{caps}]
         // both, so the offer/powerbox path accepts either.
         let yaml = "id: rh\nname: RH\nversion: \"0\"\n\
                     runtime: { type: image, image: darude.local/t, command: [\"./x\"] }\n\
-                    api: workspace.v1\nexports: [fs.v1]\n";
+                    abi: 2\napi: workspace.v1\nexports: [fs.v1]\n";
         let g = &parse(yaml).unwrap().grain;
         assert_eq!(g.api.as_deref(), Some("workspace.v1"));
         assert_eq!(g.exports(), vec!["workspace.v1", "fs.v1"]);
@@ -1277,7 +1324,7 @@ caps: [{caps}]
             .to_string();
         assert!(err.contains("already"), "{err}");
         // A plumbing grain with no api but a secondary export is fine.
-        let g = &parse(&format!("{base}exports: [fs.v1]\n")).unwrap().grain;
+        let g = &parse(&format!("{base}abi: 2\nexports: [fs.v1]\n")).unwrap().grain;
         assert_eq!(g.exports(), vec!["fs.v1"]);
     }
 

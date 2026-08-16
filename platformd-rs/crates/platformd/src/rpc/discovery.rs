@@ -158,12 +158,14 @@ mod tests {
             "provider",
             "id: provider\nname: P\nversion: '0'\n\
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+             abi: 2\n\
              api: llm.chat.v1\n",
         );
         let (cpkg, chat_inst) = mk(
             "chat",
             "id: chat\nname: Chat\nversion: '0'\n\
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+             abi: 2\n\
              routes: [{ path: /, type: http }]\n\
              requires:\n  llm: { interface: llm.chat.v1 }\n",
         );

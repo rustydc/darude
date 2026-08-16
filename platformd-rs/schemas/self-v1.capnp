@@ -58,10 +58,12 @@ interface Self extends(Intro.Introspectable) {
 
 
   # GRAVEYARD (docs/grain-abi-v2.md, stage 2): the authority-change
-  # poke is replaced by Grain.slotBound/slotRevoked diffs (every
-  # delivery is a slot binding now that the offer fork closed) plus
-  # the per-turn pulls embodiments do anyway. Ordinal kept as a
-  # tombstone; the platform answers Unimplemented.
+  # poke is gone.
+  #
+  # Replaced by Grain.slotBound/slotRevoked diffs (every delivery is
+  # a slot binding now that the offer fork closed) plus the per-turn
+  # pulls embodiments do anyway. Ordinal kept as a tombstone; the
+  # platform answers Unimplemented.
   watch @2 (cb :Trigger.Trigger) -> ();
 
   # -- The operations half (docs/self-discovery.md, "The Self metacap") --

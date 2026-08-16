@@ -1,16 +1,18 @@
-// Grain-side SessionBootstrap server.
+// Grain-side session machinery (ABI v2, docs/grain-abi-v2.md).
 //
-// The grain creates a UDS listener at `DARUDE_SESSION_SOCKET` and
-// runs an accept loop. Each accepted connection runs its own
-// capnp-rpc RpcSystem with a `SessionBootstrap` as the bootstrap
-// cap. platformd dials per session — one connection per (Principal,
-// rights) tuple — and the handshake carries both directions:
-// platformd hands the grain its requires (caps pre-bound to the
-// session's principal so outgoing calls auto-attribute), the grain
-// returns its provides scoped to (principal, rights).
+// The grain dials the platform-bound UDS at `DARUDE_PLATFORM_SOCKET`
+// when its init is done and REGISTERS a Grain cap — registration is
+// readiness. Sessions are objects: platformd calls initSession per
+// (Principal, rights) tuple over the registered connection and pulls
+// interfaces with Session.get; slot wiring arrives once in the
+// registration response (plus best-effort slotBound/slotRevoked
+// diffs), not per session.
 //
-// This is the only bootstrap path between platformd and a grain;
-// there's no legacy cap.sock dial-out anymore.
+// This is the only bootstrap path between platformd and a grain. The
+// v1 shape — the grain binding `session.sock`, platformd dialing and
+// running a SessionBootstrap.handshake per session — is retired
+// (graveyard stage 3); `session.capnp` survives in darude-wire only
+// for v1-era standalone dev tools that dial OTHER processes.
 
 use anyhow::{anyhow, Context, Result};
 use capnp::capability::{FromClientHook, Promise};
@@ -25,7 +27,6 @@ use std::rc::Rc;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 pub use darude_wire::principal_capnp::principal;
-pub use darude_wire::session_capnp::session_bootstrap;
 
 /// One session's provides. The factory returns this from its
 /// closure; serve_sessions feeds the entries into the handshake
@@ -310,14 +311,14 @@ pub type SessionFactory = Rc<
     dyn Fn(SessionContext) -> Pin<Box<dyn Future<Output = Result<SessionProvides>>>> + 'static,
 >;
 
-/// Listen on `DARUDE_SESSION_SOCKET` for SessionBootstrap dials
-/// from platformd, run an RpcSystem per accepted connection. Each
-/// connection's handshake invokes `factory` with the session's
-/// context and replies with the resulting provides.
+/// `serve_grain` with an empty profile — the entry point for grains
+/// with no runtime slot declarations. Dials `DARUDE_PLATFORM_SOCKET`
+/// and registers; each initSession invokes `factory` with the
+/// session's context.
 ///
-/// Returns when the listener fails (typically when the process is
-/// shutting down). Apps usually spawn_local this on their LocalSet
-/// and let it run for the process's lifetime.
+/// Returns when the platform connection ends (typically when the
+/// process is shutting down). Apps usually spawn_local this on their
+/// LocalSet and let it run for the process's lifetime.
 pub async fn serve_sessions(factory: SessionFactory) -> Result<()> {
     serve_grain(factory, GrainProfile::default()).await
 }
@@ -371,24 +372,20 @@ pub struct GrainProfile {
 }
 
 /// `serve_sessions` with a GrainProfile: the entry point for grains
-/// that declare runtime slots. ABI v2 (docs/grain-abi-v2.md): when
-/// platformd bound a platform.sock for this grain, DIAL IT AND
-/// REGISTER instead of binding a listener — registration is
-/// readiness. Grains convert by manifest edit (`abi: 2`); their
-/// factory code is unchanged.
+/// that declare runtime slots. ABI v2 (docs/grain-abi-v2.md): dial
+/// the platform-bound platform.sock and REGISTER — registration is
+/// readiness. The env var is set iff the manifest says `abi: 2`;
+/// running without it is a packaging error (the v1 session ABI is
+/// retired), reported as such instead of a silent no-serve.
 pub async fn serve_grain(factory: SessionFactory, profile: GrainProfile) -> Result<()> {
-    if let Ok(platform_sock) = std::env::var("DARUDE_PLATFORM_SOCKET") {
-        return serve_grain_v2(Path::new(&platform_sock), factory, profile).await;
-    }
-    if !profile.slots.is_empty() {
-        tracing::warn!(
-            "serve_grain: slot declarations need `abi: 2` in the manifest; \
-             running as v1, slots not declared"
-        );
-    }
-    let socket_path = std::env::var("DARUDE_SESSION_SOCKET")
-        .map_err(|_| anyhow!("serve_sessions: DARUDE_SESSION_SOCKET not set"))?;
-    serve_sessions_at(Path::new(&socket_path), factory).await
+    let platform_sock = std::env::var("DARUDE_PLATFORM_SOCKET").map_err(|_| {
+        anyhow!(
+            "serve_grain: DARUDE_PLATFORM_SOCKET not set — this grain's manifest \
+             must declare `abi: 2` (the v1 session.sock ABI is retired; \
+             docs/grain-abi-v2.md)"
+        )
+    })?;
+    serve_grain_v2(Path::new(&platform_sock), factory, profile).await
 }
 
 // ---------------------------------------------------------------------------
@@ -737,48 +734,6 @@ impl darude_wire::grain_v2_capnp::session::Server for SessionV2Impl {
     }
 }
 
-pub async fn serve_sessions_at(socket_path: &Path, factory: SessionFactory) -> Result<()> {
-    let _ = std::fs::remove_file(socket_path);
-    let listener = tokio::net::UnixListener::bind(socket_path)
-        .with_context(|| format!("bind {}", socket_path.display()))?;
-    tracing::info!(socket = %socket_path.display(), "serve_sessions: listening");
-    loop {
-        let (stream, _) = listener.accept().await?;
-        let factory = factory.clone();
-        tokio::task::spawn_local(async move {
-            if let Err(e) = run_one_connection(stream, factory).await {
-                tracing::warn!("serve_sessions: connection ended: {e}");
-            }
-        });
-    }
-}
-
-async fn run_one_connection(
-    stream: tokio::net::UnixStream,
-    factory: SessionFactory,
-) -> Result<()> {
-    let (read, write) = stream.into_split();
-    let network = twoparty::VatNetwork::new(
-        futures::io::BufReader::new(read.compat()),
-        futures::io::BufWriter::new(write.compat_write()),
-        // We're the server side from the dialer's perspective.
-        rpc_twoparty_capnp::Side::Server,
-        Default::default(),
-    );
-    let bootstrap_impl = SessionBootstrapImpl { factory };
-    let bootstrap_client: session_bootstrap::Client = capnp_rpc::new_client(bootstrap_impl);
-    let rpc_system = RpcSystem::new(
-        Box::new(network),
-        Some(capnp::capability::Client::new(bootstrap_client.into_client_hook())),
-    );
-    rpc_system.await?;
-    Ok(())
-}
-
-struct SessionBootstrapImpl {
-    factory: SessionFactory,
-}
-
 /// Read a `List(Text)` rights field into owned strings.
 fn read_rights(
     rights_reader: capnp::text_list::Reader<'_>,
@@ -788,116 +743,6 @@ fn read_rights(
         rights.push(rights_reader.get(i)?.to_str()?.to_string());
     }
     Ok(rights)
-}
-
-/// Read a wire `List(Required)` into SessionRequires.
-fn read_requires(
-    requires_reader: capnp::struct_list::Reader<'_, darude_wire::session_capnp::session_bootstrap::required::Owned>,
-) -> capnp::Result<SessionRequires> {
-    let mut requires = SessionRequires::default();
-    for i in 0..requires_reader.len() {
-        let r = requires_reader.get(i);
-        let name = r.get_name()?.to_str()?.to_string();
-        // Label falls back to the logical name for entries minted
-        // before the field existed (or singular requires).
-        let label = r.get_label()?.to_str()?.to_string();
-        let label = if label.is_empty() { name.clone() } else { label };
-        // Carrier type only — we immediately strip to the hook.
-        let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
-            r.get_cap().get_as_capability()?;
-        requires.inner.entry(name).or_default().push((label, cap.into_client_hook()));
-    }
-    Ok(requires)
-}
-
-/// Drive the factory and write its provides/exports into `write`.
-fn respond_with_provides(
-    factory: &SessionFactory,
-    ctx: SessionContext,
-    write: impl FnOnce(SessionProvides) -> capnp::Result<()> + 'static,
-) -> Promise<(), capnp::Error> {
-    // Kick the factory's future, then write its provides into the
-    // response. Factory failures propagate as capnp::Error::failed so
-    // the dialer's handshake call surfaces them.
-    let fut = (factory)(ctx);
-    Promise::from_future(async move {
-        let provides = fut
-            .await
-            .map_err(|e| capnp::Error::failed(format!("session factory: {e}")))?;
-        write(provides)
-    })
-}
-
-fn write_provides_list(
-    mut b: capnp::struct_list::Builder<'_, darude_wire::session_capnp::session_bootstrap::provided::Owned>,
-    provides: SessionProvides,
-) {
-    for (i, (name, hook, id, schema)) in provides.entries.into_iter().enumerate() {
-        let mut entry = b.reborrow().get(i as u32);
-        entry.set_name(&name);
-        entry.set_interface_id(id);
-        if !schema.is_empty() {
-            entry.set_schema(&schema);
-        }
-        entry.get_cap().set_as_capability(hook);
-    }
-}
-
-impl session_bootstrap::Server for SessionBootstrapImpl {
-    fn handshake(
-        &mut self,
-        params: session_bootstrap::HandshakeParams,
-        mut results: session_bootstrap::HandshakeResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        // Pull the Principal off the wire into plain strings.
-        let principal_reader = pry!(p.get_principal());
-        let username = pry!(pry!(principal_reader.get_username()).to_str()).to_string();
-        let display_name = pry!(pry!(principal_reader.get_display_name()).to_str()).to_string();
-        let principal = PrincipalInfo { username, display_name };
-        let rights = pry!(read_rights(pry!(p.get_rights())));
-        // User sessions carry no requires anymore (platform-channel
-        // facts); tolerate a dialer that still sends them so the two
-        // sides can roll independently. (The wire `restored` list is
-        // ignored entirely — grains Self.restore their own tokens.)
-        let requires = pry!(read_requires(pry!(p.get_requires())));
-        tracing::debug!(
-            user = %principal.username, rights = ?rights,
-            "SessionBootstrap.handshake"
-        );
-        let ctx = SessionContext { principal, rights, requires, is_platform: false };
-        respond_with_provides(&self.factory, ctx, move |provides| {
-            let b = results.get().init_provides(provides.entries.len() as u32);
-            write_provides_list(b, provides);
-            Ok(())
-        })
-    }
-
-    fn platform_handshake(
-        &mut self,
-        params: session_bootstrap::PlatformHandshakeParams,
-        mut results: session_bootstrap::PlatformHandshakeResults,
-    ) -> Promise<(), capnp::Error> {
-        let p = pry!(params.get());
-        let rights = pry!(read_rights(pry!(p.get_rights())));
-        let requires = pry!(read_requires(pry!(p.get_requires())));
-        tracing::debug!(
-            rights = ?rights,
-            requires = ?requires.logical_names().collect::<Vec<_>>(),
-            "SessionBootstrap.platformHandshake"
-        );
-        let ctx = SessionContext {
-            principal: PrincipalInfo::default(),
-            rights,
-            requires,
-            is_platform: true,
-        };
-        respond_with_provides(&self.factory, ctx, move |provides| {
-            let b = results.get().init_exports(provides.entries.len() as u32);
-            write_provides_list(b, provides);
-            Ok(())
-        })
-    }
 }
 
 #[cfg(test)]

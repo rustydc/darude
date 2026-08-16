@@ -25,7 +25,7 @@
 //     to other clients until the first cursor-or-edit call; after
 //     CURSOR_IDLE_TIMEOUT of no activity the bridge sends an empty
 //     CursorData to hide it; the next activity restores it.
-//   * Each session.sock handshake opens a fresh PadSession with
+//   * Each grain session opens a fresh PadSession with
 //     identity = principal.display(). The session's ClientInfo
 //     announces that name so the principal appears in rustpad-
 //     server's user list — humans see the agent as a labeled

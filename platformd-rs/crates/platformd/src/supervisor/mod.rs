@@ -40,7 +40,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 use crate::manifest::{
-    grain_command, grain_egress, grain_egress_allow, grain_has_http, grain_needs_rpc,
+    grain_command, grain_egress, grain_egress_allow, grain_has_http,
     parse as parse_manifest, GrainConfig, Manifest,
 };
 use crate::rpc::{InstanceStarter, SessionPool};
@@ -526,44 +526,6 @@ impl Supervisor {
                 .map(|s| crate::manifest::grain_owner_roles(&s.manifest.grain))
                 .unwrap_or_default()
         }));
-    }
-
-    /// Open the grain's platform channel and validate its exports
-    /// against the manifest: every declared export (`api:` + hooks)
-    /// must be present, or the grain is not ready. Extra exports are
-    /// tolerated (warned) — the contract is "declared ⊆ exported".
-    pub async fn open_platform_channel(self: &Rc<Self>, instance_id: &str) -> Result<()> {
-        let starter: Rc<dyn InstanceStarter> = Rc::new(SupervisorStarter { sup: self.clone() });
-        let entry = self
-            .sessions
-            .get_or_open_platform_assume_running(instance_id, &starter)
-            .await?;
-        let declared: Vec<String> = self
-            .state
-            .borrow()
-            .get(instance_id)
-            .map(|s| s.manifest.grain.exports())
-            .unwrap_or_default();
-        for want in &declared {
-            if entry.get(want).is_none() {
-                anyhow::bail!(
-                    "grain {instance_id} declares `{want}` (manifest api/hooks) but its                      platform handshake did not export it — declared and exported                      surfaces must match"
-                );
-            }
-        }
-        let names = entry.interface_names();
-        let extras: Vec<&str> = names
-            .iter()
-            .map(|s| s.as_str())
-            .filter(|n| !declared.iter().any(|d| d == n))
-            .collect();
-        if !extras.is_empty() {
-            tracing::warn!(
-                instance = %instance_id, ?extras,
-                "platform handshake exported interfaces the manifest doesn't declare"
-            );
-        }
-        Ok(())
     }
 
     fn push_snapshot(&self, instance_id: &str) {

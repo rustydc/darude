@@ -173,13 +173,9 @@ impl Supervisor {
         // from inside the netns via the injected egress bridge.
         let egress_sock = run_dir.join("egress.sock");
         let _ = std::fs::remove_file(&egress_sock);
-        // Clear any stale session.sock from a previous boot of this instance
-        // id. The grain removes-and-rebinds it itself on start (serve_sessions),
-        // but if the launch fails *before* the grain runs — e.g. a stale runsc
-        // container refuses to start — a leftover socket would make the
-        // readiness sweep below falsely mark the dead grain "ready", and the
-        // next caretaker resolve would dial a socket with nothing behind it
-        // ("open session for grain … failed"). Clearing it keeps readiness honest.
+        // Clear any stale session.sock a pre-stage-3 boot of this
+        // instance may have left in run/ (the v1 session ABI is
+        // retired; nothing binds or dials it anymore).
         let _ = std::fs::remove_file(run_dir.join("session.sock"));
 
         let state = Rc::new(InstanceState {
@@ -250,12 +246,6 @@ impl Supervisor {
         let (state_base, run_base) =
             ("/darude/state".to_string(), "/darude/run".to_string());
         let mut env: Vec<(String, String)> = vec![
-            // Per-session inbound listener. The grain creates this
-            // listener and
-            // platformd dials per-session for inbound calls. Set
-            // unconditionally so grains can opt in without supervisor
-            // knowing whether they will.
-            ("DARUDE_SESSION_SOCKET".into(), format!("{run_base}/session.sock")),
             ("DARUDE_STATE_DIR".into(), state_base.clone()),
             ("DARUDE_INSTANCE_ID".into(), row.id.clone()),
         ];
@@ -265,8 +255,9 @@ impl Supervisor {
         // ABI v2 (docs/grain-abi-v2.md): bind the per-grain
         // platform.sock BEFORE spawning and point the grain at it. The
         // grain dials and REGISTERS when its init is done —
-        // registration is readiness. v1 grains never see the env var
-        // and keep binding session.sock.
+        // registration is readiness. (The v1 session ABI — grain binds
+        // session.sock, platformd dials — is retired; a grain without
+        // `abi: 2` has no capnp surface at all.)
         if manifest.grain.abi == Some(2) {
             env.push((
                 "DARUDE_PLATFORM_SOCKET".into(),
@@ -608,32 +599,19 @@ impl Supervisor {
         }
 
         // 3. readiness — grain-authoritative (docs/grain-templates.md).
-        //    A grain is ready once *every* surface it declares is up:
-        //    - RPC grains: session.sock appears. That is the grain's
-        //      handshake listener, which it binds LAST, after first-boot
-        //      provisioning — so "ready" means "provisioned."
-        //    - HTTP grains: http.sock appears. For image grains the ingress
-        //      bridge binds it only once the app's TCP port answers
-        //      (egress-bridge serve_ingress), so it tracks real HTTP
-        //      readiness; native grains bind it themselves.
-        //    - Hybrid grains (RPC *and* HTTP — e.g. rustpad: a capnp bridge
-        //      sidecar plus an HTTP server behind the ingress bridge) must
-        //      satisfy BOTH. The two sockets are bound by independent
-        //      processes with no ordering guarantee: serve_sessions binds
-        //      session.sock the moment the bridge starts (the factory dials
-        //      the app lazily, per session), while http.sock waits on the
-        //      app's port. Gating on session.sock alone marks the grain
-        //      Ready before http.sock exists, and the HTTP proxy then fails
-        //      its post-wake sock.exists() check with "socket missing after
-        //      wake". Requiring both never fires earlier than session.sock
-        //      did before, so the provisioning guarantee is preserved.
-        //    - Neither: optimistic ready once spawned (rare).
+        //    - v2 grains (any grain with a capnp surface): registration
+        //      over platform.sock IS readiness; the watcher below is only
+        //      the deadline log.
+        //    - v1 grains (no capnp surface possible — the session ABI is
+        //      retired): http.sock appears, or optimistic ready once
+        //      spawned for a grain with no surface at all. For image
+        //      grains the ingress bridge binds http.sock only once the
+        //      app's TCP port answers (egress-bridge serve_ingress), so
+        //      it tracks real HTTP readiness.
         let sup = self.clone();
         let id = row.id.clone();
         let manifest_id = manifest.id.clone();
         let http_sock = http_socket_path.clone();
-        let session_sock = run_dir.join("session.sock");
-        let needs_rpc = grain_needs_rpc(&grain);
         // ABI v2: registration IS readiness — the platform.sock
         // Bootstrap marks Ready when registerGrain arrives (gated on
         // http.sock for HTTP grains). The watcher's only job here is
@@ -675,11 +653,11 @@ impl Supervisor {
         }
         // Template builds get a longer readiness budget: an app's first
         // boot runs its full init (initdb, migrations, doc/repo creation)
-        // before binding session.sock, precisely so "ready" means "init
+        // before signalling ready, precisely so "ready" means "init
         // done" for the seal — which can exceed the normal 30s (grist).
         // A template-less grain whose first boot is legitimately slow can
         // widen its own budget via manifest `ready_secs:` (mealie's
-        // migration chain runs ~35s before the bridge binds session.sock).
+        // migration chain runs ~35s before the bridge registers).
         let ready_deadline = if is_template_build {
             Duration::from_secs(180)
         } else {
@@ -708,33 +686,10 @@ impl Supervisor {
                 if current_pid != watch_pid || watch_pid.is_none() {
                     return;
                 }
-                // RPC surface up (or none required), AND HTTP surface up (or
-                // none declared). A grain with neither is ready immediately.
-                let rpc_ready = !needs_rpc || session_sock.exists();
-                let http_ready = http_sock.as_ref().is_none_or(|s| s.exists());
-                if rpc_ready && http_ready {
-                    // RPC grains: readiness IS the platform channel —
-                    // requires delivered, exports returned and
-                    // validated against the manifest (api + hooks). A
-                    // failed handshake retries until the deadline (the
-                    // listener can be up a beat before the factory's
-                    // dependencies are).
-                    if needs_rpc {
-                        if let Err(e) = sup.open_platform_channel(&id).await {
-                            tracing::warn!(instance = %manifest_id, "platform channel: {e:#}");
-                            sup.sessions.evict_grain(&id);
-                            if tokio::time::Instant::now() >= deadline {
-                                if let Some(s) = sup.state.borrow().get(&id).cloned() {
-                                    s.log.marker(&format!(
-                                        "readiness failed: platform channel: {e:#}"
-                                    ));
-                                }
-                                return;
-                            }
-                            tokio::time::sleep(Duration::from_millis(250)).await;
-                            continue;
-                        }
-                    }
+                // HTTP surface up (or none declared — then ready
+                // immediately). v1 grains have no capnp surface (the
+                // manifest gate enforces abi: 2 for those).
+                if http_sock.as_ref().is_none_or(|s| s.exists()) {
                     sup.mark_ready(&id);
                     return;
                 }
