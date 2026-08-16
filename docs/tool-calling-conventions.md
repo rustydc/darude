@@ -65,7 +65,16 @@ interface WebFetchV1 {
    by `json_to_value`. Caps inside params/results lower to **cap-ref
    strings** (e.g. `cap://rustpad` — handle-named, stable across turns;
    see docs/agent-tool-stability.md), never inline objects.
-3. **The OpaqueCap result shape.** A result struct of exactly one
+3. **The universal cap surface.** Every membraned cap answers cap.v1
+   (`describe` / `attenuate` / `save` / `forget` / `drop`) without any
+   schema declaring it — the caretaker implements it, so synthesized
+   interfaces get it for free (docs/grain-abi-v2.md). Script-side, the
+   driver puts these on every cap dataclass with schema-first
+   precedence (a cap's own method of the same name wins):
+   `await lens.save()`, `narrowed = await sheet.attenuate(rights=[...],
+   tag="alice")`. `attenuate`'s child serves the parent's interface —
+   the driver re-brands the returned cap accordingly.
+4. **The OpaqueCap result shape.** A result struct of exactly one
    capability field plus `interfaceId :UInt64` and `schema :Data`
    (optionally `found :Bool`) is a cap traveling *with its schema* —
    `Self.get` and capscript's `getFunction` both answer it. Surfaces

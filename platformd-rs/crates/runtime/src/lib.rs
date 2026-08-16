@@ -10,6 +10,7 @@
 /// Introspectable-cap dispatch: load an interface's schema at runtime
 /// and call its methods dynamically. Built on the vendored capnp's
 /// `schema_loader`; this is the receiver side of the OpaqueCap protocol.
+pub mod held;
 pub mod introspect;
 
 /// trigger.v1 payload conversion: `TriggerValue` <-> the neutral

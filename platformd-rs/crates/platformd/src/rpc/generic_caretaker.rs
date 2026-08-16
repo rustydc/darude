@@ -278,6 +278,13 @@ fn taggable_type_id() -> u64 {
     <darude_wire::taggable_capnp::taggable::Client as HasTypeId>::TYPE_ID
 }
 
+/// cap.v1 type id — the membrane-implemented per-cap surface every
+/// wrapped cap answers (docs/grain-abi-v2.md).
+fn cap_type_id() -> u64 {
+    use capnp::traits::HasTypeId;
+    <darude_wire::cap_v1_capnp::cap::Client as HasTypeId>::TYPE_ID
+}
+
 pub struct GenericCaretaker {
     pub broker: Arc<Broker>,
     pub capability_id: String,
@@ -705,6 +712,154 @@ impl GenericCaretakerHook {
         let typed = any.init_as::<taggable::with_tag_results::Builder>();
         typed.get_cap().set_as_capability(child_hook);
         Promise::ok(())
+    }
+
+    /// cap.v1 describe — the edge's self-description, answered from
+    /// the grant row + the schema registry. No grain wakes; a bare cap
+    /// on any wire is enough for its holder to learn what it is.
+    fn handle_describe(&self, results: Box<dyn ResultsHook>) -> Promise<(), Error> {
+        use darude_wire::cap_v1_capnp::cap::{describe_results, Source};
+        let desc = match self.inner.broker.grant_desc(&self.inner.capability_id) {
+            Ok(Some(d)) => d,
+            Ok(None) => {
+                return Promise::err(Error::failed("describe: grant row not found".into()))
+            }
+            Err(e) => return Promise::err(Error::failed(format!("describe: {e}"))),
+        };
+        // The caretaker's own interface is the authority for a live
+        // edge (the row's offer_interface is a durable hint that may be
+        // absent on older rows). Schema bytes: the live registry
+        // (compiled + announced claims, rehydrated at boot).
+        let iface_name = if desc.interface.is_empty() {
+            self.inner.interface.clone()
+        } else {
+            desc.interface.clone()
+        };
+        let (iface_id, bytes) = darude_wire::schema_for_interface(&iface_name)
+            .map(|(id, b)| (id, b))
+            .unwrap_or((0, &[]));
+        let label = if !desc.offer_label.is_empty() {
+            desc.offer_label.clone()
+        } else if !desc.logical.is_empty() {
+            desc.logical.clone()
+        } else {
+            iface_name.clone()
+        };
+        let mut results = results;
+        let any = match results.get() {
+            Ok(a) => a,
+            Err(e) => return Promise::err(e),
+        };
+        let mut out: describe_results::Builder = any.init_as();
+        out.set_schema(bytes);
+        let mut d = out.init_desc();
+        d.set_label(&label);
+        d.set_interface(&iface_name);
+        d.set_interface_id(iface_id);
+        d.set_source(Source::Grant);
+        d.set_offerer(&desc.offerer);
+        d.set_tag(&desc.tag);
+        d.set_slot(&desc.logical);
+        let mut rl = d.init_rights(desc.rights.len() as u32);
+        for (i, r) in desc.rights.iter().enumerate() {
+            rl.set(i as u32, r.as_str());
+        }
+        Promise::ok(())
+    }
+
+    /// cap.v1 attenuate — mint a narrowed child of THIS edge: rights a
+    /// subset of the grant's own (its interface's vocabulary — never
+    /// translated), tag for attribution. Generalizes handle_with_tag;
+    /// the child wraps the same provider through a new row parented
+    /// here, so audit brands and sever chains exactly like a tagged
+    /// child.
+    fn handle_attenuate(
+        &self,
+        params: Box<dyn ParamsHook>,
+        results: Box<dyn ResultsHook>,
+    ) -> Promise<(), Error> {
+        use darude_wire::cap_v1_capnp::cap::attenuate_params;
+        let (rights, tag) = {
+            let read = (|| -> Result<(Vec<String>, String), Error> {
+                let p = params.get()?;
+                let typed: attenuate_params::Reader = p.get_as()?;
+                let mut rights = Vec::new();
+                for r in typed.get_rights()?.iter() {
+                    rights.push(r?.to_str()?.to_string());
+                }
+                let tag = typed.get_tag()?.to_str()?.to_string();
+                Ok((rights, tag))
+            })();
+            match read {
+                Ok(v) => v,
+                Err(e) => return Promise::err(e),
+            }
+        };
+        let parent = match self.inner.broker.grant_desc(&self.inner.capability_id) {
+            Ok(Some(d)) => d,
+            Ok(None) => {
+                return Promise::err(Error::failed("attenuate: grant row not found".into()))
+            }
+            Err(e) => return Promise::err(Error::failed(format!("attenuate: {e}"))),
+        };
+        // Empty = inherit; anything else must subset the parent's own
+        // rights vocabulary.
+        let child_rights = if rights.is_empty() {
+            parent.rights.clone()
+        } else {
+            if let Some(bad) = rights.iter().find(|r| !parent.rights.contains(r)) {
+                return Promise::err(Error::failed(format!(
+                    "attenuate: right `{bad}` is not among this grant's rights {:?}",
+                    parent.rights
+                )));
+            }
+            rights
+        };
+        let child_cap_id = match self.inner.broker.find_or_create_attenuated_child(
+            &self.inner.capability_id,
+            &tag,
+            &child_rights,
+            &self.inner.subject_id,
+            &self.inner.provider.provider_id,
+        ) {
+            Ok(id) => id,
+            Err(e) => return Promise::err(Error::failed(e.to_string())),
+        };
+        let child = GenericCaretaker {
+            broker: self.inner.broker.clone(),
+            capability_id: child_cap_id,
+            subject_id: self.inner.subject_id.clone(),
+            session_id: self.inner.session_id.clone(),
+            interface: self.inner.interface.clone(),
+            provider: self.inner.provider.clone(),
+            wrap_cache: RefCell::new(HashMap::new()),
+            delegation_cache: RefCell::new(HashMap::new()),
+            eager_restore_key: Rc::new(RefCell::new(None)),
+            durable: RefCell::new(None),
+            upstream_vat: self.inner.upstream_vat.clone(),
+            caller_vat: self.inner.caller_vat.clone(),
+        };
+        let child_hook = child.into_client_hook();
+        use darude_wire::cap_v1_capnp::cap::attenuate_results;
+        let mut results = results;
+        let any = match results.get() {
+            Ok(a) => a,
+            Err(e) => return Promise::err(e),
+        };
+        let typed = any.init_as::<attenuate_results::Builder>();
+        typed.get_cap().set_as_capability(child_hook);
+        Promise::ok(())
+    }
+
+    /// cap.v1 drop — renounce the edge the CALLER holds: revoked_at on
+    /// this caretaker's own row, taking everything minted under it
+    /// along (the ancestry sever-check). Always safe — authority only
+    /// shrinks — so no right gates it.
+    fn handle_drop(&self) -> Promise<(), Error> {
+        match self.inner.broker.sever(&self.inner.capability_id, "drop") {
+            Ok(()) => Promise::ok(()),
+            Err(e) => Promise::err(Error::failed(format!("drop: {e}"))),
+        }
     }
 
     /// Walk a populated message (a forwarded call's params or results)
@@ -1346,6 +1501,30 @@ impl ClientHook for GenericCaretakerHook {
         // not. See handle_with_tag.
         if interface_id == taggable_type_id() && method_id == 0 {
             return self.handle_with_tag(params, results);
+        }
+        // cap.v1 — the membrane-implemented per-cap surface
+        // (docs/grain-abi-v2.md): every wrapped cap answers it, no
+        // schema declares it. describe/attenuate answer locally from
+        // the row + registry; save/forget route through the existing
+        // Persistent machinery (same captured/direct split); drop
+        // renounces the caller's own edge.
+        if interface_id == cap_type_id() {
+            return match method_id {
+                0 => self.handle_describe(results),
+                1 => self.handle_attenuate(params, results),
+                2 => {
+                    if self.inner.provider.captured.is_some() {
+                        self.handle_captured_save(results)
+                    } else {
+                        self.handle_save(results)
+                    }
+                }
+                3 => self.handle_forget(params),
+                4 => self.handle_drop(),
+                _ => Promise::err(Error::unimplemented(format!(
+                    "cap.v1 has no method {method_id}"
+                ))),
+            };
         }
 
         let me = self.clone();
@@ -3267,6 +3446,101 @@ mod tests {
                 offer_interface: None,
             })
             .unwrap()
+    }
+
+    // cap.v1 — the membrane-implemented per-cap surface: describe
+    // answers from the row + registry (no provider involvement),
+    // attenuate mints a narrowed+tagged child that still forwards,
+    // and drop renounces the held edge (transitively, child included).
+    #[test]
+    fn cap_v1_surface_describe_attenuate_drop() {
+        use darude_wire::cap_v1_capnp::cap;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let cap_id = broker
+                .grant_capability(&GrantParams {
+                    subject_id: "alice".into(),
+                    object_id: "llm-grain".into(),
+                    rights: vec!["call".into(), "read".into()],
+                    parent_id: None,
+                    logical: None,
+                    display_tag: None,
+                    offerer_username: Some("bob".into()),
+                    offer_label: Some("llm".into()),
+                    offer_interface: Some("llm.chat.v1".into()),
+                })
+                .unwrap();
+            let raw: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
+            let ct = caretaker_over(&broker, &cap_id, "llm.chat.v1", raw.into_client_hook());
+            let edge: cap::Client = FromClientHook::new(ct.add_ref());
+
+            // describe: the row + registry, no grain in the loop.
+            let resp = edge.describe_request().send().promise.await.expect("describe");
+            {
+                let r = resp.get().unwrap();
+                let d = r.get_desc().unwrap();
+                assert_eq!(d.get_interface().unwrap().to_str().unwrap(), "llm.chat.v1");
+                assert_ne!(d.get_interface_id(), 0);
+                assert_eq!(d.get_label().unwrap().to_str().unwrap(), "llm");
+                assert_eq!(d.get_offerer().unwrap().to_str().unwrap(), "bob");
+                assert_eq!(d.get_rights().unwrap().len(), 2);
+                assert!(!r.get_schema().unwrap().is_empty(), "compiled bytes ride along");
+            }
+
+            // attenuate refuses rights outside the grant's own vocabulary.
+            {
+                let mut a = edge.attenuate_request();
+                a.get().init_rights(1).set(0, "write");
+                let err = match a.send().promise.await {
+                    Err(e) => e,
+                    Ok(_) => panic!("write ⊄ {{call, read}} must refuse"),
+                };
+                assert!(err.to_string().contains("not among"), "{err}");
+            }
+
+            // attenuate to a narrowed, tagged child…
+            let child_hook = {
+                let mut a = edge.attenuate_request();
+                {
+                    let mut p = a.get();
+                    p.set_tag("alice-agent");
+                    p.init_rights(1).set(0, "read");
+                }
+                let resp = a.send().promise.await.expect("attenuate");
+                let r = resp.get().unwrap();
+                r.get_cap().get_as_capability::<llm_chat_v1::Client>().unwrap().into_client_hook()
+            };
+            // …whose describe shows the narrowing, and which still forwards.
+            let child_edge: cap::Client = FromClientHook::new(child_hook.add_ref());
+            {
+                let resp = child_edge.describe_request().send().promise.await.unwrap();
+                let r = resp.get().unwrap();
+                let d = r.get_desc().unwrap();
+                assert_eq!(d.get_tag().unwrap().to_str().unwrap(), "alice-agent");
+                let rights = d.get_rights().unwrap();
+                assert_eq!(rights.len(), 1);
+                assert_eq!(rights.get(0).unwrap().to_str().unwrap(), "read");
+                assert_eq!(d.get_interface().unwrap().to_str().unwrap(), "llm.chat.v1");
+            }
+            {
+                let chat: llm_chat_v1::Client = FromClientHook::new(child_hook.add_ref());
+                let mut req = chat.chat_request();
+                req.get().init_req().set_model("");
+                let resp = req.send().promise.await.expect("child forwards");
+                let text = resp.get().unwrap().get_resp().unwrap().get_text().unwrap();
+                assert_eq!(text.to_str().unwrap(), "fake-llm-reply");
+            }
+
+            // drop the PARENT edge: both parent and child die (ancestry).
+            edge.drop_request().send().promise.await.expect("drop");
+            let err = match child_edge.describe_request().send().promise.await {
+                Err(e) => e,
+                Ok(_) => panic!("child must be severed with its parent"),
+            };
+            assert!(err.to_string().contains("revoked"), "{err}");
+        });
     }
 
     #[test]

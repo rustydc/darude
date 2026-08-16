@@ -14,6 +14,9 @@
 pub mod accept_cap_capnp {
     include!(concat!(env!("OUT_DIR"), "/accept_cap_capnp.rs"));
 }
+pub mod cap_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/cap_v1_capnp.rs"));
+}
 pub mod blob_capnp {
     include!(concat!(env!("OUT_DIR"), "/blob_capnp.rs"));
 }
@@ -116,6 +119,8 @@ pub mod fs_v1_capnp {
 /// their own bridge crates, not here.
 pub const ACCEPT_CAP_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/accept-cap.schema.bin"));
+pub const CAP_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/cap-v1.schema.bin"));
 pub const CAP_ECHO_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/cap-echo-v1.schema.bin"));
 pub const CHANGE_LISTENER_SCHEMA: &[u8] =
@@ -210,6 +215,7 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
             };
         }
         compiled!("accept_cap.v1", accept_cap_capnp::accept_cap::Client, ACCEPT_CAP_SCHEMA);
+        compiled!("cap.v1", cap_v1_capnp::cap::Client, CAP_V1_SCHEMA);
         compiled!("cap_echo.v1", cap_echo_v1_capnp::cap_echo::Client, CAP_ECHO_V1_SCHEMA);
         compiled!("change_listener.v1", change_listener_capnp::change_listener::Client, CHANGE_LISTENER_SCHEMA);
         compiled!("delegate.v1", delegate_v1_capnp::delegate::Client, DELEGATE_V1_SCHEMA);
@@ -266,6 +272,9 @@ pub fn compiled_schema_for_interface(name: &str) -> Option<(u64, &'static [u8])>
 /// id->name mapping, not provided by a single app.)
 const PLATFORM_SEEDED: &[&str] = &[
     "accept_cap.v1",
+    // The membrane-implemented per-cap surface (docs/grain-abi-v2.md):
+    // seeded so describe/attenuate lower and introspect platform-wide.
+    "cap.v1",
     "change_listener.v1",
     "llm.chat.v1",
     "saver.v1",

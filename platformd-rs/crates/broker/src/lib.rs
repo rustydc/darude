@@ -22,6 +22,21 @@ pub use db::Db;
 pub use egress_scope::{pattern_matches_host, EgressScope};
 pub use row::{AuditStatus, CapabilityRow, ScheduledTriggerRow};
 
+/// A grant row's description, as Cap.describe projects it.
+#[derive(Clone, Debug, Default)]
+pub struct GrantDesc {
+    /// The row's offer_interface, when recorded ('' otherwise) — the
+    /// caretaker's own `interface` field is the authority for a live
+    /// edge; this is the durable hint.
+    pub interface: String,
+    pub rights: Vec<String>,
+    /// Requires-slot logical, when this grant is a slot binding.
+    pub logical: String,
+    pub offer_label: String,
+    pub offerer: String,
+    pub tag: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct GrantParams {
     pub subject_id: String,
@@ -722,6 +737,78 @@ impl Broker {
     /// grain-to-grain through a caretaker call). One vocabulary word so
     /// the shell can render the hand-off chain.
     pub const MEMBRANE_PASS_TAG: &'static str = "membrane-pass";
+
+    /// One grant row's description — what Cap.describe projects
+    /// (docs/grain-abi-v2.md): the membrane answers for any held edge
+    /// from this row plus the schema registry, waking nothing.
+    pub fn grant_desc(&self, capability_id: &str) -> Result<Option<GrantDesc>> {
+        self.db.with(|c| {
+            c.query_row(
+                "SELECT COALESCE(offer_interface, ''), rights_json, logical, offer_label,
+                        offerer_username, display_tag
+                 FROM capabilities WHERE id = ?1",
+                params![capability_id],
+                |r| {
+                    Ok(GrantDesc {
+                        interface: r.get::<_, String>(0)?,
+                        rights: serde_json::from_str(
+                            &r.get::<_, String>(1).unwrap_or_default(),
+                        )
+                        .unwrap_or_default(),
+                        logical: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        offer_label: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        offerer: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                        tag: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    })
+                },
+            )
+            .optional()
+            .map_err(anyhow::Error::from)
+        })
+    }
+
+    /// Mint (or reuse) an ATTENUATED child of `parent_cap_id`: narrowed
+    /// rights and/or an attribution tag (docs/grain-abi-v2.md,
+    /// Cap.attenuate — the generalization of tagged children). The
+    /// child parents under the grant, so severing the parent severs
+    /// it; dedup is per (parent, tag, rights) so repeated attenuation
+    /// with the same shape reuses one row — coherent audit and sever.
+    /// Rights-subset validation is the CALLER's job (the caretaker
+    /// knows the parent's rights); this records what it's told.
+    pub fn find_or_create_attenuated_child(
+        &self,
+        parent_cap_id: &str,
+        tag: &str,
+        rights: &[String],
+        subject_id: &str,
+        object_id: &str,
+    ) -> Result<String> {
+        let rights_json = serde_json::to_string(rights)?;
+        let existing: Option<(String, Option<i64>)> = self.db.with(|c| {
+            c.query_row(
+                "SELECT id, revoked_at FROM capabilities
+                 WHERE parent_id = ?1 AND display_tag = ?2 AND rights_json = ?3
+                 ORDER BY created_at DESC LIMIT 1",
+                params![parent_cap_id, tag, rights_json],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .ok()
+        });
+        if let Some((id, None)) = existing {
+            return Ok(id);
+        }
+        self.grant_capability(&GrantParams {
+            subject_id: subject_id.into(),
+            object_id: object_id.into(),
+            rights: rights.to_vec(),
+            parent_id: Some(parent_cap_id.into()),
+            logical: None,
+            display_tag: Some(tag.into()),
+            offerer_username: None,
+            offer_label: None,
+            offer_interface: None,
+        })
+    }
 
     /// The nearest row on `cap_id`'s ancestor chain (inclusive, self
     /// first) whose subject is `subject` — i.e. the closest node of the

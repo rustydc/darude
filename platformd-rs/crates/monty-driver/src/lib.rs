@@ -280,6 +280,28 @@ impl CapSet {
         Some(handle)
     }
 
+    /// The UNIVERSAL cap surface (cap.v1 — docs/grain-abi-v2.md):
+    /// methods the membrane implements on every platform-tracked cap,
+    /// so every cap dataclass answers them even though no schema
+    /// declares them. Schema-first precedence: a cap's own method of
+    /// the same name always wins; these fill the gaps.
+    fn universal_method(
+        &self,
+        name: &str,
+    ) -> Option<(u64, introspect::MethodInfo, StructSchema, StructSchema)> {
+        const UNIVERSAL: [&str; 5] = ["describe", "attenuate", "save", "forget", "drop"];
+        if !UNIVERSAL.contains(&name) {
+            return None;
+        }
+        let (cap_id, bytes) = darude_wire::schema_for_interface("cap.v1")?;
+        self.cache.load(bytes).ok()?;
+        let iface = self.cache.interface(cap_id).ok()?;
+        let m = iface.method(name)?.clone();
+        let p = self.cache.struct_schema(m.param_type_id)?;
+        let r = self.cache.struct_schema(m.result_type_id)?;
+        Some((cap_id, m, p, r))
+    }
+
     /// Initial set of dataclass names that show up as globals in
     /// the script. Mid-script-registered caps don't get a global —
     /// they're accessed through whatever variable the script bound
@@ -704,6 +726,11 @@ struct PreparedCall {
     param_schema: StructSchema,
     result_schema: StructSchema,
     args: Value,
+    /// For universal `attenuate`: the RECEIVER's interface id — the
+    /// returned child cap serves the same interface as its parent, but
+    /// the wire field is a bare Capability, so the driver re-brands the
+    /// result before registering it.
+    inherit_iface: Option<u64>,
 }
 
 /// Route a Monty MethodCall to the capnp cap it targets, snapshotting the
@@ -723,32 +750,51 @@ fn prepare_call<T: monty::ResourceTracker>(
     // Snapshot the cap's static info while we hold the borrow, then drop
     // it so concurrent calls (and any cap-returning result) can remutate
     // the CapSet.
-    let (cap_name, hook, interface_id, method, param_schema, result_schema) = {
+    let (cap_name, hook, interface_id, method, param_schema, result_schema, inherit_iface) = {
         let caps_vec = caps.caps.borrow();
         let cap = caps_vec
             .get(recv as usize)
             .ok_or_else(|| format!("unknown cap handle {recv}"))?;
-        let method = cap
-            .iface
-            .method(&call.function_name)
-            .ok_or_else(|| format!("`{}` has no method `{}`", cap.name, call.function_name))?
-            .clone();
-        let param_schema = caps
-            .cache
-            .struct_schema(method.param_type_id)
-            .ok_or_else(|| format!("param schema for `{}` not loaded", call.function_name))?;
-        let result_schema = caps
-            .cache
-            .struct_schema(method.result_type_id)
-            .ok_or_else(|| format!("result schema for `{}` not loaded", call.function_name))?;
-        (
-            cap.name.clone(),
-            cap.hook.add_ref(),
-            cap.interface_id,
-            method,
-            param_schema,
-            result_schema,
-        )
+        // The cap's own schema first; the universal cap.v1 surface
+        // (membrane-implemented on every platform cap) fills the gaps —
+        // `lens.save()`, `sheet.attenuate(...)`, `cap.describe()`.
+        match cap.iface.method(&call.function_name) {
+            Some(m) => {
+                let method = m.clone();
+                let param_schema = caps.cache.struct_schema(method.param_type_id).ok_or_else(
+                    || format!("param schema for `{}` not loaded", call.function_name),
+                )?;
+                let result_schema = caps.cache.struct_schema(method.result_type_id).ok_or_else(
+                    || format!("result schema for `{}` not loaded", call.function_name),
+                )?;
+                (
+                    cap.name.clone(),
+                    cap.hook.add_ref(),
+                    cap.interface_id,
+                    method,
+                    param_schema,
+                    result_schema,
+                    None,
+                )
+            }
+            None => {
+                let (cap_id, method, param_schema, result_schema) = caps
+                    .universal_method(&call.function_name)
+                    .ok_or_else(|| {
+                        format!("`{}` has no method `{}`", cap.name, call.function_name)
+                    })?;
+                let inherit = (call.function_name == "attenuate").then_some(cap.interface_id);
+                (
+                    cap.name.clone(),
+                    cap.hook.add_ref(),
+                    cap_id,
+                    method,
+                    param_schema,
+                    result_schema,
+                    inherit,
+                )
+            }
+        }
     };
 
     let args = build_args(param_schema, call, caps)?;
@@ -761,6 +807,7 @@ fn prepare_call<T: monty::ResourceTracker>(
         param_schema,
         result_schema,
         args,
+        inherit_iface,
     })
 }
 
@@ -798,7 +845,20 @@ impl PreparedCall {
             "monty dispatch: done"
         );
 
-        Ok(unwrap_result(self.result_schema, result))
+        let out = unwrap_result(self.result_schema, result);
+        // Universal attenuate: the wire returns a bare `cap` field; the
+        // child serves the parent's interface, so re-brand before the
+        // run loop registers it (schemas_by_id already has the parent's
+        // bytes — the receiver was registered with them).
+        if let Some(iface) = self.inherit_iface {
+            if let Some(Value::Cap(c)) = out.get("cap") {
+                return Ok(Value::Cap(darude_runtime::introspect::CapRef::new(
+                    c.add_ref(),
+                    iface,
+                )));
+            }
+        }
+        Ok(out)
     }
 }
 

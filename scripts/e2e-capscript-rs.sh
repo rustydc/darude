@@ -238,6 +238,25 @@ assert d['result'] == 'fake-echo: yo ping|fake-echo: yo back', d['result']
 " || { echo "FAIL: closure should survive Lib's death: $(cat "$RUN_OUT")"; exit 1; }
 echo "PASS: closure survived its grain dying — restore-retry rebuilt it on a fresh wake"
 
+# --- the membrane Cap surface, from a script (ABI v2 bite two) ------
+# Every membraned cap answers cap.v1 without any schema declaring it:
+# describe() self-describes from the grant row + claims registry, and
+# attenuate() mints a tagged child that still forwards. The driver's
+# universal methods make both one-liners in a script.
+app "file?name=main.py" -X PUT --data-binary 'd = await llm.describe()
+llm2 = await llm.attenuate(tag="scripted")
+r = await llm2.chat(messages=[{"role": "user", "parts": [{"text": "attn"}]}])
+d["desc"]["interface"] + "|" + d["desc"]["label"] + "|" + r["text"]
+' >/dev/null
+RUN=$(app run -X POST)
+echo "$RUN" | python3 -c "
+import json,sys
+d = json.load(sys.stdin)
+assert d['ok'], d
+assert d['result'] == 'llm.chat.v1|llm|fake-echo: attn', d['result']
+" || { echo "FAIL: cap.v1 from a script: $RUN"; exit 1; }
+echo "PASS: cap.v1 from a script — describe + attenuate(tag) through the membrane"
+
 # --- live redeploy: delete double, keep shout — no restart ----------
 lib "file?name=main.py" -X PUT --data-binary 'def shout(text: str) -> str:
     """Louder now."""
