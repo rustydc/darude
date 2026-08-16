@@ -318,9 +318,203 @@ pub type SessionFactory = Rc<
 /// shutting down). Apps usually spawn_local this on their LocalSet
 /// and let it run for the process's lifetime.
 pub async fn serve_sessions(factory: SessionFactory) -> Result<()> {
+    // ABI v2 (docs/grain-abi-v2.md): when platformd bound a
+    // platform.sock for this grain, DIAL IT AND REGISTER instead of
+    // binding a listener — registration is readiness. Grains convert
+    // by manifest edit (`abi: 2`); their factory code is unchanged.
+    if let Ok(platform_sock) = std::env::var("DARUDE_PLATFORM_SOCKET") {
+        return serve_grain_v2(Path::new(&platform_sock), factory).await;
+    }
     let socket_path = std::env::var("DARUDE_SESSION_SOCKET")
         .map_err(|_| anyhow!("serve_sessions: DARUDE_SESSION_SOCKET not set"))?;
     serve_sessions_at(Path::new(&socket_path), factory).await
+}
+
+// ---------------------------------------------------------------------------
+// ABI v2: dial-in registration (docs/grain-abi-v2.md).
+//
+// The grain dials platform.sock when its init is done and registers a
+// Grain cap; the register call arriving IS readiness. Slots (the
+// resolved manifest requires) come back in the response and are held
+// for every subsequent initSession — v2 delivers wiring ONCE at the
+// sync point, not per session. The same SessionFactory drives both
+// ABIs: initSession builds the v1-shaped SessionContext from the
+// session's principal/rights plus the registered slots, and the
+// factory's provides back the Session.get pull.
+
+/// The registered slot set, shared between registration (writer) and
+/// initSession (readers). logical → [(label, hook)].
+type SlotSet = Rc<std::cell::RefCell<HashMap<String, Vec<(String, Box<dyn ClientHook>)>>>>;
+
+pub async fn serve_grain_v2(platform_sock: &Path, factory: SessionFactory) -> Result<()> {
+    use darude_wire::grain_v2_capnp::{bootstrap, grain_ctl};
+    let stream = tokio::net::UnixStream::connect(platform_sock)
+        .await
+        .with_context(|| format!("dial {}", platform_sock.display()))?;
+    let (read, write) = stream.into_split();
+    let network = twoparty::VatNetwork::new(
+        futures::io::BufReader::new(read.compat()),
+        futures::io::BufWriter::new(write.compat_write()),
+        rpc_twoparty_capnp::Side::Client,
+        Default::default(),
+    );
+    let mut rpc_system = RpcSystem::new(Box::new(network), None);
+    let bootstrap: bootstrap::Client = rpc_system.bootstrap(rpc_twoparty_capnp::Side::Server);
+    let driver = tokio::task::spawn_local(rpc_system);
+
+    let slots: SlotSet = Rc::new(std::cell::RefCell::new(HashMap::new()));
+    let grain_impl = GrainV2Impl { factory: factory.clone(), slots: slots.clone() };
+    let grain_client: darude_wire::grain_v2_capnp::grain::Client =
+        capnp_rpc::new_client(grain_impl);
+
+    let mut req = bootstrap.register_grain_request();
+    req.get().set_grain(grain_client);
+    let resp = req.send().promise.await.map_err(|e| anyhow!("registerGrain: {e}"))?;
+    let r = resp.get()?;
+    let ctl: grain_ctl::Client = r.get_ctl()?;
+    {
+        let wire_slots = r.get_slots()?;
+        let mut map = slots.borrow_mut();
+        for i in 0..wire_slots.len() {
+            let s = wire_slots.get(i);
+            let slot = s.get_slot()?.to_str()?.to_string();
+            let label = s.get_label()?.to_str()?.to_string();
+            let label = if label.is_empty() { slot.clone() } else { label };
+            let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
+                s.get_cap().get_as_capability()?;
+            map.entry(slot).or_default().push((label, cap.into_client_hook()));
+        }
+    }
+    tracing::info!(
+        slots = ?slots.borrow().keys().collect::<Vec<_>>(),
+        "grain v2: registered"
+    );
+
+    // Auto-announce this grain's serves-claims: run the factory once
+    // with the grain-own (platform) context to learn its provides, and
+    // claim each named one. This is what the v1 handshake's provides
+    // reader did platform-side; in v2 the grain asserts for itself.
+    {
+        let ctx = SessionContext {
+            principal: PrincipalInfo::default(),
+            rights: Vec::new(),
+            requires: requires_from(&slots),
+            is_platform: true,
+        };
+        match (factory)(ctx).await {
+            Ok(provides) => {
+                for (name, _hook, id, schema) in provides.entries {
+                    if name.is_empty() {
+                        continue;
+                    }
+                    let mut req = ctl.announce_request();
+                    {
+                        let mut a = req.get();
+                        a.set_name(&name);
+                        a.set_interface_id(id);
+                        a.set_schema(&schema);
+                    }
+                    if let Err(e) = req.send().promise.await {
+                        tracing::warn!(interface = %name, "grain v2: announce: {e}");
+                    }
+                }
+            }
+            Err(e) => tracing::warn!("grain v2: announce factory run: {e}"),
+        }
+    }
+
+    // Park: the registered connection IS the grain's liveness. If it
+    // ends (platformd restart), surface the error so the grain exits
+    // and gets relaunched into a fresh registration.
+    match driver.await {
+        Ok(Ok(())) => Err(anyhow!("grain v2: platform connection closed")),
+        Ok(Err(e)) => Err(anyhow!("grain v2: platform connection: {e}")),
+        Err(e) => Err(anyhow!("grain v2: driver: {e}")),
+    }
+}
+
+/// Clone the registered slot set into a per-session SessionRequires —
+/// the v1-shaped view factories already consume.
+fn requires_from(slots: &SlotSet) -> SessionRequires {
+    let mut requires = SessionRequires::default();
+    for (logical, entries) in slots.borrow().iter() {
+        for (label, hook) in entries {
+            requires
+                .inner
+                .entry(logical.clone())
+                .or_default()
+                .push((label.clone(), hook.add_ref()));
+        }
+    }
+    requires
+}
+
+struct GrainV2Impl {
+    factory: SessionFactory,
+    slots: SlotSet,
+}
+
+impl darude_wire::grain_v2_capnp::grain::Server for GrainV2Impl {
+    fn init_session(
+        &mut self,
+        params: darude_wire::grain_v2_capnp::grain::InitSessionParams,
+        mut results: darude_wire::grain_v2_capnp::grain::InitSessionResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let principal_reader = pry!(p.get_principal());
+        let username = pry!(pry!(principal_reader.get_username()).to_str()).to_string();
+        let display_name = pry!(pry!(principal_reader.get_display_name()).to_str()).to_string();
+        let principal = PrincipalInfo { username, display_name };
+        let rights = pry!(read_rights(pry!(p.get_rights())));
+        let is_platform = p.get_is_platform();
+        tracing::debug!(user = %principal.username, rights = ?rights, "grain v2: initSession");
+        let ctx = SessionContext {
+            principal,
+            rights,
+            requires: requires_from(&self.slots),
+            is_platform,
+        };
+        let fut = (self.factory)(ctx);
+        Promise::from_future(async move {
+            let provides = fut
+                .await
+                .map_err(|e| capnp::Error::failed(format!("session factory: {e}")))?;
+            let session = SessionV2Impl {
+                provides: provides
+                    .entries
+                    .into_iter()
+                    .map(|(name, hook, _, _)| (name, hook))
+                    .collect(),
+            };
+            let client: darude_wire::grain_v2_capnp::session::Client =
+                capnp_rpc::new_client(session);
+            results.get().set_session(client);
+            Ok(())
+        })
+    }
+}
+
+struct SessionV2Impl {
+    provides: HashMap<String, Box<dyn ClientHook>>,
+}
+
+impl darude_wire::grain_v2_capnp::session::Server for SessionV2Impl {
+    fn get(
+        &mut self,
+        params: darude_wire::grain_v2_capnp::session::GetParams,
+        mut results: darude_wire::grain_v2_capnp::session::GetResults,
+    ) -> Promise<(), capnp::Error> {
+        let name = pry!(pry!(pry!(params.get()).get_interface()).to_str()).to_string();
+        let mut r = results.get();
+        match self.provides.get(&name) {
+            Some(hook) => {
+                r.set_found(true);
+                r.get_cap().set_as_capability(hook.add_ref());
+            }
+            None => r.set_found(false),
+        }
+        Promise::ok(())
+    }
 }
 
 pub async fn serve_sessions_at(socket_path: &Path, factory: SessionFactory) -> Result<()> {

@@ -117,26 +117,72 @@ struct SessionKey {
 /// interface name, plus the RpcSystem driver task that keeps the
 /// connection alive (and the hooks valid).
 pub struct SessionEntry {
-    provides: HashMap<String, Box<dyn ClientHook>>,
+    inner: EntryInner,
     /// Last time this entry was pulled from the pool (opened or cache
     /// hit). Drives idle eviction of USER sessions — cheap identity
     /// views since the handshake split, safe to drop and re-open
     /// (caretakers resolve through the pool per call).
     last_used: std::cell::Cell<std::time::Instant>,
-    _driver: tokio::task::JoinHandle<Result<(), capnp::Error>>,
+    _driver: Option<tokio::task::JoinHandle<Result<(), capnp::Error>>>,
+}
+
+enum EntryInner {
+    /// v1: the handshake's snapshot of provides.
+    V1 { provides: HashMap<String, Box<dyn ClientHook>> },
+    /// v2 (docs/grain-abi-v2.md): a Session OBJECT on the grain's
+    /// registered connection. `get` PULLS per interface, pipelined —
+    /// the pull and the first method call share a round trip — and
+    /// caches the resolved cap for the session's lifetime. Nothing is
+    /// snapshotted, so a freshly announced interface is servable on
+    /// the next pull with no rebind nudge.
+    V2 {
+        session: Box<dyn ClientHook>,
+        cache: RefCell<HashMap<String, Box<dyn ClientHook>>>,
+    },
 }
 
 impl SessionEntry {
     /// Look up a provided cap by interface name. Caller add_refs the
     /// hook to keep it alive past the session entry's lifetime.
+    ///
+    /// v2 note: the pull always yields a cap — a name the session
+    /// doesn't serve resolves to a null cap whose calls fail — so
+    /// Some() here doesn't guarantee the interface exists; the error
+    /// surfaces on first use instead of at lookup. v1 keeps its
+    /// precise None.
     pub fn get(&self, interface: &str) -> Option<Box<dyn ClientHook>> {
-        self.provides.get(interface).map(|h| h.add_ref())
+        match &self.inner {
+            EntryInner::V1 { provides } => provides.get(interface).map(|h| h.add_ref()),
+            EntryInner::V2 { session, cache } => {
+                if let Some(h) = cache.borrow().get(interface) {
+                    return Some(h.add_ref());
+                }
+                use darude_wire::grain_v2_capnp::session;
+                let client: session::Client = FromClientHook::new(session.add_ref());
+                let mut req = client.get_request();
+                req.get().set_interface(interface);
+                let promise = req.send();
+                let hook = promise.pipeline.get_cap().as_cap();
+                // Keep the call driven; dropping the promise would
+                // cancel the pipelined cap's resolution.
+                tokio::task::spawn_local(async move {
+                    let _ = promise.promise.await;
+                });
+                cache
+                    .borrow_mut()
+                    .insert(interface.to_string(), hook.add_ref());
+                Some(hook)
+            }
+        }
     }
 
-    /// Interface names this session exposes (after the grain's
-    /// rights-based filtering applied).
-    pub fn interface_names(&self) -> impl Iterator<Item = &str> {
-        self.provides.keys().map(|s| s.as_str())
+    /// Interface names this session exposes. v1: the handshake
+    /// snapshot; v2: what has been pulled so far (diagnostic only).
+    pub fn interface_names(&self) -> Vec<String> {
+        match &self.inner {
+            EntryInner::V1 { provides } => provides.keys().cloned().collect(),
+            EntryInner::V2 { cache, .. } => cache.borrow().keys().cloned().collect(),
+        }
     }
 }
 
@@ -158,6 +204,14 @@ pub struct SessionPool {
     /// at handshake so the wire registry can rehydrate at boot. None in
     /// standalone test pools that don't exercise schema persistence.
     broker: Option<std::sync::Arc<darude_broker::Broker>>,
+    /// ABI v2 registrations (docs/grain-abi-v2.md): grain id → the
+    /// Grain cap the grain registered by dialing platform.sock, under
+    /// a generation so a stale connection's death can't clobber a
+    /// fresh re-registration. Presence here IS "this grain is v2 and
+    /// up"; ensure_running + readiness guarantee it before sessions
+    /// open.
+    v2_grains: RefCell<HashMap<String, (u64, Box<dyn ClientHook>)>>,
+    v2_generation: std::cell::Cell<u64>,
 }
 
 impl SessionPool {
@@ -169,6 +223,8 @@ impl SessionPool {
             requires_resolver: RefCell::new(Rc::new(EmptyRequiresResolver)),
             platform_rights: RefCell::new(Rc::new(|_| Vec::new())),
             broker: None,
+            v2_grains: RefCell::new(HashMap::new()),
+            v2_generation: std::cell::Cell::new(0),
         }
     }
 
@@ -181,6 +237,8 @@ impl SessionPool {
             requires_resolver: RefCell::new(Rc::new(EmptyRequiresResolver)),
             platform_rights: RefCell::new(Rc::new(|_| Vec::new())),
             broker: Some(broker),
+            v2_grains: RefCell::new(HashMap::new()),
+            v2_generation: std::cell::Cell::new(0),
         }
     }
 
@@ -195,6 +253,57 @@ impl SessionPool {
     /// then every handshake sends an empty requires list.
     pub fn set_requires_resolver(&self, r: Rc<dyn RequiresResolver>) {
         *self.requires_resolver.borrow_mut() = r;
+    }
+
+    /// The installed resolver — the v2 registration path resolves the
+    /// slot snapshot through the same lens as v1 requires delivery.
+    pub fn requires_resolver(&self) -> Rc<dyn RequiresResolver> {
+        self.requires_resolver.borrow().clone()
+    }
+
+    /// Register an ABI v2 grain's Grain cap (called by the
+    /// platform.sock Bootstrap on registerGrain). Evicts any cached
+    /// sessions from the previous body and returns the new
+    /// registration's generation.
+    pub fn v2_register(&self, grain_id: &str, hook: Box<dyn ClientHook>) -> u64 {
+        let generation = self.v2_generation.get() + 1;
+        self.v2_generation.set(generation);
+        self.evict_grain(grain_id);
+        self.platform_channels.borrow_mut().remove(grain_id);
+        self.v2_grains
+            .borrow_mut()
+            .insert(grain_id.to_string(), (generation, hook));
+        generation
+    }
+
+    /// Clear a v2 registration — but only if it is still `generation`
+    /// (a relaunch may already have re-registered on a fresh
+    /// connection; its entry must survive the old connection's death).
+    pub fn v2_clear_if(&self, grain_id: &str, generation: u64) {
+        let removed = {
+            let mut m = self.v2_grains.borrow_mut();
+            if m.get(grain_id).is_some_and(|(g, _)| *g == generation) {
+                m.remove(grain_id);
+                true
+            } else {
+                false
+            }
+        };
+        if removed {
+            self.evict_grain(grain_id);
+            self.platform_channels.borrow_mut().remove(grain_id);
+        }
+    }
+
+    fn v2_grain(&self, grain_id: &str) -> Option<Box<dyn ClientHook>> {
+        self.v2_grains.borrow().get(grain_id).map(|(_, h)| h.add_ref())
+    }
+
+    /// Is `grain_id` currently registered under ABI v2? Used to skip
+    /// v1-era machinery (the rebind nudge) that has no meaning when
+    /// nothing is snapshotted.
+    pub fn is_v2(&self, grain_id: &str) -> bool {
+        self.v2_grains.borrow().contains_key(grain_id)
     }
 
     /// Get an existing session or open a new one. Ensures the grain
@@ -226,17 +335,29 @@ impl SessionPool {
         // bindings in instance state are provisioned before a
         // user-session factory runs. Cheap once open (map hit).
         self.get_or_open_platform(grain_id, starter).await?;
-        let sock_path = self.session_sock_for(grain_id);
-        // User sessions carry ONLY principal + rights: requires are
-        // platform-channel facts, delivered once above.
-        let entry = open_session(&sock_path, grain_id, principal, rights, self.broker.as_ref())
-            .await
-            .with_context(|| {
-                format!(
-                    "open session for grain {grain_id} as `{}`",
-                    principal.username
-                )
-            })?;
+        // ABI v2: sessions are objects on the registered connection.
+        let entry = if let Some(grain_hook) = self.v2_grain(grain_id) {
+            open_session_v2(grain_hook, grain_id, principal, rights, false)
+                .await
+                .with_context(|| {
+                    format!(
+                        "open v2 session for grain {grain_id} as `{}`",
+                        principal.username
+                    )
+                })?
+        } else {
+            let sock_path = self.session_sock_for(grain_id);
+            // User sessions carry ONLY principal + rights: requires are
+            // platform-channel facts, delivered once above.
+            open_session(&sock_path, grain_id, principal, rights, self.broker.as_ref())
+                .await
+                .with_context(|| {
+                    format!(
+                        "open session for grain {grain_id} as `{}`",
+                        principal.username
+                    )
+                })?
+        };
         let entry = Rc::new(entry);
         self.entries.borrow_mut().insert(key, entry.clone());
         Ok(entry)
@@ -284,8 +405,28 @@ impl SessionPool {
         if wake {
             starter.ensure_running(grain_id).await?;
         }
+        // Surface detection: a v2 grain registers (readiness IS the
+        // registration, so ensure_running already implies it); a v1
+        // grain binds session.sock. Poll both, first one wins.
         let sock_path = self.session_sock_for(grain_id);
-        self.wait_for_listener(grain_id, &sock_path).await?;
+        self.wait_for_surface(grain_id, &sock_path).await?;
+        if let Some(grain_hook) = self.v2_grain(grain_id) {
+            let rights = (self.platform_rights.borrow().clone())(grain_id);
+            let entry = open_session_v2(
+                grain_hook,
+                grain_id,
+                &PrincipalKey::anonymous(),
+                &rights,
+                true,
+            )
+            .await
+            .with_context(|| format!("open v2 platform session for grain {grain_id}"))?;
+            let entry = Rc::new(entry);
+            self.platform_channels
+                .borrow_mut()
+                .insert(grain_id.to_string(), entry.clone());
+            return Ok(entry);
+        }
         // Bindings bound to the INSTANCE (anonymous principal):
         // background work attributes as the grain — the honest actor.
         // Per-user attribution rides user sessions and offered caps.
@@ -319,6 +460,29 @@ impl SessionPool {
     /// Poll for a session.sock that actually ACCEPTS, not just a file
     /// that exists (a wake-from-hibernation leaves a stale path until
     /// the new grain rebinds it).
+    /// Wait for EITHER surface: a v2 registration or a v1
+    /// session.sock that accepts.
+    async fn wait_for_surface(&self, grain_id: &str, sock_path: &Path) -> Result<()> {
+        let deadline = std::time::Instant::now() + SESSION_SOCK_WAIT;
+        loop {
+            if self.v2_grains.borrow().contains_key(grain_id) {
+                return Ok(());
+            }
+            if sock_path.exists()
+                && tokio::net::UnixStream::connect(&sock_path).await.is_ok()
+            {
+                return Ok(());
+            }
+            if std::time::Instant::now() >= deadline {
+                return Err(anyhow!(
+                    "grain {grain_id}: neither a v2 registration nor session.sock                      within {:?} after ensure_running",
+                    SESSION_SOCK_WAIT
+                ));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
+
     async fn wait_for_listener(&self, grain_id: &str, sock_path: &Path) -> Result<()> {
         let deadline = std::time::Instant::now() + SESSION_SOCK_WAIT;
         loop {
@@ -486,9 +650,54 @@ async fn open_session(
         "session opened"
     );
     Ok(SessionEntry {
-        provides,
+        inner: EntryInner::V1 { provides },
         last_used: std::cell::Cell::new(std::time::Instant::now()),
-        _driver: driver,
+        _driver: Some(driver),
+    })
+}
+
+/// ABI v2 session open: initSession on the registered Grain cap —
+/// an object on the grain's one connection, no dial.
+async fn open_session_v2(
+    grain_hook: Box<dyn ClientHook>,
+    grain_id: &str,
+    principal: &PrincipalKey,
+    rights: &[String],
+    is_platform: bool,
+) -> Result<SessionEntry> {
+    use darude_wire::grain_v2_capnp::grain;
+    let client: grain::Client = FromClientHook::new(grain_hook);
+    let mut req = client.init_session_request();
+    {
+        let mut p = req.get();
+        {
+            let mut pr = p.reborrow().init_principal();
+            pr.set_username(&principal.username);
+            pr.set_display_name(&principal.display_name);
+        }
+        {
+            let mut r = p.reborrow().init_rights(rights.len() as u32);
+            for (i, right) in rights.iter().enumerate() {
+                r.set(i as u32, right.as_str());
+            }
+        }
+        p.set_is_platform(is_platform);
+    }
+    let resp = req
+        .send()
+        .promise
+        .await
+        .map_err(|e| anyhow!("initSession for {grain_id}: {e}"))?;
+    let session = resp.get()?.get_session()?;
+    tracing::info!(grain = %grain_id, principal = %principal.username, is_platform,
+        "v2 session opened");
+    Ok(SessionEntry {
+        inner: EntryInner::V2 {
+            session: session.into_client_hook(),
+            cache: RefCell::new(HashMap::new()),
+        },
+        last_used: std::cell::Cell::new(std::time::Instant::now()),
+        _driver: None,
     })
 }
 
@@ -531,9 +740,9 @@ async fn open_platform_channel(
         "platform channel opened"
     );
     Ok(SessionEntry {
-        provides,
+        inner: EntryInner::V1 { provides },
         last_used: std::cell::Cell::new(std::time::Instant::now()),
-        _driver: driver,
+        _driver: Some(driver),
     })
 }
 

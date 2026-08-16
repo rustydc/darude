@@ -209,7 +209,7 @@ impl LazyProvider {
                     self.provider_id,
                     self.session.principal.username,
                     self.interface,
-                    entry.interface_names().collect::<Vec<_>>(),
+                    entry.interface_names(),
                 )
             })?,
             Some(obj) => self.resolve_sub_object(&entry, obj).await?,

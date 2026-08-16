@@ -124,10 +124,12 @@ interface Self extends(Intro.Introspectable) {
   announce @6 (name :Text, interfaceId :UInt64, schema :Data) -> ();
 
   # Retract a claim announce (or a handshake) made — the explicit end
-  # of "this grain serves `name`". Only the caller's OWN claim: the
-  # registry keys claims per (grain, name), so retracting cannot touch
-  # another grain's claim on the same name. Idempotent. Live sessions
-  # keep serving; the claim gates future pins, not existing grants.
+  # of "this grain serves `name`". Only the caller's OWN claim;
+  # idempotent.
+  #
+  # The registry keys claims per (grain, name), so retracting cannot
+  # touch another grain's claim on the same name. Live sessions keep
+  # serving; the claim gates future pins, not existing grants.
   retract @7 (name :Text) -> ();
 
   # One declared requires slot, with its live fill state. `name` is the

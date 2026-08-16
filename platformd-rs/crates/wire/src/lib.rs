@@ -17,6 +17,9 @@ pub mod accept_cap_capnp {
 pub mod cap_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/cap_v1_capnp.rs"));
 }
+pub mod grain_v2_capnp {
+    include!(concat!(env!("OUT_DIR"), "/grain_v2_capnp.rs"));
+}
 pub mod blob_capnp {
     include!(concat!(env!("OUT_DIR"), "/blob_capnp.rs"));
 }

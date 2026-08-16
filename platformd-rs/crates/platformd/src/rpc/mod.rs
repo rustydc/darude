@@ -14,6 +14,7 @@ pub mod console;
 pub mod delegate;
 pub mod discovery;
 pub mod generic_caretaker;
+pub mod grain_v2;
 pub mod lazy_provider;
 pub mod offer;
 pub mod notify;

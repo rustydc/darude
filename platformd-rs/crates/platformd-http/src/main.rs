@@ -384,6 +384,13 @@ async fn run() -> Result<()> {
                     state::SupervisorCmd::RebindRequires { instance_id } => {
                         let sup = sup.clone();
                         tokio::task::spawn_local(async move {
+                            // ABI v2: nothing is snapshotted — sessions
+                            // PULL per interface — so there is nothing
+                            // to rebind, and an eager reopen would call
+                            // back into a grain that may be mid-announce.
+                            if sup.sessions().is_v2(&instance_id) {
+                                return;
+                            }
                             sup.sessions().evict_grain(&instance_id);
                             let principal =
                                 rpc::offer::owner_principal_for(&sup.db(), &instance_id);

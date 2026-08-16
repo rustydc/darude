@@ -25,6 +25,7 @@ fn main() {
         "code-exec-v1.capnp",
         "delegate-v1.capnp",
         "fs-v1.capnp",
+        "grain-v2.capnp",
         "llm-chat-v1.capnp",
         "introspectable.capnp",
         "observer-v1.capnp",

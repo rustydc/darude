@@ -120,6 +120,12 @@ pub struct GrainConfig {
     /// within its own sandbox — it never widens the host blast radius. Empty by
     /// default (least privilege).
     pub caps: Vec<String>,
+    /// Grain ABI version (manifest `abi:`; docs/grain-abi-v2.md). None/1 =
+    /// v1 (grain binds session.sock, platformd dials + handshakes). 2 =
+    /// dial-in: platformd binds platform.sock, the grain dials and
+    /// REGISTERS when its init is done — registration is readiness, and
+    /// sessions are objects pulled over the registered connection.
+    pub abi: Option<u32>,
     /// Readiness budget in seconds (manifest `ready_secs:`; default 30). For
     /// grains whose FIRST boot legitimately outlives the default before their
     /// sockets appear — a migration chain, an initdb — and that don't (yet)
@@ -348,6 +354,8 @@ struct RawManifest {
     #[serde(default)]
     ready_secs: Option<u64>,
     #[serde(default)]
+    abi: Option<u32>,
+    #[serde(default)]
     egress_provider: bool,
     /// Retired multi-grain shapes, kept only to reject them with a
     /// pointer at the runtime-wiring replacement instead of a silent
@@ -503,6 +511,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         template: raw_m.template.clone(),
         caps: raw_m.caps.clone(),
         ready_secs: raw_m.ready_secs,
+        abi: raw_m.abi,
         egress_provider: raw_m.egress_provider,
     };
 

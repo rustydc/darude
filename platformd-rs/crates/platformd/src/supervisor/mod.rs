@@ -148,6 +148,10 @@ pub struct Supervisor {
     /// (FactoryImpl) push StartInstance/OfferCap through it — the same
     /// door the HTTP handlers use.
     cmd_tx: RefCell<Option<tokio::sync::mpsc::UnboundedSender<crate::state::SupervisorCmd>>>,
+    /// Instances whose ABI v2 platform.sock listener is already bound
+    /// (bind once per instance lifetime; relaunches re-dial the same
+    /// socket).
+    platform_listeners: RefCell<std::collections::HashSet<String>>,
     /// Host-side fs.v1 watch registry (docs/fs-caps.md): platform-owned,
     /// polled by a background loop, fired via the durable trigger path.
     /// Threaded into VolumeFsImpl through SynthCtx so watch() can
@@ -294,6 +298,7 @@ impl Supervisor {
             maintenance_holds: RefCell::new(std::collections::HashSet::new()),
             maintenance_released: Notify::new(),
             cmd_tx: RefCell::new(None),
+            platform_listeners: RefCell::new(std::collections::HashSet::new()),
             volume_watch: crate::rpc::volume_watch::VolumeWatchRegistry::new(),
             default_hibernate_idle_secs: std::cell::Cell::new(
                 std::env::var("DARUDE_HIBERNATE_IDLE_SECS")
@@ -546,8 +551,10 @@ impl Supervisor {
                 );
             }
         }
-        let extras: Vec<&str> = entry
-            .interface_names()
+        let names = entry.interface_names();
+        let extras: Vec<&str> = names
+            .iter()
+            .map(|s| s.as_str())
             .filter(|n| !declared.iter().any(|d| d == n))
             .collect();
         if !extras.is_empty() {

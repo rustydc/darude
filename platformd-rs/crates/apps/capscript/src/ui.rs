@@ -167,9 +167,14 @@ async fn handle(
                 // the powerbox accepts pins right now — no wake dance.
                 // Await it so the deploy response implies offerable.
                 let mut announced = false;
-                if let (Some(sc), Some(served)) =
-                    (self_cell.borrow().clone(), served_cell.borrow().clone())
-                {
+                // Bind as separate statements so the RefCell borrows
+                // drop immediately — the announce loop awaits, and a
+                // concurrent initSession (a fresh platform session)
+                // runs this grain's factory, which needs borrow_mut on
+                // these same cells.
+                let sc_opt = self_cell.borrow().clone();
+                let served_opt = served_cell.borrow().clone();
+                if let (Some(sc), Some(served)) = (sc_opt, served_opt) {
                     // The project interface, plus every vended
                     // sub-interface under a derived NAME: named claims
                     // are what let the membrane attribute a crossing

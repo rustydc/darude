@@ -4,6 +4,53 @@
 use super::*;
 
 impl Supervisor {
+    /// Bind (once) the ABI v2 platform.sock for `instance_id` and
+    /// serve registrations on it. The ready callback gates on
+    /// http.sock for HTTP grains — registration says "RPC init done";
+    /// the shell's proxy still needs the HTTP surface before the
+    /// grain is usefully Ready.
+    fn ensure_platform_listener(
+        self: &Rc<Self>,
+        instance_id: &str,
+        sock: std::path::PathBuf,
+        grain: &GrainConfig,
+    ) {
+        if !self.platform_listeners.borrow_mut().insert(instance_id.to_string()) {
+            return;
+        }
+        let pool = self.sessions.clone();
+        let broker = self.broker.clone();
+        let resolver = self.sessions.requires_resolver();
+        let has_http = grain_has_http(grain);
+        let http_sock = sock.with_file_name("http.sock");
+        let sup = self.clone();
+        let id = instance_id.to_string();
+        let on_ready: Rc<dyn Fn()> = Rc::new(move || {
+            let sup = sup.clone();
+            let id = id.clone();
+            let http_sock = http_sock.clone();
+            tokio::task::spawn_local(async move {
+                if has_http {
+                    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+                    while !http_sock.exists() && tokio::time::Instant::now() < deadline {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                }
+                sup.mark_ready(&id);
+            });
+        });
+        let id2 = instance_id.to_string();
+        tokio::task::spawn_local(async move {
+            if let Err(e) = crate::rpc::grain_v2::serve_platform_sock(
+                sock, id2.clone(), pool, broker, resolver, on_ready,
+            )
+            .await
+            {
+                tracing::warn!(instance = %id2, "platform.sock listener ended: {e}");
+            }
+        });
+    }
+
     pub async fn start_instance(self: &Rc<Self>, row: AppInstanceRow) -> Result<()> {
         // Fail fast, never block: the command loop runs StartInstance
         // inline, and the Resume command that releases a hold flows
@@ -169,6 +216,18 @@ impl Supervisor {
         ];
         if http_socket_path.is_some() {
             env.push(("DARUDE_HTTP_SOCKET".into(), format!("{run_base}/http.sock")));
+        }
+        // ABI v2 (docs/grain-abi-v2.md): bind the per-grain
+        // platform.sock BEFORE spawning and point the grain at it. The
+        // grain dials and REGISTERS when its init is done —
+        // registration is readiness. v1 grains never see the env var
+        // and keep binding session.sock.
+        if manifest.grain.abi == Some(2) {
+            env.push((
+                "DARUDE_PLATFORM_SOCKET".into(),
+                format!("{run_base}/platform.sock"),
+            ));
+            self.ensure_platform_listener(&row.id, run_dir.join("platform.sock"), &grain);
         }
         // Inject the grain's public-facing host so apps can match
         // their self-referential URLs to what the browser will see.
@@ -530,6 +589,45 @@ impl Supervisor {
         let http_sock = http_socket_path.clone();
         let session_sock = run_dir.join("session.sock");
         let needs_rpc = grain_needs_rpc(&grain);
+        // ABI v2: registration IS readiness — the platform.sock
+        // Bootstrap marks Ready when registerGrain arrives (gated on
+        // http.sock for HTTP grains). The watcher's only job here is
+        // the deadline log; the reap task below runs for both ABIs.
+        let is_v2 = grain.abi == Some(2);
+        if is_v2 {
+            let ready_deadline = if is_template_build {
+                Duration::from_secs(180)
+            } else {
+                Duration::from_secs(grain.ready_secs.unwrap_or(30))
+            };
+            let sup2 = sup.clone();
+            let id2 = id.clone();
+            let manifest_id2 = manifest_id.clone();
+            let watch_pid = *state.pid.borrow();
+            tokio::task::spawn_local(async move {
+                tokio::time::sleep(ready_deadline).await;
+                let current_pid =
+                    sup2.state.borrow().get(&id2).and_then(|s| *s.pid.borrow());
+                if current_pid != watch_pid || watch_pid.is_none() {
+                    return;
+                }
+                let ready = sup2
+                    .state
+                    .borrow()
+                    .get(&id2)
+                    .is_some_and(|s| matches!(*s.status.borrow(), InstanceStatus::Ready));
+                if !ready {
+                    if let Some(s) = sup2.state.borrow().get(&id2).cloned() {
+                        s.log.marker(&format!(
+                            "readiness deadline ({}s) passed without a v2 registration",
+                            ready_deadline.as_secs()
+                        ));
+                    }
+                    tracing::warn!(instance = %manifest_id2,
+                        "grain v2: no registration within the readiness deadline");
+                }
+            });
+        }
         // Template builds get a longer readiness budget: an app's first
         // boot runs its full init (initdb, migrations, doc/repo creation)
         // before binding session.sock, precisely so "ready" means "init
@@ -548,6 +646,11 @@ impl Supervisor {
         // marking a successor's grain ready.
         let watch_pid = *state.pid.borrow();
         tokio::task::spawn_local(async move {
+            // v2 grains: readiness came from registration; this v1
+            // socket watcher has nothing to do.
+            if is_v2 {
+                return;
+            }
             let deadline = tokio::time::Instant::now() + ready_deadline;
             let mut past_gate = false;
             loop {
