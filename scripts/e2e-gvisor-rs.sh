@@ -310,20 +310,16 @@ else
 id: itest-image
 name: itest-image
 version: 0.0.1
-default_grain: app
-grains:
-  - id: app
-    auto_start: true
-    runtime:
-      type: image
-      image: "darude.test/itest@$IMG_DIGEST"
-      archive: "img.tar"
-      command: ["/bin/busybox", "httpd", "-f", "-v", "-p", "8080", "-h", "/srv"]
-      port: 8080
-    routes:
-      - { path: /, type: http }
-    requires:
-      net: { egress: true }
+runtime:
+  type: image
+  image: "darude.test/itest@$IMG_DIGEST"
+  archive: "img.tar"
+  command: ["/bin/busybox", "httpd", "-f", "-v", "-p", "8080", "-h", "/srv"]
+  port: 8080
+routes:
+  - { path: /, type: http }
+requires:
+  net: { egress: true }
 YAML
   # The app dir holds the image bytes; make it readable by the (non-root)
   # platformd user that will skopeo-copy them.
@@ -424,17 +420,14 @@ else
 id: itest-llmfake
 name: itest-llmfake
 version: 0.0.1
-default_grain: app
-grains:
-  - id: app
-    auto_start: true
-    runtime:
-      type: image
-      image: "darude.local/llm-fake@$LF_DIGEST"
-      archive: "img.tar"
-      command: ["/llm-fake"]
-    api: llm.chat.v1
-    rights: [complete]
+rights: [complete]
+runtime:
+  type: image
+  image: "darude.local/llm-fake@$LF_DIGEST"
+  archive: "img.tar"
+  command: ["/llm-fake"]
+routes: []
+api: llm.chat.v1
 YAML
   [ -n "$RUN_AS" ] && chmod -R a+rX "$LF_APP"
   LF_TGZ=$(mktemp --suffix=.tgz); tar -czf "$LF_TGZ" -C "$LF_APP" .
