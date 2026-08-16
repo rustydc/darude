@@ -284,9 +284,15 @@ pub fn method_docs(iface_id: u64, schema_bytes: &[u8]) -> (Vec<MethodDoc>, Optio
     (out, iface.doc)
 }
 
-/// Enumerate the stash from `Self.held()`. Entries only (the pure
-/// stash — capscript declares no tool slots); grants and saved caps
-/// both count, since the inline cap is lazy either way (a saved cap
+/// The runtime-declared `many:` slot that IS the stash (docs/
+/// grain-abi-v2.md "Slots" — "tools" is convention, not platform
+/// magic). Declared at registration; slot-targeted offers land here.
+pub const TOOLS_SLOT: &str = "tools";
+
+/// Enumerate the stash from `Self.held()`: the `tools` slot's
+/// bindings (slot-targeted offers) plus the loose entries
+/// (tool-channel offers, saved caps). Grants and saved caps both
+/// count, since the inline cap is lazy either way (a saved cap
 /// restores on first call). Schema bytes come from the compiled
 /// registry when the interface is known, else from `Self.get(label)`
 /// (the platform's registry learns foreign interfaces at their grain's
@@ -301,9 +307,6 @@ pub async fn stash_entries(sc: &self_::Client) -> Vec<(StashInfo, Box<dyn capnp:
             return out;
         }
     };
-    let Ok(entries) = resp.get().and_then(|r| r.get_entries()) else {
-        return out;
-    };
     // Collect the wire rows first (the reader can't stay borrowed
     // across the awaits a schema fallback needs).
     struct Row {
@@ -312,14 +315,12 @@ pub async fn stash_entries(sc: &self_::Client) -> Vec<(StashInfo, Box<dyn capnp:
         rights: Vec<String>,
         hook: Box<dyn capnp::private::capability::ClientHook>,
     }
-    let mut rows = Vec::new();
-    for e in entries.iter() {
-        let label =
-            e.get_label().ok().and_then(|t| t.to_str().ok()).unwrap_or("").to_string();
+    fn read_row(e: darude_wire::self_v1_capnp::self_::entry::Reader<'_>) -> Option<Row> {
+        let label = e.get_label().ok().and_then(|t| t.to_str().ok()).unwrap_or("").to_string();
         let interface =
             e.get_interface().ok().and_then(|t| t.to_str().ok()).unwrap_or("").to_string();
         if label.is_empty() || !e.has_cap() {
-            continue;
+            return None;
         }
         let mut rights = Vec::new();
         if let Ok(rs) = e.get_rights() {
@@ -329,10 +330,22 @@ pub async fn stash_entries(sc: &self_::Client) -> Vec<(StashInfo, Box<dyn capnp:
                 }
             }
         }
-        let Ok(carrier) = e.get_cap().get_as_capability::<self_::Client>() else {
-            continue;
-        };
-        rows.push(Row { label, interface, rights, hook: carrier.into_client_hook() });
+        let carrier = e.get_cap().get_as_capability::<self_::Client>().ok()?;
+        Some(Row { label, interface, rights, hook: carrier.into_client_hook() })
+    }
+    let mut rows = Vec::new();
+    if let Ok(slots) = resp.get().and_then(|r| r.get_slots()) {
+        for s in slots.iter() {
+            let name = s.get_name().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            if name != TOOLS_SLOT {
+                continue;
+            }
+            let Ok(bindings) = s.get_bindings() else { continue };
+            rows.extend(bindings.iter().filter_map(read_row));
+        }
+    }
+    if let Ok(entries) = resp.get().and_then(|r| r.get_entries()) {
+        rows.extend(entries.iter().filter_map(read_row));
     }
     for row in rows {
         // Schema: compiled registry first, else ask Self.get for the

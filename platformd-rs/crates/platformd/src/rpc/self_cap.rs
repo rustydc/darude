@@ -477,30 +477,39 @@ impl SelfImpl {
         }
     }
 
-    /// The declared requires SLOTS of this principal's manifest —
-    /// (name, interface, rights, many) per interface-typed entry. A
-    /// principal with no manifest (a user) has none. Ordered by name
-    /// (the manifest's BTreeMap order), so held() is deterministic.
+    /// The declared SLOTS of this principal — manifest requires
+    /// first (name-ordered via the BTreeMap, so held() is
+    /// deterministic), then the RUNTIME claims (GrainCtl.declareSlot,
+    /// name-ordered rows), manifest winning name collisions. Each is
+    /// (name, interface, rights, many); a runtime-claimed untyped
+    /// slot carries interface "". A principal with no manifest and no
+    /// claims (a user) has none.
     fn declared_slots(&self) -> Vec<(String, String, Vec<String>, bool)> {
         use crate::manifest::Requirement;
-        let Ok(manifest) = super::offer::read_manifest_for_instance(&self.db, &self.subject_id)
-        else {
-            return Vec::new();
-        };
-        let grain = &manifest.grain;
-        grain
-            .requires
-            .iter()
-            .filter_map(|(logical, req)| match req {
-                Requirement::Interface { interface, rights, many, .. } => Some((
-                    logical.clone(),
-                    interface.clone(),
-                    rights.clone(),
-                    *many,
-                )),
-                Requirement::Egress { .. } => None,
-            })
-            .collect()
+        let mut out: Vec<(String, String, Vec<String>, bool)> =
+            match super::offer::read_manifest_for_instance(&self.db, &self.subject_id) {
+                Ok(manifest) => manifest
+                    .grain
+                    .requires
+                    .iter()
+                    .filter_map(|(logical, req)| match req {
+                        Requirement::Interface { interface, rights, many, .. } => Some((
+                            logical.clone(),
+                            interface.clone(),
+                            rights.clone(),
+                            *many,
+                        )),
+                        Requirement::Egress { .. } => None,
+                    })
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+        for c in self.broker.list_slot_claims(&self.subject_id).unwrap_or_default() {
+            if !out.iter().any(|(name, ..)| *name == c.name) {
+                out.push((c.name, c.interface, c.rights, c.many));
+            }
+        }
+        out
     }
 }
 
@@ -1068,19 +1077,41 @@ mod tests {
             // An offered tool, held OUTSIDE any slot — the stash.
             mk(&b, &chat_inst, "toolgrain", vec!["use".into()], None, Some("echo"),
                 Some("web.search.v1"), Some("alice"));
+            // A RUNTIME slot claim (GrainCtl.declareSlot) with a
+            // slot-targeted offer bound into it: projects as a slot
+            // exactly like a manifest require.
+            b.record_slot_claim(&chat_inst, &darude_broker::SlotClaim {
+                name: "tools".into(),
+                interface: String::new(),
+                rights: Vec::new(),
+                many: true,
+                doc: String::new(),
+            }).unwrap();
+            mk(&b, &chat_inst, "toolgrain", vec!["use".into()], Some("tools"),
+                Some("fetch"), Some("web.fetch.v1"), Some("alice"));
 
             let auth = mk(&b, &chat_inst, &chat_inst, vec![], None, None, None, None);
             let client: self_::Client = capnp_rpc::new_client(self_impl(&b, &chat_inst, &auth));
             let resp = client.held_request().send().promise.await.unwrap();
             let r = resp.get().unwrap();
 
-            // Slots: the three declared interface-requires, by name.
+            // Slots: the three declared interface-requires plus the
+            // runtime claim, by name.
             let slots = r.get_slots().unwrap();
             let mut by_name = std::collections::HashMap::new();
             for s in slots.iter() {
                 by_name.insert(s.get_name().unwrap().to_str().unwrap().to_string(), s);
             }
-            assert_eq!(by_name.len(), 3, "llm + web + spawner declared");
+            assert_eq!(by_name.len(), 4, "llm + web + spawner declared, tools claimed");
+            // The runtime-claimed untyped many: slot holds its
+            // slot-targeted binding.
+            let tools = &by_name["tools"];
+            assert!(tools.get_many());
+            assert_eq!(tools.get_interface().unwrap().to_str().unwrap(), "");
+            let tb = tools.get_bindings().unwrap();
+            assert_eq!(tb.len(), 1, "the slot-targeted offer fills the claimed slot");
+            assert_eq!(tb.get(0).get_label().unwrap().to_str().unwrap(), "fetch");
+            assert!(tb.get(0).has_cap());
             // Bound singular slot: one binding, live inline cap.
             let llm = &by_name["llm"];
             assert_eq!(llm.get_interface().unwrap().to_str().unwrap(), "llm.chat.v1");
@@ -1108,8 +1139,8 @@ mod tests {
                 .collect();
             assert!(labels.contains(&"echo".to_string()), "offered tool is stash: {labels:?}");
             assert!(
-                !labels.iter().any(|l| l == "llm" || l == "spawner"),
-                "slot bindings must not leak into the stash: {labels:?}"
+                !labels.iter().any(|l| l == "llm" || l == "spawner" || l == "fetch"),
+                "slot bindings (manifest or claimed) must not leak into the stash: {labels:?}"
             );
 
             // The SAME handle carrying a SynthCtx vends the heavy platform
