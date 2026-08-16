@@ -3272,6 +3272,11 @@ async fn handle(
     // the provider's agent loop). The UI fetches this on load; changes
     // are pushed live as `tools` SSE events.
     if method == Method::GET && path == "/api/tools" {
+        // Pull-on-read: the panel is a VIEW of held authority, so
+        // project it fresh — a direct grant mint (a shelf share, a
+        // delegation) has no slot diff to poke us, and the model's
+        // per-turn pull shouldn't be the only fresh reader.
+        ctx.sync_stash_from_self().await;
         return Ok(json_resp(StatusCode::OK, &stash_tools_json(&ctx.stash)));
     }
 

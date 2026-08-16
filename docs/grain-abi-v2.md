@@ -532,7 +532,11 @@ handshake + session.sock (mostly a test-harness rewrite — the
 platformd unit tests build fake grains over `serve_sessions_at`);
 stage 4 the mixins + the `persistent.capnp` token split (ripples
 through capscript's deploy/restore arms and the driver's universal
-methods).
+methods). Stage 2 LANDED with one noted tail: DIRECT grant mints
+(shelf shares to a grain, delegations, spawn deliveries) don't route
+through the offer path yet, so they emit no slot diff — consumers
+cover them with pull-on-read views + per-turn pulls until those
+deliveries become slot-targeted like everything else.
 
 Each corpse, with cause of death:
 
