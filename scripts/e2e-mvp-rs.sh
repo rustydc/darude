@@ -95,8 +95,11 @@ p = json.load(sys.stdin)
 assert p['persona'].startswith('You are a pirate'), p
 assert p['notes'] == '', p
 " || { echo "FAIL: persona round-trip: $PROF"; exit 1; }
+# The directive rides on its own line: the chat prefixes the sender's
+# name onto the first line ("Alice: …"), and the fake's parser wants
+# a line that STARTS with !tool.
 NOTES_REPLY=$(api -X POST -H 'content-type: application/json' \
-  --data '{"content":"!tool notes_write {\"notes\":\"Humor setting: 75%\"}"}' \
+  --data '{"content":"\n!tool notes_write {\"notes\":\"Humor setting: 75%\"}"}' \
   "http://localhost:$PORT/app/$CHAT_ID/api/conversations/c1/send")
 echo "$NOTES_REPLY" | grep -q "fake-tools" \
   || { echo "FAIL: notes tool turn: $NOTES_REPLY"; exit 1; }

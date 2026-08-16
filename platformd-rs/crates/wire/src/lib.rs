@@ -306,6 +306,11 @@ const PLATFORM_SEEDED: &[&str] = &[
     // tool ships as an OpaqueCap the platform must be able to name.
     "subagent.v1",
     "subagent_mgr.v1",
+    // The agent's pinned-notes tool (docs/grain-abi-v2.md "Agents
+    // under v2"): an in-process shim the chat lowers, whose CAP
+    // crosses the membrane into the llm like any tool — the platform
+    // must introspect it to mediate the call, same as subagent_mgr.
+    "agent_notes.v1",
     // Shelf + Factory are platform-served (the user's home + the
     // catalog's app-classes); their caps flow to grains as OpaqueCaps
     // (shelf entries), so the platform must name and describe them.
