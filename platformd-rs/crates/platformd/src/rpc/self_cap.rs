@@ -563,8 +563,7 @@ impl self_::Server for SelfImpl {
             }
         }
 
-        // TEMP-DIAG: budget-e2e spawn pull investigation.
-        tracing::info!(
+        tracing::debug!(
             subject = %self.subject_id,
             slots = ?declared.iter().map(|(n, ..)| n.as_str()).collect::<Vec<_>>(),
             bindings = ?bindings.iter().map(|(k, v)| (*k, v.len())).collect::<Vec<_>>(),

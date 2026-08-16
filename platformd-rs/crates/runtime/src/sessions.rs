@@ -233,8 +233,7 @@ impl SessionRequires {
                 };
                 entries.push((label, carrier.into_client_hook()));
             }
-            // TEMP-DIAG: budget-e2e spawn pull investigation.
-            tracing::info!(slot = %name, n = entries.len(), "pull_from_self: slot merged");
+            tracing::debug!(slot = %name, n = entries.len(), "pull_from_self: slot merged");
             if entries.is_empty() {
                 self.inner.remove(&name);
             } else {
@@ -386,6 +385,33 @@ pub async fn serve_grain(factory: SessionFactory, profile: GrainProfile) -> Resu
 /// initSession (readers). logical → [(label, hook)].
 type SlotSet = Rc<std::cell::RefCell<HashMap<String, Vec<(String, Box<dyn ClientHook>)>>>>;
 
+/// Gate between handing the platform our Grain cap (inside the
+/// registerGrain REQUEST) and having stored the slot snapshot (from
+/// its RESPONSE). The platform's readiness fires inside its handler
+/// — BEFORE the response reaches us — so an eager initSession (the
+/// spawn path opens the platform channel the instant readiness
+/// lands) can arrive while the SlotSet is still empty. Handlers wait
+/// here so every factory run sees the snapshot.
+struct RegGate {
+    ready: std::cell::Cell<bool>,
+    notify: tokio::sync::Notify,
+}
+
+impl RegGate {
+    fn new() -> Rc<Self> {
+        Rc::new(Self { ready: std::cell::Cell::new(false), notify: tokio::sync::Notify::new() })
+    }
+    fn open(&self) {
+        self.ready.set(true);
+        self.notify.notify_waiters();
+    }
+    async fn wait(&self) {
+        while !self.ready.get() {
+            self.notify.notified().await;
+        }
+    }
+}
+
 pub async fn serve_grain_v2(
     platform_sock: &Path,
     factory: SessionFactory,
@@ -407,7 +433,9 @@ pub async fn serve_grain_v2(
     let driver = tokio::task::spawn_local(rpc_system);
 
     let slots: SlotSet = Rc::new(std::cell::RefCell::new(HashMap::new()));
-    let grain_impl = GrainV2Impl { factory: factory.clone(), slots: slots.clone() };
+    let gate = RegGate::new();
+    let grain_impl =
+        GrainV2Impl { factory: factory.clone(), slots: slots.clone(), gate: gate.clone() };
     let grain_client: darude_wire::grain_v2_capnp::grain::Client =
         capnp_rpc::new_client(grain_impl);
 
@@ -429,6 +457,10 @@ pub async fn serve_grain_v2(
             map.entry(slot).or_default().push((label, cap.into_client_hook()));
         }
     }
+    // Snapshot stored — un-gate the handlers (initSession may already
+    // be queued behind this: the platform's readiness fired inside
+    // registerGrain, before we processed its response).
+    gate.open();
     tracing::info!(
         slots = ?slots.borrow().keys().collect::<Vec<_>>(),
         "grain v2: registered"
@@ -518,6 +550,7 @@ fn requires_from(slots: &SlotSet) -> SessionRequires {
 struct GrainV2Impl {
     factory: SessionFactory,
     slots: SlotSet,
+    gate: Rc<RegGate>,
 }
 
 impl darude_wire::grain_v2_capnp::grain::Server for GrainV2Impl {
@@ -534,15 +567,20 @@ impl darude_wire::grain_v2_capnp::grain::Server for GrainV2Impl {
         let rights = pry!(read_rights(pry!(p.get_rights())));
         let is_platform = p.get_is_platform();
         tracing::debug!(user = %principal.username, rights = ?rights, "grain v2: initSession");
-        let ctx = SessionContext {
-            principal,
-            rights,
-            requires: requires_from(&self.slots),
-            is_platform,
-        };
-        let fut = (self.factory)(ctx);
+        let factory = self.factory.clone();
+        let slots = self.slots.clone();
+        let gate = self.gate.clone();
         Promise::from_future(async move {
-            let provides = fut
+            // The registration snapshot must be stored before any
+            // factory run — see RegGate.
+            gate.wait().await;
+            let ctx = SessionContext {
+                principal,
+                rights,
+                requires: requires_from(&slots),
+                is_platform,
+            };
+            let provides = (factory)(ctx)
                 .await
                 .map_err(|e| capnp::Error::failed(format!("session factory: {e}")))?;
             let session = SessionV2Impl {
@@ -575,16 +613,24 @@ impl darude_wire::grain_v2_capnp::grain::Server for GrainV2Impl {
         // The phantom type is irrelevant — the hook is the cap.
         let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
             pry!(b.get_cap().get_as_capability());
-        let mut map = self.slots.borrow_mut();
-        let entries = map.entry(slot.clone()).or_default();
-        // Same label = a rebind: replace in place. A new label
-        // accumulates (`many:` slots) — for a singular slot the
-        // platform unbound the old row, and the next registration's
-        // snapshot squares away any drift this best-effort diff left.
-        entries.retain(|(l, _)| l != &label);
-        entries.push((label, cap.into_client_hook()));
-        tracing::info!(slot = %slot, "grain v2: slot bound");
-        Promise::ok(())
+        let slots = self.slots.clone();
+        let gate = self.gate.clone();
+        Promise::from_future(async move {
+            // Diffs apply on top of the stored snapshot (RegGate) —
+            // otherwise a pre-snapshot diff would duplicate under the
+            // snapshot's own entry for the same binding.
+            gate.wait().await;
+            let mut map = slots.borrow_mut();
+            let entries = map.entry(slot.clone()).or_default();
+            // Same label = a rebind: replace in place. A new label
+            // accumulates (`many:` slots) — for a singular slot the
+            // platform unbound the old row, and the next registration's
+            // snapshot squares away any drift this best-effort diff left.
+            entries.retain(|(l, _)| l != &label);
+            entries.push((label, cap.into_client_hook()));
+            tracing::info!(slot = %slot, "grain v2: slot bound");
+            Ok(())
+        })
     }
 
     fn slot_revoked(
@@ -595,19 +641,24 @@ impl darude_wire::grain_v2_capnp::grain::Server for GrainV2Impl {
         let p = pry!(params.get());
         let slot = pry!(pry!(p.get_slot()).to_str()).to_string();
         let label = pry!(pry!(p.get_label()).to_str()).to_string();
-        let mut map = self.slots.borrow_mut();
-        if let Some(entries) = map.get_mut(&slot) {
-            if label.is_empty() {
-                entries.clear();
-            } else {
-                entries.retain(|(l, _)| l != &label);
+        let slots = self.slots.clone();
+        let gate = self.gate.clone();
+        Promise::from_future(async move {
+            gate.wait().await;
+            let mut map = slots.borrow_mut();
+            if let Some(entries) = map.get_mut(&slot) {
+                if label.is_empty() {
+                    entries.clear();
+                } else {
+                    entries.retain(|(l, _)| l != &label);
+                }
+                if entries.is_empty() {
+                    map.remove(&slot);
+                }
             }
-            if entries.is_empty() {
-                map.remove(&slot);
-            }
-        }
-        tracing::info!(slot = %slot, label = %label, "grain v2: slot revoked");
-        Promise::ok(())
+            tracing::info!(slot = %slot, label = %label, "grain v2: slot revoked");
+            Ok(())
+        })
     }
 }
 
