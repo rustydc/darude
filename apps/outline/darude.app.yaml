@@ -54,6 +54,13 @@ template: template
 # + node_modules, a redis-server, the outline-bridge sidecar, setpriv (uid-0 ->
 # 999 drop Postgres requires), bash and busybox. A baked /etc/passwd gives uid
 # 999 a real entry. Nothing is bound from the host.
+# Grain ABI v2 (docs/grain-abi-v2.md): dial platform.sock and
+# register when init is done — registration is readiness; sessions
+# are objects pulled over the registered connection. NOTE: the
+# bridge binary in img.tar must be rebuilt from a tree with the
+# v2 runtime (fetch.sh does this) before this manifest deploys.
+abi: 2
+
 runtime:
   type: image
   image: "darude.local/outline"

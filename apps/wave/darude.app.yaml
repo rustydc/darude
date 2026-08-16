@@ -25,6 +25,13 @@ rights: [read, mutate]
 # `port: 9898`, so the platform runs the grain behind the static ingress
 # bridge that binds $DARUDE_HTTP_SOCKET and forwards to it — no socat, no
 # /sbin/ip (same path grist + forgejo use).
+# Grain ABI v2 (docs/grain-abi-v2.md): dial platform.sock and
+# register when init is done — registration is readiness; sessions
+# are objects pulled over the registered connection. NOTE: the
+# bridge binary in img.tar must be rebuilt from a tree with the
+# v2 runtime (fetch.sh does this) before this manifest deploys.
+abi: 2
+
 runtime:
   type: image
   image: "darude.local/wave"

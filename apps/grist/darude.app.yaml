@@ -49,6 +49,13 @@ template: template
 # build waits for the `.darude-provisioned` marker start.sh touches (not
 # http.sock readiness), so it seals a fully provisioned home DB. Deployment
 # instances clone that template and skip provisioning entirely.
+# Grain ABI v2 (docs/grain-abi-v2.md): dial platform.sock and
+# register when init is done — registration is readiness; sessions
+# are objects pulled over the registered connection. NOTE: the
+# bridge binary in img.tar must be rebuilt from a tree with the
+# v2 runtime (fetch.sh does this) before this manifest deploys.
+abi: 2
+
 runtime:
   type: image
   image: "darude.local/grist"

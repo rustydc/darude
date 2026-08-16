@@ -65,6 +65,13 @@ template: template
 # Forgejo shells out to git and curls its own API at boot, so the image also
 # bundles git (+ /usr/lib/git-core, /usr/share/git-core/templates), curl, and
 # bash (start.sh uses `wait -n`) with their glibc closures — still no host /usr.
+# Grain ABI v2 (docs/grain-abi-v2.md): dial platform.sock and
+# register when init is done — registration is readiness; sessions
+# are objects pulled over the registered connection. NOTE: the
+# bridge binary in img.tar must be rebuilt from a tree with the
+# v2 runtime (fetch.sh does this) before this manifest deploys.
+abi: 2
+
 runtime:
   type: image
   image: "darude.local/forgejo"

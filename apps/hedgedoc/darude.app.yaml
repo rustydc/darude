@@ -55,6 +55,13 @@ template: template
 # webpack source are left out), the bridge, bash and busybox coreutils. No host
 # /usr is bound. (The tree is large; a `yarn workspaces focus --production`
 # prune could slim node_modules later.)
+# Grain ABI v2 (docs/grain-abi-v2.md): dial platform.sock and
+# register when init is done — registration is readiness; sessions
+# are objects pulled over the registered connection. NOTE: the
+# bridge binary in img.tar must be rebuilt from a tree with the
+# v2 runtime (fetch.sh does this) before this manifest deploys.
+abi: 2
+
 runtime:
   type: image
   image: "darude.local/hedgedoc"

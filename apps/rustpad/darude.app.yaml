@@ -42,6 +42,13 @@ rights: [read, write]
 # their glibc closure + frontend dist + static busybox /bin/sh). It no longer
 # binds the host /usr, so it runs under gVisor with nothing host-specific.
 
+# Grain ABI v2 (docs/grain-abi-v2.md): dial platform.sock and
+# register when init is done — registration is readiness; sessions
+# are objects pulled over the registered connection. NOTE: the
+# bridge binary in img.tar must be rebuilt from a tree with the
+# v2 runtime (fetch.sh does this) before this manifest deploys.
+abi: 2
+
 runtime:
   type: image
   image: "darude.local/rustpad"

@@ -66,6 +66,13 @@ rights: [read, write]
 # SPA's auth cookie — so the human web UI auto-authenticates from the
 # shell as the right user, with no Mealie login page and no first-time
 # setup wizard. start.sh launches it after Mealie is up.
+# Grain ABI v2 (docs/grain-abi-v2.md): dial platform.sock and
+# register when init is done — registration is readiness; sessions
+# are objects pulled over the registered connection. NOTE: the
+# bridge binary in img.tar must be rebuilt from a tree with the
+# v2 runtime (fetch.sh does this) before this manifest deploys.
+abi: 2
+
 runtime:
   type: image
   image: "darude.local/mealie"
