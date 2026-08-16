@@ -57,17 +57,21 @@ Five nouns, one job each:
 - A **cap** is one edge in a holder's hand. Every platform-tracked cap
   answers the membrane-implemented `Cap` interface — describe,
   attenuate, save, drop — regardless of what its schema declares.
-- An **embodiment** is a grain that embodies a principal — literally:
-  a grain holding a `Principal` cap, requested through an ordinary
-  slot. There is no flag, no mode, no second ABI. Possession of the
-  handle is the mark, and it is grantable, refusable, and severable
-  like any authority.
+- An **embodiment** is a grain that embodies a principal: a grain
+  whose manifest declares `embodied: true` and is therefore
+  provisioned a `Principal` cap at registration. Embodiment is a
+  structural property of the machine, the same genre as
+  `egress: true` — reviewed at install time, provisioned by the
+  platform at launch, changed only by relaunch. At runtime nothing
+  consults the manifest: possession of the `Principal` is what
+  governs, exactly as the veth (not the yaml) is what grants egress.
+  One ABI either way; the register response just has one more field.
 
 Grist is a machine without judgment: two slots, no `Principal`, never
-enumerates anything. Basic-chat is both machine and principal: an
-`llm` slot for wiring, a `tools` slot for its working set, and a
-`principal` slot because its whole job is judgment over what it holds.
-A user is a principal without a machine. One ABI covers all three.
+enumerates anything. Basic-chat is both machine and principal:
+`embodied: true`, an `llm` slot for wiring, a `tools` slot for its
+working set — its whole job is judgment over what it holds. A user is
+a principal without a machine. One ABI covers all three.
 
 ## Lifecycle: the grain dials in
 
@@ -107,8 +111,11 @@ interface Bootstrap {
   # Readiness, by definition. The returned ctl is the MACHINE's
   # platform handle; the slot list is the current wiring snapshot
   # (rows projected once, at the sync point — diffs follow as
-  # callbacks while the registration lives).
-  registerGrain @0 (grain :Grain) -> (ctl :GrainCtl, slots :List(SlotBinding));
+  # callbacks while the registration lives); principal is null unless
+  # the manifest declares `embodied: true` — identity is provisioned
+  # at birth, not wired.
+  registerGrain @0 (grain :Grain)
+      -> (ctl :GrainCtl, slots :List(SlotBinding), principal :Principal);
 }
 
 # ---- grain-implemented ---------------------------------------------
@@ -303,8 +310,9 @@ the binding lands). Never calls `held()`. Never holds a `Principal`.
 The *sharer* curates: placing a cap in the tools slot IS the act of
 making it a tool.
 
-**Basic-chat (machine + principal).** Declares `principal`, `llm`,
-`tools`. The agent re-runs `held()` each turn and *judges* — what it
+**Basic-chat (machine + principal).** Declares `embodied: true` plus
+`llm` and `tools` slots. The agent re-runs `held()` each turn and
+*judges* — what it
 holds is not what it exposes; the lowering choice is its intelligence.
 Slot callbacks are optional UX ("a new tool appeared" mid-
 conversation); correctness never depends on them because the pull
@@ -385,8 +393,10 @@ and attenuation are **explicit acts on one grant's own vocabulary**:
    observes it.
 7. **Dispatch is `(interfaceId, ordinal)`; bytes are description.**
    No schema comparison ever authorizes anything.
-8. **Embodiment is possession of a `Principal` cap**, requested via a
-   slot, grantable and severable. No flags, no modes, no second ABI.
+8. **Embodiment is possession of a `Principal` cap**, provisioned at
+   registration from `embodied: true` — a structural manifest
+   property like `egress:`, install-reviewed, relaunch-changed. At
+   runtime only possession is ever checked. One ABI either way.
 9. **Nothing platform-special about "tools".** The platform knows
    `many:` slots; names are culture.
 10. **Push notifies, pull reads.** Callbacks are diffs over rows;
@@ -413,6 +423,17 @@ and attenuation are **explicit acts on one grant's own vocabulary**:
   `(Desc, schema, cap)`; a field added to `Desc` appears in point and
   bulk reads automatically. Description is small and repeats; bytes
   are big and ride alongside.
+- **`Principal` is not a slot.** Considered and rejected: a slot is an
+  offer target — something *others* wire, listed by the powerbox,
+  rebindable over the grain's life. Nobody offers a grain its
+  identity; the platform would fill that slot exactly once, at birth,
+  mandatorily, making every piece of slot machinery dead weight on
+  it. Identity is constitutional, so it's a manifest property
+  (`embodied: true`, the same genre as `egress:`), provisioned in the
+  register response, changed by relaunch. Install review is its
+  consent point — and `embodied` next to `egress` in one manifest is
+  exactly the pairing an installer should squint at (capscript.md,
+  "scripts in the data path").
 
 ## Graveyard
 
@@ -502,7 +523,8 @@ first-party grains one at a time; delete v1 when the last one moves.
    chat/capscript (`tools`); `slotBound`/`slotRevoked`; the
    stash-share UI and `offer.rs`'s fork close; managers move from
    requires-delivery to slot wiring.
-5. **Principal.** `principal.v1` as a slot; `whoami`/`held`/`granted`;
+5. **Principal.** `embodied: true` provisioning the `Principal` at
+   registration; `whoami`/`held`/`granted`;
    the shell's capabilities and audit pages move onto `Principal`
    (proving the users-are-principals claim); `Self` deleted;
    graveyard swept (mixins out of schemas, `watch`, the v1 handshake
