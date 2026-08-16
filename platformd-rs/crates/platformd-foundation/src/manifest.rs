@@ -126,6 +126,13 @@ pub struct GrainConfig {
     /// REGISTERS when its init is done — registration is readiness, and
     /// sessions are objects pulled over the registered connection.
     pub abi: Option<u32>,
+    /// This grain is an EMBODIMENT (manifest `embodied:`; docs/
+    /// grain-abi-v2.md "Principal"): an agent-like grain that peruses
+    /// its own authority. Structural, like `egress:` — the platform
+    /// provisions a Principal cap in the registerGrain response
+    /// (whoami/held/granted/restore), instead of the grain wiring one.
+    /// Requires `abi: 2` to mean anything (v1 has no registration).
+    pub embodied: bool,
     /// Readiness budget in seconds (manifest `ready_secs:`; default 30). For
     /// grains whose FIRST boot legitimately outlives the default before their
     /// sockets appear — a migration chain, an initdb — and that don't (yet)
@@ -356,6 +363,8 @@ struct RawManifest {
     #[serde(default)]
     abi: Option<u32>,
     #[serde(default)]
+    embodied: bool,
+    #[serde(default)]
     egress_provider: bool,
     /// Retired multi-grain shapes, kept only to reject them with a
     /// pointer at the runtime-wiring replacement instead of a silent
@@ -512,6 +521,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         caps: raw_m.caps.clone(),
         ready_secs: raw_m.ready_secs,
         abi: raw_m.abi,
+        embodied: raw_m.embodied,
         egress_provider: raw_m.egress_provider,
     };
 
@@ -785,6 +795,23 @@ mod tests {
     // The mount plane (docs/fs-caps.md): a requires slot may declare an
     // absolute in-sandbox mount point; relative paths and many-slots
     // are refused at parse time.
+    #[test]
+    fn parses_embodied_flag() {
+        let base = r#"
+id: agent
+name: Agent
+version: 0.1.0
+runtime:
+  type: image
+  image: "darude.local/agent"
+  command: ["/agent"]
+abi: 2
+"#;
+        assert!(!parse(base).unwrap().grain.embodied, "default off");
+        let m = parse(&format!("{base}embodied: true\n")).unwrap();
+        assert!(m.grain.embodied);
+    }
+
     #[test]
     fn parses_mount_slots() {
         let base = r#"

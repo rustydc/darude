@@ -131,7 +131,7 @@ impl SelfImpl {
     /// anything until called — enumerating wakes nothing. None for a
     /// platform-synthesized cap (served by platformd, acquired via requires,
     /// not vendable through Self) or a vend failure.
-    fn vend_entry(&self, entry: &darude_broker::CapDetail) -> Option<Box<dyn ClientHook>> {
+    pub(crate) fn vend_entry(&self, entry: &darude_broker::CapDetail) -> Option<Box<dyn ClientHook>> {
         let interface = entry.interface.as_deref()?;
         match entry.source {
             CapSource::Saved => self.vend_saved(entry, interface),
@@ -265,7 +265,44 @@ impl SelfImpl {
 
     /// The token-addressed core of vend_saved: re-derive a live cap from
     /// a saved-cap token at `interface`. Also serves `restore(token)`.
-    fn vend_token(&self, token: &str, interface: &str) -> Option<Box<dyn ClientHook>> {
+    /// The restore core shared by Self.restore and Principal.restore.
+    /// AUTHORITY: only the holder's OWN saved tokens restore — the
+    /// saved_caps registry is the source of truth for "who holds this
+    /// token"; anyone else's is None, never an existence oracle. A dead
+    /// SturdyRef (severed/forgotten provider side) is GC'd and reports
+    /// None. A trigger token restores as the wakeup-policy-aware
+    /// durable trigger; anything else at its real interface via the
+    /// generic restore-backed caretaker.
+    pub(crate) fn restore_hook(&self, token: &str) -> Option<Box<dyn ClientHook>> {
+        let owned = self
+            .broker
+            .list_saved_caps(&self.subject_id)
+            .ok()
+            .map(|rows| rows.iter().any(|r| r.token == token))
+            .unwrap_or(false);
+        if !owned {
+            return None;
+        }
+        let Some(row) = self.broker.restore_sturdy_ref_privileged(token).ok().flatten() else {
+            let _ = self.broker.delete_saved_cap(&self.subject_id, token);
+            return None;
+        };
+        if row.interface == "trigger.v1" {
+            Some(super::triggers::DurableTriggerHook::new(
+                self.subject_id.clone(),
+                token.to_string(),
+                row.parent_cap_id.clone(),
+                self.db.clone(),
+                self.broker.clone(),
+                self.sessions.clone(),
+                self.starter.clone(),
+            ))
+        } else {
+            self.vend_token(token, &row.interface)
+        }
+    }
+
+    pub(crate) fn vend_token(&self, token: &str, interface: &str) -> Option<Box<dyn ClientHook>> {
         use base64::Engine;
         // The SturdyRef backs the restore: (provider, real interface,
         // sub-object key, sever anchor). Live-filtered — a severed ref is
@@ -706,53 +743,14 @@ impl self_::Server for SelfImpl {
     ) -> Promise<(), capnp::Error> {
         pry!(self.check_severed());
         let token = pry!(pry!(pry!(params.get()).get_token()).to_str()).to_string();
-        // AUTHORITY: only the holder's OWN saved tokens restore. The
-        // saved_caps registry is the source of truth for "who holds
-        // this token" — anyone else's token is found=false, never an
-        // oracle for whether it exists.
-        let owned = self
-            .broker
-            .list_saved_caps(&self.subject_id)
-            .ok()
-            .map(|rows| rows.iter().any(|r| r.token == token))
-            .unwrap_or(false);
-        if !owned {
-            results.get().set_found(false);
-            return Promise::ok(());
+        match self.restore_hook(&token) {
+            Some(hook) => {
+                let mut r = results.get();
+                r.set_found(true);
+                r.init_cap().set_as_capability(hook);
+            }
+            None => results.get().set_found(false),
         }
-        // Dead SturdyRef (severed/forgotten provider side): GC the
-        // registry row and report not-found — the same cleanup the
-        // pushed re-vend performed.
-        let Some(row) = self.broker.restore_sturdy_ref_privileged(&token).ok().flatten() else {
-            let _ = self.broker.delete_saved_cap(&self.subject_id, &token);
-            results.get().set_found(false);
-            return Promise::ok(());
-        };
-        // A trigger token restores as the wakeup-policy-aware durable
-        // trigger — fire() re-derives the live cap and lets the Sink's
-        // policy decide queue-vs-wake — exactly what the handshake's
-        // retired `restored` push handed back. Anything else restores at its
-        // real interface via the generic restore-backed caretaker.
-        let hook = if row.interface == "trigger.v1" {
-            super::triggers::DurableTriggerHook::new(
-                self.subject_id.clone(),
-                token.clone(),
-                row.parent_cap_id.clone(),
-                self.db.clone(),
-                self.broker.clone(),
-                self.sessions.clone(),
-                self.starter.clone(),
-            )
-        } else {
-            let Some(h) = self.vend_token(&token, &row.interface) else {
-                results.get().set_found(false);
-                return Promise::ok(());
-            };
-            h
-        };
-        let mut r = results.get();
-        r.set_found(true);
-        r.init_cap().set_as_capability(hook);
         Promise::ok(())
     }
 

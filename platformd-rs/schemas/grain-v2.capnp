@@ -23,16 +23,19 @@
 # present, so most grains convert by manifest edit alone.
 
 using P = import "principal.capnp";
+using C = import "cap-v1.capnp";
 
 interface Bootstrap {
   # Register the grain: readiness, by definition. `slots` is the
   # current wiring snapshot; `ctl` is the machine's platform handle
-  # for claims.
+  # for claims; `principal` is null unless the manifest declares
+  # `embodied: true` — identity is provisioned at birth, not wired.
   #
   # Slots are the manifest requires bindings, each pre-resolved —
   # rows projected once at the sync point. A re-registration (wake,
   # restart) replaces the previous one and carries fresh slots.
-  registerGrain @0 (grain :Grain) -> (ctl :GrainCtl, slots :List(SlotBinding));
+  registerGrain @0 (grain :Grain)
+      -> (ctl :GrainCtl, slots :List(SlotBinding), principal :Principal);
 }
 
 # Grain-implemented: the machine the platform calls into.
@@ -83,6 +86,54 @@ interface GrainCtl {
   # orphans on retraction).
   declareSlot @2 (slot :SlotDecl) -> ();
   retractSlot @3 (name :Text) -> ();
+}
+
+# Platform-implemented: explore a principal's tree (docs/
+# grain-abi-v2.md, "Principal"). One interface serves an embodied
+# grain's judgment loop and the shell's capabilities page — a user is
+# a principal whose client happens to be the shell.
+interface Principal {
+  whoami @0 () -> (info :PrincipalInfo);
+
+  # My in-edges, atomically: every held cap as (desc, schema, cap) —
+  # desc.slot marks slot bindings, "" = unslotted. Lazy caretakers;
+  # enumerating wakes nothing.
+  held @1 () -> (entries :List(Entry));
+
+  # My rooted subtree — the edges granted OUT of my authority, each
+  # with who holds it. v1's Self could sever these but never see them.
+  granted @2 () -> (edges :List(GrantedEdge));
+
+  # Re-derive a live cap from a saved-cap token (Cap.save's output).
+  restore @3 (token :Data) -> (cap :Capability, found :Bool);
+
+  # Prune an edge I granted / attach an observer to one. Declared for
+  # the full doc shape; unimplemented until the membrane grows a
+  # cap→row reverse map (callers get Unimplemented, not surprises).
+  sever   @4 (target :Capability) -> ();
+  observe @5 (target :Capability, capture :Bool, gate :Bool) -> ();
+
+  struct Entry {
+    desc   @0 :C.Cap.Desc;
+    schema @1 :Data;
+    cap    @2 :Capability;
+  }
+  struct GrantedEdge {
+    desc    @0 :C.Cap.Desc;   # the edge as its holder sees it
+    subject @1 :Text;     # who holds it (instance or user id)
+    capId   @2 :Text;     # the row — what sever-by-id APIs take today
+  }
+}
+
+# Who a principal IS — richer than the per-session P.Principal
+# (username/displayName): the whoami answer for an embodied grain.
+struct PrincipalInfo {
+  id      @0 :Text;   # instance id, or user id
+  name    @1 :Text;   # display name
+  kind    @2 :Kind;
+  owner   @3 :Text;   # owning user id, for grain principals ("" = none)
+  package @4 :Text;   # "" for users
+  enum Kind { user @0; grain @1; anonymous @2; }
 }
 
 # A declared slot: a typed PURPOSE others may wire into. `interface`

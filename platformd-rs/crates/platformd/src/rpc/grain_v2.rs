@@ -31,6 +31,12 @@ use super::session_pool::{PrincipalKey, RequiresResolver, SessionPool};
 /// connection, Bootstrap as the bootstrap cap. Spawned on the
 /// LocalSet at instance start; lives for the instance's lifetime
 /// (relaunches re-dial the same socket).
+/// Builds the Principal cap for an `embodied: true` grain at
+/// registration, or None when the manifest isn't embodied (the
+/// closure encodes both the flag and the construction, so this module
+/// needs no supervisor context).
+pub type PrincipalFactory = Rc<dyn Fn() -> Option<Box<dyn capnp::private::capability::ClientHook>>>;
+
 #[allow(clippy::too_many_arguments)]
 pub async fn serve_platform_sock(
     sock_path: PathBuf,
@@ -39,6 +45,7 @@ pub async fn serve_platform_sock(
     broker: std::sync::Arc<darude_broker::Broker>,
     resolver: Rc<dyn RequiresResolver>,
     on_ready: Rc<dyn Fn()>,
+    mk_principal: PrincipalFactory,
 ) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&sock_path);
     let listener = tokio::net::UnixListener::bind(&sock_path)?;
@@ -59,6 +66,7 @@ pub async fn serve_platform_sock(
             broker: broker.clone(),
             resolver: resolver.clone(),
             on_ready: on_ready.clone(),
+            mk_principal: mk_principal.clone(),
             my_generation: Rc::new(RefCell::new(None)),
         };
         let my_gen = boot.my_generation.clone();
@@ -89,6 +97,7 @@ struct BootstrapImpl {
     broker: std::sync::Arc<darude_broker::Broker>,
     resolver: Rc<dyn RequiresResolver>,
     on_ready: Rc<dyn Fn()>,
+    mk_principal: PrincipalFactory,
     /// The generation this connection's registration got, if any —
     /// what the connection-drop cleanup clears.
     my_generation: Rc<RefCell<Option<u64>>>,
@@ -110,6 +119,7 @@ impl bootstrap::Server for BootstrapImpl {
         let broker = self.broker.clone();
         let resolver = self.resolver.clone();
         let on_ready = self.on_ready.clone();
+        let mk_principal = self.mk_principal.clone();
         let my_gen = self.my_generation.clone();
         Promise::from_future(async move {
             // Slot snapshot: the manifest requires, resolved for the
@@ -130,7 +140,14 @@ impl bootstrap::Server for BootstrapImpl {
             });
             let mut r = results.get();
             r.set_ctl(ctl);
-            let mut out = r.init_slots(slots.len() as u32);
+            // Identity is provisioned at birth, not wired: an
+            // `embodied: true` grain gets its Principal here (the
+            // factory returns None otherwise — the field stays null).
+            if let Some(hook) = (mk_principal)() {
+                use capnp::capability::FromClientHook;
+                r.set_principal(FromClientHook::new(hook));
+            }
+            let mut out = r.reborrow().init_slots(slots.len() as u32);
             for (i, rc) in slots.into_iter().enumerate() {
                 let mut s = out.reborrow().get(i as u32);
                 s.set_slot(&rc.logical);

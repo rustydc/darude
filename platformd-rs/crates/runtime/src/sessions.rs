@@ -343,9 +343,15 @@ pub struct SlotDecl {
 /// manifest. ABI v1 grains have no registration to carry it, so a
 /// non-empty profile there is a configuration error worth a warning,
 /// not silence.
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Default)]
 pub struct GrainProfile {
     pub slots: Vec<SlotDecl>,
+    /// Called once, right after registration, with the provisioned
+    /// Principal — Some only when the manifest declares
+    /// `embodied: true` (docs/grain-abi-v2.md, "Principal"): identity
+    /// arrives at birth, not through wiring. None for everyone else.
+    pub on_registered:
+        Option<Rc<dyn Fn(Option<darude_wire::grain_v2_capnp::principal::Client>)>>,
 }
 
 /// `serve_sessions` with a GrainProfile: the entry point for grains
@@ -465,6 +471,19 @@ pub async fn serve_grain_v2(
         slots = ?slots.borrow().keys().collect::<Vec<_>>(),
         "grain v2: registered"
     );
+
+    // Identity at birth: an `embodied: true` manifest gets its
+    // Principal in the registration response; everyone else gets a
+    // null field. Delivered through the profile callback so the
+    // grain's own state can capture it.
+    if let Some(cb) = &profile.on_registered {
+        let principal = if r.has_principal() {
+            r.get_principal().ok()
+        } else {
+            None
+        };
+        cb(principal);
+    }
 
     // Declare the profile's runtime slots — the grain's needs-claims,
     // mirroring the serves-claims announce below. Re-declaring on

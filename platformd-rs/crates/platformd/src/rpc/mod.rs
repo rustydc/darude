@@ -21,6 +21,7 @@ pub mod notify;
 pub mod powerbox;
 pub mod session_pool;
 pub mod schedule;
+pub mod principal;
 pub mod self_cap;
 pub mod shelf;
 pub mod spawner;

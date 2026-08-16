@@ -631,3 +631,10 @@ first-party grains one at a time; delete v1 when the last one moves.
    (proving the users-are-principals claim); `Self` deleted;
    graveyard swept (mixins out of schemas, `watch`, the v1 handshake
    methods, `RebindRequires`) when the last v1 grain converts.
+   (Additive half landed: the manifest flag, the Principal interface
+   in grain-v2.capnp — whoami/held/granted/restore implemented over
+   the Self machinery, sever/observe declared but Unimplemented until
+   the membrane's cap→row reverse map — provisioned in the
+   registerGrain response and delivered grain-side via
+   GrainProfile.on_registered. Still open: a first embodied consumer,
+   the shell moving onto Principal, the Self deletion + sweep.)

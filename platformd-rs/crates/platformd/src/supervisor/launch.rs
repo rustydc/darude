@@ -39,10 +39,55 @@ impl Supervisor {
                 sup.mark_ready(&id);
             });
         });
+        // Identity provisioning for `embodied: true` grains: the
+        // registration response carries a Principal built over the
+        // Self machinery (docs/grain-abi-v2.md, "Principal"). The
+        // closure captures the supervisor context grain_v2 must not
+        // know about; a non-embodied manifest yields None (null field).
+        let embodied = grain.embodied;
+        let sup_p = self.clone();
+        let id_p = instance_id.to_string();
+        let mk_principal: crate::rpc::grain_v2::PrincipalFactory = Rc::new(move || {
+            if !embodied {
+                return None;
+            }
+            let starter: Rc<dyn crate::rpc::InstanceStarter> =
+                Rc::new(super::SupervisorStarter { sup: sup_p.clone() });
+            // Anchor sever on the platform:self grant when one exists
+            // (an embodied grain typically declares the self require);
+            // "" = an anchorless handle (never severed).
+            let authority = sup_p
+                .broker
+                .list_capabilities_for_subject(&id_p)
+                .unwrap_or_default()
+                .iter()
+                .find(|r| r.display_tag.as_deref() == Some("platform:self"))
+                .map(|r| r.id.clone())
+                .unwrap_or_default();
+            Some(crate::rpc::principal::principal_hook(crate::rpc::self_cap::SelfImpl {
+                db: sup_p.broker.db(),
+                broker: sup_p.broker.clone(),
+                sessions: sup_p.sessions.clone(),
+                starter,
+                subject_id: id_p.clone(),
+                principal: crate::rpc::session_pool::PrincipalKey::anonymous(),
+                authority_cap_id: authority,
+                session_id: "platform-channel".to_string(),
+                rights: Vec::new(),
+                synth: Some(crate::rpc::self_cap::SynthCtx {
+                    data_dir: sup_p.data_dir.clone(),
+                    cmd_tx: sup_p.cmd_tx(),
+                    events: sup_p.snapshot.bus().cloned(),
+                    public_scheme: sup_p.public_scheme.clone(),
+                    public_host: sup_p.public_host.clone(),
+                    volume_watch: Some(sup_p.volume_watch()),
+                }),
+            }))
+        });
         let id2 = instance_id.to_string();
         tokio::task::spawn_local(async move {
             if let Err(e) = crate::rpc::grain_v2::serve_platform_sock(
-                sock, id2.clone(), pool, broker, resolver, on_ready,
+                sock, id2.clone(), pool, broker, resolver, on_ready, mk_principal,
             )
             .await
             {
