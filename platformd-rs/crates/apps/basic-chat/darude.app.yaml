@@ -15,6 +15,11 @@ hidden: true
 # are objects pulled over the registered connection.
 abi: 2
 
+# Embodiment (docs/grain-abi-v2.md "Principal"): the agent peruses
+# its own authority — the registration provisions a Principal whose
+# held() feeds the per-turn tool roster.
+embodied: true
+
 runtime:
   type: image
   image: "darude.local/basic-chat"

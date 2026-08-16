@@ -353,6 +353,14 @@ struct AppCtx {
     /// cap it holds but that never rode the powerbox (e.g. one delegated to
     /// it) still becomes a usable tool (docs/self-discovery.md, step 3).
     self_cap: Rc<RefCell<Option<self_::Client>>>,
+    /// The provisioned Principal (docs/grain-abi-v2.md "Principal"):
+    /// identity at birth for an `embodied: true` grain, delivered in
+    /// the registration response. When present, the per-turn tool
+    /// roster comes from Principal.held() — the flat bulk-describe
+    /// with inline schema bytes, so foreign interfaces lower too —
+    /// and the Self-based walks below become the fallback. Stored as
+    /// a raw hook (Client isn't Clone), like `tagged`.
+    principal: Rc<RefCell<Option<Box<dyn capnp::private::capability::ClientHook>>>>,
     /// The platform's user-notify.v1 (the `notify` require) — the
     /// attention channel to the grain owner's devices. Mirrored into
     /// the stash so the model gets it as a tool; held here for the
@@ -734,12 +742,102 @@ impl AppCtx {
     /// cap re-vends as a trigger wrapper, not its own interface; the llm
     /// backend + the platform managers are infrastructure, not tools).
     async fn tools_from_self(&self) -> Vec<StashedCap> {
+        let stashed: std::collections::HashSet<String> =
+            self.stash.borrow().iter().map(|s| s.label.clone()).collect();
+        // Embodied: the roster walk is Principal.held() — the flat
+        // bulk-describe with inline schema bytes (foreign interfaces
+        // lower too). Self remains the un-embodied fallback.
+        if let Some(pc) = self.principal_client() {
+            return Self::lower_principal_tools(&pc, &stashed).await;
+        }
         let Some(sc) = self.self_cap.borrow().clone() else {
             return Vec::new();
         };
-        let stashed: std::collections::HashSet<String> =
-            self.stash.borrow().iter().map(|s| s.label.clone()).collect();
         Self::lower_self_tools(&sc, &stashed).await
+    }
+
+    /// The provisioned Principal as a typed client, if this grain is
+    /// embodied and registered.
+    fn principal_client(&self) -> Option<darude_wire::grain_v2_capnp::principal::Client> {
+        use capnp::capability::FromClientHook;
+        self.principal.borrow().as_ref().map(|h| FromClientHook::new(h.add_ref()))
+    }
+
+    /// The embodied roster walk: `Principal.held()` projected into
+    /// stash tools. Mechanical filter, no interface knowledge: an
+    /// entry lowers when it is a live GRANT sitting in the stash
+    /// (`desc.slot == ""`) or the declared `tools` slot — wiring
+    /// (llm, spawner, self, …) has a slot name and stays
+    /// infrastructure. One POLICY skip survives from the Self walk: a
+    /// model backend (llm.chat.v1) must never become this agent's
+    /// tool, wherever it sits. Schema bytes ride inline on the entry
+    /// (the claims registry), so a foreign interface — a capscript
+    /// project, another grain's synthesized surface — lowers exactly
+    /// like a compiled one.
+    async fn lower_principal_tools(
+        pc: &darude_wire::grain_v2_capnp::principal::Client,
+        stashed: &std::collections::HashSet<String>,
+    ) -> Vec<StashedCap> {
+        use darude_wire::cap_v1_capnp::cap as cap_v1;
+        let resp = match pc.held_request().send().promise.await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("principal.held: {e}");
+                return Vec::new();
+            }
+        };
+        let entries = match resp.get().and_then(|r| r.get_entries()) {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!("principal.held entries: {e}");
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for e in entries.iter() {
+            let Ok(d) = e.get_desc() else { continue };
+            if d.get_source().unwrap_or(cap_v1::Source::Saved) != cap_v1::Source::Grant {
+                continue;
+            }
+            let slot = d.get_slot().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            if !slot.is_empty() && slot != "tools" {
+                continue;
+            }
+            let label = d.get_label().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            let interface = d.get_interface().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            if label.is_empty() || interface.is_empty() || interface == "llm.chat.v1" {
+                continue;
+            }
+            if stashed.contains(label) || !e.has_cap() {
+                continue;
+            }
+            let mut iface_id = d.get_interface_id();
+            let mut schema: Vec<u8> =
+                e.get_schema().map(|b| b.to_vec()).unwrap_or_default();
+            if schema.is_empty() || iface_id == 0 {
+                let Some((cid, cschema)) = darude_wire::compiled_schema_for_interface(interface)
+                else {
+                    continue;
+                };
+                if iface_id == 0 {
+                    iface_id = cid;
+                }
+                if schema.is_empty() {
+                    schema = cschema.to_vec();
+                }
+            }
+            let Ok(carrier) = e.get_cap().get_as_capability::<self_::Client>() else {
+                continue;
+            };
+            out.push(StashedCap {
+                cap: carrier.into_client_hook(),
+                iface_id,
+                label: label.to_string(),
+                schema,
+                pulled: true,
+            });
+        }
+        out
     }
 
     /// Rebuild the PULLED portion of the tool stash from `Self.held()` —
@@ -751,9 +849,6 @@ impl AppCtx {
     /// left alone. Broadcasts the tools SSE event when the set changed.
     /// Best-effort: a discovery hiccup keeps the current stash.
     async fn sync_stash_from_self(&self) {
-        let Some(sc) = self.self_cap.borrow().clone() else {
-            return;
-        };
         // Dedup pulled entries against the platform-pushed labels so a
         // held grant can't shadow e.g. the notify tool.
         let kept: std::collections::HashSet<String> = self
@@ -763,7 +858,15 @@ impl AppCtx {
             .filter(|s| !s.pulled)
             .map(|s| s.label.clone())
             .collect();
-        let fresh = Self::lower_self_tools(&sc, &kept).await;
+        // Embodied: the same walk sync uses per poke rides
+        // Principal.held(); Self is the un-embodied fallback.
+        let fresh = if let Some(pc) = self.principal_client() {
+            Self::lower_principal_tools(&pc, &kept).await
+        } else if let Some(sc) = self.self_cap.borrow().clone() {
+            Self::lower_self_tools(&sc, &kept).await
+        } else {
+            return;
+        };
         let changed = {
             let mut stash = self.stash.borrow_mut();
             let before: Vec<(String, u64)> = stash
@@ -3532,6 +3635,7 @@ fn main() -> Result<()> {
             delegate_cap: Rc::new(RefCell::new(None)),
             requires_gen: Rc::new(Cell::new(0)),
             self_cap: Rc::new(RefCell::new(None)),
+            principal: Rc::new(RefCell::new(None)),
             notify_cap: Rc::new(RefCell::new(None)),
             notified: Rc::new(Cell::new(false)),
             depth,
@@ -3669,9 +3773,33 @@ fn main() -> Result<()> {
                         .add("subagent.v1", runner.into_client_hook()))
                 })
             });
+        // Embodiment (docs/grain-abi-v2.md "Basic-chat (machine +
+        // principal)"): declare the `tools` many-slot (the reified
+        // stash — slot-targeted offers land there; the roster reads
+        // both it and the loose entries), and capture the Principal
+        // the registration provisions for `embodied: true`. The agent
+        // re-runs held() per turn — the pull is correctness, slot
+        // callbacks are UX.
+        let principal_cell = ctx.principal.clone();
+        let profile = darude_runtime::sessions::GrainProfile {
+            slots: vec![darude_runtime::sessions::SlotDecl {
+                name: "tools".into(),
+                interface: String::new(),
+                rights: Vec::new(),
+                many: true,
+                doc: "capabilities the agent may lower into model tools".into(),
+            }],
+            on_registered: Some(Rc::new(move |principal| {
+                use capnp::capability::FromClientHook;
+                let hook = principal.map(|p| p.into_client_hook());
+                let embodied = hook.is_some();
+                *principal_cell.borrow_mut() = hook;
+                tracing::info!(embodied, "basic-chat: registered");
+            })),
+        };
         tokio::task::spawn_local(async move {
-            if let Err(e) = serve_sessions(factory).await {
-                tracing::warn!("basic-chat: serve_sessions ended: {e}");
+            if let Err(e) = darude_runtime::sessions::serve_grain(factory, profile).await {
+                tracing::warn!("basic-chat: serve_grain ended: {e}");
             }
         });
 
