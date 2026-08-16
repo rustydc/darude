@@ -56,36 +56,116 @@ fn fill_desc(
     d.set_slot(c.logical.as_deref().unwrap_or(""));
 }
 
+/// Who a principal IS, as plain data — the whoami projection shared
+/// by the capnp surface and the shell's HTTP endpoint (the SAME
+/// interface serves an embodied grain's judgment loop and the
+/// capabilities page: a user is a principal whose client happens to
+/// be the shell).
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct WhoamiInfo {
+    pub id: String,
+    pub name: String,
+    /// "grain" | "user" | "anonymous"
+    pub kind: &'static str,
+    pub owner: String,
+    pub package: String,
+}
+
+pub fn whoami_info(db: &darude_broker::Db, subject: &str) -> WhoamiInfo {
+    // A grain principal is an instance row; a user principal is a
+    // users row; anything else is anonymous.
+    let grain_name: Option<Option<String>> = db.with(|c| {
+        c.query_row(
+            "SELECT name FROM app_instances WHERE id = ?1",
+            rusqlite::params![subject],
+            |r| r.get::<_, Option<String>>(0),
+        )
+        .ok()
+    });
+    if let Some(display) = grain_name {
+        let owner = crate::owners::get_owner(db, subject).ok().flatten().unwrap_or_default();
+        let package = super::offer::read_manifest_for_instance(db, subject)
+            .map(|m| m.id)
+            .unwrap_or_default();
+        return WhoamiInfo {
+            id: subject.to_string(),
+            name: display.filter(|s| !s.is_empty()).unwrap_or_else(|| subject.to_string()),
+            kind: "grain",
+            owner,
+            package,
+        };
+    }
+    if let Ok(Some(u)) = crate::users::get_user_by_id(db, subject) {
+        return WhoamiInfo {
+            id: subject.to_string(),
+            name: if u.display_name.is_empty() { u.handle } else { u.display_name },
+            kind: "user",
+            owner: String::new(),
+            package: String::new(),
+        };
+    }
+    WhoamiInfo {
+        id: subject.to_string(),
+        name: subject.to_string(),
+        kind: "anonymous",
+        owner: String::new(),
+        package: String::new(),
+    }
+}
+
+/// One edge of a principal's rooted subtree, as plain data — the
+/// granted() projection shared by the capnp surface and the shell.
+pub struct GrantedEdge {
+    pub detail: darude_broker::CapDetail,
+    /// Who holds it (instance or user id).
+    pub holder: String,
+}
+
+/// The rooted-subtree union under every cap `subject` holds, minus
+/// the subject's own rows — the edges granted OUT of its authority.
+pub fn granted_edges(
+    broker: &darude_broker::Broker,
+    subject: &str,
+) -> anyhow::Result<Vec<GrantedEdge>> {
+    let mut seen = std::collections::HashSet::new();
+    let mut edges = Vec::new();
+    for held in broker.list_capabilities_for_subject(subject)? {
+        for d in broker.rooted_caps(&held.id)? {
+            if !seen.insert(d.cap_id.clone()) {
+                continue;
+            }
+            let holder = broker
+                .get_capability(&d.cap_id)?
+                .map(|row| row.subject_id)
+                .unwrap_or_default();
+            if holder == subject {
+                // My own edge (the subtree root is inclusive, and
+                // self-delegations exist) — held(), not granted().
+                continue;
+            }
+            edges.push(GrantedEdge { detail: d, holder });
+        }
+    }
+    Ok(edges)
+}
+
 impl principal::Server for PrincipalImpl {
     fn whoami(
         &mut self,
         _: principal::WhoamiParams,
         mut results: principal::WhoamiResults,
     ) -> Promise<(), capnp::Error> {
-        let subject = &self.inner.subject_id;
-        let display: Option<String> = self
-            .inner
-            .db
-            .with(|c| {
-                c.query_row(
-                    "SELECT name FROM app_instances WHERE id = ?1",
-                    rusqlite::params![subject],
-                    |r| r.get::<_, Option<String>>(0),
-                )
-                .ok()
-                .flatten()
-            })
-            .filter(|s| !s.is_empty());
-        let owner = crate::owners::get_owner(&self.inner.db, subject).ok().flatten();
-        let package = super::offer::read_manifest_for_instance(&self.inner.db, subject)
-            .map(|m| m.id)
-            .unwrap_or_default();
+        let w = whoami_info(&self.inner.db, &self.inner.subject_id);
         let mut info = results.get().init_info();
-        info.set_id(subject);
-        info.set_name(display.as_deref().unwrap_or(subject));
-        info.set_kind(darude_wire::grain_v2_capnp::principal_info::Kind::Grain);
-        info.set_owner(owner.as_deref().unwrap_or(""));
-        info.set_package(&package);
+        info.set_id(&w.id);
+        info.set_name(&w.name);
+        info.set_kind(match w.kind {
+            "user" => darude_wire::grain_v2_capnp::principal_info::Kind::User,
+            "grain" => darude_wire::grain_v2_capnp::principal_info::Kind::Grain,
+            _ => darude_wire::grain_v2_capnp::principal_info::Kind::Anonymous,
+        });
+        info.set_owner(&w.owner);
+        info.set_package(&w.package);
         Promise::ok(())
     }
 
@@ -125,44 +205,15 @@ impl principal::Server for PrincipalImpl {
         _: principal::GrantedParams,
         mut results: principal::GrantedResults,
     ) -> Promise<(), capnp::Error> {
-        // My rooted subtree: the union of delegation descendants under
-        // every cap I hold, minus my own rows — the edges granted OUT
-        // of my authority, each with who holds it. v1's Self could
-        // sever these but never see them.
-        let subject = self.inner.subject_id.clone();
-        let broker = &self.inner.broker;
-        let mut seen = std::collections::HashSet::new();
-        let mut edges: Vec<(darude_broker::CapDetail, String)> = Vec::new();
-        for held in pry!(broker
-            .list_capabilities_for_subject(&subject)
-            .map_err(|e| capnp::Error::failed(format!("principal.granted: {e:#}"))))
-        {
-            for d in pry!(broker
-                .rooted_caps(&held.id)
-                .map_err(|e| capnp::Error::failed(format!("principal.granted: {e:#}"))))
-            {
-                if !seen.insert(d.cap_id.clone()) {
-                    continue;
-                }
-                let holder = pry!(broker
-                    .get_capability(&d.cap_id)
-                    .map_err(|e| capnp::Error::failed(format!("principal.granted: {e:#}"))))
-                .map(|row| row.subject_id)
-                .unwrap_or_default();
-                if holder == subject {
-                    // My own edge (the subtree root is inclusive, and
-                    // self-delegations exist) — held(), not granted().
-                    continue;
-                }
-                edges.push((d, holder));
-            }
-        }
+        // My rooted subtree — the shared projection (see granted_edges).
+        let edges = pry!(granted_edges(&self.inner.broker, &self.inner.subject_id)
+            .map_err(|e| capnp::Error::failed(format!("principal.granted: {e:#}"))));
         let mut out = results.get().init_edges(edges.len() as u32);
-        for (i, (d, holder)) in edges.iter().enumerate() {
+        for (i, edge) in edges.iter().enumerate() {
             let mut e = out.reborrow().get(i as u32);
-            fill_desc(pry!(e.reborrow().get_desc()), d);
-            e.set_subject(holder);
-            e.set_cap_id(&d.cap_id);
+            fill_desc(pry!(e.reborrow().get_desc()), &edge.detail);
+            e.set_subject(&edge.holder);
+            e.set_cap_id(&edge.detail.cap_id);
         }
         Promise::ok(())
     }

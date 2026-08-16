@@ -4976,6 +4976,64 @@ fn is_owner(state: &AppState, user_id: &str, instance_id: &str) -> bool {
     })
 }
 
+/// /api/principal — the logged-in USER's principal view, served by
+/// the SAME projections the capnp Principal answers an embodied grain
+/// with (docs/grain-abi-v2.md, "Principal"): whoami_info, the held
+/// discovery walk, granted_edges. A user is a principal whose client
+/// happens to be the shell — this endpoint is that sentence as code.
+/// /api/capabilities remains the admin's raw-table view.
+async fn route_api_principal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let whoami = darude_platformd_lib::rpc::principal::whoami_info(&state.db, &user.id);
+    let held = match darude_platformd_lib::rpc::discovery::enumerate_held(
+        &state.db,
+        &state.broker,
+        &user.id,
+        &[],
+    ) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("held: {e:#}")),
+    };
+    let granted = match darude_platformd_lib::rpc::principal::granted_edges(&state.broker, &user.id)
+    {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("granted: {e:#}")),
+    };
+    let desc_json = |c: &darude_broker::CapDetail| {
+        serde_json::json!({
+            "label": c.label.as_deref().unwrap_or(""),
+            "interface": c.interface.as_deref().unwrap_or(""),
+            "rights": c.rights,
+            "source": match c.source {
+                darude_broker::CapSource::Grant => "grant",
+                darude_broker::CapSource::Saved => "saved",
+            },
+            "offerer": c.offerer_username.as_deref().unwrap_or(""),
+            "tag": c.display_tag.as_deref().unwrap_or(""),
+            "slot": c.logical.as_deref().unwrap_or(""),
+            "capId": c.cap_id,
+            "object": c.object_id,
+        })
+    };
+    json(
+        StatusCode::OK,
+        serde_json::json!({
+            "whoami": whoami,
+            "held": held.iter().map(desc_json).collect::<Vec<_>>(),
+            "granted": granted.iter().map(|e| {
+                let mut d = desc_json(&e.detail);
+                d["subject"] = serde_json::json!(e.holder);
+                d
+            }).collect::<Vec<_>>(),
+        }),
+    )
+}
+
 async fn route_api_capabilities(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -6425,6 +6483,7 @@ pub fn build_router(state: AppState) -> Router {
             get(route_api_volume_fs_download).put(route_api_volume_fs_upload),
         )
         .route("/api/volumes/:volume_id/fs/mkdir", post(route_api_volume_fs_mkdir))
+        .route("/api/principal", get(route_api_principal))
         .route("/api/capabilities", get(route_api_capabilities))
         .route(
             "/api/capabilities/:cap_id/sever",
