@@ -144,14 +144,37 @@ interface Session {
 # ---- platform-implemented ------------------------------------------
 
 interface GrainCtl {
-  # The machine's half of the registry: assert / retract what this
-  # grain serves. announce is the claims table's ONLY writer (the
+  # The machine's claims, both directions, written ONLY here and read
+  # by everyone else as durable rows.
+  #
+  # Serves-claims: assert / retract what this grain serves (the
   # compiled wire schemas are the degenerate case — claims made at
   # platformd's own build). Same rules as today's Self.announce:
   # provenance is the caller, same name+id replaces bytes (schema
   # evolution on redeploy).
   announce @0 (name :Text, interfaceId :UInt64, schema :Data) -> ();
   retract  @1 (name :Text) -> ();
+
+  # Needs-claims: declare / retract the slots others may wire. Slots
+  # are NOT in the manifest — the code is the truth about its own
+  # needs, and manifest declarations drift (the same argument that
+  # killed manifest api: validation). Declared at boot, changeable at
+  # runtime (a plugin host can grow a slot), persisted as rows so the
+  # powerbox renders and validates offers with the grain ASLEEP —
+  # discovery never wakes anything. Bindings are never gated on
+  # declarations: rows tolerate skew (a spawn parent wires a child's
+  # slots before the child ever boots; a retracted slot's bindings
+  # become orphans — held, visible, no longer offer targets).
+  declareSlot @2 (slot :SlotDecl) -> ();
+  retractSlot @3 (name :Text) -> ();
+}
+
+struct SlotDecl {
+  name      @0 :Text;
+  interface @1 :Text;         # "" = untyped (accepts anything)
+  rights    @2 :List(Text);   # minimum rights a binding needs
+  many      @3 :Bool;
+  doc       @4 :Text;         # powerbox hint ("formula tools")
 }
 
 interface Principal {
@@ -270,6 +293,16 @@ everything else. `offer.rs`'s existing fork — bind-a-slot vs "the tool
 channel, a plain stash grant" — is deleted by making the second branch
 an instance of the first.
 
+Slots are **runtime declarations** (`GrainCtl.declareSlot`), not
+manifest entries — needs-claims mirroring the serves-claims, same
+single-writer discipline, same read-as-rows availability. With that,
+the manifest reaches its terminal form: **pure sandbox structure** —
+`runtime`, `routes`, `egress`, `embodied` — everything the platform
+must build before the code runs, and nothing the running code is the
+better authority on. (Natural follow-on, noted but not decided:
+`rights:` — the serving-side rights vocabulary — arguably belongs on
+the announce claim per interface, by the same argument.)
+
 Delivery semantics, in full: an offer writes a grant row carrying
 `(slot, label)`. If the grain is registered, `slotBound` fires — a
 typed diff. If it is hibernated, nothing fires; the next
@@ -302,7 +335,8 @@ re-enumerate anyway.
 ## Two idioms, worked
 
 **Grist (machine only).** Declares `llm` (typed, singular) and `tools`
-(`many:`). Implements `slotBound`/`slotRevoked`: llm binding → swap
+(`many:`) at boot via `declareSlot` — its bridge code was always the
+real authority on its needs; now nothing else pretends to be. Implements `slotBound`/`slotRevoked`: llm binding → swap
 provider; tools binding → register `TOOLS.<label>` for formulas,
 revocation → formulas error cleanly. Needs the callbacks for liveness
 (a formula referencing `TOOLS.summarize` starts resolving the moment
@@ -445,8 +479,12 @@ Each corpse, with cause of death:
   (eviction exemption) that become predicates on the one pool.
 - **`requires:` end to end** (manifest slots as *delivery*, the
   resolver, `RequiredCap`, per-session re-push) — rows were already
-  the truth; slots return as declarations + snapshot + diffs, without
-  the second projection.
+  the truth; slots return as runtime declarations + snapshot + diffs,
+  without the second projection.
+- **Slots in the manifest at all** — the code is the authority on its
+  own needs; static declarations drift, and runtime-grown slots
+  (plugin hosts) were foreclosed. `declareSlot` mirrors `announce`;
+  the manifest ends as pure sandbox structure.
 - **The provides/exports lists and their reader** — replaced by
   `Session.get` pull + `announce`. Nothing snapshotted, nothing
   stale.
@@ -519,10 +557,11 @@ first-party grains one at a time; delete v1 when the last one moves.
    replaces the provides list; sessions become objects. The
    supervisor's poll-and-retry readiness path remains only for v1
    grains.
-4. **Slots.** Slot-targeted offers only; `many:` slots for
-   chat/capscript (`tools`); `slotBound`/`slotRevoked`; the
+4. **Slots.** `declareSlot`/`retractSlot` + the needs-claims rows;
+   slot-targeted offers only, validated against declarations; `many:`
+   slots for chat/capscript (`tools`); `slotBound`/`slotRevoked`; the
    stash-share UI and `offer.rs`'s fork close; managers move from
-   requires-delivery to slot wiring.
+   requires-delivery to slot wiring; `slots:` leaves the manifest.
 5. **Principal.** `embodied: true` provisioning the `Principal` at
    registration; `whoami`/`held`/`granted`;
    the shell's capabilities and audit pages move onto `Principal`
