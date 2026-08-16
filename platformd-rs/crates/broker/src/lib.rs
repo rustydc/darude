@@ -807,7 +807,14 @@ impl Broker {
             )
             .ok()
         });
-        if let Some((id, None)) = existing {
+        if let Some((id, _)) = existing {
+            // A REVOKED match is returned as-is, never resurrected:
+            // the caretaker's per-call sever check is what makes
+            // "severed means severed" hold for tagged children.
+            // Minting a live sibling under the same (parent, tag,
+            // rights) would silently undo the revocation on the next
+            // call (the e2e-tags regression). Re-enabling the lane is
+            // an explicit new act — a different tag, or a fresh grant.
             return Ok(id);
         }
         self.grant_capability(&GrantParams {
@@ -4821,6 +4828,48 @@ mod tests {
         b.retract_interface_claim("g-two", "wave.v1").unwrap();
         assert!(!b.grain_claims_interface("g-two", "wave.v1").unwrap());
         assert!(b.grain_claims_interface("g-wave", "wave.v1").unwrap(), "others' claims survive");
+    }
+
+    #[test]
+    fn severed_attenuated_child_is_not_resurrected() {
+        let b = fresh();
+        let parent = b
+            .grant_capability(&GrantParams {
+                subject_id: "chat".into(),
+                object_id: "llm".into(),
+                rights: vec!["complete".into()],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        let rights = vec!["complete".to_string()];
+        let child = b
+            .find_or_create_attenuated_child(&parent, "bob [agent]", &rights, "chat", "llm")
+            .unwrap();
+        // Same shape dedupes to the same live row.
+        assert_eq!(
+            b.find_or_create_attenuated_child(&parent, "bob [agent]", &rights, "chat", "llm")
+                .unwrap(),
+            child
+        );
+        // Severed means severed: the same key returns the REVOKED row
+        // (the caretaker's sever check then refuses), never a fresh
+        // live sibling that would undo the revocation.
+        b.sever(&child, "test").unwrap();
+        assert_eq!(
+            b.find_or_create_attenuated_child(&parent, "bob [agent]", &rights, "chat", "llm")
+                .unwrap(),
+            child
+        );
+        // A DIFFERENT tag is a new lane — that one still mints live.
+        let other = b
+            .find_or_create_attenuated_child(&parent, "carol [agent]", &rights, "chat", "llm")
+            .unwrap();
+        assert_ne!(other, child);
     }
 
     #[test]
