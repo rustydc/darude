@@ -180,9 +180,12 @@ loggrep() { sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -qE "$1"; }
 loggrep 'runtime=Runsc' || { echo "FAIL: not launched under runtime=Runsc"; exit 1; }
 echo "PASS: supervisor selected runtime=Runsc"
 
-loggrep '(session opened|platform channel opened).*llm\.chat\.v1' \
-  || { echo "FAIL: session_bootstrap handshake didn't complete (no provides llm.chat.v1)"; tail -20 "$LOG"; exit 1; }
-echo "PASS: real session_bootstrap completed across the gVisor boundary (provides llm.chat.v1)"
+# v1 grains log the session handshake with the provided interface;
+# an ABI v2 grain's equivalent evidence is its registration announce
+# (dial-in + announced llm.chat.v1 across the sandbox boundary).
+loggrep '(session opened|platform channel opened|grain v2: announced).*llm\.chat\.v1' \
+  || { echo "FAIL: grain handshake/registration didn't complete (no llm.chat.v1)"; tail -20 "$LOG"; exit 1; }
+echo "PASS: real grain handshake completed across the gVisor boundary (llm.chat.v1)"
 
 # And that runsc actually ran (defense against a silent fallback).
 pgrep -f "$RUNSC" >/dev/null && echo "PASS: runsc sandbox process is live" || true
