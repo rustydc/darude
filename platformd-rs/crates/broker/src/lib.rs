@@ -3071,67 +3071,88 @@ impl Broker {
     /// provenance the offer path checks when a pinned interface isn't
     /// in the source's manifest ("" for platform-seeded rows, which
     /// never satisfy a provenance check).
-    pub fn record_interface_schema(
+    /// Record an interface CLAIM: grain `grain_id` asserts it serves
+    /// `name` (docs/grain-abi-v2.md, "the registry"). Keyed per
+    /// (grain, name) — many grains claiming the same name is the
+    /// NORMAL case (every grain providing restorable.v1), so there is
+    /// no cross-grain guard; a claim is only ever the caller's own
+    /// assertion, and re-claiming upserts (schema evolution on
+    /// redeploy). `schema` may be empty for wire-known interfaces —
+    /// the serving fact without the payload.
+    pub fn record_interface_claim(
         &self,
+        grain_id: &str,
         name: &str,
         interface_id: u64,
         schema: &[u8],
-        registered_by: &str,
     ) -> Result<()> {
         let now = (self.now)();
         self.db.with(|c| -> Result<()> {
-            // A name already registered by a DIFFERENT grain is not
-            // overwritable — first-registrant-wins keeps one grain from
-            // stealing another's interface name (same rule for the
-            // handshake batch and Self.announce). ''-provenance rows
-            // (pre-migration, platform-seeded) are claimable.
-            let existing: Option<String> = c
-                .query_row(
-                    "SELECT registered_by FROM interface_schemas WHERE name = ?1",
-                    params![name],
-                    |r| r.get(0),
-                )
-                .ok();
-            if let Some(owner) = existing {
-                if !owner.is_empty() && owner != registered_by {
-                    return Err(anyhow::anyhow!(
-                        "interface {name} is registered by {owner}; {registered_by} may not replace it"
-                    ));
-                }
-            }
-            // Keyed by interface_id (PK); `name` is a unique-indexed
-            // descriptor. OR REPLACE so a re-declaration replaces the row
-            // whether it collides on the id or the name.
             c.execute(
-                "INSERT OR REPLACE INTO interface_schemas (interface_id, name, schema, updated_at, registered_by)
+                "INSERT OR REPLACE INTO interface_claims (grain_id, name, interface_id, schema, updated_at)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![interface_id as i64, name, schema, now, registered_by],
+                params![grain_id, name, interface_id as i64, schema, now],
             )?;
             Ok(())
         })
     }
 
-    /// Did `instance_id` register `name` at a handshake? The offer
-    /// path's acceptance test for pinning an interface the manifest
-    /// doesn't export (a runtime-determined provider — capscript).
-    pub fn grain_registered_interface(&self, instance_id: &str, name: &str) -> Result<bool> {
+    /// Retract a claim — the explicit end of "G serves N". Idempotent.
+    pub fn retract_interface_claim(&self, grain_id: &str, name: &str) -> Result<()> {
+        self.db.with(|c| {
+            c.execute(
+                "DELETE FROM interface_claims WHERE grain_id = ?1 AND name = ?2",
+                params![grain_id, name],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Does `grain_id` claim to serve `name`? The offer path's
+    /// acceptance test for pinning an interface the manifest doesn't
+    /// export (a runtime-determined provider — capscript). A
+    /// primary-key lookup: claims are per-grain, so no other grain's
+    /// claim can shadow or block this one.
+    pub fn grain_claims_interface(&self, grain_id: &str, name: &str) -> Result<bool> {
         self.db.with(|c| {
             let n: i64 = c.query_row(
-                "SELECT COUNT(*) FROM interface_schemas
-                 WHERE name = ?1 AND registered_by = ?2",
-                params![name, instance_id],
+                "SELECT COUNT(*) FROM interface_claims
+                 WHERE grain_id = ?1 AND name = ?2",
+                params![grain_id, name],
                 |r| r.get(0),
             )?;
             Ok(n > 0)
         })
     }
 
-    /// All grain-declared interface schemas: (name, interface_id, bytes).
-    /// Used at boot to seed the wire schema registry.
-    pub fn list_interface_schemas(&self) -> Result<Vec<(String, u64, Vec<u8>)>> {
+    /// The platform NAME claimed for a capnp type id, if any — newest
+    /// claim wins. Used by the membrane to attribute a crossing cap
+    /// whose declared field type names a runtime-registered interface
+    /// (a capscript closure) that the compiled registry can't resolve.
+    pub fn claim_name_for_interface_id(&self, interface_id: u64) -> Result<Option<String>> {
         self.db.with(|c| {
-            let mut stmt =
-                c.prepare("SELECT name, interface_id, schema FROM interface_schemas")?;
+            Ok(c.query_row(
+                "SELECT name FROM interface_claims WHERE interface_id = ?1
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![interface_id as i64],
+                |r| r.get(0),
+            )
+            .ok())
+        })
+    }
+
+    /// All claims carrying schema bytes: (name, interface_id, bytes),
+    /// newest-first per name. Used at boot to seed the wire schema
+    /// registry (which is first-wins, so compiled built-ins registered
+    /// earlier stay authoritative and the newest claim wins among
+    /// duplicates). Empty-schema claims (wire-known interfaces) are
+    /// skipped — there is nothing to rehydrate.
+    pub fn list_interface_claims(&self) -> Result<Vec<(String, u64, Vec<u8>)>> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT name, interface_id, schema FROM interface_claims
+                 WHERE length(schema) > 0 ORDER BY updated_at DESC",
+            )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -4596,38 +4617,46 @@ mod tests {
     }
 
     #[test]
-    fn interface_schemas_record_list_and_upsert() {
+    fn interface_claims_are_per_grain_assertions() {
         let b = fresh();
         // u64 type ids round-trip through the i64 column (incl. high bit).
         let big_id = 0x_8000_0000_0000_0001_u64;
-        b.record_interface_schema("wave.v1", big_id, &[1, 2, 3], "g-wave").unwrap();
-        b.record_interface_schema("grist.v1", 42, &[9], "g-grist").unwrap();
-        let mut rows = b.list_interface_schemas().unwrap();
-        rows.sort_by(|a, c| a.0.cmp(&c.0));
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1], ("wave.v1".to_string(), big_id, vec![1, 2, 3]));
-        // Re-record same id upserts (no dup row; new bytes win).
-        b.record_interface_schema("wave.v1", big_id, &[4, 5], "g-wave").unwrap();
-        assert!(b.grain_registered_interface("g-wave", "wave.v1").unwrap());
-        assert!(!b.grain_registered_interface("g-grist", "wave.v1").unwrap());
-        assert!(!b.grain_registered_interface("", "wave.v1").unwrap() || false);
-        // Cross-grain name steal refused; same-grain update allowed.
-        assert!(b.record_interface_schema("wave.v1", big_id, &[7], "g-thief").is_err());
-        b.record_interface_schema("wave.v1", big_id, &[8], "g-wave").unwrap();
-        let rows = b.list_interface_schemas().unwrap();
-        assert_eq!(rows.len(), 2);
-        let wave = rows.iter().find(|r| r.0 == "wave.v1").unwrap();
-        assert_eq!(wave.2, vec![8], "same-grain update wins");
+        b.record_interface_claim("g-wave", "wave.v1", big_id, &[1, 2, 3]).unwrap();
+        b.record_interface_claim("g-grist", "grist.v1", 42, &[9]).unwrap();
+        assert!(b.grain_claims_interface("g-wave", "wave.v1").unwrap());
+        assert!(!b.grain_claims_interface("g-grist", "wave.v1").unwrap());
+        assert!(!b.grain_claims_interface("", "wave.v1").unwrap());
 
-        // Keyed by interface_id: re-declaring the SAME id under a new
-        // name replaces the row (one type id = one schema), it doesn't
-        // add a second.
-        b.record_interface_schema("wave-renamed.v1", big_id, &[6], "g-wave").unwrap();
-        let rows = b.list_interface_schemas().unwrap();
-        assert_eq!(rows.len(), 2);
-        let by_id = rows.iter().find(|r| r.1 == big_id).unwrap();
-        assert_eq!(by_id.0, "wave-renamed.v1");
-        assert_eq!(by_id.2, vec![6]);
+        // The steal-guard is GONE: two grains claiming one name is the
+        // normal case (restorable.v1), not an error. Each claim stands.
+        b.record_interface_claim("g-two", "wave.v1", big_id, &[7]).unwrap();
+        assert!(b.grain_claims_interface("g-wave", "wave.v1").unwrap());
+        assert!(b.grain_claims_interface("g-two", "wave.v1").unwrap());
+
+        // Re-claiming upserts (schema evolution on redeploy).
+        b.record_interface_claim("g-wave", "wave.v1", big_id, &[8]).unwrap();
+        let rows = b.list_interface_claims().unwrap();
+        assert_eq!(rows.iter().filter(|r| r.0 == "wave.v1").count(), 2);
+        assert!(rows.iter().any(|r| r.0 == "wave.v1" && r.2 == vec![8]));
+
+        // Empty-schema claims (wire-known interfaces) record the fact
+        // but don't rehydrate.
+        b.record_interface_claim("g-wave", "restorable.v1", 7, &[]).unwrap();
+        assert!(b.grain_claims_interface("g-wave", "restorable.v1").unwrap());
+        assert!(!b.list_interface_claims().unwrap().iter().any(|r| r.0 == "restorable.v1"));
+
+        // id → name resolution for membrane attribution.
+        assert_eq!(
+            b.claim_name_for_interface_id(big_id).unwrap().as_deref(),
+            Some("wave.v1")
+        );
+        assert_eq!(b.claim_name_for_interface_id(555).unwrap(), None);
+
+        // Retract ends the fact; idempotent.
+        b.retract_interface_claim("g-two", "wave.v1").unwrap();
+        b.retract_interface_claim("g-two", "wave.v1").unwrap();
+        assert!(!b.grain_claims_interface("g-two", "wave.v1").unwrap());
+        assert!(b.grain_claims_interface("g-wave", "wave.v1").unwrap(), "others' claims survive");
     }
 
     #[test]

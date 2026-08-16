@@ -97,11 +97,12 @@ async fn run() -> Result<()> {
     let broker = Arc::new(Broker::new(db.clone())?);
     // State templates are package-build artifacts now (cloned at instance
     // create), so there is no runtime build to sweep here.
-    // Rehydrate the wire schema registry from grain-declared interface
+    // Rehydrate the wire schema registry from grain-claimed interface
     // schemas persisted in prior sessions, so a grain's interfaces are
     // introspectable/offerable right after boot — without contacting the
-    // grain first. (First-wins keeps built-ins authoritative.)
-    match broker.list_interface_schemas() {
+    // grain first. (First-wins keeps built-ins authoritative; the list
+    // is newest-first, so among duplicate claims the newest bytes win.)
+    match broker.list_interface_claims() {
         Ok(rows) => {
             for (name, id, bytes) in rows {
                 darude_wire::register_schema(&name, id, bytes);

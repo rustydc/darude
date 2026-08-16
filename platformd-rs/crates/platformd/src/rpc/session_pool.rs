@@ -430,8 +430,19 @@ fn read_provided_list(
         if iface_id != 0 && !schema.is_empty() {
             darude_wire::register_schema(&name, iface_id, schema.to_vec());
             if let Some(b) = broker {
-                if let Err(e) = b.record_interface_schema(&name, iface_id, schema, grain_id) {
-                    tracing::warn!(interface = %name, "persist interface schema: {e}");
+                // v1-compat claim writer (docs/grain-abi-v2.md bite 1):
+                // the handshake asserts the serving fact on the grain's
+                // behalf until grains announce for themselves. Wire-known
+                // interfaces claim the FACT without the bytes — the
+                // compiled registry is the authority for those.
+                let bytes: &[u8] = if darude_wire::compiled_schema_for_interface(&name).is_some()
+                {
+                    &[]
+                } else {
+                    schema
+                };
+                if let Err(e) = b.record_interface_claim(grain_id, &name, iface_id, bytes) {
+                    tracing::warn!(interface = %name, "persist interface claim: {e}");
                 }
             }
         }

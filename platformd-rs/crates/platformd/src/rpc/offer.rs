@@ -215,18 +215,18 @@ pub async fn offer_cap(
     let primary_iface = match params.interface.as_deref() {
         Some(iface) => {
             // A runtime-determined provider's offerable interface isn't
-            // in the manifest — it was synthesized and REGISTERED at
-            // handshake (capscript's per-project interface). Accept the
-            // pin when THIS grain registered it (broker provenance); a
-            // stale registration still fails cleanly at resolve time.
-            let registered = broker
-                .grain_registered_interface(&source, iface)
-                .unwrap_or(false);
-            if !registered && !source_grain.exports().iter().any(|a| a == iface) {
+            // in the manifest — it was synthesized and CLAIMED (at a
+            // handshake or via Self.announce — capscript's per-project
+            // interface). Accept the pin when THIS grain claims it: a
+            // primary-key lookup on the claims table, so no other
+            // grain's claim can block it. A stale claim still fails
+            // cleanly at resolve time.
+            let claimed = broker.grain_claims_interface(&source, iface).unwrap_or(false);
+            if !claimed && !source_grain.exports().iter().any(|a| a == iface) {
                 return Err(anyhow!(
                     "source grain {source} does not export interface {iface}, \
-                     and has not registered it at a handshake (a freshly \
-                     deployed interface registers on the grain's next wake)"
+                     and has not announced serving it (a freshly deployed \
+                     interface is claimed at the grain's next wake or deploy)"
                 ));
             }
             iface.to_string()

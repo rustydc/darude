@@ -123,6 +123,13 @@ interface Self extends(Intro.Introspectable) {
   # serving a stale provides map.
   announce @6 (name :Text, interfaceId :UInt64, schema :Data) -> ();
 
+  # Retract a claim announce (or a handshake) made — the explicit end
+  # of "this grain serves `name`". Only the caller's OWN claim: the
+  # registry keys claims per (grain, name), so retracting cannot touch
+  # another grain's claim on the same name. Idempotent. Live sessions
+  # keep serving; the claim gates future pins, not existing grants.
+  retract @7 (name :Text) -> ();
+
   # One declared requires slot, with its live fill state. `name` is the
   # manifest logical; `interface`/`rights`/`many` are the DECLARATION
   # (what may bind here, the minimum rights a binding needs, and the

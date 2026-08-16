@@ -630,13 +630,17 @@ impl self_::Server for SelfImpl {
                 "announce needs a name, a non-zero interface id, and schema bytes".into(),
             ));
         }
-        // Same registration path as the handshake batch, provenance =
-        // this Self's subject. The broker's first-registrant-wins guard
-        // refuses cross-grain name steals; the live registry replaces
-        // bytes only under the same id (schema evolution on redeploy).
+        // A CLAIM by this Self's subject (docs/grain-abi-v2.md): keyed
+        // (grain, name), so re-announcing upserts and other grains'
+        // claims on the same name coexist. Wire-known interfaces claim
+        // the fact without the bytes — the compiled registry is their
+        // authority. The live registry still replaces bytes only under
+        // the same id (schema evolution on redeploy).
+        let claim_bytes: &[u8] =
+            if darude_wire::compiled_schema_for_interface(&name).is_some() { &[] } else { schema };
         pry!(self
             .broker
-            .record_interface_schema(&name, interface_id, schema, &self.subject_id)
+            .record_interface_claim(&self.subject_id, &name, interface_id, claim_bytes)
             .map_err(|e| capnp::Error::failed(format!("announce: {e}"))));
         if !darude_wire::reregister_schema(&name, interface_id, schema.to_vec()) {
             return Promise::err(capnp::Error::failed(format!(
@@ -653,6 +657,28 @@ impl self_::Server for SelfImpl {
             });
         }
         tracing::info!(grain = %self.subject_id, interface = %name, "self.announce registered");
+        Promise::ok(())
+    }
+
+    fn retract(
+        &mut self,
+        params: self_::RetractParams,
+        _results: self_::RetractResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.check_severed());
+        let name = pry!(pry!(pry!(params.get()).get_name()).to_str()).to_string();
+        if name.is_empty() {
+            return Promise::err(capnp::Error::failed("retract needs a name".into()));
+        }
+        // Only the caller's OWN claim can be retracted — the key is
+        // (subject, name), so this cannot touch another grain's claim
+        // on the same name. Idempotent; live sessions keep serving
+        // (the claim gates future pins, not existing grants).
+        pry!(self
+            .broker
+            .retract_interface_claim(&self.subject_id, &name)
+            .map_err(|e| capnp::Error::failed(format!("retract: {e}"))));
+        tracing::info!(grain = %self.subject_id, interface = %name, "self.retract");
         Promise::ok(())
     }
 

@@ -467,6 +467,10 @@ pub fn synthesize(
                     derive_id(&[key, name, "results"]),
                     iface_id,
                     &format!("{iface_display}.{name}$results"),
+                    // getFunction is dynamic by name: the vended
+                    // interface varies per call, so the field stays a
+                    // bare Capability.
+                    None,
                 );
                 continue;
             }
@@ -487,12 +491,23 @@ pub fn synthesize(
             );
             // A factory (`-> callable`) answers the OpaqueCap triple —
             // the vended closure cap rides the result like getFunction's.
+            // With exactly one capability() site, the `fn` field is
+            // TYPED as that closure's interface: the membrane then
+            // attributes the crossing cap by its own (announced) name
+            // instead of falling back to the project's.
             if matches!(by_ordinal[o], Some(f) if f.ret == PyTy::Fn) {
+                let sites: Vec<&crate::closures::ClosureSite> =
+                    closures.iter().filter(|s| &s.outer == name).collect();
+                let typed = match sites.as_slice() {
+                    [one] => Some(closure_ifaces[&one.path]),
+                    _ => None,
+                };
                 build_get_function_results(
                     nodes.reborrow().get((2 + 2 * o + 1) as u32),
                     derive_id(&[key, name, "results"]),
                     iface_id,
                     &format!("{iface_display}.{name}$results"),
+                    typed,
                 );
             } else {
                 build_struct(
@@ -666,12 +681,21 @@ pub fn synthesize_closure(
     Ok((iface_id, bytes))
 }
 
-/// The getFunction result struct: the OpaqueCap triple plus `found` —
-/// the same shape `Self.get` returns, which the Monty driver
-/// recognizes and reifies into a callable object. Layout, hand-
-/// computed like build_struct's: pointers `fn`@0, `schema`@1; data
-/// `interfaceId` word 0, `found` bit 64 (word 1).
-fn build_get_function_results(mut nb: node::Builder, id: u64, scope: u64, display: &str) {
+/// The getFunction/factory result struct: the OpaqueCap triple plus
+/// `found` — the same shape `Self.get` returns, which the Monty
+/// driver recognizes and reifies into a callable object. Layout,
+/// hand-computed like build_struct's: pointers `fn`@0, `schema`@1;
+/// data `interfaceId` word 0, `found` bit 64 (word 1). `fn_iface`
+/// types the `fn` field as a specific interface when the vended shape
+/// is statically known (a single-site factory); None = bare
+/// Capability (getFunction, multi-site factories).
+fn build_get_function_results(
+    mut nb: node::Builder,
+    id: u64,
+    scope: u64,
+    display: &str,
+    fn_iface: Option<u64>,
+) {
     nb.set_id(id);
     nb.set_display_name(display);
     nb.set_scope_id(scope);
@@ -681,7 +705,8 @@ fn build_get_function_results(mut nb: node::Builder, id: u64, scope: u64, displa
     st.set_is_group(false);
     st.set_discriminant_count(0);
     let mut fl = st.init_fields(4);
-    // fn :Capability (anyPointer/unconstrained/capability on the wire).
+    // fn: a typed interface when statically known, else a bare
+    // Capability (anyPointer/unconstrained/capability on the wire).
     {
         let mut f = fl.reborrow().get(0);
         f.set_name("fn");
@@ -689,11 +714,16 @@ fn build_get_function_results(mut nb: node::Builder, id: u64, scope: u64, displa
         f.reborrow().init_ordinal().set_explicit(0);
         let mut slot = f.init_slot();
         slot.set_offset(0);
-        slot.reborrow()
-            .init_type()
-            .init_any_pointer()
-            .init_unconstrained()
-            .set_capability(());
+        {
+            let tb = slot.reborrow().init_type();
+            match fn_iface {
+                Some(fid) => {
+                    let mut ib = tb.init_interface();
+                    ib.set_type_id(fid);
+                }
+                None => tb.init_any_pointer().init_unconstrained().set_capability(()),
+            }
+        }
         slot.init_default_value().init_any_pointer();
     }
     {

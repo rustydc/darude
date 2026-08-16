@@ -170,16 +170,40 @@ async fn handle(
                 if let (Some(sc), Some(served)) =
                     (self_cell.borrow().clone(), served_cell.borrow().clone())
                 {
-                    let mut req = sc.announce_request();
-                    {
-                        let mut a = req.get();
-                        a.set_name(&served.iface_name);
-                        a.set_interface_id(served.synth.interface_id);
-                        a.set_schema(&served.synth.cgr);
+                    // The project interface, plus every vended
+                    // sub-interface under a derived NAME: named claims
+                    // are what let the membrane attribute a crossing
+                    // fn/closure cap as ITSELF (docs/grain-abi-v2.md
+                    // bite 1), so a saved sub-cap introspects as its
+                    // single method, not as the whole project. All
+                    // claims ship the project CGR — it contains every
+                    // node.
+                    let key8 = served.iface_name
+                        .strip_prefix("script.")
+                        .and_then(|r| r.strip_suffix(".v1"))
+                        .unwrap_or("")
+                        .to_string();
+                    let mut to_announce: Vec<(String, u64)> =
+                        vec![(served.iface_name.clone(), served.synth.interface_id)];
+                    for (fn_name, fid) in &served.synth.fn_ifaces {
+                        to_announce.push((format!("script.{key8}.fn.{fn_name}.v1"), *fid));
                     }
-                    match req.send().promise.await {
-                        Ok(_) => announced = true,
-                        Err(e) => tracing::warn!("announce after deploy: {e}"),
+                    for (path, cid) in &served.synth.closure_ifaces {
+                        to_announce.push((format!("script.{key8}.c.{path}.v1"), *cid));
+                    }
+                    announced = true;
+                    for (name, id) in to_announce {
+                        let mut req = sc.announce_request();
+                        {
+                            let mut a = req.get();
+                            a.set_name(&name);
+                            a.set_interface_id(id);
+                            a.set_schema(&served.synth.cgr);
+                        }
+                        if let Err(e) = req.send().promise.await {
+                            tracing::warn!(interface = %name, "announce after deploy: {e}");
+                            announced = false;
+                        }
                     }
                 }
                 Ok(json_resp(serde_json::json!({

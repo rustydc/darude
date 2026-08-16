@@ -116,9 +116,9 @@ echo "PASS: deployed v1 as $IFACE"
 ERR=$(curl -s -b "$COOKIES" -X POST -H 'content-type: application/json' \
   --data "{\"target\":\"$APP_ID\",\"source\":\"$LIB_ID\",\"label\":\"bogus\",\"interface\":\"script.zzzzzzzz.v1\"}" \
   "http://localhost:$PORT/api/powerbox/offer")
-echo "$ERR" | grep -q "has not registered it at a handshake" \
-  || { echo "FAIL: unregistered pin should fail with the provenance error: $ERR"; exit 1; }
-echo "PASS: an unregistered pin fails with the provenance error"
+echo "$ERR" | grep -q "has not announced serving it" \
+  || { echo "FAIL: unclaimed pin should fail with the provenance error: $ERR"; exit 1; }
+echo "PASS: an unclaimed pin fails with the provenance error"
 
 # --- the DEPLOYED interface pins immediately (Self.announce) --------
 echo "$DEPLOY" | python3 -c "

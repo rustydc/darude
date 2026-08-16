@@ -938,8 +938,23 @@ impl GenericCaretakerHook {
         if let Some(existing) = self.inner.wrap_cache.borrow().get(&key) {
             return Ok(existing.add_ref());
         }
+        // Name the crossing cap's interface: compiled registry, then
+        // the CLAIMS table (a runtime-registered interface a grain
+        // announced — a capscript closure/function interface), then
+        // fall back to this caretaker's own interface for bare caps.
+        // Getting a real name here is what makes a saved sub-cap
+        // introspect as ITSELF later (the claim's bytes describe it),
+        // not as its parent.
         let interface = (cap_interface_id != 0)
-            .then(|| darude_wire::interface_name_for_id(cap_interface_id))
+            .then(|| {
+                darude_wire::interface_name_for_id(cap_interface_id).or_else(|| {
+                    self.inner
+                        .broker
+                        .claim_name_for_interface_id(cap_interface_id)
+                        .ok()
+                        .flatten()
+                })
+            })
             .flatten()
             .unwrap_or_else(|| self.inner.interface.clone());
         // A cap declared as a platform-synth interface must not cross:
