@@ -22,6 +22,19 @@ pub use db::Db;
 pub use egress_scope::{pattern_matches_host, EgressScope};
 pub use row::{AuditStatus, CapabilityRow, ScheduledTriggerRow};
 
+/// A declared slot — a typed purpose others may wire into
+/// (docs/grain-abi-v2.md, "Slots"). `interface` empty = untyped
+/// (explicit-pick only, never auto-routed); `many` slots accumulate
+/// labeled bindings.
+#[derive(Clone, Debug, Default)]
+pub struct SlotClaim {
+    pub name: String,
+    pub interface: String,
+    pub rights: Vec<String>,
+    pub many: bool,
+    pub doc: String,
+}
+
 /// A grant row's description, as Cap.describe projects it.
 #[derive(Clone, Debug, Default)]
 pub struct GrantDesc {
@@ -3212,6 +3225,70 @@ impl Broker {
         })
     }
 
+    /// Record a SLOT claim: grain `grain_id` declares that others may
+    /// wire `slot.name` (docs/grain-abi-v2.md, "Slots" — the
+    /// needs-side mirror of interface claims). Upserts; bindings are
+    /// never gated on this (rows tolerate skew) — the claim is for
+    /// the powerbox's rendering and the offer path's validation.
+    pub fn record_slot_claim(&self, grain_id: &str, slot: &SlotClaim) -> Result<()> {
+        let now = (self.now)();
+        let rights_json = serde_json::to_string(&slot.rights)?;
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT OR REPLACE INTO slot_claims
+                 (grain_id, name, interface, rights_json, many, doc, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    grain_id,
+                    slot.name,
+                    slot.interface,
+                    rights_json,
+                    slot.many as i64,
+                    slot.doc,
+                    now
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Retract a slot claim. Existing bindings become orphans — held,
+    /// visible, no longer offer targets. Idempotent.
+    pub fn retract_slot_claim(&self, grain_id: &str, name: &str) -> Result<()> {
+        self.db.with(|c| {
+            c.execute(
+                "DELETE FROM slot_claims WHERE grain_id = ?1 AND name = ?2",
+                params![grain_id, name],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// All slots `grain_id` declares — what the powerbox renders and
+    /// the offer path validates against, grain asleep or not.
+    pub fn list_slot_claims(&self, grain_id: &str) -> Result<Vec<SlotClaim>> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT name, interface, rights_json, many, doc FROM slot_claims
+                 WHERE grain_id = ?1 ORDER BY name",
+            )?;
+            let rows = stmt.query_map(params![grain_id], |r| {
+                Ok(SlotClaim {
+                    name: r.get(0)?,
+                    interface: r.get(1)?,
+                    rights: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                    many: r.get::<_, i64>(3)? != 0,
+                    doc: r.get(4)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
     /// The platform NAME claimed for a capnp type id, if any — newest
     /// claim wins. Used by the membrane to attribute a crossing cap
     /// whose declared field type names a runtime-registered interface
@@ -4744,6 +4821,56 @@ mod tests {
         b.retract_interface_claim("g-two", "wave.v1").unwrap();
         assert!(!b.grain_claims_interface("g-two", "wave.v1").unwrap());
         assert!(b.grain_claims_interface("g-wave", "wave.v1").unwrap(), "others' claims survive");
+    }
+
+    #[test]
+    fn slot_claims_are_per_grain_needs_assertions() {
+        let b = fresh();
+        let typed = SlotClaim {
+            name: "llm".into(),
+            interface: "llm.chat.v1".into(),
+            rights: vec!["complete".into()],
+            many: false,
+            doc: "the model".into(),
+        };
+        let untyped = SlotClaim {
+            name: "tools".into(),
+            interface: String::new(),
+            rights: Vec::new(),
+            many: true,
+            doc: "anything callable".into(),
+        };
+        b.record_slot_claim("g-cs", &typed).unwrap();
+        b.record_slot_claim("g-cs", &untyped).unwrap();
+        b.record_slot_claim("g-other", &typed).unwrap();
+
+        // Per-grain listing, name-ordered, full round-trip.
+        let claims = b.list_slot_claims("g-cs").unwrap();
+        assert_eq!(
+            claims.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["llm", "tools"]
+        );
+        let llm = &claims[0];
+        assert_eq!(llm.interface, "llm.chat.v1");
+        assert_eq!(llm.rights, vec!["complete".to_string()]);
+        assert!(!llm.many);
+        let tools = &claims[1];
+        assert!(tools.interface.is_empty(), "untyped slot round-trips");
+        assert!(tools.many);
+
+        // Re-declaring upserts (a plugin host reshaping a slot).
+        let mut wider = typed.clone();
+        wider.many = true;
+        b.record_slot_claim("g-cs", &wider).unwrap();
+        let claims = b.list_slot_claims("g-cs").unwrap();
+        assert_eq!(claims.len(), 2);
+        assert!(claims.iter().find(|c| c.name == "llm").unwrap().many);
+
+        // Retract ends the claim; idempotent; others unaffected.
+        b.retract_slot_claim("g-cs", "llm").unwrap();
+        b.retract_slot_claim("g-cs", "llm").unwrap();
+        assert_eq!(b.list_slot_claims("g-cs").unwrap().len(), 1);
+        assert_eq!(b.list_slot_claims("g-other").unwrap().len(), 1);
     }
 
     #[test]

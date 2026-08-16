@@ -200,4 +200,51 @@ impl grain_ctl::Server for GrainCtlImpl {
             .map_err(|e| capnp::Error::failed(format!("retract: {e}"))));
         Promise::ok(())
     }
+
+    fn declare_slot(
+        &mut self,
+        params: grain_ctl::DeclareSlotParams,
+        _results: grain_ctl::DeclareSlotResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let s = pry!(p.get_slot());
+        let name = pry!(pry!(s.get_name()).to_str()).to_string();
+        if name.is_empty() {
+            return Promise::err(capnp::Error::failed("declareSlot needs a name".into()));
+        }
+        let mut rights = Vec::new();
+        for r in pry!(s.get_rights()).iter() {
+            rights.push(pry!(pry!(r).to_str()).to_string());
+        }
+        let claim = darude_broker::SlotClaim {
+            name: name.clone(),
+            interface: pry!(pry!(s.get_interface()).to_str()).to_string(),
+            rights,
+            many: s.get_many(),
+            doc: pry!(pry!(s.get_doc()).to_str()).to_string(),
+        };
+        pry!(self
+            .broker
+            .record_slot_claim(&self.instance_id, &claim)
+            .map_err(|e| capnp::Error::failed(format!("declareSlot: {e}"))));
+        tracing::info!(grain = %self.instance_id, slot = %name, many = claim.many,
+            "grain v2: slot declared");
+        Promise::ok(())
+    }
+
+    fn retract_slot(
+        &mut self,
+        params: grain_ctl::RetractSlotParams,
+        _results: grain_ctl::RetractSlotResults,
+    ) -> Promise<(), capnp::Error> {
+        let name = pry!(pry!(pry!(params.get()).get_name()).to_str()).to_string();
+        if name.is_empty() {
+            return Promise::err(capnp::Error::failed("retractSlot needs a name".into()));
+        }
+        pry!(self
+            .broker
+            .retract_slot_claim(&self.instance_id, &name)
+            .map_err(|e| capnp::Error::failed(format!("retractSlot: {e}"))));
+        Promise::ok(())
+    }
 }

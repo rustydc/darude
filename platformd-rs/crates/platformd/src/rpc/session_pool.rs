@@ -295,7 +295,9 @@ impl SessionPool {
         }
     }
 
-    fn v2_grain(&self, grain_id: &str) -> Option<Box<dyn ClientHook>> {
+    /// The registered Grain cap for a v2 grain, if one is live —
+    /// what platform-initiated calls (slotBound pushes) go over.
+    pub(crate) fn v2_grain(&self, grain_id: &str) -> Option<Box<dyn ClientHook>> {
         self.v2_grains.borrow().get(grain_id).map(|(_, h)| h.add_ref())
     }
 

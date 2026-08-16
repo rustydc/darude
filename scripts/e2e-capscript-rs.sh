@@ -8,7 +8,9 @@
 # Asserts:
 #   - stash-as-namespace: a cap powerbox-offered into a script grain
 #     appears in its stash with introspected methods, and a head run
-#     calls it by its label (llm.chat through the membrane)
+#     calls it by its label (llm.chat through the membrane). The offer
+#     targets the RUNTIME-DECLARED "tools" slot (ABI v2 declareSlot);
+#     an undeclared slot pick errors hard
 #   - deploy: head's top-level functions freeze into a version and
 #     synthesize a served interface (script.<key>.v1) with docstrings
 #     riding the schema
@@ -58,9 +60,23 @@ lib() { api "http://localhost:$PORT/app/$LIB_ID/api/$1" "${@:2}"; }
 app() { api "http://localhost:$PORT/app/$APP_ID/api/$1" "${@:2}"; }
 
 # --- stash-as-namespace: offer the fake llm into Lib, run head ------
+# Target the RUNTIME-DECLARED "tools" slot (ABI v2 declareSlot: an
+# untyped many: slot capscript claims at registration). The offer
+# validates against the claim — a running Lib also gets the
+# best-effort slotBound push — and the grant still lands in the
+# stash view scripts read (logical=tools is not a manifest slot).
 api -X POST -H 'content-type: application/json' \
-  --data "{\"target\":\"$LIB_ID\",\"source\":\"$FAKE_ID\",\"interface\":\"llm.chat.v1\",\"label\":\"llm\"}" \
-  "http://localhost:$PORT/api/powerbox/offer" >/dev/null || { echo "FAIL: offer llm into Lib"; exit 1; }
+  --data "{\"target\":\"$LIB_ID\",\"source\":\"$FAKE_ID\",\"interface\":\"llm.chat.v1\",\"label\":\"llm\",\"slot\":\"tools\"}" \
+  "http://localhost:$PORT/api/powerbox/offer" >/dev/null || { echo "FAIL: offer llm into Lib's tools slot"; exit 1; }
+
+# A slot nobody declared is a hard error, not a silent tool-channel
+# fallback — the powerbox re-asks the user on this text.
+ERR=$(curl -s -b "$COOKIES" -X POST -H 'content-type: application/json' \
+  --data "{\"target\":\"$LIB_ID\",\"source\":\"$FAKE_ID\",\"interface\":\"llm.chat.v1\",\"label\":\"x\",\"slot\":\"gadgets\"}" \
+  "http://localhost:$PORT/api/powerbox/offer")
+echo "$ERR" | grep -q "no requires slot" \
+  || { echo "FAIL: undeclared slot pick should error hard: $ERR"; exit 1; }
+echo "PASS: tools slot claim routes the offer; an undeclared slot errors hard"
 sleep 1
 STASH=$(lib stash)
 echo "$STASH" | python3 -c "

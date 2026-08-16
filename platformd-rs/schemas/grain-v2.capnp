@@ -46,6 +46,12 @@ interface Grain {
   # Session death = the platform dropping the cap.
   initSession @0 (principal :P.Principal, rights :List(Text), isPlatform :Bool)
       -> (session :Session);
+
+  # Wiring diffs, fired while the registration lives. Best-effort
+  # NOTIFICATIONS: rows are the truth, a hibernated grain misses them
+  # and reconciles from the snapshot at its next registerGrain.
+  slotBound   @1 (binding :SlotBinding) -> ();
+  slotRevoked @2 (slot :Text, label :Text) -> ();
 }
 
 # Grain-implemented: one serving context.
@@ -65,6 +71,30 @@ interface Session {
 interface GrainCtl {
   announce @0 (name :Text, interfaceId :UInt64, schema :Data) -> ();
   retract  @1 (name :Text) -> ();
+
+  # Needs-claims (docs/grain-abi-v2.md, "Slots"): declare / retract
+  # the slots others may wire — the mirror of announce/retract.
+  #
+  # Same single-writer discipline, persisted as rows so the powerbox
+  # renders and validates offers with the grain ASLEEP. Slots are NOT
+  # manifest entries: the code is the truth about its own needs, and
+  # a plugin host may grow a slot at runtime. Bindings are never
+  # gated on declarations (rows tolerate skew: pre-boot spawn wiring,
+  # orphans on retraction).
+  declareSlot @2 (slot :SlotDecl) -> ();
+  retractSlot @3 (name :Text) -> ();
+}
+
+# A declared slot: a typed PURPOSE others may wire into. `interface`
+# empty = untyped (accepts anything, explicit-pick only — never
+# auto-routed); `many` slots accumulate labeled bindings (the
+# reified stash — "tools" by convention, never by platform magic).
+struct SlotDecl {
+  name      @0 :Text;
+  interface @1 :Text;
+  rights    @2 :List(Text);   # minimum rights a binding needs
+  many      @3 :Bool;
+  doc       @4 :Text;         # powerbox hint ("formula tools")
 }
 
 # One wiring binding, as delivered at registration. `slot` is the

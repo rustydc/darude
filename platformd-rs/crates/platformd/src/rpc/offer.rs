@@ -118,6 +118,37 @@ fn matching_slots(grain: &crate::manifest::GrainConfig, iface: &str) -> Vec<Matc
         .collect()
 }
 
+/// Extend the manifest slot candidates with the target's RUNTIME slot
+/// claims (ABI v2 GrainCtl.declareSlot). A TYPED claim joins
+/// auto-route exactly like a manifest slot; an UNTYPED claim
+/// (interface = "") accepts any interface but only an explicit `slot`
+/// pick lands in it — auto-route never guesses into a catch-all. On a
+/// name collision the manifest wins (the more static fact).
+fn merge_slot_claims(
+    candidates: &mut Vec<MatchingSlot>,
+    claims: Vec<darude_broker::SlotClaim>,
+    slot_param: Option<&str>,
+    iface: &str,
+) {
+    for c in claims {
+        if candidates.iter().any(|m| m.logical == c.name) {
+            continue;
+        }
+        let matches = if c.interface.is_empty() {
+            slot_param == Some(c.name.as_str())
+        } else {
+            crate::rpc::same_interface(&c.interface, iface)
+        };
+        if matches {
+            candidates.push(MatchingSlot {
+                logical: c.name,
+                required_rights: c.rights,
+                many: c.many,
+            });
+        }
+    }
+}
+
 /// The routing decision: which slot (if any) this offer binds into.
 /// `Ok(None)` = the tool channel (a plain stash grant). Pure so it's
 /// unit-testable; see OfferParams::slot for the contract.
@@ -262,7 +293,13 @@ pub async fn offer_cap(
     let target_manifest = read_manifest_for_instance(db, &target)
         .with_context(|| format!("read manifest for target grain {target}"))?;
     let target_grain = &target_manifest.grain;
-    let candidates = matching_slots(target_grain, &primary_iface);
+    let mut candidates = matching_slots(target_grain, &primary_iface);
+    merge_slot_claims(
+        &mut candidates,
+        broker.list_slot_claims(&target).unwrap_or_default(),
+        params.slot.as_deref(),
+        &primary_iface,
+    );
     let chosen_slot = route_offer(
         params.slot.as_deref(),
         &candidates,
@@ -299,7 +336,7 @@ pub async fn offer_cap(
         // replay needed; revocation works the same way). The distinct
         // display_tag keeps these rows out of the accept-channel
         // replay and recognizable in the audit UI.
-        broker.grant_capability(&GrantParams {
+        let cap_id = broker.grant_capability(&GrantParams {
             subject_id: target.clone(),
             object_id: source.clone(),
             rights: effective_rights.clone(),
@@ -310,15 +347,25 @@ pub async fn offer_cap(
             offer_label: Some(label.clone()),
             offer_interface: Some(primary_iface.clone()),
         })?;
-        // Liveness: open sessions snapshotted the old binding set at
-        // handshake time. Evict and immediately re-open the PLATFORM
-        // CHANNEL (bindings are its facts) so the grain's factory
-        // re-runs with the new set. Best-effort — the grant is
-        // durable; a failed reopen just defers delivery to the next
-        // natural handshake.
-        sessions.evict_grain(&target);
-        if let Err(e) = sessions.get_or_open_platform(&target, &starter).await {
-            tracing::warn!(target = %target, "slot bind: platform re-handshake: {e}");
+        // Liveness. ABI v2: the running grain gets a best-effort
+        // slotBound push carrying the new caretaker — the row stays
+        // the durable truth, the registration snapshot reconciles any
+        // missed push (docs/grain-abi-v2.md). v1: open sessions
+        // snapshotted the old binding set at handshake time, so evict
+        // and immediately re-open the PLATFORM CHANNEL (bindings are
+        // its facts) so the grain's factory re-runs with the new set.
+        if sessions.is_v2(&target) {
+            if let Err(e) =
+                push_slot_bound(&cap_id, &slot, &label, db, broker, &sessions, &starter, &target)
+                    .await
+            {
+                tracing::warn!(target = %target, slot = %slot, "slotBound push: {e}");
+            }
+        } else {
+            sessions.evict_grain(&target);
+            if let Err(e) = sessions.get_or_open_platform(&target, &starter).await {
+                tracing::warn!(target = %target, "slot bind: platform re-handshake: {e}");
+            }
         }
         tracing::info!(
             target = %target, source = %source, iface = %primary_iface, slot = %slot,
@@ -362,6 +409,73 @@ pub async fn offer_cap(
         target = %target, source = %source, iface = %primary_iface,
         "powerbox: offered cap (durable grant; receiver pulls via Self)"
     );
+    Ok(())
+}
+
+/// Best-effort slotBound push to a running ABI v2 grain: mint the
+/// same session-bound caretaker the next registration snapshot (or a
+/// Self.held pull) would deliver for this grant row, and hand it over
+/// `Grain.slotBound`. Failure is fine — the row is durable, and the
+/// grain reconciles from it at its next registration.
+#[allow(clippy::too_many_arguments)]
+async fn push_slot_bound(
+    cap_id: &str,
+    slot: &str,
+    label: &str,
+    db: &Db,
+    broker: &Arc<Broker>,
+    sessions: &std::rc::Rc<SessionPool>,
+    starter: &std::rc::Rc<dyn super::lazy_provider::InstanceStarter>,
+    target: &str,
+) -> Result<()> {
+    use capnp::capability::FromClientHook;
+    let Some(grain_hook) = sessions.v2_grain(target) else {
+        // Registration dropped between the is_v2 check and now — the
+        // next registration's snapshot delivers the binding.
+        return Ok(());
+    };
+    let row = broker
+        .get_capability(cap_id)?
+        .ok_or_else(|| anyhow!("grant row {cap_id} vanished"))?;
+    let iface = row.offer_interface.clone().unwrap_or_default();
+    // Dial as the offerer when there is one — the requires resolver's
+    // exact rule, so the pushed cap is attributed identically to the
+    // one a fresh registration would receive.
+    let source_principal = match row.offerer_username.as_deref() {
+        Some(u) if !u.is_empty() => PrincipalKey {
+            username: u.to_string(),
+            display_name: lookup_display_name(db, u).unwrap_or_default(),
+        },
+        _ => PrincipalKey::anonymous(),
+    };
+    let rights: Vec<String> = serde_json::from_str(&row.rights_json).unwrap_or_default();
+    let provider = super::lazy_provider::LazyProvider::direct(
+        row.object_id.clone(),
+        iface.clone(),
+        starter.clone(),
+        sessions.clone(),
+        source_principal,
+        rights,
+    );
+    let hook = super::generic_caretaker::mint_caretaker(
+        broker,
+        &row,
+        &iface,
+        target,
+        "platform-channel",
+        provider,
+    )
+    .ok_or_else(|| anyhow!("caretaker mint failed for {cap_id}"))?;
+    let grain: darude_wire::grain_v2_capnp::grain::Client = FromClientHook::new(grain_hook);
+    let mut req = grain.slot_bound_request();
+    {
+        let mut b = req.get().init_binding();
+        b.set_slot(slot);
+        b.set_label(label);
+        b.get_cap().set_as_capability(hook);
+    }
+    req.send().promise.await?;
+    tracing::info!(target = %target, slot = %slot, "slotBound pushed to running v2 grain");
     Ok(())
 }
 
@@ -558,6 +672,59 @@ requires:
         // falls through to the tool channel rather than downgrading.
         let r = route_offer(None, &c, &rights(&[]), "llm.chat.v1");
         assert_eq!(r.unwrap(), None);
+    }
+
+    #[test]
+    fn runtime_slot_claims_extend_candidates() {
+        let typed = darude_broker::SlotClaim {
+            name: "llm".into(),
+            interface: "llm.chat.v1".into(),
+            rights: vec!["complete".into()],
+            many: false,
+            doc: String::new(),
+        };
+        let untyped = darude_broker::SlotClaim {
+            name: "tools".into(),
+            interface: String::new(),
+            rights: Vec::new(),
+            many: true,
+            doc: String::new(),
+        };
+
+        // A typed claim joins auto-route like a manifest slot.
+        let mut c = Vec::new();
+        merge_slot_claims(&mut c, vec![typed.clone(), untyped.clone()], None, "llm.chat.v1");
+        assert_eq!(c.len(), 1);
+        assert_eq!(c[0].logical, "llm");
+        assert!(!c[0].many);
+        let r = route_offer(None, &c, &rights(&["complete"]), "llm.chat.v1");
+        assert_eq!(r.unwrap().as_deref(), Some("llm"));
+
+        // An untyped claim is invisible to auto-route — even when no
+        // typed slot matches, the offer falls to the tool channel.
+        let mut c = Vec::new();
+        merge_slot_claims(&mut c, vec![untyped.clone()], None, "wave.v1");
+        assert!(c.is_empty());
+
+        // …but an explicit pick lands in it, whatever the interface.
+        let mut c = Vec::new();
+        merge_slot_claims(&mut c, vec![untyped.clone()], Some("tools"), "wave.v1");
+        assert_eq!(c.len(), 1);
+        assert!(c[0].many);
+        let r = route_offer(Some("tools"), &c, &rights(&[]), "wave.v1");
+        assert_eq!(r.unwrap().as_deref(), Some("tools"));
+
+        // A bogus explicit pick still errors hard: no claim, no slot.
+        let mut c = Vec::new();
+        merge_slot_claims(&mut c, vec![untyped.clone()], Some("nope"), "wave.v1");
+        let r = route_offer(Some("nope"), &c, &rights(&[]), "wave.v1");
+        assert!(r.unwrap_err().to_string().contains("no requires slot"));
+
+        // Manifest wins a name collision.
+        let mut c = vec![slot("llm", &["complete"])];
+        merge_slot_claims(&mut c, vec![typed], None, "llm.chat.v1");
+        assert_eq!(c.len(), 1);
+        assert!(c[0].many, "the manifest slot (many in this fixture) survived");
     }
 
     #[test]

@@ -618,6 +618,12 @@ first-party grains one at a time; delete v1 when the last one moves.
    slots for chat/capscript (`tools`); `slotBound`/`slotRevoked`; the
    stash-share UI and `offer.rs`'s fork close; managers move from
    requires-delivery to slot wiring; `slots:` leaves the manifest.
+   (First increment landed: declarations as rows, offer routing
+   validates typed claims and explicit-picks untyped ones, the
+   `slotBound` push to registered grains, capscript's `tools`
+   declaration. Still open in this bite: `held()` projecting runtime
+   claims as slots — bindings to them surface as stash entries for
+   now — plus the manager rewiring and the manifest exit.)
 5. **Principal.** `embodied: true` provisioning the `Principal` at
    registration; `whoami`/`held`/`granted`;
    the shell's capabilities and audit pages move onto `Principal`

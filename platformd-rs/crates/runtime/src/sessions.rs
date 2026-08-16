@@ -318,12 +318,50 @@ pub type SessionFactory = Rc<
 /// shutting down). Apps usually spawn_local this on their LocalSet
 /// and let it run for the process's lifetime.
 pub async fn serve_sessions(factory: SessionFactory) -> Result<()> {
-    // ABI v2 (docs/grain-abi-v2.md): when platformd bound a
-    // platform.sock for this grain, DIAL IT AND REGISTER instead of
-    // binding a listener — registration is readiness. Grains convert
-    // by manifest edit (`abi: 2`); their factory code is unchanged.
+    serve_grain(factory, GrainProfile::default()).await
+}
+
+/// A slot this grain declares at runtime (GrainCtl.declareSlot) — a
+/// needs-claim beyond the manifest, persisted platform-side so the
+/// powerbox can render and validate offers with the grain asleep.
+/// `interface = ""` declares an UNTYPED slot: it accepts any
+/// interface, and only an explicit powerbox pick lands in it (never
+/// auto-routed).
+#[derive(Clone, Debug, Default)]
+pub struct SlotDecl {
+    pub name: String,
+    pub interface: String,
+    /// Minimum rights a binding must carry.
+    pub rights: Vec<String>,
+    pub many: bool,
+    /// Powerbox hint ("formula tools").
+    pub doc: String,
+}
+
+/// What a grain asserts about itself at registration, beyond its
+/// manifest. ABI v1 grains have no registration to carry it, so a
+/// non-empty profile there is a configuration error worth a warning,
+/// not silence.
+#[derive(Clone, Debug, Default)]
+pub struct GrainProfile {
+    pub slots: Vec<SlotDecl>,
+}
+
+/// `serve_sessions` with a GrainProfile: the entry point for grains
+/// that declare runtime slots. ABI v2 (docs/grain-abi-v2.md): when
+/// platformd bound a platform.sock for this grain, DIAL IT AND
+/// REGISTER instead of binding a listener — registration is
+/// readiness. Grains convert by manifest edit (`abi: 2`); their
+/// factory code is unchanged.
+pub async fn serve_grain(factory: SessionFactory, profile: GrainProfile) -> Result<()> {
     if let Ok(platform_sock) = std::env::var("DARUDE_PLATFORM_SOCKET") {
-        return serve_grain_v2(Path::new(&platform_sock), factory).await;
+        return serve_grain_v2(Path::new(&platform_sock), factory, profile).await;
+    }
+    if !profile.slots.is_empty() {
+        tracing::warn!(
+            "serve_grain: slot declarations need `abi: 2` in the manifest; \
+             running as v1, slots not declared"
+        );
     }
     let socket_path = std::env::var("DARUDE_SESSION_SOCKET")
         .map_err(|_| anyhow!("serve_sessions: DARUDE_SESSION_SOCKET not set"))?;
@@ -346,7 +384,11 @@ pub async fn serve_sessions(factory: SessionFactory) -> Result<()> {
 /// initSession (readers). logical → [(label, hook)].
 type SlotSet = Rc<std::cell::RefCell<HashMap<String, Vec<(String, Box<dyn ClientHook>)>>>>;
 
-pub async fn serve_grain_v2(platform_sock: &Path, factory: SessionFactory) -> Result<()> {
+pub async fn serve_grain_v2(
+    platform_sock: &Path,
+    factory: SessionFactory,
+    profile: GrainProfile,
+) -> Result<()> {
     use darude_wire::grain_v2_capnp::{bootstrap, grain_ctl};
     let stream = tokio::net::UnixStream::connect(platform_sock)
         .await
@@ -389,6 +431,28 @@ pub async fn serve_grain_v2(platform_sock: &Path, factory: SessionFactory) -> Re
         slots = ?slots.borrow().keys().collect::<Vec<_>>(),
         "grain v2: registered"
     );
+
+    // Declare the profile's runtime slots — the grain's needs-claims,
+    // mirroring the serves-claims announce below. Re-declaring on
+    // every registration upserts, which is exactly the reconciliation
+    // rows want.
+    for s in &profile.slots {
+        let mut req = ctl.declare_slot_request();
+        {
+            let mut d = req.get().init_slot();
+            d.set_name(&s.name);
+            d.set_interface(&s.interface);
+            d.set_many(s.many);
+            d.set_doc(&s.doc);
+            let mut r = d.init_rights(s.rights.len() as u32);
+            for (i, right) in s.rights.iter().enumerate() {
+                r.set(i as u32, right.as_str());
+            }
+        }
+        if let Err(e) = req.send().promise.await {
+            tracing::warn!(slot = %s.name, "grain v2: declareSlot: {e}");
+        }
+    }
 
     // Auto-announce this grain's serves-claims: run the factory once
     // with the grain-own (platform) context to learn its provides, and
@@ -491,6 +555,57 @@ impl darude_wire::grain_v2_capnp::grain::Server for GrainV2Impl {
             results.get().set_session(client);
             Ok(())
         })
+    }
+
+    fn slot_bound(
+        &mut self,
+        params: darude_wire::grain_v2_capnp::grain::SlotBoundParams,
+        _results: darude_wire::grain_v2_capnp::grain::SlotBoundResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let b = pry!(p.get_binding());
+        let slot = pry!(pry!(b.get_slot()).to_str()).to_string();
+        if slot.is_empty() {
+            return Promise::err(capnp::Error::failed("slotBound needs a slot".into()));
+        }
+        let label = pry!(pry!(b.get_label()).to_str()).to_string();
+        let label = if label.is_empty() { slot.clone() } else { label };
+        // The phantom type is irrelevant — the hook is the cap.
+        let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
+            pry!(b.get_cap().get_as_capability());
+        let mut map = self.slots.borrow_mut();
+        let entries = map.entry(slot.clone()).or_default();
+        // Same label = a rebind: replace in place. A new label
+        // accumulates (`many:` slots) — for a singular slot the
+        // platform unbound the old row, and the next registration's
+        // snapshot squares away any drift this best-effort diff left.
+        entries.retain(|(l, _)| l != &label);
+        entries.push((label, cap.into_client_hook()));
+        tracing::info!(slot = %slot, "grain v2: slot bound");
+        Promise::ok(())
+    }
+
+    fn slot_revoked(
+        &mut self,
+        params: darude_wire::grain_v2_capnp::grain::SlotRevokedParams,
+        _results: darude_wire::grain_v2_capnp::grain::SlotRevokedResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let slot = pry!(pry!(p.get_slot()).to_str()).to_string();
+        let label = pry!(pry!(p.get_label()).to_str()).to_string();
+        let mut map = self.slots.borrow_mut();
+        if let Some(entries) = map.get_mut(&slot) {
+            if label.is_empty() {
+                entries.clear();
+            } else {
+                entries.retain(|(l, _)| l != &label);
+            }
+            if entries.is_empty() {
+                map.remove(&slot);
+            }
+        }
+        tracing::info!(slot = %slot, label = %label, "grain v2: slot revoked");
+        Promise::ok(())
     }
 }
 

@@ -24,7 +24,7 @@ use anyhow::Result;
 use capnp::capability::FromClientHook;
 use darude_monty_driver::{drive, CapSet};
 use darude_runtime::self_;
-use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::sessions::{SessionContext, SessionProvides};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::path::{Path, PathBuf};
@@ -540,9 +540,23 @@ fn main() -> Result<()> {
                     Ok(provides)
                 })
             });
+        // The stash, reified as a declared runtime slot (docs/
+        // grain-abi-v2.md "Slots"): an UNTYPED `many:` slot named
+        // "tools" — any interface may be offered into it, but only by
+        // explicit pick (auto-route never guesses into a catch-all).
+        // Scripts keep calling bindings by label out of Self.held().
+        let profile = darude_runtime::sessions::GrainProfile {
+            slots: vec![darude_runtime::sessions::SlotDecl {
+                name: "tools".into(),
+                interface: String::new(),
+                rights: Vec::new(),
+                many: true,
+                doc: "capabilities scripts can call by label".into(),
+            }],
+        };
         tokio::task::spawn_local(async move {
-            if let Err(e) = serve_sessions(factory).await {
-                tracing::warn!("capscript: serve_sessions ended: {e}");
+            if let Err(e) = darude_runtime::sessions::serve_grain(factory, profile).await {
+                tracing::warn!("capscript: serve_grain ended: {e}");
             }
         });
         tracing::info!("capscript: ready");
