@@ -159,10 +159,10 @@ fn delegate_gvisor_smoke() {
         ));
         supervisor.install_requires_resolver();
 
-        // The grain binary must be a static-musl `FROM scratch` image; the
-        // default (host-target) build CARGO_BIN_EXE points at may be glibc
-        // and won't run in the scratch container. DARUDE_SMOKE_BIN lets a
-        // caller supply a prebuilt musl binary (see the test's doc comment).
+        // CARGO_BIN_EXE points at the host-target (glibc) build; the
+        // pack-app-image call below carries its ldd closure so it runs in
+        // the image. DARUDE_SMOKE_BIN lets a caller supply a prebuilt
+        // binary (e.g. static-musl) instead.
         let bin = std::env::var("DARUDE_SMOKE_BIN")
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from(env!("CARGO_BIN_EXE_durable-smoke-grain")));
@@ -172,16 +172,18 @@ fn delegate_gvisor_smoke() {
             .join(format!("dgsmoke-app-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&app_dir).unwrap();
         let pack = std::process::Command::new("bash")
-            .arg(ws.join("scripts/pack-oci.sh"))
-            .arg("--bin").arg(&bin)
-            .arg("--at").arg("/durable-smoke-grain")
+            .arg(ws.join("scripts/pack-app-image.sh"))
+            // pack-app-image (not pack-oci): CARGO_BIN_EXE builds are
+            // glibc-dynamic, so the image needs the ldd closure + ELF
+            // interpreter, not a FROM-scratch single file.
+            .arg("--bin").arg(format!("{}:/durable-smoke-grain", bin.display()))
             .arg("--name").arg("darude.local/durable-smoke")
             .arg("--out").arg(app_dir.join("img.tar"))
             .output()
-            .expect("run pack-oci.sh");
+            .expect("run pack-app-image.sh");
         assert!(
             pack.status.success(),
-            "pack-oci.sh failed: {}",
+            "pack-app-image.sh failed: {}",
             String::from_utf8_lossy(&pack.stderr)
         );
         let manifest = "id: durable-smoke\n\

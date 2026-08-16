@@ -21,9 +21,9 @@
 // and the 36-char instance uuid in the dialed path eats most of it.)
 //
 // Gated on DARUDE_SMOKE_GRAIN=1 so a normal `cargo test` run skips it (it needs
-// runsc/crun + skopeo + umoci and spawns real processes). The grain ships the
-// way every grain does: a static-musl binary packed `FROM scratch` by
-// scripts/pack-oci.sh into the archive the manifest references.
+// runsc/crun + skopeo + umoci and spawns real processes). The grain is the
+// sibling test bin (glibc), packed with its ldd closure by
+// scripts/pack-app-image.sh into the archive the manifest references.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -175,16 +175,18 @@ fn durable_gvisor_smoke() {
             .join(format!("gsmoke-app-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&app_dir).unwrap();
         let pack = std::process::Command::new("bash")
-            .arg(ws.join("scripts/pack-oci.sh"))
-            .arg("--bin").arg(&bin)
-            .arg("--at").arg("/durable-smoke-grain")
+            .arg(ws.join("scripts/pack-app-image.sh"))
+            // pack-app-image (not pack-oci): CARGO_BIN_EXE builds are
+            // glibc-dynamic, so the image needs the ldd closure + ELF
+            // interpreter, not a FROM-scratch single file.
+            .arg("--bin").arg(format!("{}:/durable-smoke-grain", bin.display()))
             .arg("--name").arg("darude.local/durable-smoke")
             .arg("--out").arg(app_dir.join("img.tar"))
             .output()
-            .expect("run pack-oci.sh");
+            .expect("run pack-app-image.sh");
         assert!(
             pack.status.success(),
-            "pack-oci.sh failed: {}",
+            "pack-app-image.sh failed: {}",
             String::from_utf8_lossy(&pack.stderr)
         );
         let manifest = "id: durable-smoke\n\
