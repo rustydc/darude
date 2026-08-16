@@ -19,7 +19,7 @@
 
 using Intro = import "introspectable.capnp";
 
-interface Shelf extends(Intro.Introspectable) {
+interface Shelf {
   list    @0 () -> (entries :List(Entry));
   # `cap` rides as an OpaqueCap for the same lowering reason: the agent
   # tool layer synthesizes it from a cap-ref string.
@@ -47,7 +47,7 @@ interface Shelf extends(Intro.Introspectable) {
   }
 }
 
-interface Factory extends(Intro.Introspectable) {
+interface Factory {
   # Manifest-derived metadata for UI rendering + agent tool-use schema
   # generation. `permissions` and `requires` come straight from the
   # darude.app.yaml the package was installed from.

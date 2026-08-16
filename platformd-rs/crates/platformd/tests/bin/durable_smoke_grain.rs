@@ -20,7 +20,6 @@ use std::rc::Rc;
 
 use capnp::capability::{FromClientHook, Promise};
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use darude_wire::persistent_capnp::persistent;
 use darude_wire::restorable_capnp::restorable;
 use darude_wire::trigger_v1_capnp::{trigger, trigger_value};
 
@@ -41,7 +40,6 @@ fn append_state(name: &str, line: &str) {
 
 /// The reconstituted callback: records each fired notification.
 struct RecordingTrigger;
-impl persistent::Server for RecordingTrigger {}
 impl trigger::Server for RecordingTrigger {
     fn trigger(
         &mut self,
@@ -76,7 +74,6 @@ impl trigger::Server for RecordingTrigger {
 /// test uses a single object, so we ignore the id and hand back a fresh
 /// recording Trigger.
 struct Restorer;
-impl persistent::Server for Restorer {}
 impl restorable::Server for Restorer {
     fn restore(
         &mut self,

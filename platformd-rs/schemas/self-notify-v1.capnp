@@ -24,7 +24,7 @@ interface SelfNotify {
   # any sink that takes one.
   #
   # `memo` example: "re-summarize the roadmap and post to #eng".
-  # `wake` is the agent's disruptability, lowered to a Persistent.WakeupPolicy
+  # `wake` is the agent's disruptability, lowered to a WakeupPolicy
   # by the grain — one of:
   #   "immediate" | "debounce:<ms>" | "digest:<ms>" | "piggyback"
   # The agent implements restorable.v1 so the platform can rebuild the

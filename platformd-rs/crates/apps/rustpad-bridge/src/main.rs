@@ -1348,7 +1348,7 @@ impl rustpad_v1::Server for RustpadCap {
                     .get()?
                     .get_req()?
                     .get_notify_me()
-                    .get_as_capability::<darude_runtime::persistent::Client>()?
+                    .get_as_capability::<darude_runtime::cap_v1::Client>()?
                     .into_client_hook(),
             )
         })());

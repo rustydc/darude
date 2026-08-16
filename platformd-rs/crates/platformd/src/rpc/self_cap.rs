@@ -549,18 +549,6 @@ impl SelfImpl {
     }
 }
 
-impl darude_wire::introspectable_capnp::introspectable::Server for SelfImpl {
-    fn what_am_i(
-        &mut self,
-        _: darude_wire::introspectable_capnp::introspectable::WhatAmIParams,
-        mut results: darude_wire::introspectable_capnp::introspectable::WhatAmIResults,
-    ) -> Promise<(), capnp::Error> {
-        use capnp::traits::HasTypeId;
-        results.get().set_interface_id(self_::Client::TYPE_ID);
-        Promise::ok(())
-    }
-}
-
 impl self_::Server for SelfImpl {
     fn held(
         &mut self,
@@ -1309,7 +1297,6 @@ mod tests {
             let auth = mk(&b, "me", "me", vec![], None, None, None, None);
             let client: self_::Client = capnp_rpc::new_client(self_impl(&b, "me", &auth));
             struct Rec;
-            impl darude_wire::persistent_capnp::persistent::Server for Rec {}
             impl trigger::Server for Rec {}
             let cb: trigger::Client = capnp_rpc::new_client(Rec);
             let mut req = client.watch_request();
@@ -1427,7 +1414,6 @@ mod tests {
     // Stage-3 holder-side re-vend fixtures: what the host rebuilds from
     // the recreate key, and the restorable.v1 face that rebuilds it.
     struct RevendLlm;
-    impl darude_wire::persistent_capnp::persistent::Server for RevendLlm {}
     impl darude_wire::llm_chat_v1_capnp::llm_chat_v1::Server for RevendLlm {
         fn chat(
             &mut self,

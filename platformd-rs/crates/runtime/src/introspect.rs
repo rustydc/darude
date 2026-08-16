@@ -751,7 +751,6 @@ mod tests {
     // interface id + method ordinal and marshal params/results purely
     // from the loaded schema.
     struct StubWeb;
-    impl darude_wire::persistent_capnp::persistent::Server for StubWeb {}
     impl web_fetch_v1::Server for StubWeb {
         fn fetch(
             &mut self,

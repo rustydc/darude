@@ -37,7 +37,6 @@
 #   means notify/launch/ask all share one signature and one schema.
 
 using Intro = import "introspectable.capnp";
-using Persistent = import "persistent.capnp".Persistent;
 
 # A neutral, self-describing value: JSON-like, but able to carry live
 # capabilities and to preserve integer width. Mirrors the runtime
@@ -76,13 +75,13 @@ struct TriggerValue {
   }
 }
 
-# Extends Persistent so a Trigger can be saved across hibernation: a holder
-# that receives one and save()s it gets a durable token, and on the captured-
-# save path the platform forwards save() to the Trigger's provider for its
-# recreate key (docs/durable-held-caps.md). A provider that doesn't support
-# being saved inherits Persistent's default methods (which error), so this is
-# backward-compatible for triggers that are only ever fired live.
-interface Trigger extends(Persistent) {
+# A Trigger can be saved across hibernation through the membrane: a
+# holder that receives one calls `cap.v1` save() for a durable token,
+# and the crossing probe asks the Trigger's provider for its recreate
+# key via `Recreatable.key` (docs/durable-held-caps.md). A provider
+# that doesn't serve Recreatable is honestly session-bound and its
+# triggers are only ever fired live.
+interface Trigger {
   # Fire-and-forget notification: deliver a batch of pokes (`payloads`)
   # to this trigger's receiver in one call. A live single fire is just a
   # 1-element list. Returns nothing.

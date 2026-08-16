@@ -9,7 +9,7 @@ use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use darude_runtime::{llm_chat_v1, persistent};
+use darude_runtime::llm_chat_v1;
 use darude_wire::text_writer_capnp::text_writer;
 use futures::future::LocalBoxFuture;
 use std::rc::Rc;
@@ -230,7 +230,6 @@ impl ModelClient for ScriptClient {
 // LlmChatV1 extends(Persistent); the default save() returns
 // "unimplemented" which is what we want — the platform's caretaker
 // (not the raw provider) handles save.
-impl persistent::Server for FakeLlm {}
 
 impl llm_chat_v1::Server for FakeLlm {
     fn chat(
@@ -277,9 +276,8 @@ impl llm_chat_v1::Server for FakeLlm {
         Promise::ok(())
     }
 
-    // withTag is gone from llm.chat.v1 — delegation tagging is now
-    // the generic Taggable interface, handled entirely by the
-    // platform caretaker (taggable.capnp). Providers never see it.
+    // Delegation tagging is the membrane's cap.v1 attenuate, handled
+    // entirely by the platform caretaker. Providers never see it.
 
     fn list_models(
         &mut self,

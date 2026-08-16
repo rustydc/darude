@@ -478,7 +478,7 @@ impl wave_v1::Server for WaveBridge {
             let wave_id = req.get_wave_id()?.to_str()?.to_string();
             let hook = req
                 .get_notify_me()
-                .get_as_capability::<darude_runtime::persistent::Client>()?
+                .get_as_capability::<darude_runtime::cap_v1::Client>()?
                 .into_client_hook();
             Ok::<_, capnp::Error>((wave_id, hook))
         })());

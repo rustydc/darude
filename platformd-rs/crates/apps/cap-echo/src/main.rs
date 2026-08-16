@@ -12,7 +12,6 @@ use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use darude_runtime::persistent;
 use darude_wire::self_v1_capnp::self_;
 use darude_wire::cap_echo_v1_capnp::cap_echo;
 use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
@@ -37,7 +36,6 @@ struct CapEcho {
     self_cap: Option<self_::Client>,
 }
 
-impl persistent::Server for CapEcho {}
 
 impl cap_echo::Server for CapEcho {
     fn echo(

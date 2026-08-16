@@ -423,7 +423,7 @@ impl outline_v1::Server for OutlineBridge {
             let collection_id = req.get_collection_id()?.to_str()?.to_string();
             let hook = req
                 .get_notify_me()
-                .get_as_capability::<darude_runtime::persistent::Client>()?
+                .get_as_capability::<darude_runtime::cap_v1::Client>()?
                 .into_client_hook();
             Ok::<_, capnp::Error>((since, collection_id, hook))
         })());

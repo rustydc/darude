@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use capnp::capability::FromClientHook;
 use capnp::private::capability::ClientHook;
-use darude_wire::persistent_capnp::persistent;
+use darude_wire::cap_v1_capnp::cap as cap_v1;
 use darude_wire::trigger_v1_capnp::{trigger, trigger_value};
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 
@@ -149,7 +149,7 @@ impl<S: Serialize + DeserializeOwned + Clone + 'static> WatchSet<S> {
         scope: S,
         cursor: i64,
     ) -> Result<String, capnp::Error> {
-        let pclient: persistent::Client = FromClientHook::new(notify_me.add_ref());
+        let pclient: cap_v1::Client = FromClientHook::new(notify_me.add_ref());
         let saved = pclient.save_request().send().promise.await?;
         let token = std::str::from_utf8(saved.get()?.get_token()?)
             .map_err(|e| capnp::Error::failed(format!("watch: token not utf8: {e}")))?
@@ -173,7 +173,7 @@ impl<S: Serialize + DeserializeOwned + Clone + 'static> WatchSet<S> {
         let entry = self.entries.borrow_mut().remove(token);
         if let Some(w) = entry {
             if let Some(fire) = w.fire {
-                let p: persistent::Client = FromClientHook::new(fire.into_client_hook());
+                let p: cap_v1::Client = FromClientHook::new(fire.into_client_hook());
                 let mut req = p.forget_request();
                 req.get().set_token(token.as_bytes());
                 let _ = req.send().promise.await; // idempotent; ignore errors

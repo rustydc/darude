@@ -426,7 +426,7 @@ impl homeassistant_v1::Server for HaBridge {
             let filter = read_filter(req.get_domain()?, req.get_entity_ids()?, req.get_state_changes_only())?;
             let hook = req
                 .get_notify_me()
-                .get_as_capability::<darude_runtime::persistent::Client>()?
+                .get_as_capability::<darude_runtime::cap_v1::Client>()?
                 .into_client_hook();
             Ok::<_, capnp::Error>((req.get_since_millis(), filter, hook))
         })());
@@ -798,7 +798,7 @@ impl homeassistant_v1::Server for HaBridge {
                 .map_err(|e| capnp::Error::failed(format!("homeassistant.v1: {e}")))?;
             let hook = p
                 .get_notify_me()
-                .get_as_capability::<darude_runtime::persistent::Client>()?
+                .get_as_capability::<darude_runtime::cap_v1::Client>()?
                 .into_client_hook();
             Ok::<_, capnp::Error>((url_path, hook))
         })());
@@ -838,7 +838,7 @@ impl homeassistant_v1::Server for HaBridge {
             }
             let hook = p
                 .get_notify_me()
-                .get_as_capability::<darude_runtime::persistent::Client>()?
+                .get_as_capability::<darude_runtime::cap_v1::Client>()?
                 .into_client_hook();
             Ok::<_, capnp::Error>((template, hook))
         })());

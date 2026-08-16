@@ -797,7 +797,6 @@ mod tests {
     // only binding is under-righted, a declared-but-empty slot, and the
     // self.v1 slot itself.
     struct StubSelf;
-    impl darude_wire::introspectable_capnp::introspectable::Server for StubSelf {}
     impl darude_wire::self_v1_capnp::self_::Server for StubSelf {
         fn held(
             &mut self,

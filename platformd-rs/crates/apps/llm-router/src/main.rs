@@ -32,7 +32,7 @@ use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use darude_runtime::{llm_chat_v1, persistent};
+use darude_runtime::llm_chat_v1;
 
 /// Aggregated catalog + routing table, built once from the upstreams'
 /// listModels and shared grain-wide (model ids and provider labels are
@@ -70,7 +70,6 @@ impl Router {
     }
 }
 
-impl persistent::Server for Router {}
 
 impl llm_chat_v1::Server for Router {
     fn list_models(

@@ -22,7 +22,6 @@
 use anyhow::{anyhow, Result};
 use capnp::capability::FromClientHook;
 
-use darude_wire::introspectable_capnp::introspectable;
 use darude_wire::trigger_v1_capnp::trigger_value;
 
 use crate::introspect::{CapRef, Value};
@@ -76,7 +75,8 @@ fn read_opaque_cap(oc: darude_wire::introspectable_capnp::opaque_cap::Reader) ->
     let label = oc.get_label().map_err(ce)?.to_str().map_err(ue)?.to_string();
     let schema = oc.get_schema().map_err(ce)?.to_vec();
     // Extract the bare `Capability` as a hook via any typed carrier.
-    let carrier: introspectable::Client = oc.get_cap().get_as_capability().map_err(ce)?;
+    let carrier: darude_wire::accept_cap_capnp::accept_cap::Client =
+        oc.get_cap().get_as_capability().map_err(ce)?;
     let hook = carrier.into_client_hook();
     Ok(Value::Struct(vec![
         ("cap".to_string(), Value::Cap(CapRef::new(hook, interface_id))),
@@ -233,7 +233,7 @@ mod tests {
         // capability pointer used to abort with "Don't know how to handle
         // OTHER"; it must now release the old cap and continue.
         struct Stub;
-        impl darude_wire::persistent_capnp::persistent::Server for Stub {}
+        impl darude_wire::accept_cap_capnp::accept_cap::Server for Stub {}
 
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -242,7 +242,7 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let make_hook = || {
-                let client: darude_wire::persistent_capnp::persistent::Client =
+                let client: darude_wire::accept_cap_capnp::accept_cap::Client =
                     capnp_rpc::new_client(Stub);
                 client.into_client_hook()
             };

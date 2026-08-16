@@ -42,7 +42,7 @@ use super::session_pool::SessionPool;
 /// `owner_principal` resolves the SessionBootstrap dial against the
 /// token's owning grain (the target); anonymous when it has no recorded
 /// owner. The returned hook speaks `trigger.v1` (plus Persistent +
-/// Taggable via the generic caretaker).
+/// the membrane's cap.v1 surface via the generic caretaker).
 pub async fn restore_for_fire(
     token: &str,
     db: &Db,
@@ -306,10 +306,11 @@ fn trigger_type_id() -> u64 {
     <trigger::Client as HasTypeId>::TYPE_ID
 }
 
-/// The Persistent interface id, for routing `forget()` (and a no-op
-/// `save()`) on a durable wrapper.
-fn persistent_type_id() -> u64 {
-    <darude_wire::persistent_capnp::persistent::Client as HasTypeId>::TYPE_ID
+/// The membrane `cap.v1` interface id, for routing `forget()` (and a
+/// no-op `save()`) on a durable wrapper — the holder's durability verbs
+/// live there (stage 4: the Persistent mixin is dead).
+fn cap_type_id() -> u64 {
+    <darude_wire::cap_v1_capnp::cap::Client as HasTypeId>::TYPE_ID
 }
 
 /// Serialize a `trigger()` call's `payload` (a TriggerValue reader) to the
@@ -329,18 +330,19 @@ fn serialize_trigger_payloads(params: trigger::trigger_params::Reader) -> Result
 /// The durable-held-cap wrapper a Source grain holds and *calls*
 /// (docs/durable-held-caps.md, Mechanism 2). It is re-vended into the
 /// Source's session at handshake, keyed by its saved-cap `token`. To the
-/// Source it looks like an ordinary `trigger.v1.Trigger` (plus Persistent):
+/// Source it looks like an ordinary `trigger.v1.Trigger` (plus the
+/// membrane's cap.v1 durability verbs):
 ///
 ///   - `trigger(payload)` → serialize the payload and route it through
 ///     `fire_durable`, which applies the Sink's wakeup policy: deliver now
 ///     (waking the Sink), defer a drain (debounce/digest), or hold for the
 ///     Sink's next handshake (piggyback). The Source never sees any of this
 ///     — it just calls the cap.
-///   - `Persistent.forget(token)` → end the subscription: drop the
+///   - `cap.v1 forget(token)` → end the subscription: drop the
 ///     `saved_caps` registry row (stops re-vend + routing) and the
 ///     `sturdy_refs` row (privileged, since in 1a the token's owner is the
 ///     *provider*, not this holder). Idempotent.
-///   - `Persistent.save()` → idempotent no-op returning the same token: the
+///   - `cap.v1 save()` → idempotent no-op returning the same token: the
 ///     cap is already durable. Lets a Source that re-saves a re-vended cap
 ///     get its token back without minting a duplicate.
 ///
@@ -437,7 +439,7 @@ impl DurableTriggerHook {
         })
     }
 
-    /// Persistent.forget(token): end the subscription. Drops both the
+    /// cap.v1 forget(token): end the subscription. Drops both the
     /// holder<->token registry row and the sturdy_ref (privileged — 1a's
     /// token owner is the provider). Idempotent. `forget()` returns nothing.
     fn handle_forget(&self) -> Promise<(), Error> {
@@ -458,10 +460,10 @@ impl DurableTriggerHook {
         Promise::ok(())
     }
 
-    /// Persistent.save(): idempotent no-op — the cap is already durable.
+    /// cap.v1 save(): idempotent no-op — the cap is already durable.
     /// Return the existing token + the registered wakeup policy.
     fn handle_save(&self, results: Box<dyn ResultsHook>) -> Promise<(), Error> {
-        use darude_wire::persistent_capnp::persistent::save_results;
+        use darude_wire::cap_v1_capnp::cap::save_results;
         use darude_wire::persistent_capnp::wakeup_policy;
         let row = match self.inner.broker.list_saved_caps(&self.inner.holder) {
             Ok(rows) => rows.into_iter().find(|r| r.token == self.inner.token),
@@ -524,10 +526,10 @@ impl ClientHook for DurableTriggerHook {
         if interface_id == trigger_type_id() && method_id == 0 {
             return self.handle_trigger(params);
         }
-        if interface_id == persistent_type_id() {
+        if interface_id == cap_type_id() {
             match method_id {
-                0 => return self.handle_save(results),
-                1 => return self.handle_forget(),
+                2 => return self.handle_save(results),
+                3 => return self.handle_forget(),
                 _ => {}
             }
         }
@@ -830,12 +832,12 @@ mod tests {
         });
     }
 
-    // Persistent.forget on the durable wrapper tears down BOTH the saved_caps
+    // cap.v1 forget on the durable wrapper tears down BOTH the saved_caps
     // registry row and the sturdy_ref (privileged, since 1a's token owner is
     // the provider, not this holder). Idempotent.
     #[test]
     fn durable_trigger_hook_forget_drops_both_rows() {
-        use darude_wire::persistent_capnp::persistent;
+        use darude_wire::cap_v1_capnp::cap as cap_v1;
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -853,7 +855,7 @@ mod tests {
                 "src".into(), token.clone(), None,
                 db, broker.clone(), sessions, starter,
             );
-            let client: persistent::Client = FromClientHook::new(hook);
+            let client: cap_v1::Client = FromClientHook::new(hook);
             client.forget_request().send().promise.await.expect("forget must succeed");
 
             assert!(broker.list_saved_caps("src").unwrap().is_empty(), "saved_cap gone");
@@ -868,7 +870,7 @@ mod tests {
                 Rc::new(SessionPool::new(std::env::temp_dir())),
                 Rc::new(NoopStarter),
             );
-            let client2: persistent::Client = FromClientHook::new(hook2);
+            let client2: cap_v1::Client = FromClientHook::new(hook2);
             client2.forget_request().send().promise.await.expect("idempotent forget");
         });
     }
@@ -888,7 +890,6 @@ mod tests {
         struct RecordingTrigger {
             got: Rc<std::cell::RefCell<Option<String>>>,
         }
-        impl darude_wire::persistent_capnp::persistent::Server for RecordingTrigger {}
         impl trigger::Server for RecordingTrigger {
             fn trigger(
                 &mut self,
@@ -922,7 +923,6 @@ mod tests {
         struct Restorer {
             got: Rc<std::cell::RefCell<Option<String>>>,
         }
-        impl darude_wire::persistent_capnp::persistent::Server for Restorer {}
         impl restorable::Server for Restorer {
             fn restore(
                 &mut self,
@@ -1036,7 +1036,6 @@ mod tests {
         struct RecordingTrigger {
             got: Rc<std::cell::RefCell<Option<String>>>,
         }
-        impl darude_wire::persistent_capnp::persistent::Server for RecordingTrigger {}
         impl trigger::Server for RecordingTrigger {
             fn trigger(
                 &mut self,
@@ -1065,7 +1064,6 @@ mod tests {
         struct DelegRestorer {
             got: Rc<std::cell::RefCell<Option<String>>>,
         }
-        impl darude_wire::persistent_capnp::persistent::Server for DelegRestorer {}
         impl restorable::Server for DelegRestorer {
             fn restore(
                 &mut self,

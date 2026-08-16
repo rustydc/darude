@@ -33,6 +33,7 @@ pub mod tool_names;
 /// result tree (caps become a placeholder). Used by the platform console
 /// to marshal form input and render results.
 pub mod json_value;
+pub mod multiface;
 
 /// Grain-side SessionBootstrap server. Listens on
 /// `DARUDE_SESSION_SOCKET` and runs an RpcSystem per accepted
@@ -61,15 +62,14 @@ pub use watch::now_millis;
 pub use darude_wire::accept_cap_capnp::accept_cap;
 pub use darude_wire::blob_capnp::blob;
 pub use darude_wire::code_exec_v1_capnp::code_exec_v1;
+pub use darude_wire::cap_v1_capnp::cap as cap_v1;
 pub use darude_wire::introspectable_capnp::opaque_cap;
 pub use darude_wire::change_listener_capnp::{change_listener, subscription};
 pub use darude_wire::text_writer_capnp::text_writer;
 pub use darude_wire::byte_writer_capnp::byte_writer;
 pub use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
 pub use darude_wire::observer_v1_capnp::{exercise, observer};
-pub use darude_wire::persistent_capnp::persistent;
 pub use darude_wire::subagent_capnp::{subagent_mgr, subagent_v1};
-pub use darude_wire::taggable_capnp::taggable;
 pub use darude_wire::trigger_v1_capnp::trigger as trigger_iface;
 pub use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
 pub use darude_wire::web_search_v1_capnp::web_search_v1;

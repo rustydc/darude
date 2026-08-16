@@ -9,12 +9,11 @@
 # audit/metering/notification/enforcement all become ordinary, revocable
 # delegations rather than platform subsystems.
 #
-# `extends(Persistent)` so an Observer can be save()d for a durable token
-# and delivered to across the observer grain's hibernation (see
-# docs/audit.md "Hibernation" — durability is a property of *saving* the
-# Observer, not of this interface).
-
-using Persistent = import "persistent.capnp".Persistent;
+# An Observer can be save()d for a durable token — via the membrane's
+# `cap.v1` save, not a mixin here — and delivered to across the
+# observer grain's hibernation (see docs/audit.md "Hibernation" —
+# durability is a property of *saving* the Observer, not of this
+# interface).
 
 # An inert, self-describing record of ONE capability exercise.
 #
@@ -76,7 +75,7 @@ struct Exercise {
   }
 }
 
-interface Observer extends(Persistent) {
+interface Observer {
   # Post-call, async, fire-and-forget. `events` is a batch — coalesced
   # delivery, mirroring trigger.v1 — so a busy grant costs one re-entry per
   # flush, not one per call. Returns nothing: observation, not a request.

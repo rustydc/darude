@@ -906,7 +906,7 @@ impl grist_v1::Server for GristBridge {
                     .get()?
                     .get_req()?
                     .get_notify_me()
-                    .get_as_capability::<darude_runtime::persistent::Client>()?
+                    .get_as_capability::<darude_runtime::cap_v1::Client>()?
                     .into_client_hook(),
             )
         })());
@@ -1458,7 +1458,6 @@ mod tests {
     // A real web.fetch.v1 cap: echoes the url + maxBytes it received so
     // the test can prove args marshalled in and results marshalled back.
     struct StubWeb;
-    impl darude_wire::persistent_capnp::persistent::Server for StubWeb {}
     impl web_fetch_v1::Server for StubWeb {
         fn fetch(
             &mut self,

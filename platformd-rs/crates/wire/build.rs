@@ -42,7 +42,6 @@ fn main() {
         "powerbox-request.capnp",
         "spawn.capnp",
         "subagent.capnp",
-        "taggable.capnp",
         "text-writer.capnp",
         "trigger-v1.capnp",
         "user-notify-v1.capnp",

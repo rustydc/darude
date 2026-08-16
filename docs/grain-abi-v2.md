@@ -543,9 +543,25 @@ error. platformd's unit tests build fake grains in-process
 no sockets, production semantics). `session.capnp` stays in
 darude-wire only for two v1-era standalone dev tools
 (gvisor-session-spike, forgejo-git-shim's dial binary), each marked
-with a graveyard note. Remaining: stage 4, the mixins + the
-`persistent.capnp` token split (ripples through capscript's
-deploy/restore arms and the driver's universal methods).
+with a graveyard note. Stage 4 LANDED — the sweep is complete:
+`interface Persistent`, `interface Taggable`, and
+`interface Introspectable` are deleted (persistent.capnp keeps only
+`WakeupPolicy`; taggable.capnp is gone; introspectable.capnp keeps
+only the `OpaqueCap` struct, a receiver-side cache shape), and no
+schema `extends` anything. Holder-facing durability and tagging are
+`cap.v1` save/forget/attenuate exclusively — the membrane's dispatch,
+the durable wrapper, and every holder call site (watch sets, volume
+watches, subagent start, delegate, capscript closure captures) moved
+onto them. The dual-role token split: the provider-facing recreate
+contract is the new `Recreatable.key() -> (objectId, policy, name)`
+(restorable.capnp), which the membrane's eager crossing probe and the
+captured-save fallback call; `Restorable.restore(objectId)` rebuilds
+from it, and "token sometimes means objectId" ends. Providers vending
+rebuildable sub-objects serve two faces on one cap without `extends`
+via `darude_runtime::multiface` (a by-interface-id dispatcher —
+basic-chat's SelfTrigger, capscript's vended function/closure servers
+are the exemplars). The driver's universal methods already spoke
+cap.v1 and are untouched.
 
 Each corpse, with cause of death:
 

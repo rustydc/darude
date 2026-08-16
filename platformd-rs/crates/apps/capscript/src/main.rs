@@ -646,7 +646,6 @@ mod tests {
     // driver's tests use, so a run exercises the real pull → CapSet →
     // drive path.
     struct StubWeb;
-    impl darude_wire::persistent_capnp::persistent::Server for StubWeb {}
     impl web_fetch_v1::Server for StubWeb {
         fn fetch(
             &mut self,
@@ -668,15 +667,6 @@ mod tests {
     // A stub self.v1: held() carries one grant-sourced entry labelled
     // `web`, its inline cap a live StubWeb.
     struct StubSelf;
-    impl darude_wire::introspectable_capnp::introspectable::Server for StubSelf {
-        fn what_am_i(
-            &mut self,
-            _: darude_wire::introspectable_capnp::introspectable::WhatAmIParams,
-            _: darude_wire::introspectable_capnp::introspectable::WhatAmIResults,
-        ) -> Promise<(), capnp::Error> {
-            Promise::ok(())
-        }
-    }
     impl self_::Server for StubSelf {
         fn held(
             &mut self,

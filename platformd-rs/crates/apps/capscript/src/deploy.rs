@@ -294,14 +294,14 @@ impl capnp::capability::Server for FunctionServer {
     ) -> capnp::capability::DispatchCallResult {
         use capnp::capability::{DispatchCallResult, Promise};
         let fail = |e: capnp::Error| DispatchCallResult::new(Promise::err(e), false);
-        // Persistent.save (the membrane's eager durability probe): a
+        // Recreatable.key (the membrane's eager durability probe): a
         // function cap's recreate key is just its name — everything
         // else re-derives from the active deployment on restore.
-        if interface_id == persistent_type_id() {
+        if interface_id == recreatable_type_id() {
             if method_id != 0 {
-                return fail(capnp::Error::unimplemented("only save is served".into()));
+                return fail(capnp::Error::unimplemented("only key is served".into()));
             }
-            let r = answer_save(results, &format!("fn:{}", self.fn_name), &self.fn_name);
+            let r = answer_key(results, &format!("fn:{}", self.fn_name), &self.fn_name);
             return DispatchCallResult::new(
                 match r {
                     Ok(()) => Promise::ok(()),
@@ -422,12 +422,12 @@ impl capnp::capability::Server for ClosureServer {
     ) -> capnp::capability::DispatchCallResult {
         use capnp::capability::{DispatchCallResult, Promise};
         let fail = |e: capnp::Error| DispatchCallResult::new(Promise::err(e), false);
-        // Persistent.save (the membrane's eager durability probe):
+        // Recreatable.key (the membrane's eager durability probe):
         // persist the description, save every captured cap durably,
         // answer with the recreate key.
-        if interface_id == persistent_type_id() {
+        if interface_id == recreatable_type_id() {
             if method_id != 0 {
-                return fail(capnp::Error::unimplemented("only save is served".into()));
+                return fail(capnp::Error::unimplemented("only key is served".into()));
             }
             let env = self.env.clone();
             let state_dir = self.state_dir.clone();
@@ -437,7 +437,7 @@ impl capnp::capability::Server for ClosureServer {
                 let key = save_closure(&state_dir, &path, &env)
                     .await
                     .map_err(|e| capnp::Error::failed(e.to_string()))?;
-                answer_save(results, &key, &name)
+                answer_key(results, &key, &name)
             });
             return DispatchCallResult::new(promise, false);
         }
@@ -585,7 +585,8 @@ fn serve_closure_call(
 // sub-object that answers with a recreate key gets a real SturdyRef
 // minted platform-side, and a call after this grain hibernates comes
 // back through restorable.v1 with that key. So durability here is:
-// answer save() with a self-describing key, and rebuild from it.
+// answer Recreatable.key() with a self-describing key, and rebuild
+// from it.
 //
 //   fn:<name>        — a getFunction sub-cap. Stateless: everything
 //                      re-derives from the active deployment.
@@ -593,29 +594,29 @@ fn serve_closure_call(
 //                      persists in state/closures/<id>.json: the site
 //                      path, data captures as JSON, and cap captures
 //                      as durable tokens (each captured cap saved
-//                      through ITS Persistent.save — the membrane
+//                      through ITS cap.v1 save — the membrane
 //                      answers with a platform token the grain
 //                      re-inflates via Self.restore on wake).
 
 const CLOSURES_DIR: &str = "closures";
 
-fn persistent_type_id() -> u64 {
+fn recreatable_type_id() -> u64 {
     use capnp::traits::HasTypeId;
-    <darude_wire::persistent_capnp::persistent::Client as HasTypeId>::TYPE_ID
+    <darude_wire::restorable_capnp::recreatable::Client as HasTypeId>::TYPE_ID
 }
 
-/// Answer Persistent.save with `key` as the recreate bytes (the
-/// caretaker mints the real SturdyRef from them) + immediate policy.
-fn answer_save(
+/// Answer Recreatable.key with `key` as the recreate bytes (the
+/// membrane mints the real SturdyRef from them) + immediate policy.
+fn answer_key(
     mut results: capnp::capability::Results<capnp::any_pointer::Owned>,
     key: &str,
     name: &str,
 ) -> Result<(), capnp::Error> {
-    use darude_wire::persistent_capnp::persistent::save_results;
     use darude_wire::persistent_capnp::wakeup_policy;
+    use darude_wire::restorable_capnp::recreatable::key_results;
     let any = results.get();
-    let mut out: save_results::Builder = any.init_as();
-    out.set_token(key.as_bytes());
+    let mut out: key_results::Builder = any.init_as();
+    out.set_object_id(key.as_bytes());
     out.set_name(name);
     let mut p = out.init_policy();
     p.set_kind(wakeup_policy::Kind::Immediate);
@@ -624,7 +625,7 @@ fn answer_save(
 }
 
 /// Persist a closure's description and return its recreate key. Cap
-/// captures are saved through their OWN Persistent.save (the membrane
+/// captures are saved through their OWN cap.v1 save (the membrane
 /// answers with a durable platform token); a capture that refuses to
 /// save fails the whole save — no silently half-durable closures.
 async fn save_closure(
@@ -641,7 +642,7 @@ async fn save_closure(
             })),
             EnvEntry::Cap { iface_id, schema, hook } => {
                 use capnp::capability::FromClientHook;
-                let client: darude_wire::persistent_capnp::persistent::Client =
+                let client: darude_wire::cap_v1_capnp::cap::Client =
                     FromClientHook::new(hook.add_ref());
                 let resp = client.save_request().send().promise.await.map_err(|e| {
                     anyhow!("closure capture `{name}` won't persist: {e}")
@@ -1326,12 +1327,13 @@ mod tests {
             assert!(out.ok, "error: {}", out.error);
             let parts = set.opaque_parts(out.return_caps[0]).expect("closure cap");
 
-            // save() answers a closure: recreate key and persists the file.
-            let p: darude_wire::persistent_capnp::persistent::Client =
+            // Recreatable.key() answers a closure: recreate key and
+            // persists the file.
+            let p: darude_wire::restorable_capnp::recreatable::Client =
                 FromClientHook::new(parts.hook.add_ref());
-            let resp = p.save_request().send().promise.await.expect("save");
-            let key =
-                String::from_utf8_lossy(resp.get().unwrap().get_token().unwrap()).to_string();
+            let resp = p.key_request().send().promise.await.expect("key");
+            let key = String::from_utf8_lossy(
+                resp.get().unwrap().get_object_id().unwrap()).to_string();
             assert!(key.starts_with("closure:"), "{key}");
             let id = key.strip_prefix("closure:").unwrap();
             assert!(state.join(CLOSURES_DIR).join(format!("{id}.json")).exists());

@@ -23,11 +23,11 @@
 // platform owns identity; display names are only labels, not persisted
 // as identity.
 //
-// Difference from the TS: the `withTag` server method (used by basic-
+// Difference from the TS: the tag-attenuation method (used by basic-
 // chat to attribute calls per-user) isn't in the capnp schema port
 // yet. The Rust version is currently un-tagged; tagging lands when
-// LlmChatV1.with_tag is added to llm-chat-v1.capnp and the caretaker
-// impl on the platform side ports the TS withTag pattern.
+// tagging is the membrane's cap.v1 attenuate, handled platform-side
+// for every wrapped interface.
 
 mod notify;
 mod store;
@@ -41,7 +41,7 @@ use darude_agent_core as agent_core;
 use darude_runtime::introspect::{SchemaCache, Value};
 use darude_runtime::sessions::{SessionContext, SessionProvides};
 use darude_runtime::tool_names::{interface_label, sanitize_handle, HandleAllocator};
-use darude_runtime::{llm_chat_v1, subagent_mgr, subagent_v1, taggable};
+use darude_runtime::{cap_v1, llm_chat_v1, subagent_mgr, subagent_v1};
 use darude_wire::delegate_v1_capnp::delegate;
 use darude_wire::self_v1_capnp::self_;
 use darude_wire::restorable_capnp::restorable;
@@ -929,7 +929,7 @@ impl AppCtx {
         self.requires_gen.set(my_gen);
         if let Ok(next) = Self::cap_from_self_by_slot::<llm_chat_v1::Client>(&sc, "llm").await {
             if self.requires_gen.get() == my_gen {
-                // New root ⇒ the tagged-delegation cache (withTag
+                // New root ⇒ the tagged-delegation cache (attenuate
                 // children of the old root) is dead; drop it too.
                 self.tagged.borrow_mut().clear();
                 *self.llm.borrow_mut() = next;
@@ -1694,7 +1694,6 @@ impl subagent_v1::Server for SubagentRunImpl {
         params: subagent_v1::StartParams,
         mut results: subagent_v1::StartResults,
     ) -> Promise<(), capnp::Error> {
-        use darude_wire::persistent_capnp::persistent;
         let p = pry!(params.get());
         let task = pry!(pry!(p.get_task()).to_str()).to_string();
         let model = pry!(pry!(p.get_model()).to_str()).to_string();
@@ -1710,7 +1709,7 @@ impl subagent_v1::Server for SubagentRunImpl {
             // fires survive both grains' hibernation. Failing save fails
             // the whole call — better a loud rejection than a completion
             // ping that silently dies with the parent's session.
-            let pers: persistent::Client =
+            let pers: cap_v1::Client =
                 capnp::capability::FromClientHook::new(done.client.hook.add_ref());
             pers.save_request().send().promise.await.map_err(|e| {
                 capnp::Error::failed(format!(
@@ -1918,7 +1917,6 @@ async fn delegate_tool(
     recipient: &str,
     rights: &[String],
 ) -> Result<(), String> {
-    use darude_wire::persistent_capnp::persistent;
     if recipient.trim().is_empty() {
         return Err("delegate: recipient must be a grain instance id".into());
     }
@@ -1942,8 +1940,8 @@ async fn delegate_tool(
             }
         }
     };
-    // save() the tool to a durable token (records saved_cap(parent, token)).
-    let saver: persistent::Client = FromClientHook::new(cap);
+    // cap.v1 save() the tool to a durable token (records saved_cap(parent, token)).
+    let saver: cap_v1::Client = FromClientHook::new(cap);
     let saved = saver
         .save_request()
         .send()
@@ -2946,12 +2944,13 @@ async fn llm_for(
     if let Some(hook) = ctx.tagged.borrow().get(&tag) {
         return Ok(FromClientHook::new(hook.add_ref()));
     }
-    // Delegation tagging moved to the generic Taggable interface.
-    // Cast the llm cap to Taggable (the platform caretaker handles
-    // withTag for any wrapped interface) and call it; the returned
-    // opaque Capability is the same llm cap under a tagged grant.
-    let taggable: taggable::Client = FromClientHook::new(root.clone().into_client_hook());
-    let mut req = taggable.with_tag_request();
+    // Delegation tagging is the membrane's cap.v1 attenuate (stage 4:
+    // Taggable.withTag is graveyard): rights=[] keeps the parent's
+    // rights, tag brands calls through the child for attribution. The
+    // returned opaque Capability is the same llm cap under a tagged
+    // grant.
+    let edge: cap_v1::Client = FromClientHook::new(root.clone().into_client_hook());
+    let mut req = edge.attenuate_request();
     req.get().set_tag(&tag);
     let resp = req.send().promise.await?;
     let child: llm_chat_v1::Client = resp.get()?.get_cap().get_as_capability()?;
@@ -3776,7 +3775,7 @@ fn main() -> Result<()> {
                         // holder is written once per boot — background
                         // work attributes as the grain, the honest
                         // actor. The tagged-delegation cache holds
-                        // withTag children of the PREVIOUS root — all
+                        // attenuated children of the PREVIOUS root — all
                         // dead after a rebind — so drop it with the
                         // root it derived from (re-minted per tag on
                         // the next turn).
@@ -3939,28 +3938,11 @@ mod tests {
     // A trivial capability get() can hand back — lower_self_tools stores the
     // hook + schema but never calls it, so any cap will do.
     struct NullCap;
-    impl darude_wire::introspectable_capnp::introspectable::Server for NullCap {
-        fn what_am_i(
-            &mut self,
-            _: darude_wire::introspectable_capnp::introspectable::WhatAmIParams,
-            _: darude_wire::introspectable_capnp::introspectable::WhatAmIResults,
-        ) -> capnp::capability::Promise<(), capnp::Error> {
-            capnp::capability::Promise::ok(())
-        }
-    }
+    impl darude_wire::accept_cap_capnp::accept_cap::Server for NullCap {}
 
     // A stub self.v1 server: held() offers a lowerable leaf tool, an llm
     // (infrastructure), and a saved cap; get() vends only the leaf.
     struct StubSelf;
-    impl darude_wire::introspectable_capnp::introspectable::Server for StubSelf {
-        fn what_am_i(
-            &mut self,
-            _: darude_wire::introspectable_capnp::introspectable::WhatAmIParams,
-            _: darude_wire::introspectable_capnp::introspectable::WhatAmIResults,
-        ) -> capnp::capability::Promise<(), capnp::Error> {
-            capnp::capability::Promise::ok(())
-        }
-    }
     impl self_::Server for StubSelf {
         fn held(
             &mut self,
@@ -3980,7 +3962,7 @@ mod tests {
                 e.set_interface(iface);
                 e.set_source(*source);
                 // held() inlines the live cap; a lowerable grant carries one.
-                let cap: darude_wire::introspectable_capnp::introspectable::Client =
+                let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
                     capnp_rpc::new_client(NullCap);
                 e.init_cap().set_as_capability(cap.into_client_hook());
             }
@@ -3995,7 +3977,7 @@ mod tests {
             let label = capnp_rpc::pry!(capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_label()).to_str());
             let mut r = results.get();
             if label == "fetch" {
-                let cap: darude_wire::introspectable_capnp::introspectable::Client =
+                let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
                     capnp_rpc::new_client(NullCap);
                 r.set_found(true);
                 r.init_cap().set_as_capability(cap.into_client_hook());
@@ -4036,15 +4018,6 @@ mod tests {
     struct StubSelfLlm {
         has_llm: bool,
     }
-    impl darude_wire::introspectable_capnp::introspectable::Server for StubSelfLlm {
-        fn what_am_i(
-            &mut self,
-            _: darude_wire::introspectable_capnp::introspectable::WhatAmIParams,
-            _: darude_wire::introspectable_capnp::introspectable::WhatAmIResults,
-        ) -> capnp::capability::Promise<(), capnp::Error> {
-            capnp::capability::Promise::ok(())
-        }
-    }
     impl self_::Server for StubSelfLlm {
         fn held(
             &mut self,
@@ -4068,7 +4041,7 @@ mod tests {
                 e.set_label("backend");
                 e.set_interface("llm.chat.v1");
                 e.set_source(self_::Source::Grant);
-                let cap: darude_wire::introspectable_capnp::introspectable::Client =
+                let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
                     capnp_rpc::new_client(NullCap);
                 e.init_cap().set_as_capability(cap.into_client_hook());
             }
@@ -4083,7 +4056,7 @@ mod tests {
             let label = capnp_rpc::pry!(capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_label()).to_str());
             let mut r = results.get();
             if label == "backend" {
-                let cap: darude_wire::introspectable_capnp::introspectable::Client =
+                let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
                     capnp_rpc::new_client(NullCap);
                 r.set_found(true);
                 r.init_cap().set_as_capability(cap.into_client_hook());

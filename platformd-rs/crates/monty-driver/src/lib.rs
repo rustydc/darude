@@ -1105,7 +1105,6 @@ mod tests {
     // Monty resume loop + introspectable dispatch without a real
     // web-fetch grain.
     struct StubWeb;
-    impl darude_wire::persistent_capnp::persistent::Server for StubWeb {}
     impl web_fetch_v1::Server for StubWeb {
         fn fetch(
             &mut self,

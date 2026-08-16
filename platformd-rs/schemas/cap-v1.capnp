@@ -27,9 +27,13 @@ interface Cap {
   # Subsumes Taggable.withTag (attenuate with rights=[] is withTag).
   attenuate @1 (rights :List(Text), tag :Text) -> (cap :Capability);
 
-  # Durability — Persistent.save/forget relocated, same semantics:
-  # the recreate-key probe, sturdy refs, and wakeup policies of
-  # docs/durable-held-caps.md, behind one universal surface.
+  # Durability — THE holder-facing save/forget (stage 4: the old
+  # Persistent mixin is graveyard). save() always returns a real
+  # platform token.
+  #
+  # Sturdy refs and wakeup policies per docs/durable-held-caps.md,
+  # behind one universal surface; the provider-facing recreate probe
+  # is Recreatable.key (restorable.capnp).
   save   @2 () -> (token :Data, policy :P.WakeupPolicy, name :Text);
   forget @3 (token :Data) -> ();
 

@@ -6,24 +6,15 @@
 
 using Intro = import "introspectable.capnp";
 using TextWriter = import "text-writer.capnp".TextWriter;
-using Persistent = import "persistent.capnp".Persistent;
 using Blob = import "blob.capnp".Blob;
 
-# extends(Persistent) lets a grain holding an LlmChatV1 cap call
-# `cap.save()` directly to mint a SturdyRef token, without having to
-# go through BootstrapApi.saveBy(logical). The caretaker handles
-# save in-band — see crates/platformd/src/rpc/caretakers.rs. C++
-# providers and other raw implementations get a default save() that
-# returns "unimplemented"; the grain never invokes save against
-# them directly because the caretaker wraps the provider.
-interface LlmChatV1 extends(Persistent) {
+# Durability and delegation-tagging are membrane surfaces, not part of
+# this interface: any caretaker-wrapped cap answers `cap.v1`'s
+# save/forget (a SturdyRef token) and attenuate (rights subset + tag)
+# — docs/grain-abi-v2.md "Cap". The old extends(Persistent) mixin and
+# Taggable.withTag are graveyard (stage 4).
+interface LlmChatV1 {
   chat @0 (req :Request) -> (resp :Response);
-
-  # Delegation tagging (formerly llm.chat.v1.withTag) now lives on
-  # the generic `Taggable` interface (taggable.capnp): cast any
-  # caretaker-wrapped cap to Taggable and call withTag(tag). The
-  # platform caretaker handles it for every interface uniformly, so
-  # it no longer needs to be declared per-interface here.
 
   # Agentic call: a prompt plus a bag of capabilities the model may
   # use as tools; the provider loops, dispatching each tool_call

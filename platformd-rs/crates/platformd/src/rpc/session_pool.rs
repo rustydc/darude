@@ -551,10 +551,10 @@ mod tests {
                     seen_f.borrow_mut().push((args.is_platform, args.username, args.rights));
                     let mut m: HashMap<String, Box<dyn ClientHook>> = HashMap::new();
                     struct Stub;
-                    impl darude_wire::persistent_capnp::persistent::Server for Stub {}
-                    let c: darude_wire::persistent_capnp::persistent::Client =
+                    impl darude_wire::accept_cap_capnp::accept_cap::Server for Stub {}
+                    let c: darude_wire::accept_cap_capnp::accept_cap::Client =
                         capnp_rpc::new_client(Stub);
-                    m.insert("persistent.v1".into(), c.into_client_hook());
+                    m.insert("accept_cap.v1".into(), c.into_client_hook());
                     m
                 }),
             );
@@ -568,8 +568,8 @@ mod tests {
                 .await
                 .expect("session opens");
             // Session.get pulls a provided cap (and caches the pull).
-            assert!(entry.get("persistent.v1").is_some());
-            assert_eq!(entry.interface_names(), vec!["persistent.v1".to_string()]);
+            assert!(entry.get("accept_cap.v1").is_some());
+            assert_eq!(entry.interface_names(), vec!["accept_cap.v1".to_string()]);
             // A second user needs no new platform channel.
             let bob = PrincipalKey { username: "bob".into(), display_name: String::new() };
             pool.get_or_open("g1", &bob, &[], &starter).await.expect("bob opens");

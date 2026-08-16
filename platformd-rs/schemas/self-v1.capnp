@@ -20,7 +20,7 @@ using Intro = import "introspectable.capnp";
 using Trigger = import "trigger-v1.capnp";
 using Observer = import "observer-v1.capnp";
 
-interface Self extends(Intro.Introspectable) {
+interface Self {
   # Enumerate this principal's authority surface in ONE response — the
   # discovery walk (Broker::held_caps + the platformd interface/rights
   # resolution), partitioned into the two kinds of holding:

@@ -86,9 +86,6 @@ pub mod spawn_capnp {
 pub mod subagent_capnp {
     include!(concat!(env!("OUT_DIR"), "/subagent_capnp.rs"));
 }
-pub mod taggable_capnp {
-    include!(concat!(env!("OUT_DIR"), "/taggable_capnp.rs"));
-}
 pub mod text_writer_capnp {
     include!(concat!(env!("OUT_DIR"), "/text_writer_capnp.rs"));
 }
@@ -161,8 +158,6 @@ pub const SPAWN_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/spawn.schema.bin"));
 pub const SUBAGENT_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/subagent.schema.bin"));
-pub const TAGGABLE_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/taggable.schema.bin"));
 pub const TEXT_WRITER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/text-writer.schema.bin"));
 pub const BYTE_WRITER_SCHEMA: &[u8] =
