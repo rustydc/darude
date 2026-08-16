@@ -19,6 +19,7 @@ fn main() {
         "accept-cap.capnp",
         "blob.capnp",
         "byte-writer.capnp",
+        "agent-notes-v1.capnp",
         "cap-v1.capnp",
         "cap-echo-v1.capnp",
         "change-listener.capnp",

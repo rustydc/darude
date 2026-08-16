@@ -80,6 +80,35 @@ echo "PASS: user principal view — whoami/held/granted from the shared projecti
 REPLY=$(api -X POST -H 'content-type: application/json' \
   --data '{"content":"hello"}' \
   "http://localhost:$PORT/app/$CHAT_ID/api/conversations/c1/send")
+# --- the minimal persona (docs/grain-abi-v2.md "Agents under v2"):
+# the owner sets the persona through the shell (never the grain UI);
+# the agent writes its own pinned notes THROUGH ITS TOOL — the
+# tool-driven memory write landing on the principal row.
+api -X PUT -H 'content-type: application/json' \
+  --data '{"persona":"You are a pirate. Address the crew accordingly."}' \
+  "http://localhost:$PORT/api/instances/$CHAT_ID/profile" >/dev/null \
+  || { echo "FAIL: PUT persona"; exit 1; }
+PROF=$(api "http://localhost:$PORT/api/instances/$CHAT_ID/profile")
+echo "$PROF" | python3 -c "
+import json,sys
+p = json.load(sys.stdin)
+assert p['persona'].startswith('You are a pirate'), p
+assert p['notes'] == '', p
+" || { echo "FAIL: persona round-trip: $PROF"; exit 1; }
+NOTES_REPLY=$(api -X POST -H 'content-type: application/json' \
+  --data '{"content":"!tool notes_write {\"notes\":\"Humor setting: 75%\"}"}' \
+  "http://localhost:$PORT/app/$CHAT_ID/api/conversations/c1/send")
+echo "$NOTES_REPLY" | grep -q "fake-tools" \
+  || { echo "FAIL: notes tool turn: $NOTES_REPLY"; exit 1; }
+PROF=$(api "http://localhost:$PORT/api/instances/$CHAT_ID/profile")
+echo "$PROF" | python3 -c "
+import json,sys
+p = json.load(sys.stdin)
+assert p['notes'] == 'Humor setting: 75%', p
+assert p['persona'].startswith('You are a pirate'), p
+" || { echo "FAIL: notes did not land on the principal row: $PROF"; exit 1; }
+echo "PASS: persona owner-set via shell; agent wrote its notes through the tool"
+
 # basic-chat is multi-user: each user turn is prefixed with the sender's
 # display name (here "Alice") so the model — and the fake echo — see it.
 echo "chat reply: $REPLY"

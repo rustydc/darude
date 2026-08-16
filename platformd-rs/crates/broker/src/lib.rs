@@ -3302,6 +3302,55 @@ impl Broker {
         })
     }
 
+    /// A principal's persona profile: (persona, notes). Both "" when
+    /// no row exists — absence and emptiness are the same fact.
+    pub fn principal_profile(&self, principal_id: &str) -> Result<(String, String)> {
+        self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT persona, notes FROM principal_profiles WHERE principal_id = ?1",
+                params![principal_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or_default())
+        })
+    }
+
+    /// Bytes each persona field may hold. The row keeps the PINNED
+    /// bits only (docs/grain-abi-v2.md scope guard) — the full memory
+    /// apparatus is grain territory, not platform rows.
+    pub const PROFILE_FIELD_MAX: usize = 4096;
+
+    /// Set the OWNER-controlled persona (injected as a system prompt).
+    pub fn set_principal_persona(&self, principal_id: &str, persona: &str) -> Result<()> {
+        self.set_profile_field(principal_id, "persona", persona)
+    }
+
+    /// Set the AGENT-controlled notes ("Humor setting: 75%").
+    pub fn set_principal_notes(&self, principal_id: &str, notes: &str) -> Result<()> {
+        self.set_profile_field(principal_id, "notes", notes)
+    }
+
+    fn set_profile_field(&self, principal_id: &str, field: &str, value: &str) -> Result<()> {
+        if value.len() > Self::PROFILE_FIELD_MAX {
+            anyhow::bail!(
+                "profile {field} exceeds {} bytes — the row holds pinned bits, \
+                 not a memory store",
+                Self::PROFILE_FIELD_MAX
+            );
+        }
+        let now = (self.now)();
+        // field is one of two compile-time literals, never caller data.
+        let sql = format!(
+            "INSERT INTO principal_profiles (principal_id, {field}, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(principal_id) DO UPDATE SET {field} = ?2, updated_at = ?3"
+        );
+        self.db.with(|c| {
+            c.execute(&sql, params![principal_id, value, now])?;
+            Ok(())
+        })
+    }
+
     /// The platform NAME claimed for a capnp type id, if any — newest
     /// claim wins. Used by the membrane to attribute a crossing cap
     /// whose declared field type names a runtime-registered interface
@@ -4880,6 +4929,29 @@ mod tests {
             .find_or_create_attenuated_child(&parent, "carol [agent]", &rights, "chat", "llm")
             .unwrap();
         assert_ne!(other, child);
+    }
+
+    #[test]
+    fn principal_profile_round_trips_and_caps_size() {
+        let b = fresh();
+        // Absent row = empty fields, same fact.
+        assert_eq!(b.principal_profile("agent-1").unwrap(), (String::new(), String::new()));
+        // Owner sets persona; agent sets notes; neither clobbers the other.
+        b.set_principal_persona("agent-1", "You are a pirate.").unwrap();
+        b.set_principal_notes("agent-1", "Humor setting: 75%").unwrap();
+        assert_eq!(
+            b.principal_profile("agent-1").unwrap(),
+            ("You are a pirate.".to_string(), "Humor setting: 75%".to_string())
+        );
+        b.set_principal_persona("agent-1", "You are a ninja.").unwrap();
+        assert_eq!(
+            b.principal_profile("agent-1").unwrap(),
+            ("You are a ninja.".to_string(), "Humor setting: 75%".to_string())
+        );
+        // The row holds pinned bits, not a memory store.
+        let big = "x".repeat(Broker::PROFILE_FIELD_MAX + 1);
+        assert!(b.set_principal_notes("agent-1", &big).is_err());
+        assert!(b.set_principal_persona("agent-1", &big).is_err());
     }
 
     #[test]

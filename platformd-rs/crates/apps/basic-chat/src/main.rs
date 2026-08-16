@@ -729,6 +729,26 @@ impl AppCtx {
         })
     }
 
+    /// The agent's pinned-notes tool (agent_notes.v1): the tool-driven
+    /// memory write, backed by the Principal's profile row — the model
+    /// never sees the Principal API, only this small surface. Present
+    /// only when embodied (there is no row to write otherwise).
+    fn notes_tool(&self) -> Option<StashedCap> {
+        let pc = self.principal_client()?;
+        let notes = AgentNotesImpl { principal: pc };
+        let client: darude_wire::agent_notes_v1_capnp::agent_notes::Client =
+            capnp_rpc::new_client(notes);
+        let (iface_id, schema) = darude_wire::compiled_schema_for_interface("agent_notes.v1")
+            .expect("agent_notes.v1 schema is compiled into darude_wire");
+        Some(StashedCap {
+            cap: client.into_client_hook(),
+            iface_id,
+            label: "notes".into(),
+            schema: schema.to_vec(),
+            pulled: false,
+        })
+    }
+
     /// Source extra tools from the reflective Self handle (self.v1),
     /// migration step 3: "enumerate Self, lower." Each turn we walk the
     /// agent's *held* authority and lower any LEAF-tool cap that isn't
@@ -1127,7 +1147,11 @@ impl AppCtx {
         let expanded = self.expanded_handles(idx_of(conv_id)?);
         // The child may recurse if the platform granted it a spawner
         // of its own (depth-gated in subagent_mgr_tool).
-        let extra: Vec<StashedCap> = self.subagent_mgr_tool().into_iter().collect();
+        let extra: Vec<StashedCap> = self
+            .subagent_mgr_tool()
+            .into_iter()
+            .chain(self.notes_tool())
+            .collect();
         let snapshot = context_snapshot(&self.stash, &extra, &context_msgs, model);
         match send_agent(&llm, &self.stash, &extra, &context_msgs, model, &expanded).await {
             Ok((text, reported_model, _inp, _out, steps)) => {
@@ -1190,6 +1214,7 @@ impl AppCtx {
         let turn_start = std::time::Instant::now();
         let mut context_msgs = self.build_context(&llm, idx).await;
         self.prepend_personality(&rem.user_id, &mut context_msgs);
+        self.prepend_principal_profile(&mut context_msgs).await;
         let model = self.selected_model(&rem.user_id);
         let snapshot = context_snapshot(&self.stash, &[], &context_msgs, &model);
         let expanded = self.expanded_handles(idx);
@@ -1225,6 +1250,46 @@ impl AppCtx {
         }
         if let Err(e) = self.store.set_personality(user_id, personality) {
             tracing::warn!("chat store: set_personality failed: {e}");
+        }
+    }
+
+    /// Prepend the durable persona from the PRINCIPAL row (docs/
+    /// grain-abi-v2.md "Agents under v2"): the owner-set persona as
+    /// the leading system message, the agent's own pinned notes as a
+    /// second one. Read fresh each turn — the row is the truth, and
+    /// an owner edit or a notes-tool write lands on the very next
+    /// turn. No-op when unembodied (no Principal) or both fields are
+    /// empty. Applied to the context the model sees, never the
+    /// stored transcript.
+    async fn prepend_principal_profile(&self, msgs: &mut Vec<Message>) {
+        let Some(pc) = self.principal_client() else { return };
+        let resp = match pc.profile_request().send().promise.await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("principal.profile: {e}");
+                return;
+            }
+        };
+        let Ok(r) = resp.get() else { return };
+        let persona = r
+            .get_persona()
+            .ok()
+            .and_then(|t| t.to_str().ok())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let notes = r
+            .get_notes()
+            .ok()
+            .and_then(|t| t.to_str().ok())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !notes.is_empty() {
+            msgs.insert(0, Message::text("system", format!("Your pinned notes:\n{notes}"), "", ""));
+        }
+        if !persona.is_empty() {
+            msgs.insert(0, Message::text("system", &persona, "", ""));
         }
     }
 
@@ -1432,6 +1497,46 @@ impl AppCtx {
 /// per-method lowering (`lower_method`, which skips methods the
 /// JSON-Schema lowering can't express) — so the panel shows precisely
 /// the tool names the model will see on the next turn.
+/// The in-process agent_notes.v1 server: a thin shim over the
+/// Principal's profile — read echoes both fields, write lands on the
+/// agent-controlled notes only. The Principal cap is the authority;
+/// this just gives it a tool-shaped face.
+struct AgentNotesImpl {
+    principal: darude_wire::grain_v2_capnp::principal::Client,
+}
+
+impl darude_wire::agent_notes_v1_capnp::agent_notes::Server for AgentNotesImpl {
+    fn read(
+        &mut self,
+        _: darude_wire::agent_notes_v1_capnp::agent_notes::ReadParams,
+        mut results: darude_wire::agent_notes_v1_capnp::agent_notes::ReadResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = self.principal.profile_request();
+        Promise::from_future(async move {
+            let resp = req.send().promise.await?;
+            let r = resp.get()?;
+            let mut out = results.get();
+            out.set_persona(r.get_persona()?);
+            out.set_notes(r.get_notes()?);
+            Ok(())
+        })
+    }
+
+    fn write(
+        &mut self,
+        params: darude_wire::agent_notes_v1_capnp::agent_notes::WriteParams,
+        _results: darude_wire::agent_notes_v1_capnp::agent_notes::WriteResults,
+    ) -> Promise<(), capnp::Error> {
+        let notes = pry!(pry!(pry!(params.get()).get_notes()).to_str()).to_string();
+        let mut req = self.principal.update_notes_request();
+        req.get().set_notes(&notes);
+        Promise::from_future(async move {
+            req.send().promise.await?;
+            Ok(())
+        })
+    }
+}
+
 fn stash_tools_json(stash: &Rc<RefCell<Vec<StashedCap>>>) -> serde_json::Value {
     tools_json_from(stash.borrow().iter())
 }
@@ -3466,6 +3571,7 @@ async fn handle(
                 let mut context_msgs = ctx.build_context(&llm, idx).await;
                 // Lead with the user's personality prompt, if any.
                 ctx.prepend_personality(&u.user_id, &mut context_msgs);
+                ctx.prepend_principal_profile(&mut context_msgs).await;
                 // The user's chosen model (empty = upstream default);
                 // the router picks the provider from it.
                 let req_model = ctx.selected_model(&u.user_id);
@@ -3511,6 +3617,11 @@ async fn handle(
                 let mut extra_tools = vec![ctx.self_notify_tool(id, &u)];
                 if let Some(mgr) = ctx.subagent_mgr_tool() {
                     extra_tools.push(mgr);
+                }
+                // The pinned-notes tool (embodied only): the agent's
+                // durable self-configuration write.
+                if let Some(notes) = ctx.notes_tool() {
+                    extra_tools.push(notes);
                 }
                 // Self-discovered leaf tools: caps the agent holds that
                 // aren't already stash tools (docs/self-discovery.md step 3).

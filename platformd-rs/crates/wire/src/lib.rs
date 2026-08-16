@@ -14,6 +14,9 @@
 pub mod accept_cap_capnp {
     include!(concat!(env!("OUT_DIR"), "/accept_cap_capnp.rs"));
 }
+pub mod agent_notes_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/agent_notes_v1_capnp.rs"));
+}
 pub mod cap_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/cap_v1_capnp.rs"));
 }
@@ -122,6 +125,8 @@ pub mod fs_v1_capnp {
 /// their own bridge crates, not here.
 pub const ACCEPT_CAP_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/accept-cap.schema.bin"));
+pub const AGENT_NOTES_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/agent-notes-v1.schema.bin"));
 pub const CAP_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/cap-v1.schema.bin"));
 pub const CAP_ECHO_V1_SCHEMA: &[u8] =
@@ -218,6 +223,7 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
             };
         }
         compiled!("accept_cap.v1", accept_cap_capnp::accept_cap::Client, ACCEPT_CAP_SCHEMA);
+        compiled!("agent_notes.v1", agent_notes_v1_capnp::agent_notes::Client, AGENT_NOTES_V1_SCHEMA);
         compiled!("cap.v1", cap_v1_capnp::cap::Client, CAP_V1_SCHEMA);
         compiled!("cap_echo.v1", cap_echo_v1_capnp::cap_echo::Client, CAP_ECHO_V1_SCHEMA);
         compiled!("change_listener.v1", change_listener_capnp::change_listener::Client, CHANGE_LISTENER_SCHEMA);

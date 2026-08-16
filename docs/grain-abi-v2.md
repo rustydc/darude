@@ -577,11 +577,18 @@ Each corpse, with cause of death:
 - **Saved caps and slots** — should `save()` optionally target a slot
   ("save into tools"), or is unslotted residue + explicit re-offer
   enough? Current lean: the residue is fine.
-- **The persona surface on `Principal`** — the agents section wants
-  read (and self-edit for notes) of the row's persona fields; exact
-  methods (`profile()` / `updateNotes()`?) and the owner-vs-self
-  rights split are undecided until the shell's principal page and
-  agent-core both have a consumer.
+- **The persona surface on `Principal`** — DECIDED, minimal:
+  `profile() -> (persona, notes)` and `updateNotes(notes)` on
+  `Principal`. `persona` is OWNER-controlled (shell PUT
+  /api/instances/:id/profile), injected by the grain as a leading
+  system prompt; `notes` is the agent's own brief pinned text
+  ("Humor setting: 75%"), written through its tool
+  (`agent_notes.v1`, an in-process shim over `updateNotes`). Both
+  small text fields on a `principal_profiles` row, a few KB cap —
+  the memory apparatus stays grain territory. The MEMORY GRAIN's
+  lifecycle is deliberately deferred: until it's obvious, memory is
+  an ordinary grain shared with the agent (tool channel) or wired
+  into a `memory` slot on the chat grain — no platform machinery.
 - **Wedged-grain containment** — sessions-as-objects share one
   connection; if a pathological grain needs per-session isolation
   back, that's a supervisor policy (kill + re-register), not an ABI

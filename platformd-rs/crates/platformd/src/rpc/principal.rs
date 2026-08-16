@@ -238,6 +238,39 @@ impl principal::Server for PrincipalImpl {
 
     // sever @4 / observe @5: deliberately not implemented — see the
     // module note. The default server answers Unimplemented.
+
+    fn profile(
+        &mut self,
+        _: principal::ProfileParams,
+        mut results: principal::ProfileResults,
+    ) -> Promise<(), capnp::Error> {
+        let (persona, notes) = pry!(self
+            .inner
+            .broker
+            .principal_profile(&self.inner.subject_id)
+            .map_err(|e| capnp::Error::failed(format!("principal.profile: {e:#}"))));
+        let mut r = results.get();
+        r.set_persona(&persona);
+        r.set_notes(&notes);
+        Promise::ok(())
+    }
+
+    fn update_notes(
+        &mut self,
+        params: principal::UpdateNotesParams,
+        _results: principal::UpdateNotesResults,
+    ) -> Promise<(), capnp::Error> {
+        let notes = pry!(pry!(pry!(params.get()).get_notes()).to_str()).to_string();
+        // The AGENT's own field; the owner-controlled persona is not
+        // writable from here — the shell edits that.
+        pry!(self
+            .inner
+            .broker
+            .set_principal_notes(&self.inner.subject_id, &notes)
+            .map_err(|e| capnp::Error::failed(format!("principal.updateNotes: {e:#}"))));
+        tracing::info!(principal = %self.inner.subject_id, "principal: notes updated");
+        Promise::ok(())
+    }
 }
 
 /// Boxed-hook constructor for the registration path (grain_v2.rs

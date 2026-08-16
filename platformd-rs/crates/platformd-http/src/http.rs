@@ -4976,6 +4976,58 @@ fn is_owner(state: &AppState, user_id: &str, instance_id: &str) -> bool {
     })
 }
 
+/// GET /api/instances/:id/profile — the grain principal's persona
+/// row, owner-visible (docs/grain-abi-v2.md "Agents under v2": the
+/// owner manages the agent from the shell's principal page without
+/// entering any grain's UI). `persona` is the owner's field; `notes`
+/// is the agent's own, shown read-only here.
+async fn route_api_instance_profile_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin && !is_owner(&state, &user.id, &instance_id) {
+        return err(StatusCode::FORBIDDEN, "not the owner");
+    }
+    match state.broker.principal_profile(&instance_id) {
+        Ok((persona, notes)) => json(
+            StatusCode::OK,
+            serde_json::json!({ "persona": persona, "notes": notes }),
+        ),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ProfileBody {
+    persona: String,
+}
+
+/// PUT /api/instances/:id/profile — set the OWNER-controlled persona
+/// (injected by the grain as a system prompt). The agent's `notes`
+/// field is not writable here — that write is the agent's own act,
+/// through Principal.updateNotes.
+async fn route_api_instance_profile_put(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+    axum::extract::Json(body): axum::extract::Json<ProfileBody>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin && !is_owner(&state, &user.id, &instance_id) {
+        return err(StatusCode::FORBIDDEN, "not the owner");
+    }
+    match state.broker.set_principal_persona(&instance_id, &body.persona) {
+        Ok(()) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
+        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
 /// /api/principal — the logged-in USER's principal view, served by
 /// the SAME projections the capnp Principal answers an embodied grain
 /// with (docs/grain-abi-v2.md, "Principal"): whoami_info, the held
@@ -6484,6 +6536,10 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/volumes/:volume_id/fs/mkdir", post(route_api_volume_fs_mkdir))
         .route("/api/principal", get(route_api_principal))
+        .route(
+            "/api/instances/:id/profile",
+            get(route_api_instance_profile_get).put(route_api_instance_profile_put),
+        )
         .route("/api/capabilities", get(route_api_capabilities))
         .route(
             "/api/capabilities/:cap_id/sever",
