@@ -68,7 +68,7 @@ echo "$LOC" | grep -q "/login?next=" \
 echo "PASS: default link (no anon, no signup) bounces logged-out to /login"
 
 # Anon link mints an anon session + 302s straight to grain.
-FINAL=$(curl -sL -c "$ANON1" -o /dev/null -w "%{http_code} %{url_effective}" "http://localhost:$PORT/shared/$ANON")
+FINAL=$(follow_handoff "$ANON1" "http://localhost:$PORT/shared/$ANON")
 echo "$FINAL" | grep -q "$ACHAT_URL" \
   || { echo "FAIL: anon redirect to grain; got '$FINAL'"; exit 1; }
 echo "PASS: anon link redirects logged-out visitor straight to grain"
@@ -81,7 +81,7 @@ echo "$ANON_WHO" | grep -qE '"shareTag":"guest"' \
 echo "PASS: anonymous visitor has ephemeral handle and inherits the link's tag"
 
 # Second anon visitor gets a different opaque id.
-curl -sL -c "$ANON2" -o /dev/null "http://localhost:$PORT/shared/$ANON"
+follow_handoff "$ANON2" "http://localhost:$PORT/shared/$ANON" > /dev/null
 ANON1_UID=$(echo "$ANON_WHO" | python3 -c "import sys,json;print(json.load(sys.stdin)['userId'])")
 ANON2_UID=$(curl -s -b "$ANON2" "${ACHAT_URL}api/whoami" | python3 -c "import sys,json;print(json.load(sys.stdin)['userId'])")
 [ "$ANON1_UID" != "$ANON2_UID" ] \
@@ -127,7 +127,7 @@ print(m[0]['id'] if m else '')
 ")
 [ -n "$ANON_PARENT" ] || { echo "FAIL: no anon-link parent cap"; exit 1; }
 curl -sf -b "$ACOOK" -X POST "http://localhost:$PORT/api/capabilities/$ANON_PARENT/sever" > /dev/null
-STATUS=$(curl -sL -b "$ANON1" -c "$ANON1" -o /dev/null -w "%{http_code}" "$ACHAT_URL")
+STATUS=$(follow_handoff "$ANON1" "$ACHAT_URL" | cut -d" " -f1)
 [ "$STATUS" = "403" ] || { echo "FAIL: anon1 should be 403 post-revoke, got $STATUS"; exit 1; }
 echo "PASS: revoking the anon link blocks existing visitors"
 

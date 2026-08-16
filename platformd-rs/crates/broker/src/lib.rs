@@ -713,6 +713,12 @@ impl Broker {
     /// Tagged children let callers attribute calls ("alice [agent]")
     /// and are severable independently of the parent. We cache by
     /// (parent, tag) so per-user tagging doesn't spam the DB.
+    ///
+    /// A REVOKED match is returned as-is, never resurrected: holders
+    /// re-tag automatically (basic-chat re-tags whenever its root
+    /// refreshes), so minting a live sibling here would undo the
+    /// revocation on the next call — severing an attribution lane
+    /// must stick until the PARENT grant itself is re-established.
     pub fn find_or_create_tagged_child(
         &self,
         parent_cap_id: &str,
@@ -730,7 +736,7 @@ impl Broker {
             )
             .ok()
         });
-        if let Some((id, None)) = existing {
+        if let Some((id, _)) = existing {
             return Ok(id);
         }
         self.grant_capability(&GrantParams {
@@ -4022,7 +4028,11 @@ mod tests {
     }
 
     #[test]
-    fn tagged_child_remints_after_sever() {
+    fn severed_tagged_child_is_not_resurrected() {
+        // Holders re-tag automatically (a root refresh clears their
+        // tagged cache), so a post-sever remint would silently undo
+        // the revocation — the same key must return the revoked row
+        // and let the caretaker's sever check refuse.
         let b = fresh();
         let parent = grant(&b, None);
         let c1 = b
@@ -4032,7 +4042,7 @@ mod tests {
         let c2 = b
             .find_or_create_tagged_child(&parent, "agent", "s", "o")
             .unwrap();
-        assert_ne!(c1, c2);
+        assert_eq!(c1, c2);
     }
 
     #[test]
