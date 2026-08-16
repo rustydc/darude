@@ -358,6 +358,57 @@ capscript closure lens) and offers it into another grain's tools slot.
 Embodied judgment upstream, mechanical lowering downstream, one grant
 row between them.
 
+## Agents under v2
+
+The agent stack maps onto the ontology without any agent-specific
+platform machinery.
+
+**Subagents are unembodied — structurally blind, not politely
+constrained.** A subagent's authority is its wiring; with no
+`Principal` there is no `held()`, no tree walk, no discovering what
+the parent didn't hand over. Confinement is construction, not prompt
+discipline. Two flavors, one sentence each: an *in-process* subagent
+is a lowering scope inside the parent's grain (no platform object at
+all); a *detached* subagent is an ordinary unembodied grain whose
+`tools` bindings the parent writes at spawn — the pre-boot slot
+wiring the slots section already guarantees. The parent curates at
+delegation time (`Cap.attenuate(rights, tag)`, or a capscript closure
+lens for anything conditional). Embodiment is the explicit
+**escalation dial**: a parent that wants a recursively-delegating
+child spawns an `embodied: true` package, and that trust decision is
+visible as the provisioning of a `Principal` — an auditable act, not
+a prompt nuance.
+
+**The model never sees the `Principal` API; the tool surface is made
+from it.** Pre-turn, the harness reads `held()` (bulk describe,
+atomic) and builds the roster: collapsed entries are `Desc` plus the
+schema doc's first paragraph — cheap tokens, straight from the
+docs-in-the-bytes convention. Mid-turn, *judgment* is tool-shaped: a
+small meta-toolset backed by `Principal`/`Cap` rather than lowered
+from them — `expand_tool(handle)` (promote a collapsed entry to a
+full tool; the existing expandedHandles mechanism, model-driven) and
+eventually `delegate(handle, rights, tag)` (`attenuate` + hand to a
+subagent). Assembly is mechanical and pre-turn; judgment is a visible
+tool call in the transcript AND a row in the platform.
+
+**The principal is the agent; grains are its bodies.** The durable
+persona — system prompt, pinned memory notes, model preference — lives
+on the principal ROW, not in grain state. Consequences: the agent
+survives its bodies (upgrade or replace the chat grain — same
+principal, same tree, same persona: re-embodiment); the owner manages
+it from the shell's principal page without entering any grain's UI;
+and rights split naturally on the row — the owner edits the prompt,
+the agent may edit its own pinned notes (the tool-driven memory write,
+landed on the platform's most durable object). Injection is
+grain-side: agent-core reads its persona via `Principal` at
+conversation start and prepends. Unembodied subagents, having no row
+to read, get their instructions as spawn config from the parent —
+which is right anyway: a subagent's prompt is the parent's
+delegation, not a durable identity. Scope guard: the row holds the
+*pinned* bits as small text fields; the full memory apparatus (delta
+blocks, recall, hooks) stays grain/capscript territory reading and
+writing those fields.
+
 ## The registry: claims, and who may write them
 
 One table: **claims**, keyed `(grain, name) → (interfaceId, bytes,
@@ -526,6 +577,11 @@ Each corpse, with cause of death:
 - **Saved caps and slots** — should `save()` optionally target a slot
   ("save into tools"), or is unslotted residue + explicit re-offer
   enough? Current lean: the residue is fine.
+- **The persona surface on `Principal`** — the agents section wants
+  read (and self-edit for notes) of the row's persona fields; exact
+  methods (`profile()` / `updateNotes()`?) and the owner-vs-self
+  rights split are undecided until the shell's principal page and
+  agent-core both have a consumer.
 - **Wedged-grain containment** — sessions-as-objects share one
   connection; if a pathological grain needs per-session isolation
   back, that's a supervisor policy (kill + re-register), not an ABI
