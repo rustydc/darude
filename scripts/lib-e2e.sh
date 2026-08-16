@@ -216,10 +216,28 @@ print(m[0]['route_url'] if m and m[0].get('route_url') else '')
 "
 }
 
-# GET the grain root with cookies, following redirects, so the cookie jar
-# acquires the subdomain-scoped darude_grain cookie. After this, POSTs
-# to the same grain go through directly.
+# GET the grain root with cookies, walking the handoff dance, so the
+# cookie jar acquires the subdomain-scoped darude_grain cookie. After
+# this, POSTs to the same grain go through directly.
+#
+# Walked MANUALLY (not -L): the platform sets the grain cookie with
+# `Secure` (CHIPS attributes for browser iframing in localhost dev —
+# browsers treat *.localhost as a secure context). curl's plain-http
+# secure-context exception covers only the literal "localhost" host,
+# so it refuses to STORE the cookie for <slug>.localhost and a -L
+# follow loops through /_handoff until CURLE_TOO_MANY_REDIRECTS. We
+# capture the redeem hop's Set-Cookie ourselves and inject it into
+# the jar with the Secure flag cleared.
 warm_grain() {
   local cookie="$1" url="$2"
-  curl -sL -b "$cookie" -c "$cookie" -o /dev/null "$url"
+  local host hop1 hop2 val
+  host=$(printf '%s' "$url" | sed -E 's#^[a-z]+://##; s#[/:].*$##')
+  hop1=$(curl -s -o /dev/null -w '%{redirect_url}' -b "$cookie" -c "$cookie" "$url")
+  [ -n "$hop1" ] || return 0  # no redirect: already warmed
+  hop2=$(curl -s -o /dev/null -w '%{redirect_url}' -b "$cookie" -c "$cookie" "$hop1")
+  [ -n "$hop2" ] || return 0
+  val=$(curl -s -o /dev/null -D - -b "$cookie" "$hop2" | tr -d '\r' \
+    | sed -nE 's/^[Ss]et-[Cc]ookie: darude_grain=([^;]*).*/\1/p' | head -1)
+  [ -n "$val" ] || return 0
+  printf '#HttpOnly_%s\tFALSE\t/\tFALSE\t0\tdarude_grain\t%s\n' "$host" "$val" >> "$cookie"
 }
