@@ -1150,6 +1150,7 @@ mod tests {
                 broker: broker.clone(),
                 holder_instance_id: "holder".into(),
                 authority_cap_id: auth,
+                delivery: None,
             });
             let mut req = deleg.delegate_request();
             req.get().set_token(token_a.as_bytes());

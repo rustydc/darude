@@ -2053,6 +2053,7 @@ async fn route_api_shelf_share_post(
                 _ => return err(StatusCode::BAD_REQUEST, "no such user"),
             };
             shelves::share_shelf(&state.broker, &state.db, &user, &shelf_id, &target, &body.rights)
+                .map(|cap_id| (cap_id, None))
         }
         (None, Some(instance_id)) => shelves::share_shelf_with_grain(
             &state.broker,
@@ -2061,11 +2062,23 @@ async fn route_api_shelf_share_post(
             &shelf,
             instance_id,
             &body.rights,
-        ),
+        )
+        .map(|cap_id| (cap_id, Some(instance_id.clone()))),
         _ => return err(StatusCode::BAD_REQUEST, "pass exactly one of handle / instanceId"),
     };
     match shared {
-        Ok(cap_id) => {
+        Ok((cap_id, grain_target)) => {
+            // A share to a GRAIN is a direct mint the HTTP layer can't
+            // route — hand it to the supervisor to slot-target (bind
+            // into a matching declared slot + push the slotBound diff,
+            // else wake the grain so its stash pull sees it).
+            // Fire-and-forget: the row is already the durable delivery.
+            if let (Some(target), Some(tx)) = (grain_target, state.supervisor_tx.as_ref()) {
+                let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::SlotTargetGrant {
+                    cap_id: cap_id.clone(),
+                    target,
+                });
+            }
             state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
             json(StatusCode::OK, serde_json::json!({ "ok": true, "capabilityId": cap_id }))
         }

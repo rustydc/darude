@@ -182,6 +182,13 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                             broker: self.sup.broker.clone(),
                             holder_instance_id: grain_id.to_string(),
                             authority_cap_id: cap.id.clone(),
+                            delivery: Some(crate::rpc::delegate::DeliveryCtx {
+                                db: self.sup.broker.db(),
+                                sessions: self.sup.sessions.clone(),
+                                starter: std::rc::Rc::new(super::SupervisorStarter {
+                                    sup: self.sup.clone(),
+                                }),
+                            }),
                         });
                     out.push(crate::rpc::session_pool::RequiredCap {
                         logical,

@@ -355,6 +355,11 @@ impl SelfImpl {
                         broker: self.broker.clone(),
                         holder_instance_id: self.subject_id.clone(),
                         authority_cap_id: auth,
+                        delivery: Some(super::delegate::DeliveryCtx {
+                            db: self.db.clone(),
+                            sessions: self.sessions.clone(),
+                            starter: self.starter.clone(),
+                        }),
                     });
                 c.into_client_hook()
             }

@@ -443,6 +443,83 @@ pub async fn offer_cap(
     Ok(())
 }
 
+/// Slot-target a DIRECT grant mint (a shelf share to a grain, a
+/// delegation) after the fact — the stage-2 graveyard tail closing:
+/// those paths mint their row without knowing the target's slots, so
+/// this routes the row's interface against the target's declared slots
+/// (auto-route only — there is no user in the loop to pick), stamps
+/// `logical` on the row, and pushes the slotBound diff / evicts exactly
+/// like a powerbox offer. When nothing matches (or several typed slots
+/// tie), the row stays an unslotted stash grant and the target is woken
+/// so pull-on-read views converge promptly either way.
+///
+/// Best-effort by design: the row is already the durable delivery; this
+/// only decides where it lands and makes the landing live. Returns the
+/// chosen slot, None for the stash.
+pub async fn slot_target_grant(
+    cap_id: &str,
+    target: &str,
+    db: &Db,
+    broker: &Arc<Broker>,
+    sessions: std::rc::Rc<SessionPool>,
+    starter: std::rc::Rc<dyn super::lazy_provider::InstanceStarter>,
+) -> Result<Option<String>> {
+    let row = broker
+        .get_capability(cap_id)?
+        .ok_or_else(|| anyhow!("slot-target: grant row {cap_id} vanished"))?;
+    let Some(iface) = row.offer_interface.clone().filter(|i| !i.is_empty()) else {
+        // No recorded interface — nothing to route by; stash it is.
+        return Ok(None);
+    };
+    let rights: Vec<String> = serde_json::from_str(&row.rights_json).unwrap_or_default();
+    let label = row
+        .offer_label
+        .clone()
+        .filter(|l| !l.is_empty())
+        .unwrap_or_else(|| iface.clone());
+    // Manifest slots when the target has a readable manifest (a user
+    // subject doesn't — its runtime claims, if any, still route), plus
+    // the runtime slot claims. ONLY `many:` slots are eligible: a
+    // direct mint accumulating into a collection slot is safe, but
+    // auto-displacing a SINGULAR binding (a delegated llm.chat.v1
+    // silently rewiring a chat's model backend) is a rewiring nobody
+    // asked for — that stays a user-driven powerbox move. A singular
+    // match falls back to the stash.
+    let mut candidates = read_manifest_for_instance(db, target)
+        .map(|m| matching_slots(&m.grain, &iface))
+        .unwrap_or_default();
+    merge_slot_claims(
+        &mut candidates,
+        broker.list_slot_claims(target).unwrap_or_default(),
+        &iface,
+    );
+    candidates.retain(|c| c.many);
+    // Auto-route; ambiguity (>1 typed slot) is a stash fallback here,
+    // not an error — a direct mint has no user to ask.
+    let chosen = route_offer(None, &candidates, &rights, &iface).unwrap_or(None);
+    let Some(slot) = chosen else {
+        // Unslotted: wake the target so its stash pull sees the grant.
+        if let Err(e) = sessions.get_or_open_platform(target, &starter).await {
+            tracing::warn!(target = %target, "slot-target: wake target: {e}");
+        }
+        return Ok(None);
+    };
+    broker.bind_slot(cap_id, &slot)?;
+    if sessions.is_v2(target) {
+        if let Err(e) =
+            push_slot_bound(cap_id, &slot, &label, db, broker, &sessions, &starter, target).await
+        {
+            tracing::warn!(target = %target, slot = %slot, "slot-target slotBound push: {e}");
+        }
+        sessions.evict_grain(target);
+    }
+    tracing::info!(
+        target = %target, iface = %iface, slot = %slot,
+        "direct mint slot-targeted (shelf share / delegation)"
+    );
+    Ok(Some(slot))
+}
+
 /// Best-effort slotBound push to a running ABI v2 grain: mint the
 /// same session-bound caretaker the next registration snapshot (or a
 /// Self.held pull) would deliver for this grant row, and hand it over
@@ -613,6 +690,136 @@ fn read_manifest_from_source_url(source_url: &str) -> Result<Manifest> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // A direct mint (shelf share / delegation shape: unslotted row,
+    // offer_interface recorded) lands in the target's declared untyped
+    // `many:` slot via slot_target_grant — and a typed match displaces
+    // a singular slot's old binding without severing it.
+    #[test]
+    fn slot_target_grant_binds_direct_mints() {
+        use darude_broker::{Broker, GrantParams, SlotClaim};
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let db = darude_broker::Db::memory().unwrap();
+            let broker = std::sync::Arc::new(Broker::new(db.clone()).unwrap());
+            let sessions = std::rc::Rc::new(SessionPool::new(std::env::temp_dir()));
+            let starter: std::rc::Rc<dyn super::super::lazy_provider::InstanceStarter> =
+                std::rc::Rc::new(super::super::lazy_provider::NoopStarter);
+            // The target declares an untyped many "tools" slot and a
+            // typed singular "llm" slot at runtime (no manifest staged —
+            // slot claims alone must route).
+            broker
+                .record_slot_claim("agent", &SlotClaim {
+                    name: "tools".into(),
+                    interface: String::new(),
+                    rights: Vec::new(),
+                    many: true,
+                    doc: String::new(),
+                })
+                .unwrap();
+            broker
+                .record_slot_claim("agent", &SlotClaim {
+                    name: "llm".into(),
+                    interface: "llm.chat.v1".into(),
+                    rights: Vec::new(),
+                    many: false,
+                    doc: String::new(),
+                })
+                .unwrap();
+
+            // 1. A shelf-share-shaped mint (shelves.v1, no typed match)
+            // falls into the untyped many slot.
+            let shelf_cap = broker
+                .grant_capability(&GrantParams {
+                    subject_id: "agent".into(),
+                    object_id: "shelf-1".into(),
+                    rights: vec!["view".into()],
+                    parent_id: None,
+                    logical: None,
+                    display_tag: Some("shelf-share".into()),
+                    offerer_username: None,
+                    offer_label: Some("agent tools".into()),
+                    offer_interface: Some("shelves.v1".into()),
+                })
+                .unwrap();
+            let chosen = slot_target_grant(
+                &shelf_cap, "agent", &db, &broker, sessions.clone(), starter.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(chosen.as_deref(), Some("tools"));
+            let row = broker.get_capability(&shelf_cap).unwrap().unwrap();
+            assert_eq!(row.logical.as_deref(), Some("tools"));
+
+            // 2. A delegation-shaped mint whose interface matches only
+            // the typed SINGULAR slot must NOT auto-displace its
+            // binding — a direct mint rewiring a chat's llm backend is
+            // a change nobody asked for. It falls into the untyped
+            // many slot instead (the tool channel), and the old
+            // binding stays put.
+            let old = broker
+                .grant_capability(&GrantParams {
+                    subject_id: "agent".into(),
+                    object_id: "old-provider".into(),
+                    rights: vec![],
+                    parent_id: None,
+                    logical: Some("llm".into()),
+                    display_tag: None,
+                    offerer_username: None,
+                    offer_label: None,
+                    offer_interface: Some("llm.chat.v1".into()),
+                })
+                .unwrap();
+            let deleg = broker
+                .grant_capability(&GrantParams {
+                    subject_id: "agent".into(),
+                    object_id: "new-provider".into(),
+                    rights: vec![],
+                    parent_id: None,
+                    logical: None,
+                    display_tag: None,
+                    offerer_username: None,
+                    offer_label: None,
+                    offer_interface: Some("llm.chat.v1".into()),
+                })
+                .unwrap();
+            let chosen = slot_target_grant(
+                &deleg, "agent", &db, &broker, sessions.clone(), starter.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(chosen.as_deref(), Some("tools"), "singular slots are powerbox-only");
+            let old_row = broker.get_capability(&old).unwrap().unwrap();
+            assert_eq!(old_row.logical.as_deref(), Some("llm"), "singular binding untouched");
+
+            // 3. No matching slot (interface nothing declares, typed
+            // slots not applicable): the row stays a stash grant.
+            let stray = broker
+                .grant_capability(&GrantParams {
+                    subject_id: "loner".into(),
+                    object_id: "x".into(),
+                    rights: vec![],
+                    parent_id: None,
+                    logical: None,
+                    display_tag: None,
+                    offerer_username: None,
+                    offer_label: None,
+                    offer_interface: Some("web.fetch.v1".into()),
+                })
+                .unwrap();
+            let chosen =
+                slot_target_grant(&stray, "loner", &db, &broker, sessions, starter)
+                    .await
+                    .unwrap();
+            assert_eq!(chosen, None);
+            let row = broker.get_capability(&stray).unwrap().unwrap();
+            assert_eq!(row.logical, None);
+        });
+    }
 
     fn slot(logical: &str, rights: &[&str]) -> MatchingSlot {
         MatchingSlot {

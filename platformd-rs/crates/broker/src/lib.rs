@@ -1077,6 +1077,21 @@ impl Broker {
         })
     }
 
+    /// Stamp a slot binding onto an existing grant row — the inverse of
+    /// `unbind_slot`. Used to slot-target a DIRECT mint (a shelf share,
+    /// a delegation) after the fact: the row was minted unslotted by a
+    /// path that doesn't know the target's slots, and the routing layer
+    /// binds it once it has decided where it lands.
+    pub fn bind_slot(&self, capability_id: &str, logical: &str) -> Result<()> {
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE capabilities SET logical = ?2 WHERE id = ?1",
+                params![capability_id, logical],
+            )?;
+            Ok(())
+        })
+    }
+
     /// Ancestor-walk bound for the chain walks that still walk
     /// (`observer_for`, `effective_egress_scope`). Real delegation
     /// chains are a handful of hops; anything near this depth is a

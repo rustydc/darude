@@ -98,6 +98,14 @@ pub enum SupervisorCmd {
         rights: Option<Vec<String>>,
         respond: oneshot::Sender<Result<(), String>>,
     },
+    /// Slot-target a DIRECT grant mint after the fact (a shelf share to
+    /// a grain — the mint happened in the HTTP layer, which has no slot
+    /// machinery): auto-route the row's interface into a matching
+    /// declared slot on the target and push the slotBound diff, or wake
+    /// the target so its stash pull sees the grant. Fire-and-forget —
+    /// the row is already the durable delivery; this only makes the
+    /// landing live. Runs on the LocalSet (session pool is !Send).
+    SlotTargetGrant { cap_id: String, target: String },
     /// Attach an Observer to a grant (docs/audit.md). Validates that
     /// `observer_instance` exports `observer.v1`, mints a durable SturdyRef
     /// for it chained under `cap_id` (so severing the grant tears down the

@@ -337,6 +337,28 @@ async fn run() -> Result<()> {
                         .map_err(|e| e.to_string());
                         let _ = respond.send(result);
                     }
+                    state::SupervisorCmd::SlotTargetGrant { cap_id, target } => {
+                        // Fire-and-forget: the row is the durable
+                        // delivery; routing + the slotBound push only
+                        // make it land live. Detached so a slow wake
+                        // never blocks the command loop.
+                        let db = sup.db();
+                        let broker = sup.broker();
+                        let sessions = sup.sessions();
+                        let starter: std::rc::Rc<dyn rpc::InstanceStarter> =
+                            std::rc::Rc::new(supervisor::SupervisorStarter {
+                                sup: sup.clone(),
+                            });
+                        tokio::task::spawn_local(async move {
+                            if let Err(e) = rpc::offer::slot_target_grant(
+                                &cap_id, &target, &db, &broker, sessions, starter,
+                            )
+                            .await
+                            {
+                                tracing::warn!(target = %target, "slot-target grant: {e}");
+                            }
+                        });
+                    }
                     state::SupervisorCmd::AttachObserver {
                         cap_id,
                         observer_instance,

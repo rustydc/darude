@@ -525,11 +525,19 @@ and attenuation are **explicit acts on one grant's own vocabulary**:
 Sweep status: staged, in coupling order, now that the fleet is v2.
 Stage 1 LANDED — `RebindRequires` is dead (renamed `EvictSessions`,
 evict-only; announce evicts directly on the LocalSet; the v1 eager
-re-handshake deleted). Stage 2 LANDED with one noted tail: DIRECT
-grant mints (shelf shares to a grain, delegations, spawn deliveries)
-don't route through the offer path yet, so they emit no slot diff —
-consumers cover them with pull-on-read views + per-turn pulls until
-those deliveries become slot-targeted like everything else. Stage 3
+re-handshake deleted). Stage 2 LANDED; its noted tail — DIRECT
+grant mints emitting no slot diff — is CLOSED: shelf shares to a
+grain and delegations now slot-target after the mint
+(`offer::slot_target_grant`: auto-route the row's interface against
+the target's declared slots, stamp `logical`, push the slotBound diff
+/ evict, else wake the target for its stash pull). Only `many:` slots
+are eligible — a direct mint accumulating into a collection slot is
+safe, but auto-displacing a SINGULAR binding (a delegated llm
+silently rewiring a chat's backend) stays a user-driven powerbox
+move. Spawn deliveries need no diff: slot grants land before the
+child boots (the registration snapshot carries them) and the parent
+receives its child cap in the spawn result itself. Pull-on-read views
+remain as reconciliation, not the delivery. Stage 3
 LANDED — the v1 handshake + session.sock are deleted end to end: the
 runtime's `serve_sessions_at` listener and `SessionBootstrap` server
 are gone (`serve_grain` hard-errors without `DARUDE_PLATFORM_SOCKET`),
