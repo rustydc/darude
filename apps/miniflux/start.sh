@@ -15,7 +15,8 @@
 #      patched build trusts X-Darude-Username (AUTH_PROXY_HEADER) on BOTH
 #      the web UI and the /v1 API, and DARUDE_PROXY_USER pins every
 #      authenticated session to that one account.
-#   3. miniflux-bridge serves session.sock for capnp miniflux.v1,
+#   3. miniflux-bridge registers the capnp miniflux.v1 surface over
+#      $DARUDE_PLATFORM_SOCKET,
 #      stamping the pinned account on every REST call (cap-holders
 #      operate on the grain's one feed list); read vs write comes from
 #      the grant's rights, enforced in the bridge.
@@ -219,9 +220,9 @@ done
 
 # --- 3. launch miniflux-bridge ---
 # Launched LAST, after Postgres init + migrations + the constant account —
-# it binds $DARUDE_SESSION_SOCKET (the miniflux.v1 capnp surface), so
-# session.sock appearing is the platform's readiness signal AND the
-# template build's seal trigger: "ready" means the DB is fully migrated and
+# it dials $DARUDE_PLATFORM_SOCKET and registers (the miniflux.v1 capnp
+# surface), so its registerGrain call is the platform's readiness signal AND
+# the template build's seal trigger: "ready" means the DB is fully migrated and
 # the cluster is up. No separate marker file.
 "$MINIFLUX_BRIDGE" &
 BRIDGE_PID=$!

@@ -146,7 +146,8 @@ echo "outline: packed img.tar"
 
 # --- 6. build the state template (the migrated Postgres cluster) -------------
 # Boots the grain capless+egressless, runs initdb + the 291-migration chain, and
-# seals state/ once outline-bridge binds session.sock (readiness = provisioned).
+# seals state/ once outline-bridge registers over platform.sock (readiness =
+# provisioned).
 # Deployment instances clone it and skip the migration chain. Per-instance
 # secrets are minted into run/ at boot, never sealed.
 PLATFORMD="$REPO_ROOT/platformd-rs/target/release/platformd"

@@ -58,6 +58,90 @@ use futures::StreamExt;
 use serde_json::{json, Value};
 
 const DEFAULT_MAX_STEPS: u32 = 8;
+
+/// Bounded-retry HTTP send for the provider grains (feature
+/// `http-retry`). One transient upstream hiccup — a 429, a 529
+/// overloaded, a dropped connection — used to discard a whole agent
+/// turn's accumulated tool work; both providers route their outbound
+/// POSTs through here instead.
+#[cfg(feature = "http-retry")]
+pub mod http_retry {
+    use std::time::Duration;
+
+    use anyhow::{anyhow, Result};
+
+    const MAX_ATTEMPTS: u32 = 4;
+    const BASE_DELAY: Duration = Duration::from_secs(1);
+    /// Ceiling on any single wait, including a server-sent Retry-After.
+    const MAX_DELAY: Duration = Duration::from_secs(30);
+
+    /// Statuses worth retrying: rate limits (429), request
+    /// timeout/conflict (408/409), and server-side failures (5xx —
+    /// including Anthropic's 529 overloaded).
+    fn transient(status: reqwest::StatusCode) -> bool {
+        matches!(status.as_u16(), 408 | 409 | 429) || status.is_server_error()
+    }
+
+    /// The numeric (delay-seconds) form of Retry-After. The HTTP-date
+    /// form is rare from these APIs; fall back to our own backoff.
+    fn retry_after(res: &reqwest::Response) -> Option<Duration> {
+        let secs =
+            res.headers().get("retry-after")?.to_str().ok()?.trim().parse::<u64>().ok()?;
+        Some(Duration::from_secs(secs))
+    }
+
+    /// Send the request `build` produces, retrying transient failures
+    /// (connection errors and 408/409/429/5xx) with exponential
+    /// backoff, honoring a numeric Retry-After when the server sends
+    /// one. Returns the success-status response; a terminal failure
+    /// keeps the providers' established error shape
+    /// (`"<label> <status>: <body prefix>"`). Retries happen strictly
+    /// before any response body is consumed, so streaming callers never
+    /// see a half-delivered stream replayed.
+    pub async fn send_with_retry(
+        label: &str,
+        build: impl Fn() -> reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response> {
+        let mut delay = BASE_DELAY;
+        for attempt in 1..=MAX_ATTEMPTS {
+            let last = attempt == MAX_ATTEMPTS;
+            match build().send().await {
+                Ok(res) if res.status().is_success() => return Ok(res),
+                Ok(res) => {
+                    let status = res.status();
+                    let wait = retry_after(&res).unwrap_or(delay).min(MAX_DELAY);
+                    let text = res.text().await.unwrap_or_default();
+                    let err = anyhow!(
+                        "{label} {}: {}",
+                        status,
+                        text.chars().take(500).collect::<String>()
+                    );
+                    if last || !transient(status) {
+                        return Err(err);
+                    }
+                    tracing::warn!(
+                        "{label} {status} (attempt {attempt}/{MAX_ATTEMPTS}); retrying in {wait:?}"
+                    );
+                    tokio::time::sleep(wait).await;
+                }
+                Err(e) => {
+                    // A builder error (bad URL/header) can't improve on
+                    // retry; anything else is the network layer.
+                    if last || e.is_builder() {
+                        return Err(anyhow!("{label} request: {e}"));
+                    }
+                    tracing::warn!(
+                        "{label} request error (attempt {attempt}/{MAX_ATTEMPTS}): {e}; \
+                         retrying in {delay:?}"
+                    );
+                    tokio::time::sleep(delay).await;
+                }
+            }
+            delay = (delay * 2).min(MAX_DELAY);
+        }
+        unreachable!("loop returns on the last attempt")
+    }
+}
 const CAP_REF_PREFIX: &str = "cap://";
 const BLOB_REF_PREFIX: &str = "blob://";
 /// Schema id of `introspectable.OpaqueCap`. When the model passes a
@@ -967,7 +1051,22 @@ async fn run_loop(
     }
 
     if st.final_text.is_empty() && st.error_text.is_empty() {
-        st.error_text = format!("exceeded maxSteps ({})", st.max_steps);
+        // Step exhaustion is a soft landing, not a dead turn: surface
+        // the model's most recent text plus a note instead of
+        // discarding the whole turn's tool work behind an error. The
+        // step trace still records everything that ran.
+        let last_text = st.conversation.iter().rev().find_map(|t| match t {
+            Turn::Assistant { text, .. } if !text.is_empty() => Some(text.clone()),
+            _ => None,
+        });
+        let note = format!(
+            "[hit the step limit ({}) before finishing — reply to continue]",
+            st.max_steps
+        );
+        st.final_text = match last_text {
+            Some(t) => format!("{t}\n\n{note}"),
+            None => note,
+        };
     }
 }
 

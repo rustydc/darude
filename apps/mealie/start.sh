@@ -19,10 +19,10 @@
 #      from the shell as the right person, no Mealie login page. (We don't
 #      declare `port:` in the manifest precisely so we can bind http.sock
 #      ourselves here.)
-#   3. mealie-bridge serves session.sock for capnp mealie.v1, as the same
-#      ONE household account (MEALIE_USERNAME / MEALIE_PASSWORD, seeded
-#      below). Launched LAST; session.sock appearing IS the platform's
-#      readiness signal.
+#   3. mealie-bridge registers the capnp mealie.v1 surface over
+#      $DARUDE_PLATFORM_SOCKET, as the same ONE household account
+#      (MEALIE_USERNAME / MEALIE_PASSWORD, seeded below). Launched LAST;
+#      its registerGrain call IS the platform's readiness signal.
 #
 # Authority: no platform secrets. EGRESS is a feature — Mealie's httpx
 # honors the HTTPS_PROXY the supervisor injects, so importRecipeUrl /
@@ -69,9 +69,9 @@ fi
 #
 # The key lands in a 911-owned SUBDIR, not run/ itself: the bridge + sso
 # (uid 0) must still create their sockets in run/, and this grain's root
-# has no CAP_DAC_OVERRIDE — chowning all of run/ to 911 would EPERM the
-# session.sock bind (found live; the template build died exactly there).
-RUN_DIR="$(dirname "${DARUDE_SESSION_SOCKET:-/darude/run/session.sock}")"
+# has no CAP_DAC_OVERRIDE — chowning all of run/ to 911 would EPERM their
+# socket binds (found live; the template build died exactly there).
+RUN_DIR="${DARUDE_RUN_DIR:-/darude/run}"
 mkdir -p "$RUN_DIR/mealie-priv"
 chown "${PUID:-911}:${PGID:-911}" "$RUN_DIR/mealie-priv"
 # Both of Mealie's generated signing keys: .secret (JWT) and
@@ -162,7 +162,7 @@ export MEALIE_UPSTREAM="127.0.0.1:9000"
 "$SSO" &
 SSO_PID=$!
 
-# --- 3. launch mealie-bridge (binds $DARUDE_SESSION_SOCKET, the agent API) ---
+# --- 3. launch mealie-bridge (registers over $DARUDE_PLATFORM_SOCKET, the agent API) ---
 "$BRIDGE" &
 BRIDGE_PID=$!
 

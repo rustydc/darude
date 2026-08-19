@@ -42,7 +42,8 @@ rights: [read, write]
 # Pre-built state (the migrated Postgres cluster) sealed at package-build time
 # and cloned per instance, so deployment instances skip the 291-migration chain.
 # This is correct now that outline-bridge provides outline.v1: readiness is
-# session.sock, which the bridge binds LAST (after migrations + Outline is up),
+# its registerGrain call, which the bridge makes LAST (after migrations +
+# Outline is up),
 # so "Ready" means "fully provisioned" and the seal captures a migrated DB — not
 # the half-migrated DB an http.sock seal would have. Per-instance secrets
 # (SECRET_KEY/UTILS_SECRET) live in run/, never sealed (docs/grain-templates.md).
@@ -73,7 +74,7 @@ routes:
     type: http
 
 # outline.v1: a Rust sidecar (platformd-rs/crates/apps/outline-bridge, launched
-# last by start.sh) serves the capnp surface on session.sock. Per session it
+# last by start.sh) registers the capnp surface over platform.sock. Per session it
 # mints an Outline token via the grain's own /auth/proxy route (the same trusted-
 # header path the browser uses) and calls /api/* as the principal. The grant's
 # rights select the read/write split — a read-only cap rejects createDocument /

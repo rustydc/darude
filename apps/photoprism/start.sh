@@ -57,7 +57,8 @@ export PHOTOPRISM_SITE_URL="${DARUDE_GRAIN_URL:-http://localhost:$PORT}/"
 # Keep background indexing polite on a shared single node.
 export PHOTOPRISM_WORKERS="${PHOTOPRISM_WORKERS:-2}"
 
-# photoprism-bridge sidecar: serves session.sock for capnp photoprism.v1
+# photoprism-bridge sidecar: registers the capnp photoprism.v1 surface
+# over $DARUDE_PLATFORM_SOCKET (registration = readiness)
 # (search/fetch/upload/albums through the broker). Optional, the rustpad
 # pattern — without the binary the grain still serves HTTP fine, it just
 # doesn't provide the capnp surface. It reads PHOTOPRISM_IMPORT_PATH

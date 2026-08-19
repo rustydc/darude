@@ -14,15 +14,15 @@ forward-auth.
                                               │ X-Darude-Username: <handle>
                                               │ (platformd's proxy injects on every UI request)
                                               │
-   agent / other grain ──capnp──> session.sock <──── grist-bridge
+   agent / other grain ──capnp──> platformd ──platform.sock──> grist-bridge
                                                       │  X-Darude-Username: <handle>
                                                       └──http──> grist:8484
 ```
 
 * **grist** — upstream `grist-core` server, listens on
   `127.0.0.1:8484`. Single-org, single-doc per grain.
-* **grist-bridge** — capnp ↔ REST. Serves `grist.v1` on
-  `session.sock`. Per session it freezes the principal handle
+* **grist-bridge** — capnp ↔ REST. Registers `grist.v1` over the grain's `platform.sock`
+  (dial-out; registration = readiness). Per session it freezes the principal handle
   and sets `X-Darude-Username` on every outbound REST call.
 * **socat** — UDS↔TCP bridge for the HTTP UI route.
 

@@ -1,10 +1,13 @@
 // Grain-side runtime helpers.
 //
-// Every grain serves a `SessionBootstrap` listener on
-// `DARUDE_SESSION_SOCKET`; platformd dials per (principal, rights)
-// and the handshake delivers both directions (requires from
-// platformd → grain, provides from grain → platformd). See the
-// `sessions` module for the helper that wraps that loop and the
+// ABI v2 (docs/grain-abi-v2.md): a grain with a capnp surface DIALS
+// the platform-bound UDS at `DARUDE_PLATFORM_SOCKET` when its init is
+// done and calls `Bootstrap.registerGrain` — the register call
+// arriving IS readiness. Slot wiring comes back in the registration
+// response (plus slotBound/slotRevoked diffs); sessions are objects
+// platformd creates over that one registered connection (initSession
+// per principal/rights, Session.get pulls the provides). See the
+// `sessions` module for the helpers that wrap that flow and the
 // `introspect` module for the OpaqueCap receive-side dispatcher.
 
 /// Introspectable-cap dispatch: load an interface's schema at runtime
@@ -35,9 +38,9 @@ pub mod tool_names;
 pub mod json_value;
 pub mod multiface;
 
-/// Grain-side SessionBootstrap server. Listens on
-/// `DARUDE_SESSION_SOCKET` and runs an RpcSystem per accepted
-/// connection, calling a grain-supplied factory to build the
+/// Grain-side ABI v2 machinery: dial `DARUDE_PLATFORM_SOCKET`,
+/// register, then serve `initSession` over the registered
+/// connection — calling a grain-supplied factory to build the
 /// per-session provides from a `SessionContext`.
 pub mod sessions;
 

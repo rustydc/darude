@@ -59,7 +59,7 @@ consumer TCP → egress-bridge → egress.sock ┬─ (no route) → platform fo
 
 The provider serves `egress-out.sock` inside its own sandbox; under
 `--host-uds=all` that's a host-visible socket (the same mechanism as
-`session.sock`, which the grain binds and the host connects to). The
+`http.sock`, which the grain binds and the host connects to). The
 splice re-dials the provider socket **per connection**, so a provider
 restart is transparent to already-launched consumers, and a provider
 that's down simply fails that connection — the consumer gets **no egress
@@ -142,7 +142,7 @@ live (no restart) lets the connection proceed past the filter. `GET
 /api/egress` returns the provider + the per-grain route the shell
 dropdown reads. (The gVisor `--host-uds=all` passthrough that lets a
 provider grain bind a host-visible `egress-out.sock` is the same
-mechanism as `session.sock`.)
+mechanism as `http.sock`.)
 
 ## v1 scope / honest edges
 

@@ -46,7 +46,7 @@ rights: [read, write]
 # mealie-sso with the `mealie.access_token` cookie stamped and /api
 # authenticated via the injected Bearer, persists SQLite at
 # /darude/state/mealie/mealie.db across stop + wake-on-HTTP, and the
-# bridge binds session.sock. First-boot findings now baked in: start.sh
+# bridge registers over platform.sock. First-boot findings now baked in: start.sh
 # re-states the image ENV the platform doesn't apply (PRODUCTION etc.),
 # chowns the state dir for the uid-911 drop, CAP_KILL is granted for the
 # cross-uid liveness probe, and ready_secs covers the Alembic first boot.
@@ -81,7 +81,7 @@ routes:
 # package-generic end to end) is sealed at PACKAGE-BUILD time into the
 # `template/` dir (build.sh runs `platformd build-state-template`);
 # deployment instances clone it and boot in seconds. Readiness is
-# session.sock (the bridge, launched LAST by start.sh), so the seal
+# the bridge's registerGrain call (launched LAST by start.sh), so the seal
 # captures a fully migrated DB. The entropy residual — Mealie's
 # JWT-signing key — is never in the template at all: start.sh points
 # DATA_DIR/.secret at a run/ file (never sealed, empty per clone), so no

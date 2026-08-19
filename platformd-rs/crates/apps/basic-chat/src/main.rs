@@ -295,6 +295,8 @@ struct UserPrefs {
     selected_model: String,
     /// Recently-used model ids, most recent first.
     recent_models: Vec<String>,
+    /// Agent step budget per turn (0 = provider default).
+    max_steps: u32,
 }
 
 /// Store key for the shared conversation space. All conversations,
@@ -440,9 +442,10 @@ impl AppCtx {
         let personality = self.store.get_personality(user_id).unwrap_or_default();
         let (selected_model, recent_models) =
             self.store.get_model_prefs(user_id).unwrap_or_default();
+        let max_steps = self.store.get_max_steps(user_id).unwrap_or_default();
         self.prefs.borrow_mut().insert(
             user_id.to_string(),
-            UserPrefs { personality, selected_model, recent_models },
+            UserPrefs { personality, selected_model, recent_models, max_steps },
         );
     }
 
@@ -682,14 +685,14 @@ impl AppCtx {
     /// Build the per-turn `self_notify` mint tool, bound to the conversation +
     /// user a fired reminder should replay into. Vended as an OpaqueCap tool
     /// alongside the user's stashed caps (see the send handler).
-    fn self_notify_tool(&self, conv_id: &str, u: &HeaderUser) -> StashedCap {
+    fn self_notify_tool(&self, conv_id: &str, user_id: &str, user_name: &str) -> StashedCap {
         let fire: Rc<dyn notify::SelfFire> = Rc::new(ChatFire { app: self.clone() });
         let sn = notify::SelfNotifyImpl {
             store: self.store.clone(),
             fire,
             conversation_id: conv_id.to_string(),
-            user_id: u.user_id.clone(),
-            user_name: u.display_name.clone(),
+            user_id: user_id.to_string(),
+            user_name: user_name.to_string(),
         };
         let client: self_notify::Client = capnp_rpc::new_client(sn);
         let (iface_id, schema) = darude_wire::compiled_schema_for_interface("self_notify.v1")
@@ -774,6 +777,31 @@ impl AppCtx {
             return Vec::new();
         };
         Self::lower_self_tools(&sc, &stashed).await
+    }
+
+    /// The full per-turn extras set: the self_notify mint bound to
+    /// (conversation, user), the subagent manager, the pinned-notes
+    /// tool, and the self-discovered leaf caps. Every user-facing
+    /// agent turn — the JSON send, the SSE streaming send, and a
+    /// fired-trigger re-entry — draws from here, so the model's
+    /// authority doesn't depend on which door the turn came through.
+    /// (A fired turn without self_notify couldn't re-arm its own
+    /// watch, which made every subscription one-shot.)
+    async fn agent_extra_tools(
+        &self,
+        conv_id: &str,
+        user_id: &str,
+        user_name: &str,
+    ) -> Vec<StashedCap> {
+        let mut extra = vec![self.self_notify_tool(conv_id, user_id, user_name)];
+        if let Some(mgr) = self.subagent_mgr_tool() {
+            extra.push(mgr);
+        }
+        if let Some(notes) = self.notes_tool() {
+            extra.push(notes);
+        }
+        extra.extend(self.tools_from_self().await);
+        extra
     }
 
     /// The provisioned Principal as a typed client, if this grain is
@@ -1153,7 +1181,9 @@ impl AppCtx {
             .chain(self.notes_tool())
             .collect();
         let snapshot = context_snapshot(&self.stash, &extra, &context_msgs, model);
-        match send_agent(&llm, &self.stash, &extra, &context_msgs, model, &expanded).await {
+        // Subagent runs keep the provider's default step budget — the
+        // parent's own budget rides its own turns, not the child's.
+        match send_agent(&llm, &self.stash, &extra, &context_msgs, model, &expanded, 0).await {
             Ok((text, reported_model, _inp, _out, steps)) => {
                 let idx = idx_of(conv_id)?;
                 let reply = Message::assistant(text.as_str(), reported_model, turn_start);
@@ -1216,9 +1246,18 @@ impl AppCtx {
         self.prepend_personality(&rem.user_id, &mut context_msgs);
         self.prepend_principal_profile(&mut context_msgs).await;
         let model = self.selected_model(&rem.user_id);
-        let snapshot = context_snapshot(&self.stash, &[], &context_msgs, &model);
+        // The fired turn gets the same extras as a user-driven one —
+        // above all self_notify, so the model can re-arm the watch or
+        // set a follow-up instead of every subscription being one-shot.
+        let extra_tools = self
+            .agent_extra_tools(&conv_id, &rem.user_id, &rem.user_name)
+            .await;
+        let snapshot = context_snapshot(&self.stash, &extra_tools, &context_msgs, &model);
         let expanded = self.expanded_handles(idx);
-        match send_agent(&llm, &self.stash, &[], &context_msgs, &model, &expanded).await {
+        let max_steps = self.max_steps(&rem.user_id);
+        match send_agent(&llm, &self.stash, &extra_tools, &context_msgs, &model, &expanded, max_steps)
+            .await
+        {
             Ok((text, reported_model, _inp, _out, steps)) => {
                 let reply = Message::assistant(text.as_str(), reported_model, turn_start);
                 let mi = self.push_message(idx, reply.clone());
@@ -1307,6 +1346,21 @@ impl AppCtx {
     /// The user's selected model id (empty = upstream default).
     fn selected_model(&self, user_id: &str) -> String {
         self.prefs.borrow().get(user_id).map(|s| s.selected_model.clone()).unwrap_or_default()
+    }
+
+    /// The user's agent step budget (0 = provider default).
+    fn max_steps(&self, user_id: &str) -> u32 {
+        self.prefs.borrow().get(user_id).map(|s| s.max_steps).unwrap_or_default()
+    }
+
+    /// Persist a new step budget and update the in-memory cache.
+    fn set_max_steps(&self, user_id: &str, max_steps: u32) {
+        if let Some(state) = self.prefs.borrow_mut().get_mut(user_id) {
+            state.max_steps = max_steps;
+        }
+        if let Err(e) = self.store.set_max_steps(user_id, max_steps) {
+            tracing::warn!("chat store: set_max_steps failed: {e}");
+        }
     }
 
     /// Set the user's selected model, persisting alongside its recents.
@@ -2176,6 +2230,7 @@ async fn send_agent(
     messages: &[Message],
     model: &str,
     expanded: &[String],
+    max_steps: u32,
 ) -> Result<(String, String, u32, u32, Vec<Step>), String> {
     // Prior turns' attachments replay by reference (SeedBlob); only the
     // newest message's ride inline.
@@ -2201,9 +2256,10 @@ async fn send_agent(
             oc.reborrow().init_cap().set_as_capability(sc.cap.add_ref());
         }
         write_expanded_handles(&mut req_b, expanded);
-        // Default model + leave temperature/maxSteps unset (provider
-        // applies its defaults).
+        // Leave temperature unset (provider default); maxSteps is the
+        // user's step budget (0 = provider default).
         req_b.set_temperature(f32::NAN);
+        req_b.set_max_steps(max_steps);
     }
     let resp = req.send().promise.await.map_err(|e| e.to_string())?;
     let r = resp.get().map_err(|e| e.to_string())?;
@@ -2808,6 +2864,8 @@ fn start_streaming_send(
             }
             write_expanded_handles(&mut req_b, &expanded);
             req_b.set_temperature(f32::NAN);
+            // The user's step budget (0 = provider default).
+            req_b.set_max_steps(ctx_done.max_steps(&user_id_done));
         }
         req.get().set_sink(sink);
         req.get().set_events(events);
@@ -3244,7 +3302,10 @@ async fn handle(
     if method == Method::GET && path == "/api/settings" {
         return Ok(json_resp(
             StatusCode::OK,
-            &serde_json::json!({ "personality": ctx.personality(&u.user_id) }),
+            &serde_json::json!({
+                "personality": ctx.personality(&u.user_id),
+                "maxSteps": ctx.max_steps(&u.user_id),
+            }),
         ));
     }
     if method == Method::PUT && path == "/api/settings" {
@@ -3258,15 +3319,22 @@ async fn handle(
         #[derive(Deserialize)]
         struct SettingsBody {
             personality: Option<String>,
+            #[serde(rename = "maxSteps")]
+            max_steps: Option<u32>,
         }
-        let personality = serde_json::from_slice::<SettingsBody>(&body_bytes)
-            .ok()
-            .and_then(|s| s.personality)
-            .unwrap_or_default();
+        let body = serde_json::from_slice::<SettingsBody>(&body_bytes).unwrap_or(SettingsBody {
+            personality: None,
+            max_steps: None,
+        });
+        let personality = body.personality.unwrap_or_default();
         ctx.set_personality(&u.user_id, &personality);
+        // Step budget: 0 (or absent) = provider default, capped so a
+        // typo can't grant an unbounded loop.
+        let max_steps = body.max_steps.unwrap_or_default().min(100);
+        ctx.set_max_steps(&u.user_id, max_steps);
         return Ok(json_resp(
             StatusCode::OK,
-            &serde_json::json!({ "personality": personality }),
+            &serde_json::json!({ "personality": personality, "maxSteps": max_steps }),
         ));
     }
 
@@ -3568,8 +3636,8 @@ async fn handle(
                 // body was consumed), switch from JSON to SSE. The
                 // chat HTML opts in; e2e doesn't.
                 if wants_stream {
-                    let extra_tools: Vec<StashedCap> =
-                        ctx.subagent_mgr_tool().into_iter().collect();
+                    let extra_tools =
+                        ctx.agent_extra_tools(id, &u.user_id, &u.display_name).await;
                     let snapshot =
                         context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model);
                     let expanded = ctx.expanded_handles(idx);
@@ -3596,30 +3664,22 @@ async fn handle(
                 // every handshake, so the plain chat() fallback was
                 // unreachable — it survives only as summarize()'s
                 // deliberate tool-free call.
-                //
-                // Per-turn extras: the self_notify mint tool, bound to
-                // THIS conversation + user (the model can mint a durable
-                // callback and hand it to any sink, e.g. outline.watch),
-                // and the subagent manager when the grain holds a
-                // spawner.
-                let mut extra_tools = vec![ctx.self_notify_tool(id, &u)];
-                if let Some(mgr) = ctx.subagent_mgr_tool() {
-                    extra_tools.push(mgr);
-                }
-                // The pinned-notes tool (embodied only): the agent's
-                // durable self-configuration write.
-                if let Some(notes) = ctx.notes_tool() {
-                    extra_tools.push(notes);
-                }
-                // Self-discovered leaf tools: caps the agent holds that
-                // aren't already stash tools (docs/self-discovery.md step 3).
-                extra_tools.extend(ctx.tools_from_self().await);
+                let extra_tools =
+                    ctx.agent_extra_tools(id, &u.user_id, &u.display_name).await;
                 let snapshot =
                     context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model);
                 let expanded = ctx.expanded_handles(idx);
-                let (text, model, inp, out, steps) =
-                    match send_agent(&llm, &ctx.stash, &extra_tools, &context_msgs, &req_model, &expanded)
-                        .await
+                let max_steps = ctx.max_steps(&u.user_id);
+                let (text, model, inp, out, steps) = match send_agent(
+                    &llm,
+                    &ctx.stash,
+                    &extra_tools,
+                    &context_msgs,
+                    &req_model,
+                    &expanded,
+                    max_steps,
+                )
+                .await
                     {
                         Ok(r) => r,
                         Err(msg) => {

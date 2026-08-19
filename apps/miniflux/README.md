@@ -14,7 +14,7 @@ being a footnote and becomes the whole point.
                                               │ X-Darude-Username: <handle>
                                               │ (platformd's proxy injects on every UI request)
                                               │
-   agent / other grain ──capnp──> session.sock <──── miniflux-bridge
+   agent / other grain ──capnp──> platformd ──platform.sock──> miniflux-bridge
                                                       │  X-Darude-Username: <handle>
                                                       └──http──> miniflux:8080
                                                                     │
@@ -30,8 +30,8 @@ being a footnote and becomes the whole point.
 * **postgres** — bundled in the grain (Miniflux is Postgres-only), on a
   Unix socket under `/darude/state`. initdb on first launch; the data
   dir persists across hibernation.
-* **miniflux-bridge** — capnp ↔ REST. Serves `miniflux.v1` on
-  `session.sock`. Stamps the pinned `miniflux` account on `X-Darude-Username`
+* **miniflux-bridge** — capnp ↔ REST. Registers `miniflux.v1` over the grain's `platform.sock`
+  (dial-out; registration = readiness). Stamps the pinned `miniflux` account on `X-Darude-Username`
   for every call (cap-holders act on the grain's one feed list) and
   enforces read-vs-write from the grant's rights.
 * **socat** — UDS↔TCP bridge for the HTTP UI route. Same trick `memos`,

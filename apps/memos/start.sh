@@ -23,7 +23,8 @@ PORT=5230
 
 mkdir -p /darude/state
 
-# capnp sidecar (memos.v1): serves session.sock, stamps X-Darude-Username on
+# capnp sidecar (memos.v1): registers over $DARUDE_PLATFORM_SOCKET
+# (registration = readiness), stamps X-Darude-Username on
 # each REST call to 127.0.0.1:5230. Optional — the HTTP UI works without it; we
 # just don't vend the capnp surface. It connects lazily, so order doesn't matter.
 if [ -x "$MEMOS_BRIDGE" ]; then

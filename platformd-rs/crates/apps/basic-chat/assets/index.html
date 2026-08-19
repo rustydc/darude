@@ -347,6 +347,11 @@
     <label for="personalityInput">Personality &amp; custom instructions</label>
     <textarea id="personalityInput" placeholder="e.g. Be concise and a little witty. Explain what you're about to do before using a tool."></textarea>
     <div class="srow">
+      <label for="maxStepsInput">Step budget</label>
+      <input id="maxStepsInput" type="number" min="0" max="100" step="1" style="width:5em" />
+      <span class="hint">Max tool-using steps per turn (0 = default). Raise it for longer research/coding turns.</span>
+    </div>
+    <div class="srow">
       <button id="savePersonality">save</button>
       <span class="hint">Sent as a leading system message on every turn. The system's own capability briefing is always included too.</span>
       <span class="muted" id="settingsMsg"></span>
@@ -377,6 +382,7 @@
   const settingsBtn = document.getElementById("settingsBtn");
   const settingsPanel = document.getElementById("settings");
   const personalityInput = document.getElementById("personalityInput");
+  const maxStepsInput = document.getElementById("maxStepsInput");
   const savePersonality = document.getElementById("savePersonality");
   const settingsMsg = document.getElementById("settingsMsg");
   const modelSelect = document.getElementById("modelSelect");
@@ -444,6 +450,7 @@
         input.disabled = true; sendBtn.disabled = true;
         input.placeholder = "read-only access";
         personalityInput.disabled = true; savePersonality.disabled = true;
+        maxStepsInput.disabled = true;
         modelSelect.disabled = true; attachBtn.disabled = true;
       }
     } catch {
@@ -1467,6 +1474,7 @@
     try {
       const s = await (await fetch("/api/settings")).json();
       personalityInput.value = s.personality || "";
+      maxStepsInput.value = s.maxSteps || 0;
     } catch {}
   }
 
@@ -1592,7 +1600,10 @@
       const r = await fetch("/api/settings", {
         method: "PUT",
         headers: { "content-type": "application/json" },
-        body: JSON.stringify({ personality: personalityInput.value }),
+        body: JSON.stringify({
+          personality: personalityInput.value,
+          maxSteps: Math.max(0, Math.min(100, parseInt(maxStepsInput.value, 10) || 0)),
+        }),
       });
       settingsMsg.textContent = r.ok ? "saved ✓" : "save failed";
     } catch {

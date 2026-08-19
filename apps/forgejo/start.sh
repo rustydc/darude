@@ -18,7 +18,8 @@
 #      reconciles their repo collaborator role from the trusted
 #      X-Darude-Permissions header (read grant → read collaborator, write
 #      → write), so a darude grain-share becomes a real repo grant.
-#   3. forgejo-bridge serves session.sock for capnp forgejo.v1, stamping
+#   3. forgejo-bridge registers the capnp forgejo.v1 surface over
+#      $DARUDE_PLATFORM_SOCKET (Bootstrap.registerGrain), stamping
 #      the CALLING session's handle + rights on every API call (real
 #      authorship; read/write from the grant, enforced by Forgejo's ACL +
 #      a read-only guard in the bridge).
@@ -82,9 +83,9 @@ desired_root_url() {
 # Per-instance secrets live in the RUN dir, NOT state — so they are never
 # sealed into the state template and never shared across clones. app.ini
 # (which IS in state, and IS templated) references them via *_URI; each
-# instance regenerates its own on first boot. RUN dir = the dir that holds
-# the session socket (a per-instance, never-sealed bind mount).
-RUN_DIR="$(dirname "${DARUDE_SESSION_SOCKET:-/darude/run/session.sock}")"
+# instance regenerates its own on first boot. RUN dir = the per-instance,
+# never-sealed bind mount for sockets and derived secrets.
+RUN_DIR="${DARUDE_RUN_DIR:-/darude/run}"
 SECRET_KEY_FILE="$RUN_DIR/forgejo-secret-key"
 INTERNAL_TOKEN_FILE="$RUN_DIR/forgejo-internal-token"
 
@@ -314,11 +315,11 @@ if ! curl -fsS -H "X-Darude-Username: $NS_USER" \
 fi
 
 # --- 7. launch forgejo-bridge ---
-# This binds $DARUDE_SESSION_SOCKET (the capnp forgejo.v1 surface) and is
-# launched LAST, after migrate + the namespace admin + the grain repo are
-# all in place. session.sock appearing is therefore the platform's
-# readiness signal AND the template build's seal trigger: "ready" means
-# "fully provisioned." No separate marker file.
+# This dials $DARUDE_PLATFORM_SOCKET and registers (the capnp forgejo.v1
+# surface) and is launched LAST, after migrate + the namespace admin + the
+# grain repo are all in place. Its registerGrain call is therefore the
+# platform's readiness signal AND the template build's seal trigger:
+# "ready" means "fully provisioned." No separate marker file.
 "$FORGEJO_BRIDGE" &
 BRIDGE_PID=$!
 

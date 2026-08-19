@@ -15,7 +15,8 @@ rights: [read, write]
 # Memos serves TCP-only (Go net/http) on 127.0.0.1:5230. We declare
 # `port: 5230`, so the platform runs the grain behind the static ingress
 # bridge that binds $DARUDE_HTTP_SOCKET and forwards to it — no socat, no
-# /sbin/ip (the same path ttyd + rustpad use). memos-bridge owns session.sock.
+# /sbin/ip (the same path ttyd + rustpad use). memos-bridge registers the
+# capnp surface over platform.sock.
 #
 # Packaging: a self-contained OCI image (runtime: image), built daemonlessly
 # by fetch.sh -> scripts/pack-app-image.sh from host artifacts (the Go binary
@@ -39,18 +40,9 @@ routes:
 # auto-provisioned as a memos user on first touch.
 api: memos.v1
 
-# Memos stores all state under /darude/state; no external service.
-# The admin token (bootstrap secret) is stashed by start.sh under
-# /darude/state/.admin-token after first launch.
-secrets:
-  - id: admin-token
-    description: |
-      Memos host-user access token. Created on first launch (start.sh
-      registers the seed admin via memos' /api/v1/users endpoint and
-      mints a long-lived token). The memos-bridge reads it from
-      DARUDE_MEMOS_ADMIN_TOKEN to auto-provision per-session users
-      and mint their per-user tokens.
-
+# Memos stores all state under /darude/state; no external service and
+# no bootstrap secret: the bridge fronts memos in host-user mode
+# (identity rides the proxy headers), so there is no admin token.
 
 requires:
   # The reflective self-discovery handle: the pull-first watch re-arm

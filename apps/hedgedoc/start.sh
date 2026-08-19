@@ -47,8 +47,9 @@ export TMPDIR="$STATE_DIR/tmp"   # HedgeDoc's tmpPath defaults to os.tmpdir()
 # the state template, so clones don't share a cookie-forging key. The run
 # dir persists per instance (only a fresh clone starts without one), so
 # generate-if-absent lets cookies survive a restart; a clone mints its own
-# on first boot. RUN dir = the dir holding the session socket.
-RUN_DIR="$(dirname "${DARUDE_SESSION_SOCKET:-/darude/run/session.sock}")"
+# on first boot. RUN dir = the per-instance, never-sealed bind mount for
+# sockets and derived secrets.
+RUN_DIR="${DARUDE_RUN_DIR:-/darude/run}"
 mkdir -p "$RUN_DIR"
 SECRET_FILE="$RUN_DIR/session.secret"
 if [ ! -s "$SECRET_FILE" ]; then
@@ -131,9 +132,9 @@ done
 
 # Launch the hedgedoc-bridge sidecar. The umzug migrations ran during
 # app.js boot and the port is up by now, so it can mint its connect.sid
-# and open the socket.io connection. It serves the hedgedoc.v1 capnp
-# surface on DARUDE_SESSION_SOCKET — and because it binds that socket LAST,
-# after migrations, session.sock appearing is the platform's readiness
+# and open the socket.io connection. It registers the hedgedoc.v1 capnp
+# surface over DARUDE_PLATFORM_SOCKET — and because it registers LAST,
+# after migrations, its registerGrain call is the platform's readiness
 # signal AND the template build's seal trigger ("ready" = provisioned), so
 # no separate marker file is needed. Optional — if the binary's missing the
 # editor grain still serves HTTP fine; we just don't provide the capnp

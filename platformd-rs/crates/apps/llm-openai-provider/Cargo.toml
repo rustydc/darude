@@ -14,7 +14,7 @@ path = "src/main.rs"
 
 [dependencies]
 base64 = "0.22"
-agent-core = { path = "../../agent-core", package = "darude-agent-core" }
+agent-core = { path = "../../agent-core", package = "darude-agent-core", features = ["http-retry"] }
 darude-runtime = { path = "../../runtime" }
 darude-wire = { path = "../../wire" }
 capnp.workspace = true

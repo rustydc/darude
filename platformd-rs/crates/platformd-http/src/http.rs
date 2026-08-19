@@ -635,11 +635,20 @@ async fn route_login_post(
         Ok(None) => None,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let authed = match &found {
-        Some((_, hash)) => verify_password(&body.password, hash),
-        None => {
-            verify_password(&body.password, dummy_password_hash());
-            false
+    // scrypt at these parameters is tens of milliseconds of pure CPU
+    // (seconds on a debug build) — run it on the blocking pool, never
+    // inline on the single-threaded runtime, or every login stalls all
+    // grain RPC, SSE, and proxying for the duration.
+    let authed = {
+        let password = body.password.clone();
+        let hash = match &found {
+            Some((_, hash)) => hash.clone(),
+            None => dummy_password_hash().to_string(),
+        };
+        let user_exists = found.is_some();
+        match tokio::task::spawn_blocking(move || verify_password(&password, &hash)).await {
+            Ok(ok) => ok && user_exists,
+            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
         }
     };
     let Some((u, _)) = found.filter(|_| authed) else {

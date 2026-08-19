@@ -17,7 +17,7 @@ photoprism awaits its first live run. Remaining: a GC sweep for
 superseded shipped templates and an admin surface.
 
 This note is the single source of truth for the template feature **and**
-the one startup flow it rides on (readiness, the `http.sock`/`session.sock`
+the one startup flow it rides on (readiness, the `http.sock`/`platform.sock`
 split, and where per-instance secrets live). It supersedes the earlier
 `grain-init-simplification.md`.
 
@@ -67,8 +67,8 @@ story (below):
 
 Since the generic-ownership change, grains are **owner-agnostic by
 platform rule**: no platform identity reaches a grain's environment at
-spawn (identity is per-request headers and the per-session handshake
-`Principal`, rights come from the grant). That makes the catalog's
+spawn (identity is per-request headers and the per-session
+`initSession` principal, rights come from the grant). That makes the catalog's
 boot scripts package-generic end to end — miniflux's entire first boot
 (initdb, migrations, the constant account) is template phase. And the
 scripts are already idempotent first-boot-or-not (miniflux gates on
@@ -103,8 +103,8 @@ per instance, a generate-if-absent secret survives restarts; because a
 clone's `run/` starts empty, each clone mints its own.
 
 This dissolves the only hard part of templating. There is no tension
-with "no per-instance authority before the handshake": that rule forbids
-the *platform* from delivering instance **authority** pre-handshake. A
+with "no per-instance authority before registration": that rule forbids
+the *platform* from delivering instance **authority** pre-registration. A
 grain **self-generating** per-instance **entropy** into `run/` at boot is
 local randomness, not platform-delivered authority, and is fine.
 
@@ -114,9 +114,9 @@ A naive "boot one instance fully, copy its state dir" risks stamping
 one instance's private material into every clone. The platform closes
 the *identity* half structurally: grains are owner-agnostic (no platform
 identity in a grain's environment, ever), and the template build runs
-**capless and egressless** — **no** session bootstrap (no `requires`
-caps delivered) and **no** egress proxy socket, regardless of the
-manifest. Per-instance authority is then not "supposed to be" absent
+**capless and egressless** — **no** caps delivered (no grant rows exist
+for the synthetic build instance) and **no** egress proxy socket,
+regardless of the manifest. Per-instance authority is then not "supposed to be" absent
 from templates — it is *unavailable* to the build by construction, the
 same way a no-egress grain doesn't "promise" not to use the network.
 
@@ -226,9 +226,9 @@ supervisor boot path, sealing the result into the package
    (Nothing identity-shaped needs withholding — grains never receive
    platform identity at spawn.)
 2. Wait for the grain's normal **readiness** signal (next section). For
-   an RPC grain that is `session.sock`, bound *last*, after first-boot
-   provisioning — so "ready" means "fully provisioned," and is the seal
-   trigger with no separate marker. Builds get a 180s readiness budget
+   an RPC grain that is its `registerGrain` call, made *last*, after
+   first-boot provisioning — so "ready" means "fully provisioned," and is
+   the seal trigger with no separate marker. Builds get a 180s readiness budget
    (provisioning can exceed the normal 30s, e.g. grist).
 3. Stop through the **hibernation path** (SIGTERM + grace). A SIGKILL
    escalation aborts the build, and sealing additionally requires the
@@ -256,32 +256,34 @@ so clones boot without WAL recovery). So `template:` asserts a
 No `template:` declaration → no template, cold boot every time — today's
 behavior, byte-for-byte, for every existing package.
 
-## Readiness: grain-authoritative, `session.sock` bound last
+## Readiness: grain-authoritative, register last
 
 Readiness is what the build seals on and what gates HTTP (next section),
 so it must mean "actually, fully ready" — not "a socket appeared early."
-The rule:
+The rule (docs/grain-abi-v2.md):
 
-> A grain that serves RPC signals readiness by binding `session.sock` —
-> its handshake listener — which it binds **last**, after first-boot
-> provisioning. The supervisor marks the instance `Ready` on
-> `session.sock` appearance. `http.sock` is **not** consulted for an RPC
-> grain's readiness. A pure-HTTP grain with no cap surface keeps
-> `http.sock` as its only readiness signal.
+> A grain that serves RPC signals readiness by dialing the
+> platform-bound `$DARUDE_PLATFORM_SOCKET` and calling
+> `Bootstrap.registerGrain` — which it does **last**, after first-boot
+> provisioning. The register call arriving marks the instance `Ready`
+> (for a grain that also serves HTTP, gated on `http.sock` being bound
+> too). `http.sock` alone is **not** readiness for an RPC grain. A
+> pure-HTTP grain with no cap surface keeps `http.sock` as its only
+> readiness signal.
 
 This is already how the bridged apps behave: each launches its in-grain
-bridge (which binds `session.sock`) as the *last* step of `start.sh`,
+bridge (which dials and registers) as the *last* step of `start.sh`,
 after the provisioning curls — forgejo after repo creation, grist after
 the doc bootstrap, miniflux after Postgres init + migrations, hedgedoc
-after the umzug migrations. So `session.sock` appearing is already
-grain-authoritative; keying readiness off it (and *not* off the
-early-bound `http.sock`) is what makes "ready" honest with no separate
-provisioning marker.
+after the umzug migrations. So registration is already
+grain-authoritative — the grain declares readiness by performing it, at
+exactly the moment it is true — which is what makes "ready" honest with
+no separate provisioning marker.
 
 (Caveat: this couples an RPC grain's readiness to its bridge actually
-binding `session.sock`. The bridges are bundled in the packaged images,
-so this holds in deployment; a dev build missing the bridge binary would
-never reach `Ready`.)
+registering. The bridges are bundled in the packaged images, so this
+holds in deployment; a dev build missing the bridge binary would never
+reach `Ready`.)
 
 ## `http.sock` is a data plane; HTTP is proxied only while `Ready`
 
@@ -290,7 +292,7 @@ three of a kind:
 
 | socket | binds | dials | role |
 |---|---|---|---|
-| `session.sock` | grain / in-grain bridge | platformd, per session | **control plane** — handshake (= readiness + seal trigger), caps, RPC |
+| `platform.sock` | platformd, pre-spawn | grain / in-grain bridge, once, at init-done | **control plane** — `registerGrain` (= readiness + seal trigger), sessions, caps, RPC |
 | `http.sock` | grain, or the static ingress bridge | platformd reverse-proxy | **data plane** — browser bytes |
 | `egress.sock` | platformd (forward proxy) | grain's egress bridge | **outbound plane** — the grain's only network path |
 
@@ -306,18 +308,18 @@ invariant that makes that early bind safe is in the HTTP dispatch path:
 No deadlock: grains self-provision over **loopback** (grist's doc
 bootstrap is `curl 127.0.0.1:8484`, forgejo's repo create is
 `curl 127.0.0.1:3000`), not through the platform's `http.sock`, so
-gating the platform proxy on `session.sock` readiness never blocks the
-provisioning chain. Pure-HTTP grains are unaffected: with no
-`session.sock`, `Ready` resolves to `http.sock` for them.
+gating the platform proxy on registration readiness never blocks the
+provisioning chain. Pure-HTTP grains are unaffected: with no capnp
+surface, `Ready` resolves to `http.sock` for them.
 
-### Why not snapshot an ordinary start "before the handshake"?
+### Why not snapshot an ordinary start "before registration"?
 
 The zero-contract version of this idea — start the grain normally and
-capture state just before the session handshake, on the theory that
-everything per-instance arrives only with the handshake — fails on two
+capture state just before it registers, on the theory that everything
+per-instance arrives only with the registration snapshot — fails on two
 facts:
 
-- **The handshake boundary excludes only caps.** App-generated secrets
+- **The registration boundary excludes only caps.** App-generated secrets
   land in `state/` during boot, before readiness, with no platform
   involvement. (The `state/`-vs-`run/` rule is what now keeps those out
   of the template, rather than trying to time a capture around them.)
@@ -327,7 +329,7 @@ facts:
 
 The build above is the repaired form of the same instinct: withhold the
 caps instead of outracing them, and capture only after a clean stop.
-Readiness (`session.sock`, bound last) is the seal *trigger*; the clean
+Readiness (registration, performed last) is the seal *trigger*; the clean
 SIGTERM stop is the *capture* — those are deliberately separate.
 
 ## Worked examples
@@ -337,7 +339,7 @@ SIGTERM stop is the *capture* — those are deliberately separate.
 Zero secret handling needed. miniflux's entire boot is package-generic:
 `initdb`, Postgres up, `createdb`, migrations, and `CREATE_ADMIN` for the
 constant `miniflux` account. The build runs the ordinary script to
-readiness — `miniflux-bridge` binds `session.sock` last, after Postgres
+readiness — `miniflux-bridge` registers last, after Postgres
 is up and migrated — then SIGTERM; the cleanup trap stops Postgres
 cleanly; seal. An instance's first boot finds `PG_VERSION` and skips
 `initdb`, Postgres starts without recovery, migrations are a version
@@ -415,7 +417,7 @@ new cross-grain channel.
    that cannot move a secret out of `state/` either shares it
    deliberately (justified per app — forgejo's analysis above) or needs a
    seal-time scrub; neither requires an app-side build branch.
-5. **`http.sock` is proxied only while `Ready`** (= `session.sock` for
+5. **`http.sock` is proxied only while `Ready`** (= registration for
    RPC grains). Early/whenever `http.sock` binding never exposes a
    half-provisioned grain.
 6. **Missing template fails loudly** at install — no silent cold-boot

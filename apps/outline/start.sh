@@ -16,9 +16,10 @@
 #      worker + cron) on 127.0.0.1:3000. The static ingress bridge (manifest
 #      `port: 3000`) binds $DARUDE_HTTP_SOCKET and forwards to it, websocket
 #      upgrades included.
-#   5. launch outline-bridge LAST — it binds session.sock for the outline.v1
-#      capnp surface, so its appearance is readiness (and the template seal
-#      trigger), meaning "fully provisioned".
+#   5. launch outline-bridge LAST — it dials $DARUDE_PLATFORM_SOCKET and
+#      registers the outline.v1 capnp surface, so its registerGrain call is
+#      readiness (and the template seal trigger), meaning "fully
+#      provisioned".
 #
 # Auth: SSO is off (no provider env set); the bundled `proxy` plugin trusts the
 # X-Darude-* identity headers and find-or-creates the matching Outline user in
@@ -121,7 +122,7 @@ done
 # pub/sub. Nothing in Outline does new URL(REDIS_URL), so a bare path is safe.
 # Redis runs as the grain's uid 0, so the socket it owns is reachable by Outline
 # (uid 0) with no perm dance. --save '' / --appendonly no => nothing on disk.
-RUN_DIR="$(dirname "${DARUDE_SESSION_SOCKET:-/darude/run/session.sock}")"
+RUN_DIR="${DARUDE_RUN_DIR:-/darude/run}"
 mkdir -p "$RUN_DIR"
 REDIS_SOCK="$RUN_DIR/redis.sock"
 redis-server --unixsocket "$REDIS_SOCK" --port 0 \
@@ -200,10 +201,10 @@ done
 echo "outline: up (pg=$PG_PID redis=$REDIS_PID server=$SERVER_PID) on :$PORT" >&2
 
 # --- 7. launch outline-bridge LAST -------------------------------------------
-# It binds $DARUDE_SESSION_SOCKET for the outline.v1 capnp surface. Because it's
-# launched after migrations + Outline is up, session.sock appearing is the
-# platform's readiness signal AND the template-build seal trigger ("ready" =
-# fully provisioned). Per session it mints an Outline token via /auth/proxy on
+# It dials $DARUDE_PLATFORM_SOCKET and registers the outline.v1 capnp surface.
+# Because it's launched after migrations + Outline is up, its registerGrain
+# call is the platform's readiness signal AND the template-build seal trigger
+# ("ready" = fully provisioned). Per session it mints an Outline token via /auth/proxy on
 # loopback (Outline is up by now). Optional: if the binary is missing the HTTP UI
 # still works; we just don't provide outline.v1.
 BRIDGE="$APP/bin/outline-bridge"

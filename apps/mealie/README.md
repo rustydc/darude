@@ -3,7 +3,7 @@
 [Mealie](https://mealie.io) packaged as a darude grain: the upstream OCI
 image (Python/FastAPI backend + Vue SPA behind Caddy, SQLite) plus a small
 static Rust **bridge** (`mealie-bridge`) that exposes a `mealie.v1` capnp
-interface over the grain's session socket.
+interface (registered over the grain's platform.sock).
 
 ## Why it's here — the "shared grocery list" grain
 
@@ -133,7 +133,7 @@ patch to validate — there's nothing patched).
 
 Boots and runs end-to-end under the default gVisor image tier: install →
 launch → ready, SPA + authenticated API through `mealie-sso`, SQLite
-persisted across stop + wake-on-HTTP, bridge on `session.sock`. Both
+persisted across stop + wake-on-HTTP, bridge registered. Both
 first-boot questions this section used to track are answered **yes**:
 
 1. **Data-dir / SQLite persistence — confirmed.** The DB lands at
@@ -175,7 +175,7 @@ Two more live findings, baked in:
   pydantic settings hard-require `PRODUCTION`, so `start.sh` re-states the
   needed image env (`PRODUCTION`, `MEALIE_HOME`, venv `PATH`, …).
 - **First boot outlives the 30s readiness window.** The Alembic migration
-  chain runs ~35s before the bridge binds `session.sock`; the manifest
+  chain runs ~35s before the bridge registers; the manifest
   declares `ready_secs: 120` as the template-less fallback.
 
 ## State template

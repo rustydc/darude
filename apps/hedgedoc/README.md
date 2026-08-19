@@ -170,8 +170,8 @@ surfaces:
 ## hedgedoc.v1 capability bridge
 
 `crates/apps/hedgedoc-bridge` exposes the note to agent / script grains
-through the broker as the `hedgedoc.v1` capnp interface (declared in the
-manifest's `provides:` block, served on `DARUDE_SESSION_SOCKET`).
+through the broker as the `hedgedoc.v1` capnp interface (declared as the
+manifest's `api:`, registered over `$DARUDE_PLATFORM_SOCKET`).
 `start.sh` launches it as a sidecar after HedgeDoc's port is up; if the
 binary is absent the editor grain still serves HTTP fine — only the capnp
 surface is missing. Build it with

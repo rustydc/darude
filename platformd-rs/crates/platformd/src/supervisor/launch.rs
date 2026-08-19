@@ -247,6 +247,10 @@ impl Supervisor {
             ("/darude/state".to_string(), "/darude/run".to_string());
         let mut env: Vec<(String, String)> = vec![
             ("DARUDE_STATE_DIR".into(), state_base.clone()),
+            // The ephemeral (never-templated, never-cloned) side of the
+            // split in docs/grain-templates.md — sockets, derived
+            // secrets, pids. Scripts must not hardcode /darude/run.
+            ("DARUDE_RUN_DIR".into(), run_base.clone()),
             ("DARUDE_INSTANCE_ID".into(), row.id.clone()),
         ];
         if http_socket_path.is_some() {

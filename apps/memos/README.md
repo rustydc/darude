@@ -6,8 +6,10 @@
 
 Memos is an open-source, self-hosted markdown notes / micro-blog
 service — quick capture, tags, visibility levels (private /
-protected / public). This grain runs the upstream `memos` binary
-unmodified alongside a Rust bridge (`memos-bridge`) that exposes a
+protected / public). This grain runs an upstream `memos` binary
+built with two small darude patches (trust-header auth, avatar
+URLs — see `patches/`) alongside a Rust bridge (`memos-bridge`)
+that exposes a
 `memos.v1` capnp interface for other grains (and the agent) to
 talk to.
 
@@ -16,7 +18,7 @@ talk to.
 ```
    browser ──http──> http.sock ──socat──> memos:5230
                                               │
-   agent / other grain ──capnp──> session.sock <──── memos-bridge
+   agent / other grain ──capnp──> platformd ──platform.sock──> memos-bridge
                                                       │ (REST/HTTP)
                                                       └──> memos:5230
 ```
@@ -24,8 +26,8 @@ talk to.
 * **memos** — upstream Go binary, listens on `127.0.0.1:5230`.
 * **socat** — bridges the UDS `http.sock` the platform proxies to
   memos' TCP port. Same trick `wave` uses.
-* **memos-bridge** — capnp ↔ REST. Serves `memos.v1` on
-  `session.sock`. Per-session it looks up (or auto-provisions) a
+* **memos-bridge** — capnp ↔ REST. Registers `memos.v1` over the grain's `platform.sock`
+  (dial-out; registration = readiness). Per-session it looks up (or auto-provisions) a
   memos user matching the principal, mints an access token, and
   attaches the bearer to every outbound REST call. So memos sees
   the right `creator` on writes and the right visibility scope on
@@ -46,20 +48,13 @@ visibility:
 `memos.v1` calls scope reads to "memos I created" by default; pass
 `includeOthers: true` on `list()` to see the shared pool.
 
-## Bootstrapping the admin token
+## Authentication
 
-`start.sh` registers a `darude-admin` user via memos' public
-sign-up endpoint on first launch, signs in, mints a long-lived
-access token, and stashes it under
-`/darude/state/.admin-token`. Subsequent launches read it back.
-The bridge uses this admin token only to:
-
-1. look up users by username (`GET /api/v1/users:by-name/{name}`)
-2. create new users (`POST /api/v1/users`)
-3. mint per-user access tokens (`POST /api/v1/{user}/accessTokens`)
-
-All actual memo CRUD goes through the per-principal token, so
-attribution is faithful.
+There is no admin token and no sign-in dance: the packaged memos
+binary is patched to trust the `X-Darude-Username` header (host-user
+mode), auto-provisioning a matching memos user on first touch. The
+bridge stamps that header from the capnp session's principal on every
+REST call, so attribution is faithful per-principal.
 
 ## Setup
 
