@@ -252,13 +252,13 @@ impl Supervisor {
         if http_socket_path.is_some() {
             env.push(("DARUDE_HTTP_SOCKET".into(), format!("{run_base}/http.sock")));
         }
-        // ABI v2 (docs/grain-abi-v2.md): bind the per-grain
-        // platform.sock BEFORE spawning and point the grain at it. The
-        // grain dials and REGISTERS when its init is done —
-        // registration is readiness. (The v1 session ABI — grain binds
-        // session.sock, platformd dials — is retired; a grain without
-        // `abi: 2` has no capnp surface at all.)
-        if manifest.grain.abi == Some(2) {
+        // Dial-in registration (docs/grain-abi-v2.md): for any grain
+        // with a capnp surface, bind the per-grain platform.sock
+        // BEFORE spawning and point the grain at it. The grain dials
+        // and REGISTERS when its init is done — registration is
+        // readiness. The surface itself is the signal; there is no
+        // `abi:` knob.
+        if grain_needs_rpc(&manifest.grain) {
             env.push((
                 "DARUDE_PLATFORM_SOCKET".into(),
                 format!("{run_base}/platform.sock"),
@@ -616,7 +616,7 @@ impl Supervisor {
         // Bootstrap marks Ready when registerGrain arrives (gated on
         // http.sock for HTTP grains). The watcher's only job here is
         // the deadline log; the reap task below runs for both ABIs.
-        let is_v2 = grain.abi == Some(2);
+        let is_v2 = grain_needs_rpc(&grain);
         if is_v2 {
             let ready_deadline = if is_template_build {
                 Duration::from_secs(180)
@@ -687,8 +687,9 @@ impl Supervisor {
                     return;
                 }
                 // HTTP surface up (or none declared — then ready
-                // immediately). v1 grains have no capnp surface (the
-                // manifest gate enforces abi: 2 for those).
+                // immediately). Only surface-less grains land here;
+                // anything with a capnp surface got the registration
+                // watcher above.
                 if http_sock.as_ref().is_none_or(|s| s.exists()) {
                     sup.mark_ready(&id);
                     return;

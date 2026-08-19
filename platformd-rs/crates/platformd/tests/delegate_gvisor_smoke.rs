@@ -190,12 +190,13 @@ fn delegate_gvisor_smoke() {
              name: Durable Smoke\n\
              version: 0.1.0\n\
              hidden: true\n\
-             abi: 2\n\
              runtime:\n  \
                type: image\n  \
                image: darude.local/durable-smoke\n  \
                archive: img.tar\n  \
                command: [\"/durable-smoke-grain\"]\n\
+             hooks:\n  \
+               restore: true\n\
              hibernate:\n  \
                idle_secs: 1\n\
              permissions:\n  \

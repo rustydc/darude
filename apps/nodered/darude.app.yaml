@@ -37,23 +37,6 @@ rights: [read, write]
 # context/settings, and invokes flow HTTP endpoints, read vs write from the
 # grant.
 
-# Networking: Node-RED serves on 127.0.0.1:1880. We declare `port: 1880`, so the
-# platform runs the grain behind the static bridge that binds $DARUDE_HTTP_SOCKET
-# and forwards to it — no socat, no /sbin/ip. Egress (HTTP Request nodes) still
-# rides the same bridge's forward proxy via the injected HTTPS_PROXY.
-#
-# Packaging: a self-contained OCI image (runtime: image), built daemonlessly by
-# fetch.sh -> scripts/pack-app-image.sh. The Node runtime is the new ingredient:
-# the image bundles the node binary (just the binary — node-red's deps are the
-# prebuilt dist/node_modules), the bridge, bash, busybox coreutils, and the host
-# CA store (for the TLS node-red speaks to upstreams) — still no host /usr.
-# Grain ABI v2 (docs/grain-abi-v2.md): dial platform.sock and
-# register when init is done — registration is readiness; sessions
-# are objects pulled over the registered connection. NOTE: the
-# bridge binary in img.tar must be rebuilt from a tree with the
-# v2 runtime (fetch.sh does this) before this manifest deploys.
-abi: 2
-
 runtime:
   type: image
   image: "darude.local/nodered"

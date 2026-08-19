@@ -16,11 +16,11 @@
 # is snapshotted, so nothing goes stale, and the rebind nudge has no
 # reason to exist for a v2 grain.
 #
-# The v1 session ABI is retired (graveyard stage 3): `abi: 2` in the
-# manifest is what makes platformd bind platform.sock and set
-# DARUDE_PLATFORM_SOCKET, and any grain with a capnp surface must
-# declare it — the runtime's serve_grain refuses to run without the
-# env var.
+# The v1 session ABI is retired (graveyard stage 3), and there is no
+# `abi:` manifest knob: a capnp surface in the manifest (an api, an
+# export, hooks, or an interface-typed require) is what makes platformd
+# bind platform.sock and set DARUDE_PLATFORM_SOCKET — the runtime's
+# serve_grain refuses to run without the env var.
 
 using P = import "principal.capnp";
 using C = import "cap-v1.capnp";

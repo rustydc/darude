@@ -1,7 +1,7 @@
 // ABI v2 dial-in registration, platform side (docs/grain-abi-v2.md;
 // schemas/grain-v2.capnp).
 //
-// For an `abi: 2` grain the supervisor binds `<run>/platform.sock`
+// For any grain with a capnp surface the supervisor binds `<run>/platform.sock`
 // BEFORE spawning and serves this Bootstrap on every accepted
 // connection. The grain dials when its init is done and calls
 // registerGrain — which IS readiness: the handler stores the Grain

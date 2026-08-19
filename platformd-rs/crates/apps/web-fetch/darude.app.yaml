@@ -12,11 +12,6 @@ hidden: true
 # `fetch(url)` tool. The grain holds the egress, so the agent
 # reaches the open web only through this mediated, audited cap.
 
-# Grain ABI v2 (docs/grain-abi-v2.md): dial platform.sock and
-# register when init is done — registration is readiness; sessions
-# are objects pulled over the registered connection.
-abi: 2
-
 runtime:
   type: image
   image: "darude.local/web-fetch"

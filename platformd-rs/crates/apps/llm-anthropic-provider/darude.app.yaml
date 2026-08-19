@@ -12,11 +12,6 @@ rights: [complete]
 # compromise scope (one secret = one provider app).
 hidden: true
 
-# Grain ABI v2 (docs/grain-abi-v2.md): dial platform.sock and
-# register when init is done — registration is readiness; sessions
-# are objects pulled over the registered connection.
-abi: 2
-
 runtime:
   type: image
   image: "darude.local/llm-anthropic-provider"

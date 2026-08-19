@@ -7513,7 +7513,6 @@ mod tests {
     const FORGE_LIKE: &str = "id: forge\nname: Forge\nversion: '0'\n\
         runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
         rights: [read, write]\n\
-        abi: 2\n\
         api: forge.v1\n";
 
     /// An agent-share delivery attenuates to the share's rights ∩ the

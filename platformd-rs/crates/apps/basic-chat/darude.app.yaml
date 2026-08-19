@@ -9,11 +9,6 @@ rights: [edit, view]
 # powerbox. Not shown in the shell's Apps tab.
 hidden: true
 
-# Grain ABI v2 (docs/grain-abi-v2.md): dial platform.sock and
-# register when init is done — registration is readiness; sessions
-# are objects pulled over the registered connection.
-abi: 2
-
 # Embodiment (docs/grain-abi-v2.md "Principal"): the agent peruses
 # its own authority — the registration provisions a Principal whose
 # held() feeds the per-turn tool roster.

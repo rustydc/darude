@@ -51,7 +51,6 @@ fn handshake_requires_are_sourced_from_discovery() {
             "provider",
             "id: provider\nname: P\nversion: '0'\n\
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
-             abi: 2\n\
              api: llm.chat.v1\n",
         );
         let chat_pkg = mk(
@@ -59,7 +58,6 @@ fn handshake_requires_are_sourced_from_discovery() {
             "id: chat\nname: Chat\nversion: '0'\n\
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
              routes: [{ path: /, type: http }]\n\
-             abi: 2\n\
              requires:\n  llm: { interface: llm.chat.v1 }\n\
              \x20\x20self: { interface: self.v1, rights: [read] }\n",
         );

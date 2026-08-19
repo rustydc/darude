@@ -427,7 +427,6 @@ runtime:
   archive: "img.tar"
   command: ["/llm-fake"]
 routes: []
-abi: 2
 api: llm.chat.v1
 YAML
   [ -n "$RUN_AS" ] && chmod -R a+rX "$LF_APP"

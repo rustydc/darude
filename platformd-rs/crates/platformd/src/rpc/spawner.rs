@@ -1242,14 +1242,12 @@ mod tests {
             "provider",
             "id: provider\nname: Provider\nversion: '0'\n\
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
-             abi: 2\n\
              api: llm.chat.v1\n",
         );
         let (enforcer_pkg, enforcer_inst) = mk(
             "enforcer",
             "id: enforcer\nname: Enforcer\nversion: '0'\n\
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
-             abi: 2\n\
              api: llm.chat.v1\n\
              requires:\n  llm: { interface: llm.chat.v1, rights: [complete] }\n",
         );
@@ -1257,7 +1255,6 @@ mod tests {
             "chat",
             "id: chat\nname: Chat\nversion: '0'\n\
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
-             abi: 2\n\
              routes: [{ path: /, type: http }]\n\
              api: subagent.v1\n\
              requires:\n  llm: { interface: llm.chat.v1, rights: [complete] }\n\

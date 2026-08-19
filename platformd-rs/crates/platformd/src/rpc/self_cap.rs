@@ -1000,15 +1000,13 @@ mod tests {
                 "provider",
                 "id: provider\nname: P\nversion: '0'\n\
                  runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
-                 abi: 2\n\
-                 api: llm.chat.v1\n",
+                     api: llm.chat.v1\n",
             );
             let chat_pkg = mk_pkg(
                 "chat",
                 "id: chat\nname: Chat\nversion: '0'\n\
                  runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
-                 abi: 2\n\
-                 api: subagent.v1\n\
+                     api: subagent.v1\n\
                  requires:\n\
                  \x20\x20llm: { interface: llm.chat.v1, rights: [complete] }\n\
                  \x20\x20web: { interface: web.fetch.v1, many: true }\n\
@@ -1162,16 +1160,14 @@ mod tests {
                 "toolprov",
                 "id: toolprov\nname: Tool\nversion: '0'\n\
                  runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
-                 abi: 2\n\
-                 rights: [complete]\n\
+                     rights: [complete]\n\
                  api: llm.chat.v1\n",
             );
             let agent_pkg = mk_pkg(
                 "agent",
                 "id: agent\nname: Agent\nversion: '0'\n\
                  runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
-                 abi: 2\n\
-                 api: subagent.v1\n",
+                     api: subagent.v1\n",
             );
             let tool_inst = crate::install::launch_auto_start_grains(&db, &b, &tool_pkg, &data_dir, &alice.id)
                 .await

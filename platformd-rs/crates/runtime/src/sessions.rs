@@ -374,15 +374,18 @@ pub struct GrainProfile {
 /// `serve_sessions` with a GrainProfile: the entry point for grains
 /// that declare runtime slots. ABI v2 (docs/grain-abi-v2.md): dial
 /// the platform-bound platform.sock and REGISTER — registration is
-/// readiness. The env var is set iff the manifest says `abi: 2`;
-/// running without it is a packaging error (the v1 session ABI is
-/// retired), reported as such instead of a silent no-serve.
+/// readiness. The env var is set iff the platform saw a capnp surface
+/// on this grain (api/exports/hooks/interface requires — see
+/// grain_needs_rpc); running without it is a packaging error (the v1
+/// session ABI is retired), reported as such instead of a silent
+/// no-serve.
 pub async fn serve_grain(factory: SessionFactory, profile: GrainProfile) -> Result<()> {
     let platform_sock = std::env::var("DARUDE_PLATFORM_SOCKET").map_err(|_| {
         anyhow!(
-            "serve_grain: DARUDE_PLATFORM_SOCKET not set — this grain's manifest \
-             must declare `abi: 2` (the v1 session.sock ABI is retired; \
-             docs/grain-abi-v2.md)"
+            "serve_grain: DARUDE_PLATFORM_SOCKET not set — the platform binds it \
+             only for grains whose manifest shows a capnp surface (an `api:`, \
+             `exports:`, `hooks:`, or an interface-typed require); this grain's \
+             manifest shows none (docs/grain-abi-v2.md)"
         )
     })?;
     serve_grain_v2(Path::new(&platform_sock), factory, profile).await

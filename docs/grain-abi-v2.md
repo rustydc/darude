@@ -544,9 +544,13 @@ are gone (`serve_grain` hard-errors without `DARUDE_PLATFORM_SOCKET`),
 the pool is v2-only (an unregistered grain fails with "no v2
 registration"), the launch watcher no longer polls session.sock or
 opens a v1 platform channel, `DARUDE_SESSION_SOCKET` is no longer
-injected, and the manifest gate makes any capnp surface
-(api/exports/hooks/interface requires) without `abi: 2` a parse
-error. platformd's unit tests build fake grains in-process
+injected, and the `abi:` manifest key itself is deleted — the capnp
+surface (api/exports/hooks/interface requires, `grain_needs_rpc`) IS
+the dial-in signal: the supervisor binds platform.sock and treats
+registration as readiness for exactly those grains, with no knob to
+get out of sync with the facts. Code identifiers keep the "v2" name
+(`serve_grain_v2`, `grain_v2.rs`, `is_v2`) as the generation label of
+the surviving protocol. platformd's unit tests build fake grains in-process
 (`rpc::test_grain` registers a local `grain::Server` into the pool —
 no sockets, production semantics). `session.capnp` stays in
 darude-wire only for two v1-era standalone dev tools
@@ -630,6 +634,15 @@ Each corpse, with cause of death:
   path, and the manifest-exit's launch-ordering problem dissolves.
 - **`persistent.capnp`'s dual-role token** — split into `Cap.save`
   (platform token) and `Recreatable.key` (recreate bytes).
+- **The `abi: 2` manifest key** — a version knob for a migration that
+  finished before anything shipped. The capnp surface in the manifest
+  (`api:`, `exports:`, `hooks:`, an interface-typed require —
+  `grain_needs_rpc`) IS the dial-in signal, so the key could only ever
+  restate it or contradict it. Deleted outright: platform.sock binds
+  for exactly the grains with a surface, registration is their
+  readiness, and surface-less web apps keep http.sock readiness. Code
+  identifiers keep "v2" as the generation label of the surviving
+  protocol.
 
 ## Open questions
 

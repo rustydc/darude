@@ -417,7 +417,6 @@ name: Shelf Test App
 version: 0.0.0
 runtime: { type: image, image: darude.local/t, command: ["/bin/true"] }
 routes: [{ path: /, type: http }]
-abi: 2
 api: subagent.v1
 "#,
         )

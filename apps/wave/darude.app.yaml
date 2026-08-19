@@ -8,30 +8,6 @@ version: 0.4.0-incubating
 icon: branding/favicon.ico
 rights: [read, mutate]
 
-# Real Apache Wave 0.4.0 (the last release; project retired 2018). Runs
-# the JVM under JDK 8 because the bundled Atmosphere 2.1.0 NPEs on
-# modern JDK's classpath scan.
-#
-# Packaging: a self-contained OCI image (runtime: image), built daemonlessly
-# by fetch.sh -> scripts/pack-app-image.sh. The image bundles the whole JDK 8
-# JRE (at /usr/lib/jvm/java-8-openjdk-amd64/jre, plus its /etc/java-8-openjdk
-# config and the Java cacerts), the shaded Wave server JAR + our auto-login
-# bridge JAR, the Rust wave-bridge, the GWT war/ tree, the configs, bash and
-# busybox — with the JVM's glibc closure (libc/libz/ld). No host /usr or /etc
-# is bound.
-#
-# Networking: Wave's Jetty serves TCP 127.0.0.1:9898 (Jetty 9.1's
-# ServerConnector is TCP-only, no UDS connector in that version). We declare
-# `port: 9898`, so the platform runs the grain behind the static ingress
-# bridge that binds $DARUDE_HTTP_SOCKET and forwards to it — no socat, no
-# /sbin/ip (same path grist + forgejo use).
-# Grain ABI v2 (docs/grain-abi-v2.md): dial platform.sock and
-# register when init is done — registration is readiness; sessions
-# are objects pulled over the registered connection. NOTE: the
-# bridge binary in img.tar must be rebuilt from a tree with the
-# v2 runtime (fetch.sh does this) before this manifest deploys.
-abi: 2
-
 runtime:
   type: image
   image: "darude.local/wave"

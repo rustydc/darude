@@ -40,7 +40,7 @@ use std::time::Duration;
 use tokio::sync::Notify;
 
 use crate::manifest::{
-    grain_command, grain_egress, grain_egress_allow, grain_has_http,
+    grain_command, grain_egress, grain_egress_allow, grain_has_http, grain_needs_rpc,
     parse as parse_manifest, GrainConfig, Manifest,
 };
 use crate::rpc::{InstanceStarter, SessionPool};
