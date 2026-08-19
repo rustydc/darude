@@ -22,6 +22,34 @@ pub use db::Db;
 pub use egress_scope::{pattern_matches_host, EgressScope};
 pub use row::{AuditStatus, CapabilityRow, ScheduledTriggerRow};
 
+/// A declared slot — a typed purpose others may wire into
+/// (docs/grain-abi-v2.md, "Slots"). `interface` empty = untyped
+/// (explicit-pick only, never auto-routed); `many` slots accumulate
+/// labeled bindings.
+#[derive(Clone, Debug, Default)]
+pub struct SlotClaim {
+    pub name: String,
+    pub interface: String,
+    pub rights: Vec<String>,
+    pub many: bool,
+    pub doc: String,
+}
+
+/// A grant row's description, as Cap.describe projects it.
+#[derive(Clone, Debug, Default)]
+pub struct GrantDesc {
+    /// The row's offer_interface, when recorded ('' otherwise) — the
+    /// caretaker's own `interface` field is the authority for a live
+    /// edge; this is the durable hint.
+    pub interface: String,
+    pub rights: Vec<String>,
+    /// Requires-slot logical, when this grant is a slot binding.
+    pub logical: String,
+    pub offer_label: String,
+    pub offerer: String,
+    pub tag: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct GrantParams {
     pub subject_id: String,
@@ -685,6 +713,12 @@ impl Broker {
     /// Tagged children let callers attribute calls ("alice [agent]")
     /// and are severable independently of the parent. We cache by
     /// (parent, tag) so per-user tagging doesn't spam the DB.
+    ///
+    /// A REVOKED match is returned as-is, never resurrected: holders
+    /// re-tag automatically (basic-chat re-tags whenever its root
+    /// refreshes), so minting a live sibling here would undo the
+    /// revocation on the next call — severing an attribution lane
+    /// must stick until the PARENT grant itself is re-established.
     pub fn find_or_create_tagged_child(
         &self,
         parent_cap_id: &str,
@@ -702,7 +736,7 @@ impl Broker {
             )
             .ok()
         });
-        if let Some((id, None)) = existing {
+        if let Some((id, _)) = existing {
             return Ok(id);
         }
         self.grant_capability(&GrantParams {
@@ -722,6 +756,85 @@ impl Broker {
     /// grain-to-grain through a caretaker call). One vocabulary word so
     /// the shell can render the hand-off chain.
     pub const MEMBRANE_PASS_TAG: &'static str = "membrane-pass";
+
+    /// One grant row's description — what Cap.describe projects
+    /// (docs/grain-abi-v2.md): the membrane answers for any held edge
+    /// from this row plus the schema registry, waking nothing.
+    pub fn grant_desc(&self, capability_id: &str) -> Result<Option<GrantDesc>> {
+        self.db.with(|c| {
+            c.query_row(
+                "SELECT COALESCE(offer_interface, ''), rights_json, logical, offer_label,
+                        offerer_username, display_tag
+                 FROM capabilities WHERE id = ?1",
+                params![capability_id],
+                |r| {
+                    Ok(GrantDesc {
+                        interface: r.get::<_, String>(0)?,
+                        rights: serde_json::from_str(
+                            &r.get::<_, String>(1).unwrap_or_default(),
+                        )
+                        .unwrap_or_default(),
+                        logical: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
+                        offer_label: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
+                        offerer: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
+                        tag: r.get::<_, Option<String>>(5)?.unwrap_or_default(),
+                    })
+                },
+            )
+            .optional()
+            .map_err(anyhow::Error::from)
+        })
+    }
+
+    /// Mint (or reuse) an ATTENUATED child of `parent_cap_id`: narrowed
+    /// rights and/or an attribution tag (docs/grain-abi-v2.md,
+    /// Cap.attenuate — the generalization of tagged children). The
+    /// child parents under the grant, so severing the parent severs
+    /// it; dedup is per (parent, tag, rights) so repeated attenuation
+    /// with the same shape reuses one row — coherent audit and sever.
+    /// Rights-subset validation is the CALLER's job (the caretaker
+    /// knows the parent's rights); this records what it's told.
+    pub fn find_or_create_attenuated_child(
+        &self,
+        parent_cap_id: &str,
+        tag: &str,
+        rights: &[String],
+        subject_id: &str,
+        object_id: &str,
+    ) -> Result<String> {
+        let rights_json = serde_json::to_string(rights)?;
+        let existing: Option<(String, Option<i64>)> = self.db.with(|c| {
+            c.query_row(
+                "SELECT id, revoked_at FROM capabilities
+                 WHERE parent_id = ?1 AND display_tag = ?2 AND rights_json = ?3
+                 ORDER BY created_at DESC LIMIT 1",
+                params![parent_cap_id, tag, rights_json],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .ok()
+        });
+        if let Some((id, _)) = existing {
+            // A REVOKED match is returned as-is, never resurrected:
+            // the caretaker's per-call sever check is what makes
+            // "severed means severed" hold for tagged children.
+            // Minting a live sibling under the same (parent, tag,
+            // rights) would silently undo the revocation on the next
+            // call (the e2e-tags regression). Re-enabling the lane is
+            // an explicit new act — a different tag, or a fresh grant.
+            return Ok(id);
+        }
+        self.grant_capability(&GrantParams {
+            subject_id: subject_id.into(),
+            object_id: object_id.into(),
+            rights: rights.to_vec(),
+            parent_id: Some(parent_cap_id.into()),
+            logical: None,
+            display_tag: Some(tag.into()),
+            offerer_username: None,
+            offer_label: None,
+            offer_interface: None,
+        })
+    }
 
     /// The nearest row on `cap_id`'s ancestor chain (inclusive, self
     /// first) whose subject is `subject` — i.e. the closest node of the
@@ -959,6 +1072,21 @@ impl Broker {
             c.execute(
                 "UPDATE capabilities SET logical = NULL WHERE id = ?1",
                 params![capability_id],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Stamp a slot binding onto an existing grant row — the inverse of
+    /// `unbind_slot`. Used to slot-target a DIRECT mint (a shelf share,
+    /// a delegation) after the fact: the row was minted unslotted by a
+    /// path that doesn't know the target's slots, and the routing layer
+    /// binds it once it has decided where it lands.
+    pub fn bind_slot(&self, capability_id: &str, logical: &str) -> Result<()> {
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "UPDATE capabilities SET logical = ?2 WHERE id = ?1",
+                params![capability_id, logical],
             )?;
             Ok(())
         })
@@ -3067,27 +3195,205 @@ impl Broker {
     /// interfaces are introspectable/offerable without compiling them in
     /// or contacting the grain first. `interface_id` is a u64 stored in
     /// the i64 column via bit-cast.
-    pub fn record_interface_schema(&self, name: &str, interface_id: u64, schema: &[u8]) -> Result<()> {
+    /// `registered_by` is the grain INSTANCE that declared it — the
+    /// provenance the offer path checks when a pinned interface isn't
+    /// in the source's manifest ("" for platform-seeded rows, which
+    /// never satisfy a provenance check).
+    /// Record an interface CLAIM: grain `grain_id` asserts it serves
+    /// `name` (docs/grain-abi-v2.md, "the registry"). Keyed per
+    /// (grain, name) — many grains claiming the same name is the
+    /// NORMAL case (every grain providing restorable.v1), so there is
+    /// no cross-grain guard; a claim is only ever the caller's own
+    /// assertion, and re-claiming upserts (schema evolution on
+    /// redeploy). `schema` may be empty for wire-known interfaces —
+    /// the serving fact without the payload.
+    pub fn record_interface_claim(
+        &self,
+        grain_id: &str,
+        name: &str,
+        interface_id: u64,
+        schema: &[u8],
+    ) -> Result<()> {
         let now = (self.now)();
         self.db.with(|c| -> Result<()> {
-            // Keyed by interface_id (PK); `name` is a unique-indexed
-            // descriptor. OR REPLACE so a re-declaration replaces the row
-            // whether it collides on the id or the name.
             c.execute(
-                "INSERT OR REPLACE INTO interface_schemas (interface_id, name, schema, updated_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![interface_id as i64, name, schema, now],
+                "INSERT OR REPLACE INTO interface_claims (grain_id, name, interface_id, schema, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![grain_id, name, interface_id as i64, schema, now],
             )?;
             Ok(())
         })
     }
 
-    /// All grain-declared interface schemas: (name, interface_id, bytes).
-    /// Used at boot to seed the wire schema registry.
-    pub fn list_interface_schemas(&self) -> Result<Vec<(String, u64, Vec<u8>)>> {
+    /// Retract a claim — the explicit end of "G serves N". Idempotent.
+    pub fn retract_interface_claim(&self, grain_id: &str, name: &str) -> Result<()> {
         self.db.with(|c| {
-            let mut stmt =
-                c.prepare("SELECT name, interface_id, schema FROM interface_schemas")?;
+            c.execute(
+                "DELETE FROM interface_claims WHERE grain_id = ?1 AND name = ?2",
+                params![grain_id, name],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Does `grain_id` claim to serve `name`? The offer path's
+    /// acceptance test for pinning an interface the manifest doesn't
+    /// export (a runtime-determined provider — capscript). A
+    /// primary-key lookup: claims are per-grain, so no other grain's
+    /// claim can shadow or block this one.
+    pub fn grain_claims_interface(&self, grain_id: &str, name: &str) -> Result<bool> {
+        self.db.with(|c| {
+            let n: i64 = c.query_row(
+                "SELECT COUNT(*) FROM interface_claims
+                 WHERE grain_id = ?1 AND name = ?2",
+                params![grain_id, name],
+                |r| r.get(0),
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    /// Record a SLOT claim: grain `grain_id` declares that others may
+    /// wire `slot.name` (docs/grain-abi-v2.md, "Slots" — the
+    /// needs-side mirror of interface claims). Upserts; bindings are
+    /// never gated on this (rows tolerate skew) — the claim is for
+    /// the powerbox's rendering and the offer path's validation.
+    pub fn record_slot_claim(&self, grain_id: &str, slot: &SlotClaim) -> Result<()> {
+        let now = (self.now)();
+        let rights_json = serde_json::to_string(&slot.rights)?;
+        self.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT OR REPLACE INTO slot_claims
+                 (grain_id, name, interface, rights_json, many, doc, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                params![
+                    grain_id,
+                    slot.name,
+                    slot.interface,
+                    rights_json,
+                    slot.many as i64,
+                    slot.doc,
+                    now
+                ],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Retract a slot claim. Existing bindings become orphans — held,
+    /// visible, no longer offer targets. Idempotent.
+    pub fn retract_slot_claim(&self, grain_id: &str, name: &str) -> Result<()> {
+        self.db.with(|c| {
+            c.execute(
+                "DELETE FROM slot_claims WHERE grain_id = ?1 AND name = ?2",
+                params![grain_id, name],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// All slots `grain_id` declares — what the powerbox renders and
+    /// the offer path validates against, grain asleep or not.
+    pub fn list_slot_claims(&self, grain_id: &str) -> Result<Vec<SlotClaim>> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT name, interface, rights_json, many, doc FROM slot_claims
+                 WHERE grain_id = ?1 ORDER BY name",
+            )?;
+            let rows = stmt.query_map(params![grain_id], |r| {
+                Ok(SlotClaim {
+                    name: r.get(0)?,
+                    interface: r.get(1)?,
+                    rights: serde_json::from_str(&r.get::<_, String>(2)?).unwrap_or_default(),
+                    many: r.get::<_, i64>(3)? != 0,
+                    doc: r.get(4)?,
+                })
+            })?;
+            let mut out = Vec::new();
+            for r in rows {
+                out.push(r?);
+            }
+            Ok(out)
+        })
+    }
+
+    /// A principal's persona profile: (persona, notes). Both "" when
+    /// no row exists — absence and emptiness are the same fact.
+    pub fn principal_profile(&self, principal_id: &str) -> Result<(String, String)> {
+        self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT persona, notes FROM principal_profiles WHERE principal_id = ?1",
+                params![principal_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap_or_default())
+        })
+    }
+
+    /// Bytes each persona field may hold. The row keeps the PINNED
+    /// bits only (docs/grain-abi-v2.md scope guard) — the full memory
+    /// apparatus is grain territory, not platform rows.
+    pub const PROFILE_FIELD_MAX: usize = 4096;
+
+    /// Set the OWNER-controlled persona (injected as a system prompt).
+    pub fn set_principal_persona(&self, principal_id: &str, persona: &str) -> Result<()> {
+        self.set_profile_field(principal_id, "persona", persona)
+    }
+
+    /// Set the AGENT-controlled notes ("Humor setting: 75%").
+    pub fn set_principal_notes(&self, principal_id: &str, notes: &str) -> Result<()> {
+        self.set_profile_field(principal_id, "notes", notes)
+    }
+
+    fn set_profile_field(&self, principal_id: &str, field: &str, value: &str) -> Result<()> {
+        if value.len() > Self::PROFILE_FIELD_MAX {
+            anyhow::bail!(
+                "profile {field} exceeds {} bytes — the row holds pinned bits, \
+                 not a memory store",
+                Self::PROFILE_FIELD_MAX
+            );
+        }
+        let now = (self.now)();
+        // field is one of two compile-time literals, never caller data.
+        let sql = format!(
+            "INSERT INTO principal_profiles (principal_id, {field}, updated_at)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(principal_id) DO UPDATE SET {field} = ?2, updated_at = ?3"
+        );
+        self.db.with(|c| {
+            c.execute(&sql, params![principal_id, value, now])?;
+            Ok(())
+        })
+    }
+
+    /// The platform NAME claimed for a capnp type id, if any — newest
+    /// claim wins. Used by the membrane to attribute a crossing cap
+    /// whose declared field type names a runtime-registered interface
+    /// (a capscript closure) that the compiled registry can't resolve.
+    pub fn claim_name_for_interface_id(&self, interface_id: u64) -> Result<Option<String>> {
+        self.db.with(|c| {
+            Ok(c.query_row(
+                "SELECT name FROM interface_claims WHERE interface_id = ?1
+                 ORDER BY updated_at DESC LIMIT 1",
+                params![interface_id as i64],
+                |r| r.get(0),
+            )
+            .ok())
+        })
+    }
+
+    /// All claims carrying schema bytes: (name, interface_id, bytes),
+    /// newest-first per name. Used at boot to seed the wire schema
+    /// registry (which is first-wins, so compiled built-ins registered
+    /// earlier stay authoritative and the newest claim wins among
+    /// duplicates). Empty-schema claims (wire-known interfaces) are
+    /// skipped — there is nothing to rehydrate.
+    pub fn list_interface_claims(&self) -> Result<Vec<(String, u64, Vec<u8>)>> {
+        self.db.with(|c| {
+            let mut stmt = c.prepare(
+                "SELECT name, interface_id, schema FROM interface_claims
+                 WHERE length(schema) > 0 ORDER BY updated_at DESC",
+            )?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -3786,7 +4092,11 @@ mod tests {
     }
 
     #[test]
-    fn tagged_child_remints_after_sever() {
+    fn severed_tagged_child_is_not_resurrected() {
+        // Holders re-tag automatically (a root refresh clears their
+        // tagged cache), so a post-sever remint would silently undo
+        // the revocation — the same key must return the revoked row
+        // and let the caretaker's sever check refuse.
         let b = fresh();
         let parent = grant(&b, None);
         let c1 = b
@@ -3796,7 +4106,7 @@ mod tests {
         let c2 = b
             .find_or_create_tagged_child(&parent, "agent", "s", "o")
             .unwrap();
-        assert_ne!(c1, c2);
+        assert_eq!(c1, c2);
     }
 
     #[test]
@@ -4552,32 +4862,161 @@ mod tests {
     }
 
     #[test]
-    fn interface_schemas_record_list_and_upsert() {
+    fn interface_claims_are_per_grain_assertions() {
         let b = fresh();
         // u64 type ids round-trip through the i64 column (incl. high bit).
         let big_id = 0x_8000_0000_0000_0001_u64;
-        b.record_interface_schema("wave.v1", big_id, &[1, 2, 3]).unwrap();
-        b.record_interface_schema("grist.v1", 42, &[9]).unwrap();
-        let mut rows = b.list_interface_schemas().unwrap();
-        rows.sort_by(|a, c| a.0.cmp(&c.0));
-        assert_eq!(rows.len(), 2);
-        assert_eq!(rows[1], ("wave.v1".to_string(), big_id, vec![1, 2, 3]));
-        // Re-record same id upserts (no dup row; new bytes win).
-        b.record_interface_schema("wave.v1", big_id, &[4, 5]).unwrap();
-        let rows = b.list_interface_schemas().unwrap();
-        assert_eq!(rows.len(), 2);
-        let wave = rows.iter().find(|r| r.0 == "wave.v1").unwrap();
-        assert_eq!(wave.2, vec![4, 5]);
+        b.record_interface_claim("g-wave", "wave.v1", big_id, &[1, 2, 3]).unwrap();
+        b.record_interface_claim("g-grist", "grist.v1", 42, &[9]).unwrap();
+        assert!(b.grain_claims_interface("g-wave", "wave.v1").unwrap());
+        assert!(!b.grain_claims_interface("g-grist", "wave.v1").unwrap());
+        assert!(!b.grain_claims_interface("", "wave.v1").unwrap());
 
-        // Keyed by interface_id: re-declaring the SAME id under a new
-        // name replaces the row (one type id = one schema), it doesn't
-        // add a second.
-        b.record_interface_schema("wave-renamed.v1", big_id, &[6]).unwrap();
-        let rows = b.list_interface_schemas().unwrap();
-        assert_eq!(rows.len(), 2);
-        let by_id = rows.iter().find(|r| r.1 == big_id).unwrap();
-        assert_eq!(by_id.0, "wave-renamed.v1");
-        assert_eq!(by_id.2, vec![6]);
+        // The steal-guard is GONE: two grains claiming one name is the
+        // normal case (restorable.v1), not an error. Each claim stands.
+        b.record_interface_claim("g-two", "wave.v1", big_id, &[7]).unwrap();
+        assert!(b.grain_claims_interface("g-wave", "wave.v1").unwrap());
+        assert!(b.grain_claims_interface("g-two", "wave.v1").unwrap());
+
+        // Re-claiming upserts (schema evolution on redeploy).
+        b.record_interface_claim("g-wave", "wave.v1", big_id, &[8]).unwrap();
+        let rows = b.list_interface_claims().unwrap();
+        assert_eq!(rows.iter().filter(|r| r.0 == "wave.v1").count(), 2);
+        assert!(rows.iter().any(|r| r.0 == "wave.v1" && r.2 == vec![8]));
+
+        // Empty-schema claims (wire-known interfaces) record the fact
+        // but don't rehydrate.
+        b.record_interface_claim("g-wave", "restorable.v1", 7, &[]).unwrap();
+        assert!(b.grain_claims_interface("g-wave", "restorable.v1").unwrap());
+        assert!(!b.list_interface_claims().unwrap().iter().any(|r| r.0 == "restorable.v1"));
+
+        // id → name resolution for membrane attribution.
+        assert_eq!(
+            b.claim_name_for_interface_id(big_id).unwrap().as_deref(),
+            Some("wave.v1")
+        );
+        assert_eq!(b.claim_name_for_interface_id(555).unwrap(), None);
+
+        // Retract ends the fact; idempotent.
+        b.retract_interface_claim("g-two", "wave.v1").unwrap();
+        b.retract_interface_claim("g-two", "wave.v1").unwrap();
+        assert!(!b.grain_claims_interface("g-two", "wave.v1").unwrap());
+        assert!(b.grain_claims_interface("g-wave", "wave.v1").unwrap(), "others' claims survive");
+    }
+
+    #[test]
+    fn severed_attenuated_child_is_not_resurrected() {
+        let b = fresh();
+        let parent = b
+            .grant_capability(&GrantParams {
+                subject_id: "chat".into(),
+                object_id: "llm".into(),
+                rights: vec!["complete".into()],
+                parent_id: None,
+                logical: None,
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        let rights = vec!["complete".to_string()];
+        let child = b
+            .find_or_create_attenuated_child(&parent, "bob [agent]", &rights, "chat", "llm")
+            .unwrap();
+        // Same shape dedupes to the same live row.
+        assert_eq!(
+            b.find_or_create_attenuated_child(&parent, "bob [agent]", &rights, "chat", "llm")
+                .unwrap(),
+            child
+        );
+        // Severed means severed: the same key returns the REVOKED row
+        // (the caretaker's sever check then refuses), never a fresh
+        // live sibling that would undo the revocation.
+        b.sever(&child, "test").unwrap();
+        assert_eq!(
+            b.find_or_create_attenuated_child(&parent, "bob [agent]", &rights, "chat", "llm")
+                .unwrap(),
+            child
+        );
+        // A DIFFERENT tag is a new lane — that one still mints live.
+        let other = b
+            .find_or_create_attenuated_child(&parent, "carol [agent]", &rights, "chat", "llm")
+            .unwrap();
+        assert_ne!(other, child);
+    }
+
+    #[test]
+    fn principal_profile_round_trips_and_caps_size() {
+        let b = fresh();
+        // Absent row = empty fields, same fact.
+        assert_eq!(b.principal_profile("agent-1").unwrap(), (String::new(), String::new()));
+        // Owner sets persona; agent sets notes; neither clobbers the other.
+        b.set_principal_persona("agent-1", "You are a pirate.").unwrap();
+        b.set_principal_notes("agent-1", "Humor setting: 75%").unwrap();
+        assert_eq!(
+            b.principal_profile("agent-1").unwrap(),
+            ("You are a pirate.".to_string(), "Humor setting: 75%".to_string())
+        );
+        b.set_principal_persona("agent-1", "You are a ninja.").unwrap();
+        assert_eq!(
+            b.principal_profile("agent-1").unwrap(),
+            ("You are a ninja.".to_string(), "Humor setting: 75%".to_string())
+        );
+        // The row holds pinned bits, not a memory store.
+        let big = "x".repeat(Broker::PROFILE_FIELD_MAX + 1);
+        assert!(b.set_principal_notes("agent-1", &big).is_err());
+        assert!(b.set_principal_persona("agent-1", &big).is_err());
+    }
+
+    #[test]
+    fn slot_claims_are_per_grain_needs_assertions() {
+        let b = fresh();
+        let typed = SlotClaim {
+            name: "llm".into(),
+            interface: "llm.chat.v1".into(),
+            rights: vec!["complete".into()],
+            many: false,
+            doc: "the model".into(),
+        };
+        let untyped = SlotClaim {
+            name: "tools".into(),
+            interface: String::new(),
+            rights: Vec::new(),
+            many: true,
+            doc: "anything callable".into(),
+        };
+        b.record_slot_claim("g-cs", &typed).unwrap();
+        b.record_slot_claim("g-cs", &untyped).unwrap();
+        b.record_slot_claim("g-other", &typed).unwrap();
+
+        // Per-grain listing, name-ordered, full round-trip.
+        let claims = b.list_slot_claims("g-cs").unwrap();
+        assert_eq!(
+            claims.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+            vec!["llm", "tools"]
+        );
+        let llm = &claims[0];
+        assert_eq!(llm.interface, "llm.chat.v1");
+        assert_eq!(llm.rights, vec!["complete".to_string()]);
+        assert!(!llm.many);
+        let tools = &claims[1];
+        assert!(tools.interface.is_empty(), "untyped slot round-trips");
+        assert!(tools.many);
+
+        // Re-declaring upserts (a plugin host reshaping a slot).
+        let mut wider = typed.clone();
+        wider.many = true;
+        b.record_slot_claim("g-cs", &wider).unwrap();
+        let claims = b.list_slot_claims("g-cs").unwrap();
+        assert_eq!(claims.len(), 2);
+        assert!(claims.iter().find(|c| c.name == "llm").unwrap().many);
+
+        // Retract ends the claim; idempotent; others unaffected.
+        b.retract_slot_claim("g-cs", "llm").unwrap();
+        b.retract_slot_claim("g-cs", "llm").unwrap();
+        assert_eq!(b.list_slot_claims("g-cs").unwrap().len(), 1);
+        assert_eq!(b.list_slot_claims("g-other").unwrap().len(), 1);
     }
 
     #[test]

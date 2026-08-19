@@ -4,11 +4,15 @@ version: 0.1.0
 icon: icon.svg
 rights: [edit, view]
 
-# Hidden building block: a bare chat UI with an unbound `requires: llm`,
-# launched by binding an llm grain at launch time (requiresBindings) or
-# wiring one in afterwards via the powerbox. Not shown in the shell's
-# Apps tab.
+# Hidden building block: a bare chat UI whose `llm` slot (declared at
+# registration — the manifest exit) is wired after launch via the
+# powerbox. Not shown in the shell's Apps tab.
 hidden: true
+
+# Embodiment (docs/grain-abi-v2.md "Principal"): the agent peruses
+# its own authority — the registration provisions a Principal whose
+# held() feeds the per-turn tool roster.
+embodied: true
 
 runtime:
   type: image
@@ -35,9 +39,6 @@ api: subagent.v1
 hooks: { restore: true }
 
 requires:
-  llm:
-    interface: llm.chat.v1
-    rights: [complete]
   # Spawn authority: subagent copies of this chat, plus the standalone
   # llm-enforcer package for per-child budget caps (a budgeted subagent
   # spawn wires child chat → child enforcer(budget) → our llm). The

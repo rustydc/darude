@@ -5,7 +5,7 @@
 // `tokenHeader` ("x-darude-username") pair on the Admin API, and a
 // header Passport strategy for the editor. So this bridge's whole job is:
 //
-//   serve session.sock for capnp nodered.v1, and stamp
+//   serve capnp nodered.v1 grain sessions, and stamp
 //   `X-Darude-Username: <session principal>` on every Admin API call.
 //
 // Node-RED's `tokens` function grants those API calls full runtime
@@ -40,7 +40,7 @@ pub mod nodered_v1_capnp {
 }
 use nodered_v1_capnp::nodered_v1;
 const NODERED_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/nodered-v1.schema.bin"));
-use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::sessions::{SessionContext, SessionProvides};
 use darude_runtime::tool_names::{interface_label, HandleAllocator};
 use darude_runtime::watch::{now_millis, Hit, WatchSet};
 use serde::{Deserialize, Serialize};
@@ -281,31 +281,6 @@ async fn sync_tools_from_self(inner: &Rc<Inner>, sc: &darude_runtime::self_::Cli
     }
     tracing::info!(count = tools.len(), "nodered-bridge: tool stash synced from Self");
     inner.set_tools(tools);
-}
-
-/// The `Self.watch` callback: an authority change (offer approved, grant
-/// severed) re-projects the tool stash from Self while the grain runs; a
-/// dormant grain re-syncs at its next handshake. A live cap handed to
-/// `Self.watch`; empty Persistent (never saved — the platform fires it
-/// directly while connected, and the subscription dies with the session).
-struct RefreshTools {
-    inner: Rc<Inner>,
-    sc: darude_runtime::self_::Client,
-}
-impl darude_wire::persistent_capnp::persistent::Server for RefreshTools {}
-impl darude_wire::trigger_v1_capnp::trigger::Server for RefreshTools {
-    fn trigger(
-        &mut self,
-        _: darude_wire::trigger_v1_capnp::trigger::TriggerParams,
-        _: darude_wire::trigger_v1_capnp::trigger::TriggerResults,
-    ) -> Promise<(), capnp::Error> {
-        let inner = self.inner.clone();
-        let sc = self.sc.clone();
-        Promise::from_future(async move {
-            sync_tools_from_self(&inner, &sc).await;
-            Ok(())
-        })
-    }
 }
 
 /// One nodered.v1 capability. `principal` is stamped on X-Darude-Username
@@ -735,7 +710,7 @@ impl nodered_v1::Server for NoderedBridge {
                     .get()?
                     .get_req()?
                     .get_notify_me()
-                    .get_as_capability::<darude_runtime::persistent::Client>()?
+                    .get_as_capability::<darude_runtime::cap_v1::Client>()?
                     .into_client_hook(),
             )
         })());
@@ -846,10 +821,17 @@ fn main() -> Result<()> {
         }
 
         tracing::info!("nodered-bridge: ready");
+        // Freshest Self handle, for the slot-diff callback's re-sync
+        // (Self.watch's successor — graveyard stage 2).
+        let self_cell: Rc<RefCell<Option<darude_runtime::self_::Client>>> =
+            Rc::new(RefCell::new(None));
         let factory: darude_runtime::sessions::SessionFactory = {
             let watches = watches.clone();
+            let factory_inner = inner.clone();
+            let factory_self = self_cell.clone();
             Rc::new(move |mut ctx: SessionContext| {
-                let inner = inner.clone();
+                let inner = factory_inner.clone();
+                let self_cell = factory_self.clone();
                 let watches = watches.clone();
                 Box::pin(async move {
                     // Re-arm persisted watches: re-derive each saved
@@ -859,21 +841,10 @@ fn main() -> Result<()> {
                         ctx.requires.take::<darude_runtime::self_::Client>("self")
                     {
                         watches.rearm_from_self(&sc).await;
-                        // Subscribe to authority changes so an offer/sever
-                        // re-projects the tool stash while the grain runs.
-                        // Registered per platform handshake (self-healing:
-                        // a stale watch's callback dies with its session
-                        // and deregisters). Best-effort.
-                        let cb: darude_wire::trigger_v1_capnp::trigger::Client =
-                            capnp_rpc::new_client(RefreshTools {
-                                inner: inner.clone(),
-                                sc: sc.clone(),
-                            });
-                        let mut wreq = sc.watch_request();
-                        wreq.get().set_cb(cb);
-                        if let Err(e) = wreq.send().promise.await {
-                            tracing::warn!("nodered-bridge: self.watch register: {e}");
-                        }
+                        // (Self.watch is graveyard — slotBound/slotRevoked
+                        // diffs arrive through the profile's
+                        // on_slots_changed; keep the freshest Self for it.)
+                        *self_cell.borrow_mut() = Some(sc.clone());
                         // Prime the tool stash before the handshake
                         // completes — the pull replaces the accept-push
                         // delivery, so it must be just as prompt.
@@ -906,7 +877,23 @@ fn main() -> Result<()> {
                 })
             })
         };
-        serve_sessions(factory)
+        let cb_inner = inner.clone();
+        let cb_self = self_cell.clone();
+        let profile = darude_runtime::sessions::GrainProfile {
+            on_slots_changed: Some(Rc::new(move |ev: darude_runtime::sessions::SlotEvent| {
+                tracing::info!(slot = %ev.slot, label = %ev.label, bound = ev.bound,
+                    "nodered-bridge: wiring changed");
+                let inner = cb_inner.clone();
+                let sc = cb_self.borrow().clone();
+                tokio::task::spawn_local(async move {
+                    if let Some(sc) = sc {
+                        sync_tools_from_self(&inner, &sc).await;
+                    }
+                });
+            })),
+            ..Default::default()
+        };
+        darude_runtime::sessions::serve_grain(factory, profile)
             .await
             .map_err(|e| anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())

@@ -120,6 +120,14 @@ pub struct GrainConfig {
     /// within its own sandbox — it never widens the host blast radius. Empty by
     /// default (least privilege).
     pub caps: Vec<String>,
+    /// This grain is an EMBODIMENT (manifest `embodied:`; docs/
+    /// grain-abi-v2.md "Principal"): an agent-like grain that peruses
+    /// its own authority. Structural, like `egress:` — the platform
+    /// provisions a Principal cap in the registerGrain response
+    /// (whoami/held/granted/restore), instead of the grain wiring one.
+    /// Meaningful only for a grain with a capnp surface (embodiment
+    /// arrives in the registration response).
+    pub embodied: bool,
     /// Readiness budget in seconds (manifest `ready_secs:`; default 30). For
     /// grains whose FIRST boot legitimately outlives the default before their
     /// sockets appear — a migration chain, an initdb — and that don't (yet)
@@ -348,6 +356,8 @@ struct RawManifest {
     #[serde(default)]
     ready_secs: Option<u64>,
     #[serde(default)]
+    embodied: bool,
+    #[serde(default)]
     egress_provider: bool,
     /// Retired multi-grain shapes, kept only to reject them with a
     /// pointer at the runtime-wiring replacement instead of a silent
@@ -448,7 +458,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
     // Multi-grain packages are gone: a package IS one grain. Reject the
     // retired shape with a pointer instead of silently mis-parsing.
     // Composition happens at runtime — launch each grain's package and
-    // wire with requiresBindings / powerbox offers (the recipe pattern).
+    // wire post-launch with powerbox offers (the recipe pattern).
     if raw_m.grains.is_some() || raw_m.default_grain.is_some() {
         return Err(anyhow!(
             "manifest: `grains:`/`default_grain:` are gone — multi-grain packages \
@@ -503,6 +513,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         template: raw_m.template.clone(),
         caps: raw_m.caps.clone(),
         ready_secs: raw_m.ready_secs,
+        embodied: raw_m.embodied,
         egress_provider: raw_m.egress_provider,
     };
 
@@ -584,13 +595,13 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
                 })
                 .unwrap_or_default();
             // `from:` (install-time sibling wiring) died with
-            // multi-grain packages — bind at launch (requiresBindings)
+            // multi-grain packages — wire post-launch (powerbox offers)
             // or via the powerbox instead.
             if entry.get(Yaml::String("from".into())).is_some() {
                 return Err(anyhow!(
                     "manifest: requires.{logical}.from is gone — install-time sibling \
-                     wiring was retired with multi-grain packages. Bind at launch \
-                     (requiresBindings) or offer via the powerbox"
+                     wiring was retired with multi-grain packages. Wire post-launch \
+                     via the powerbox"
                 ));
             }
             let many = entry
@@ -663,11 +674,14 @@ pub fn grain_egress_allow(g: &GrainConfig) -> Vec<String> {
     }
 }
 
-/// True iff the grain needs a capnp handshake (exports an api or a
-/// hook, or requires an interface). Pure-HTTP grains get readiness
-/// from http.sock.
+/// True iff the grain has a capnp surface (an api, secondary exports,
+/// a hook, or an interface require). THE dial-in signal: the
+/// supervisor binds platform.sock (and readiness is registration) for
+/// exactly these grains; pure-HTTP grains get readiness from
+/// http.sock. There is no `abi:` knob — the surface is the fact
+/// (docs/grain-abi-v2.md).
 pub fn grain_needs_rpc(g: &GrainConfig) -> bool {
-    if g.api.is_some() || g.hooks.restore {
+    if g.api.is_some() || !g.exports.is_empty() || g.hooks.restore {
         return true;
     }
     g.requires
@@ -777,6 +791,22 @@ mod tests {
     // absolute in-sandbox mount point; relative paths and many-slots
     // are refused at parse time.
     #[test]
+    fn parses_embodied_flag() {
+        let base = r#"
+id: agent
+name: Agent
+version: 0.1.0
+runtime:
+  type: image
+  image: "darude.local/agent"
+  command: ["/agent"]
+"#;
+        assert!(!parse(base).unwrap().grain.embodied, "default off");
+        let m = parse(&format!("{base}embodied: true\n")).unwrap();
+        assert!(m.grain.embodied);
+    }
+
+    #[test]
     fn parses_mount_slots() {
         let base = r#"
 id: jellyfin
@@ -860,7 +890,7 @@ requires:
             "id: forgejo\nname: Forgejo\nversion: '0'\n\
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
              rights: [read, write]\n\
-             api: forgejo.v1\n",
+                          api: forgejo.v1\n",
         )
         .unwrap();
         let g = &m.grain;
@@ -892,7 +922,7 @@ requires:
         let m = parse(
             "id: x\nname: X\nversion: '0'\n\
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
-             api: llm.chat.v1\n",
+                          api: llm.chat.v1\n",
         )
         .unwrap();
         let g = &m.grain;
@@ -985,7 +1015,7 @@ grains:
 "#;
         let err = parse(yaml).unwrap_err().to_string();
         assert!(err.contains("multi-grain"), "got: {err}");
-        assert!(err.contains("requiresBindings"), "got: {err}");
+        assert!(err.contains("powerbox"), "got: {err}");
     }
 
     #[test]

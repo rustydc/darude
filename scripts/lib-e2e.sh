@@ -159,38 +159,66 @@ launch_fake_llm() {
     | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])"
 }
 
-# Launch a basic-chat instance bound to the given llm grain. Echoes
-# the new instance id. There's no auto-binding for llm anymore —
-# callers pass an explicit instance id (the provider singleton, or
-# their own enforcer instance, etc.).
+# Wire `source` into `target`'s slot post-launch through the powerbox
+# offer door — launch wiring is gone; this is the ONE wiring path.
+wire_slot() {
+  local cookies="$1" port="$2" target="$3" source="$4" slot="$5"
+  curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
+    --data "{\"target\":\"$target\",\"source\":\"$source\",\"slot\":\"$slot\"}" \
+    "http://localhost:$port/api/powerbox/offer" >/dev/null
+}
+
+# Launch a basic-chat instance and wire its `llm` slot to the given
+# grain post-launch (the powerbox path — launch wiring is gone).
+# Echoes the new instance id.
 launch_basic_chat() {
   local cookies="$1" port="$2" llm_instance_id="$3"
-  local pkg
+  local pkg inst
   pkg=$(find_package "$cookies" "$port" basic-chat)
   if [ -z "$pkg" ]; then
     echo "launch_basic_chat: basic-chat package not in /api/apps" >&2
     return 1
   fi
-  curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
-    --data "{\"name\":\"basic-chat\",\"requiresBindings\":{\"llm\":\"$llm_instance_id\"}}" \
+  inst=$(curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
+    --data '{"name":"basic-chat"}' \
     "http://localhost:$port/api/apps/$pkg/launch" \
-    | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])"
+    | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])" 2>/dev/null \
+    || true)
+  if [ -z "$inst" ]; then
+    echo "launch_basic_chat: launch failed" >&2
+    return 1
+  fi
+  wire_slot "$cookies" "$port" "$inst" "$llm_instance_id" llm || {
+    echo "launch_basic_chat: llm wiring offer failed" >&2
+    return 1
+  }
+  echo "$inst"
 }
 
-# Launch an enforcer instance bound to the given upstream llm grain
-# (typically the provider singleton). Echoes the new instance id.
+# Launch an enforcer instance and wire its `llm` slot to the given
+# upstream grain post-launch (typically the provider singleton).
+# Echoes the new instance id.
 launch_enforcer() {
   local cookies="$1" port="$2" upstream_llm_id="$3"
-  local pkg
+  local pkg inst
   pkg=$(find_package "$cookies" "$port" llm-enforcer)
   if [ -z "$pkg" ]; then
     echo "launch_enforcer: llm-enforcer package not in /api/apps" >&2
     return 1
   fi
-  curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
-    --data "{\"name\":\"llm-enforcer\",\"requiresBindings\":{\"llm\":\"$upstream_llm_id\"}}" \
+  inst=$(curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
+    --data '{"name":"llm-enforcer"}' \
     "http://localhost:$port/api/apps/$pkg/launch" \
-    | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])"
+    | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])")
+  if [ -z "$inst" ]; then
+    echo "launch_enforcer: launch failed" >&2
+    return 1
+  fi
+  wire_slot "$cookies" "$port" "$inst" "$upstream_llm_id" llm || {
+    echo "launch_enforcer: llm wiring offer failed" >&2
+    return 1
+  }
+  echo "$inst"
 }
 
 # Shared helpers for e2e scripts that exercise the subdomain routing.
@@ -216,10 +244,47 @@ print(m[0]['route_url'] if m and m[0].get('route_url') else '')
 "
 }
 
-# GET the grain root with cookies, following redirects, so the cookie jar
-# acquires the subdomain-scoped darude_grain cookie. After this, POSTs
-# to the same grain go through directly.
+# Follow a redirect chain BY HAND (max 8 hops), echoing
+# "<final_http_code> <final_url>". Replaces `curl -L` for any chain
+# that crosses a grain subdomain: the platform sets darude_grain with
+# `Secure` (CHIPS attributes for browser iframing in localhost dev —
+# browsers treat *.localhost as a secure context), and curl's
+# plain-http secure-context exception covers only the literal
+# "localhost" host, so it refuses to STORE the cookie for
+# <slug>.localhost and -L loops through /_handoff until
+# CURLE_TOO_MANY_REDIRECTS. We harvest each hop's darude_grain
+# Set-Cookie ourselves and inject it into the jar with the Secure
+# flag cleared.
+follow_handoff() {
+  local jar="$1" url="$2"
+  local code loc val host hdrs i
+  for i in 1 2 3 4 5 6 7 8; do
+    hdrs=$(curl -s -o /dev/null -D - -b "$jar" -c "$jar" "$url" | tr -d '\r')
+    code=$(printf '%s\n' "$hdrs" | sed -nE '1s#^HTTP/[0-9.]+ ([0-9]+).*#\1#p')
+    val=$(printf '%s\n' "$hdrs" \
+      | sed -nE 's/^[Ss]et-[Cc]ookie: darude_grain=([^;]*).*/\1/p' | head -1)
+    if [ -n "$val" ]; then
+      host=$(printf '%s' "$url" | sed -E 's#^[a-z]+://##; s#[/:].*$##')
+      awk -v h="#HttpOnly_$host" -F '\t' '!($1==h && $6=="darude_grain")' \
+        "$jar" > "$jar.tmp" 2>/dev/null || true
+      mv "$jar.tmp" "$jar"
+      printf '#HttpOnly_%s\tFALSE\t/\tFALSE\t0\tdarude_grain\t%s\n' "$host" "$val" >> "$jar"
+    fi
+    case "$code" in 30?) ;; *) break ;; esac
+    loc=$(printf '%s\n' "$hdrs" | sed -nE 's/^[Ll]ocation: (.*)/\1/p' | head -1)
+    [ -n "$loc" ] || break
+    case "$loc" in
+      http*) url="$loc" ;;
+      *) url="$(printf '%s' "$url" | sed -E 's#(^[a-z]+://[^/]+).*#\1#')$loc" ;;
+    esac
+  done
+  printf '%s %s\n' "$code" "$url"
+}
+
+# GET the grain root with cookies, walking the handoff dance, so the
+# cookie jar acquires the subdomain-scoped darude_grain cookie. After
+# this, POSTs to the same grain go through directly.
 warm_grain() {
   local cookie="$1" url="$2"
-  curl -sL -b "$cookie" -c "$cookie" -o /dev/null "$url"
+  follow_handoff "$cookie" "$url" > /dev/null
 }

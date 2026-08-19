@@ -1,0 +1,42 @@
+id: capscript
+name: CapsScript
+version: 0.1.0
+
+# docs/capscript.md — persistent, user-editable Python scripts whose
+# namespace is the grain's STASH: share a cap into this grain and its
+# label becomes a script global (`await sheet.appendRow(...)`), every
+# call an audited caretaker crossing. code-exec's stash-ful sibling —
+# same Monty executor (darude-monty-driver), but the project and its
+# authority persist between runs.
+#
+# This is the skeleton stage: project files + editor UI + on-demand
+# runs of head against the stash, with a runs log. Deployments, the
+# synthesized served interface, scripted delegation (capability()/
+# forward()), triggers, and HtmlService land on top — see the doc's
+# build order.
+
+runtime:
+  type: image
+  image: "darude.local/capscript"
+  archive: "img.tar"
+  command: ["/capscript"]
+
+routes:
+  - path: /
+    type: http
+
+# The served interface is synthesized per project at deploy time and
+# registered at handshake (script.<key>.v1) — there is no static api:
+# to declare. Offers must PIN the interface (the deploy panel shows
+# its name); the powerbox accepts the pin because this grain
+# REGISTERED it at a handshake (broker provenance) — no manifest
+# declaration needed or possible for a runtime-determined interface.
+rights: [call]
+
+# Fully dynamic — no tool slots, by design (docs/capscript.md, "the
+# stash is the namespace"): authority arrives only by the owner sharing
+# caps into the grain, and the script reaches each by its stash label.
+requires:
+  # The reflective self-discovery handle: the stash is enumerated from
+  # Self.held() at each run (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }

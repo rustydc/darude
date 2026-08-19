@@ -568,38 +568,67 @@ pub fn mint_spawn_grant(
         let label = (!g.label.is_empty()).then(|| g.label.clone());
         (None, "powerbox:spawn".to_string(), label, Some(api))
     } else {
-        // Slot delivery: the child's manifest must declare the slot,
-        // the source must provide its interface, and the delegated
-        // rights must cover the slot's declared rights.
-        let Some(req) = child_grain.requires.get(&g.slot) else {
-            anyhow::bail!("grant targets slot {:?}, which the grain does not declare", g.slot);
+        // Slot delivery. Slots are code-declared at the child's first
+        // registration (the manifest exit), so a spawn — which wires
+        // BEFORE the child ever boots — cannot validate the slot name
+        // against declarations. The row lands under the spawner's
+        // asserted slot name and the child's registration binds it; a
+        // mistyped name sits unbound (grains must survive an unbound
+        // slot), and the grain-side pull refuses bindings whose rights
+        // don't cover ITS declared minimum — enforcement lives with
+        // the consumer, where the declaration lives.
+        //
+        // A manifest that still declares the slot (mounts, legacy)
+        // keeps the strict pre-boot checks.
+        let interface = match child_grain.requires.get(&g.slot) {
+            Some(crate::manifest::Requirement::Interface { interface, rights: req_rights, .. }) => {
+                if crate::rpc::is_platform_synth(interface) {
+                    anyhow::bail!(
+                        "slot {:?} is platform-synthesized ({interface}); it cannot be \
+                         delegated through a SpawnGrant — the child's manifest gets its own",
+                        g.slot
+                    );
+                }
+                if !source_provides.iter().any(|i| i == interface) {
+                    anyhow::bail!(
+                        "grant cap {}: source {} does not provide {interface} for slot {:?}",
+                        row.id,
+                        row.object_id,
+                        g.slot
+                    );
+                }
+                if let Some(missing) =
+                    req_rights.iter().find(|r| !effective.iter().any(|e| e == *r))
+                {
+                    anyhow::bail!(
+                        "slot {:?} declares right {missing:?}, which the delegated cap lacks",
+                        g.slot
+                    );
+                }
+                interface.clone()
+            }
+            Some(_) => {
+                anyhow::bail!("grant targets slot {:?}, which is not an interface require", g.slot)
+            }
+            // Code-declared slot: the delivered interface is the
+            // source's api (the same rule as a stash delivery).
+            None => source_api.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "grant cap {}: source {} declares no api to deliver into slot {:?}",
+                    row.id,
+                    row.object_id,
+                    g.slot
+                )
+            })?,
         };
-        let crate::manifest::Requirement::Interface { interface, rights: req_rights, .. } = req
-        else {
-            anyhow::bail!("grant targets slot {:?}, which is not an interface require", g.slot);
-        };
-        if crate::rpc::is_platform_synth(interface) {
+        if crate::rpc::is_platform_synth(&interface) {
             anyhow::bail!(
                 "slot {:?} is platform-synthesized ({interface}); it cannot be \
                  delegated through a SpawnGrant — the child's manifest gets its own",
                 g.slot
             );
         }
-        if !source_provides.iter().any(|i| i == interface) {
-            anyhow::bail!(
-                "grant cap {}: source {} does not provide {interface} for slot {:?}",
-                row.id,
-                row.object_id,
-                g.slot
-            );
-        }
-        if let Some(missing) = req_rights.iter().find(|r| !effective.iter().any(|e| e == *r)) {
-            anyhow::bail!(
-                "slot {:?} declares right {missing:?}, which the delegated cap lacks",
-                g.slot
-            );
-        }
-        (Some(g.slot.clone()), "spawn-grant".to_string(), None, Some(interface.clone()))
+        (Some(g.slot.clone()), "spawn-grant".to_string(), None, Some(interface))
     };
 
     // The child's row: parented to the SPAWNER'S OWN cap row (not the
@@ -1166,8 +1195,8 @@ mod tests {
     use super::*;
 
     /// Stand up the chat-stack fixture — provider → enforcer → chat as
-    /// THREE single-grain packages wired at launch (grant_bindings,
-    /// the requiresBindings path) — plus a "child" instance of the
+    /// THREE single-grain packages wired post-launch (slot-bound
+    /// grants, the powerbox shape) — plus a "child" instance of the
     /// chat package, and return everything a mint_spawn_grant call
     /// needs. The chat instance plays the SPAWNER; its launch-bound
     /// `llm` grant row (rights ["complete"]) is the cap being
@@ -1233,14 +1262,25 @@ mod tests {
              \x20\x20spawner: { interface: spawn.v1 }\n",
         );
 
-        // Wire the chain the way a launch does (requiresBindings).
-        let bind = |inst: &str, m: &crate::manifest::Manifest, target: &str| {
-            let bindings: std::collections::BTreeMap<String, String> =
-                [("llm".to_string(), target.to_string())].into();
-            crate::install::grant_bindings(&db, &broker, inst, m, &bindings, None).unwrap();
+        // Wire the chain the way the powerbox now does post-launch
+        // (launch wiring is gone): slot-bound grants into `llm`.
+        let bind = |inst: &str, target: &str| {
+            broker
+                .grant_capability(&darude_broker::GrantParams {
+                    subject_id: inst.to_string(),
+                    object_id: target.to_string(),
+                    rights: vec!["complete".into()],
+                    parent_id: None,
+                    logical: Some("llm".into()),
+                    display_tag: None,
+                    offerer_username: None,
+                    offer_label: None,
+                    offer_interface: Some("llm.chat.v1".into()),
+                })
+                .unwrap();
         };
-        bind(&enforcer_inst, &enforcer_pkg.manifest, &provider_inst);
-        bind(&chat_inst, &chat_pkg.manifest, &enforcer_inst);
+        bind(&enforcer_inst, &provider_inst);
+        bind(&chat_inst, &enforcer_inst);
 
         // A fresh instance of the chat package plays the spawned child.
         let child = rt
@@ -1516,22 +1556,29 @@ mod tests {
     #[test]
     fn undeclared_slot_and_platform_slots_are_refused() {
         let f = fixture();
-        let bad_slot = GrantSpec {
+        // A slot the child's MANIFEST doesn't declare is accepted (the
+        // manifest exit: slots are code-declared at the child's first
+        // registration, which a pre-boot spawn can't consult). The row
+        // lands under the asserted name with the source's api as its
+        // interface; a mistyped name simply sits unbound.
+        let code_slot = GrantSpec {
             caretaker_id: f.chat_llm_cap.clone(),
             slot: "nope".into(),
             rights: vec![],
             label: String::new(),
         };
-        let err = mint_spawn_grant(
+        let cap_id = mint_spawn_grant(
             &f.db,
             &f.broker,
             &f.chat_inst,
             &f.child_inst,
             chat_grain(&f.manifest),
-            &bad_slot,
+            &code_slot,
         )
-        .unwrap_err();
-        assert!(err.to_string().contains("does not declare"), "{err}");
+        .unwrap();
+        let row = f.broker.get_capability(&cap_id).unwrap().unwrap();
+        assert_eq!(row.logical.as_deref(), Some("nope"));
+        assert!(row.offer_interface.is_some(), "interface pinned from the source api");
 
         // The child's `spawner` slot is platform-synthesized; it can't
         // be filled by delegating the parent's cap.

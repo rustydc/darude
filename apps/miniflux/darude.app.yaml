@@ -56,19 +56,6 @@ rights: [read, write]
 # miniflux is up), not http.sock readiness (docs/grain-templates.md).
 template: template
 
-# Packaging: a self-contained OCI image (runtime: image), built daemonlessly by
-# fetch.sh -> scripts/pack-app-image.sh. Unlike the binary-only grains, miniflux
-# bundles a whole PostgreSQL server (initdb/postgres/pg_ctl/createdb/pg_isready
-# with their glibc closures, the pkglibdir modules incl. hstore, the share dir,
-# and the system zoneinfo Postgres was built --with-system-tzdata against), the
-# miniflux binary, the Rust bridge, setpriv (for the uid-0 privilege drop —
-# Postgres refuses euid 0), bash and busybox. A baked /etc/passwd gives the
-# drop-target uid 999 a real entry so Postgres can look it up. No host /usr is
-# bound; /etc/ssl (feed TLS) comes from the proxied-egress /etc binds.
-#
-# Networking: miniflux serves 127.0.0.1:8080. We declare `port: 8080`, so the
-# platform runs the grain behind the static ingress bridge that binds
-# $DARUDE_HTTP_SOCKET and forwards to it — no socat, no /sbin/ip.
 runtime:
   type: image
   image: "darude.local/miniflux"

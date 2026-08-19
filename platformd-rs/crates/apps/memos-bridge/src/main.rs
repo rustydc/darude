@@ -5,7 +5,7 @@
 // the supervisor sets and auto-provisions matching users on
 // first sight. So this bridge has exactly one job:
 //
-//   serve session.sock for capnp memos.v1, and stamp
+//   serve capnp memos.v1 grain sessions, and stamp
 //   `X-Darude-Username: <session principal>` on every outbound
 //   REST call. memos handles auth, user creation, attribution.
 //
@@ -357,7 +357,7 @@ impl memos_v1::Server for MemosBridge {
             let include_others = req.get_include_others();
             let hook = req
                 .get_notify_me()
-                .get_as_capability::<darude_runtime::persistent::Client>()?
+                .get_as_capability::<darude_runtime::cap_v1::Client>()?
                 .into_client_hook();
             Ok::<_, capnp::Error>((since, include_others, hook))
         })());

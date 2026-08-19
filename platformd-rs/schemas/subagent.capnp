@@ -18,10 +18,12 @@ using Trigger = import "trigger-v1.capnp".Trigger;
 
 interface SubagentV1 {
   # Run one task to completion through the child's agent loop and
-  # return the final text. `model` is passed through to the llm
-  # require (empty = upstream default). A loop failure comes back in
-  # `error` with empty `result`. `steps` counts the loop's recorded
-  # steps (model turns + tool dispatches) for the parent's trace.
+  # return the final text. A loop failure comes back in `error` with
+  # empty `result`.
+  #
+  # `model` is passed through to the llm require (empty = upstream
+  # default). `steps` counts the loop's recorded steps (model turns
+  # + tool dispatches) for the parent's trace.
   #
   # `conversationId` selects the thread the task runs in. Empty =
   # a fresh conversation (one run() = one thread in the child's UI).
@@ -37,11 +39,13 @@ interface SubagentV1 {
   run @0 (task :Text, model :Text, conversationId :Text, blobs :List(Blob))
       -> (result :Text, error :Text, steps :UInt32, conversationId :Text);
 
-  # The DETACHED sibling of run() — the "detachable operation" shape
-  # (docs/tool-calling-conventions.md): start the task and return
+  # The DETACHED sibling of run(): start the task and return
   # immediately with a `runId` + the conversation it runs in; on
   # completion the child fires `done` with a
   # `{runId, conversationId, ok, result|error}` payload.
+  #
+  # This is the "detachable operation" shape
+  # (docs/tool-calling-conventions.md).
   #
   # `done` must be a durable (persistable) Trigger — the child save()s
   # it before accepting the task, so the completion survives both
@@ -72,13 +76,16 @@ interface SubagentV1 {
 # directly.
 
 interface SubagentMgr {
+  # Spawn an attenuated subagent: create a sibling chat grain, hand
+  # it the selected `tools` plus the parent's llm backend, run
+  # `task` to completion, and return the child's final text.
+  #
   # `tools` selects, by handle/label, which of the parent's stashed
   # caps the child receives (an unknown handle fails the call —
   # never silently under-provision). `name` labels the child
-  # instance in the shell. The child also receives the parent's llm
-  # backend; it does NOT receive the parent's conversation, and it
-  # can only recurse if the platform granted it a spawner of its
-  # own.
+  # instance in the shell. The child does NOT receive the parent's
+  # conversation, and it can only recurse if the platform granted
+  # it a spawner of its own.
   #
   # `budgetTokens`, when non-zero, gives the child its OWN token
   # budget: the parent spawns a fresh llm-enforcer for the child
@@ -105,15 +112,18 @@ interface SubagentMgr {
             keep :Bool, blobs :List(Blob))
         -> (result :Text, instanceId :Text, error :Text, steps :UInt32);
 
-  # Durably delegate one of the parent's stashed tools to another grain
-  # by handle — canonically a kept subagent the parent spawned. Unlike
-  # spawn()'s `tools` (a LIVE cap handed to the child at birth, alive
-  # only while the parent's session is), this hands the recipient its
-  # OWN durable hold: the parent save()s the named tool to a SturdyRef
-  # and calls delegate.v1, so the child re-vends the tool at its own
-  # handshake and keeps it across its own hibernation. The recipient's
-  # hold chains under the parent's, so severing the parent (or the tool)
-  # cascades, and the child's calls audit under its own row.
+  # Durably delegate one of the parent's stashed tools to another
+  # grain by handle — canonically a kept subagent the parent
+  # spawned. The recipient gets its OWN durable hold on the tool,
+  # kept across its hibernation.
+  #
+  # Unlike spawn()'s `tools` (a LIVE cap handed to the child at
+  # birth, alive only while the parent's session is), the parent
+  # save()s the named tool to a SturdyRef and calls delegate.v1, so
+  # the child re-vends the tool at its own handshake and keeps it
+  # across its own hibernation. The recipient's hold chains under
+  # the parent's, so severing the parent (or the tool) cascades, and
+  # the child's calls audit under its own row.
   #
   # `tool` is a stash handle (exact or sanitized, like spawn's `tools`);
   # `recipient` is a grain instance id (e.g. an instanceId a keep-spawn

@@ -120,9 +120,11 @@ echo "PASS: fired turn carries runId/conversationId/ok/result"
 # rides worker_start into the child. The save must record the PARENT as
 # the token's provider (restore dials it to rebuild the SelfTrigger) —
 # vat propagation across nested crossings; the parent's provider_id
-# (the llm grain) would be wrong. The saved_caps holder label is the
-# vat the callback was first vended to (the llm grain).
-python3 - "$DATA_DIR/control.sqlite" "$CHAT_ID" "$FAKE_ID" <<'EOF'
+# (the llm grain) would be wrong. The saved_caps holder is the CHILD:
+# it is the vat that calls save() on the delivered `done` cap before
+# accepting the detached run (v2 crossings attribute the save to the
+# calling vat — the one that would re-vend it at its handshake).
+python3 - "$DATA_DIR/control.sqlite" "$CHAT_ID" "$CHILD_ID" <<'EOF'
 import sqlite3, sys
 c = sqlite3.connect(sys.argv[1])
 rows = c.execute(
@@ -136,9 +138,9 @@ saved = c.execute(
     % ",".join("?" * len(tokens)), tokens).fetchall()
 assert saved, "no saved_caps row for the callback token"
 assert any(h == sys.argv[3] for (h, _) in saved), \
-    f"saved_caps holder should be the llm grain {sys.argv[3]}, got {saved}"
+    f"saved_caps holder should be the saving child {sys.argv[3]}, got {saved}"
 EOF
-echo "PASS: sturdy_ref provider = parent (trigger.v1); saved_caps row recorded"
+echo "PASS: sturdy_ref provider = parent (trigger.v1); saved_caps holder = child"
 
 # --- the child's transcript is the durable record -------------------
 CHILD_DB="$DATA_DIR/instances/$CHILD_ID/state/chat.db"

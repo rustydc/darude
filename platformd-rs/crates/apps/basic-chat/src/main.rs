@@ -23,11 +23,11 @@
 // platform owns identity; display names are only labels, not persisted
 // as identity.
 //
-// Difference from the TS: the `withTag` server method (used by basic-
+// Difference from the TS: the tag-attenuation method (used by basic-
 // chat to attribute calls per-user) isn't in the capnp schema port
 // yet. The Rust version is currently un-tagged; tagging lands when
-// LlmChatV1.with_tag is added to llm-chat-v1.capnp and the caretaker
-// impl on the platform side ports the TS withTag pattern.
+// tagging is the membrane's cap.v1 attenuate, handled platform-side
+// for every wrapped interface.
 
 mod notify;
 mod store;
@@ -39,9 +39,9 @@ use capnp::private::capability::ClientHook;
 use capnp_rpc::pry;
 use darude_agent_core as agent_core;
 use darude_runtime::introspect::{SchemaCache, Value};
-use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::sessions::{SessionContext, SessionProvides};
 use darude_runtime::tool_names::{interface_label, sanitize_handle, HandleAllocator};
-use darude_runtime::{llm_chat_v1, subagent_mgr, subagent_v1, taggable};
+use darude_runtime::{cap_v1, llm_chat_v1, subagent_mgr, subagent_v1};
 use darude_wire::delegate_v1_capnp::delegate;
 use darude_wire::self_v1_capnp::self_;
 use darude_wire::restorable_capnp::restorable;
@@ -353,6 +353,14 @@ struct AppCtx {
     /// cap it holds but that never rode the powerbox (e.g. one delegated to
     /// it) still becomes a usable tool (docs/self-discovery.md, step 3).
     self_cap: Rc<RefCell<Option<self_::Client>>>,
+    /// The provisioned Principal (docs/grain-abi-v2.md "Principal"):
+    /// identity at birth for an `embodied: true` grain, delivered in
+    /// the registration response. When present, the per-turn tool
+    /// roster comes from Principal.held() — the flat bulk-describe
+    /// with inline schema bytes, so foreign interfaces lower too —
+    /// and the Self-based walks below become the fallback. Stored as
+    /// a raw hook (Client isn't Clone), like `tagged`.
+    principal: Rc<RefCell<Option<Box<dyn capnp::private::capability::ClientHook>>>>,
     /// The platform's user-notify.v1 (the `notify` require) — the
     /// attention channel to the grain owner's devices. Mirrored into
     /// the stash so the model gets it as a tool; held here for the
@@ -721,6 +729,26 @@ impl AppCtx {
         })
     }
 
+    /// The agent's pinned-notes tool (agent_notes.v1): the tool-driven
+    /// memory write, backed by the Principal's profile row — the model
+    /// never sees the Principal API, only this small surface. Present
+    /// only when embodied (there is no row to write otherwise).
+    fn notes_tool(&self) -> Option<StashedCap> {
+        let pc = self.principal_client()?;
+        let notes = AgentNotesImpl { principal: pc };
+        let client: darude_wire::agent_notes_v1_capnp::agent_notes::Client =
+            capnp_rpc::new_client(notes);
+        let (iface_id, schema) = darude_wire::compiled_schema_for_interface("agent_notes.v1")
+            .expect("agent_notes.v1 schema is compiled into darude_wire");
+        Some(StashedCap {
+            cap: client.into_client_hook(),
+            iface_id,
+            label: "notes".into(),
+            schema: schema.to_vec(),
+            pulled: false,
+        })
+    }
+
     /// Source extra tools from the reflective Self handle (self.v1),
     /// migration step 3: "enumerate Self, lower." Each turn we walk the
     /// agent's *held* authority and lower any LEAF-tool cap that isn't
@@ -734,12 +762,102 @@ impl AppCtx {
     /// cap re-vends as a trigger wrapper, not its own interface; the llm
     /// backend + the platform managers are infrastructure, not tools).
     async fn tools_from_self(&self) -> Vec<StashedCap> {
+        let stashed: std::collections::HashSet<String> =
+            self.stash.borrow().iter().map(|s| s.label.clone()).collect();
+        // Embodied: the roster walk is Principal.held() — the flat
+        // bulk-describe with inline schema bytes (foreign interfaces
+        // lower too). Self remains the un-embodied fallback.
+        if let Some(pc) = self.principal_client() {
+            return Self::lower_principal_tools(&pc, &stashed).await;
+        }
         let Some(sc) = self.self_cap.borrow().clone() else {
             return Vec::new();
         };
-        let stashed: std::collections::HashSet<String> =
-            self.stash.borrow().iter().map(|s| s.label.clone()).collect();
         Self::lower_self_tools(&sc, &stashed).await
+    }
+
+    /// The provisioned Principal as a typed client, if this grain is
+    /// embodied and registered.
+    fn principal_client(&self) -> Option<darude_wire::grain_v2_capnp::principal::Client> {
+        use capnp::capability::FromClientHook;
+        self.principal.borrow().as_ref().map(|h| FromClientHook::new(h.add_ref()))
+    }
+
+    /// The embodied roster walk: `Principal.held()` projected into
+    /// stash tools. Mechanical filter, no interface knowledge: an
+    /// entry lowers when it is a live GRANT sitting in the stash
+    /// (`desc.slot == ""`) or the declared `tools` slot — wiring
+    /// (llm, spawner, self, …) has a slot name and stays
+    /// infrastructure. One POLICY skip survives from the Self walk: a
+    /// model backend (llm.chat.v1) must never become this agent's
+    /// tool, wherever it sits. Schema bytes ride inline on the entry
+    /// (the claims registry), so a foreign interface — a capscript
+    /// project, another grain's synthesized surface — lowers exactly
+    /// like a compiled one.
+    async fn lower_principal_tools(
+        pc: &darude_wire::grain_v2_capnp::principal::Client,
+        stashed: &std::collections::HashSet<String>,
+    ) -> Vec<StashedCap> {
+        use darude_wire::cap_v1_capnp::cap as cap_v1;
+        let resp = match pc.held_request().send().promise.await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("principal.held: {e}");
+                return Vec::new();
+            }
+        };
+        let entries = match resp.get().and_then(|r| r.get_entries()) {
+            Ok(e) => e,
+            Err(e) => {
+                tracing::warn!("principal.held entries: {e}");
+                return Vec::new();
+            }
+        };
+        let mut out = Vec::new();
+        for e in entries.iter() {
+            let Ok(d) = e.get_desc() else { continue };
+            if d.get_source().unwrap_or(cap_v1::Source::Saved) != cap_v1::Source::Grant {
+                continue;
+            }
+            let slot = d.get_slot().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            if !slot.is_empty() && slot != "tools" {
+                continue;
+            }
+            let label = d.get_label().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            let interface = d.get_interface().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            if label.is_empty() || interface.is_empty() || interface == "llm.chat.v1" {
+                continue;
+            }
+            if stashed.contains(label) || !e.has_cap() {
+                continue;
+            }
+            let mut iface_id = d.get_interface_id();
+            let mut schema: Vec<u8> =
+                e.get_schema().map(|b| b.to_vec()).unwrap_or_default();
+            if schema.is_empty() || iface_id == 0 {
+                let Some((cid, cschema)) = darude_wire::compiled_schema_for_interface(interface)
+                else {
+                    continue;
+                };
+                if iface_id == 0 {
+                    iface_id = cid;
+                }
+                if schema.is_empty() {
+                    schema = cschema.to_vec();
+                }
+            }
+            let Ok(carrier) = e.get_cap().get_as_capability::<self_::Client>() else {
+                continue;
+            };
+            out.push(StashedCap {
+                cap: carrier.into_client_hook(),
+                iface_id,
+                label: label.to_string(),
+                schema,
+                pulled: true,
+            });
+        }
+        out
     }
 
     /// Rebuild the PULLED portion of the tool stash from `Self.held()` —
@@ -751,9 +869,6 @@ impl AppCtx {
     /// left alone. Broadcasts the tools SSE event when the set changed.
     /// Best-effort: a discovery hiccup keeps the current stash.
     async fn sync_stash_from_self(&self) {
-        let Some(sc) = self.self_cap.borrow().clone() else {
-            return;
-        };
         // Dedup pulled entries against the platform-pushed labels so a
         // held grant can't shadow e.g. the notify tool.
         let kept: std::collections::HashSet<String> = self
@@ -763,7 +878,15 @@ impl AppCtx {
             .filter(|s| !s.pulled)
             .map(|s| s.label.clone())
             .collect();
-        let fresh = Self::lower_self_tools(&sc, &kept).await;
+        // Embodied: the same walk sync uses per poke rides
+        // Principal.held(); Self is the un-embodied fallback.
+        let fresh = if let Some(pc) = self.principal_client() {
+            Self::lower_principal_tools(&pc, &kept).await
+        } else if let Some(sc) = self.self_cap.borrow().clone() {
+            Self::lower_self_tools(&sc, &kept).await
+        } else {
+            return;
+        };
         let changed = {
             let mut stash = self.stash.borrow_mut();
             let before: Vec<(String, u64)> = stash
@@ -806,7 +929,7 @@ impl AppCtx {
         self.requires_gen.set(my_gen);
         if let Ok(next) = Self::cap_from_self_by_slot::<llm_chat_v1::Client>(&sc, "llm").await {
             if self.requires_gen.get() == my_gen {
-                // New root ⇒ the tagged-delegation cache (withTag
+                // New root ⇒ the tagged-delegation cache (attenuate
                 // children of the old root) is dead; drop it too.
                 self.tagged.borrow_mut().clear();
                 *self.llm.borrow_mut() = next;
@@ -1024,7 +1147,11 @@ impl AppCtx {
         let expanded = self.expanded_handles(idx_of(conv_id)?);
         // The child may recurse if the platform granted it a spawner
         // of its own (depth-gated in subagent_mgr_tool).
-        let extra: Vec<StashedCap> = self.subagent_mgr_tool().into_iter().collect();
+        let extra: Vec<StashedCap> = self
+            .subagent_mgr_tool()
+            .into_iter()
+            .chain(self.notes_tool())
+            .collect();
         let snapshot = context_snapshot(&self.stash, &extra, &context_msgs, model);
         match send_agent(&llm, &self.stash, &extra, &context_msgs, model, &expanded).await {
             Ok((text, reported_model, _inp, _out, steps)) => {
@@ -1087,6 +1214,7 @@ impl AppCtx {
         let turn_start = std::time::Instant::now();
         let mut context_msgs = self.build_context(&llm, idx).await;
         self.prepend_personality(&rem.user_id, &mut context_msgs);
+        self.prepend_principal_profile(&mut context_msgs).await;
         let model = self.selected_model(&rem.user_id);
         let snapshot = context_snapshot(&self.stash, &[], &context_msgs, &model);
         let expanded = self.expanded_handles(idx);
@@ -1122,6 +1250,47 @@ impl AppCtx {
         }
         if let Err(e) = self.store.set_personality(user_id, personality) {
             tracing::warn!("chat store: set_personality failed: {e}");
+        }
+    }
+
+    /// Prepend the durable persona from the PRINCIPAL row (docs/
+    /// grain-abi-v2.md "Agents under v2"): the owner-set persona as
+    /// the leading system message, the agent's own pinned notes as a
+    /// second one. Read fresh each turn — the row is the truth, and
+    /// an owner edit or a notes-tool write lands on the very next
+    /// turn. No-op when unembodied (no Principal) or both fields are
+    /// empty. Applied to the context the model sees, never the
+    /// stored transcript.
+    async fn prepend_principal_profile(&self, msgs: &mut Vec<Message>) {
+        tracing::debug!("probe: profile begin");
+        let Some(pc) = self.principal_client() else { return };
+        let resp = match pc.profile_request().send().promise.await {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::warn!("principal.profile: {e}");
+                return;
+            }
+        };
+        let Ok(r) = resp.get() else { return };
+        let persona = r
+            .get_persona()
+            .ok()
+            .and_then(|t| t.to_str().ok())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let notes = r
+            .get_notes()
+            .ok()
+            .and_then(|t| t.to_str().ok())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        if !notes.is_empty() {
+            msgs.insert(0, Message::text("system", format!("Your pinned notes:\n{notes}"), "", ""));
+        }
+        if !persona.is_empty() {
+            msgs.insert(0, Message::text("system", &persona, "", ""));
         }
     }
 
@@ -1219,6 +1388,7 @@ impl AppCtx {
     /// fails it logs and falls back to sending the full tail — never
     /// drops content.
     async fn build_context(&self, llm: &llm_chat_v1::Client, idx: usize) -> Vec<Message> {
+        tracing::debug!("probe: build_context begin");
         // Snapshot the conversation, dropping the borrow before any await.
         let (mut covered, mut summary_text, messages, conv_id) = {
             let room = self.room.borrow();
@@ -1329,6 +1499,46 @@ impl AppCtx {
 /// per-method lowering (`lower_method`, which skips methods the
 /// JSON-Schema lowering can't express) — so the panel shows precisely
 /// the tool names the model will see on the next turn.
+/// The in-process agent_notes.v1 server: a thin shim over the
+/// Principal's profile — read echoes both fields, write lands on the
+/// agent-controlled notes only. The Principal cap is the authority;
+/// this just gives it a tool-shaped face.
+struct AgentNotesImpl {
+    principal: darude_wire::grain_v2_capnp::principal::Client,
+}
+
+impl darude_wire::agent_notes_v1_capnp::agent_notes::Server for AgentNotesImpl {
+    fn read(
+        &mut self,
+        _: darude_wire::agent_notes_v1_capnp::agent_notes::ReadParams,
+        mut results: darude_wire::agent_notes_v1_capnp::agent_notes::ReadResults,
+    ) -> Promise<(), capnp::Error> {
+        let req = self.principal.profile_request();
+        Promise::from_future(async move {
+            let resp = req.send().promise.await?;
+            let r = resp.get()?;
+            let mut out = results.get();
+            out.set_persona(r.get_persona()?);
+            out.set_notes(r.get_notes()?);
+            Ok(())
+        })
+    }
+
+    fn write(
+        &mut self,
+        params: darude_wire::agent_notes_v1_capnp::agent_notes::WriteParams,
+        _results: darude_wire::agent_notes_v1_capnp::agent_notes::WriteResults,
+    ) -> Promise<(), capnp::Error> {
+        let notes = pry!(pry!(pry!(params.get()).get_notes()).to_str()).to_string();
+        let mut req = self.principal.update_notes_request();
+        req.get().set_notes(&notes);
+        Promise::from_future(async move {
+            req.send().promise.await?;
+            Ok(())
+        })
+    }
+}
+
 fn stash_tools_json(stash: &Rc<RefCell<Vec<StashedCap>>>) -> serde_json::Value {
     tools_json_from(stash.borrow().iter())
 }
@@ -1351,13 +1561,7 @@ fn tools_json_from<'a>(caps_in: impl Iterator<Item = &'a StashedCap>) -> serde_j
         let mut tools = Vec::new();
         if let Ok(info) = cache.interface(sc.iface_id) {
             for m in &info.methods {
-                let (Some(param), Some(result)) = (
-                    cache.struct_schema(m.param_type_id),
-                    cache.struct_schema(m.result_type_id),
-                ) else {
-                    continue;
-                };
-                if let Ok(Some(def)) = darude_agent_core::lower_method(&prefix, &m.name, param, result)
+                if let Ok(Some(def)) = darude_agent_core::lower_method(&prefix, m, &cache)
                 {
                     tools.push(serde_json::json!({
                         "name": def.name,
@@ -1424,35 +1628,15 @@ fn broadcast_all(subscribers: &Rc<RefCell<Vec<Subscriber>>>, event: &str, data: 
     subscribers.borrow_mut().retain(|s| s.tx.send(frame.clone()).is_ok());
 }
 
-/// AcceptCap server. Each accept() call pushes one StashedCap onto
-/// the shared stash. The chat's send-message handler reads the
-/// stash on every turn and forwards it as the agent() tools list.
-/// The `Self.watch` callback (migration step 5, RebindRequires): fired on an
-/// authority change, it re-pulls the grain's vendable requires bindings from
-/// Self — `llm` and `delegate` (AppCtx::refresh_requires) — instead of waiting
-/// for the platform to evict + re-handshake. A live cap the grain hands to
-/// `Self.watch`; empty Persistent (it is never saved — the platform fires it
-/// directly while connected).
-struct RefreshTrigger {
-    app: AppCtx,
-}
-impl darude_wire::persistent_capnp::persistent::Server for RefreshTrigger {}
-impl darude_wire::trigger_v1_capnp::trigger::Server for RefreshTrigger {
-    fn trigger(
-        &mut self,
-        _: darude_wire::trigger_v1_capnp::trigger::TriggerParams,
-        _: darude_wire::trigger_v1_capnp::trigger::TriggerResults,
-    ) -> Promise<(), capnp::Error> {
-        let app = self.app.clone();
-        Promise::from_future(async move {
-            app.refresh_requires().await;
-            // Authority changed — the tool stash is a projection of
-            // held authority, so re-project it too (new offers appear,
-            // severed tools disappear, SSE keeps the panel live).
-            app.sync_stash_from_self().await;
-            Ok(())
-        })
-    }
+/// Slot wiring changed (slotBound/slotRevoked through the profile) —
+/// re-pull the live bindings and re-project the tool stash. The
+/// panel's SSE liveness; correctness is the per-turn pull either way.
+/// (Self.watch's successor — graveyard stage 2.)
+async fn on_wiring_changed(app: AppCtx) {
+    app.refresh_requires().await;
+    // The tool stash is a projection of held authority — re-project
+    // (new offers appear, severed tools disappear, SSE stays live).
+    app.sync_stash_from_self().await;
 }
 
 /// subagent.v1 server — the CHILD side of a spawn. The parent holds
@@ -1512,7 +1696,6 @@ impl subagent_v1::Server for SubagentRunImpl {
         params: subagent_v1::StartParams,
         mut results: subagent_v1::StartResults,
     ) -> Promise<(), capnp::Error> {
-        use darude_wire::persistent_capnp::persistent;
         let p = pry!(params.get());
         let task = pry!(pry!(p.get_task()).to_str()).to_string();
         let model = pry!(pry!(p.get_model()).to_str()).to_string();
@@ -1528,7 +1711,7 @@ impl subagent_v1::Server for SubagentRunImpl {
             // fires survive both grains' hibernation. Failing save fails
             // the whole call — better a loud rejection than a completion
             // ping that silently dies with the parent's session.
-            let pers: persistent::Client =
+            let pers: cap_v1::Client =
                 capnp::capability::FromClientHook::new(done.client.hook.add_ref());
             pers.save_request().send().promise.await.map_err(|e| {
                 capnp::Error::failed(format!(
@@ -1736,7 +1919,6 @@ async fn delegate_tool(
     recipient: &str,
     rights: &[String],
 ) -> Result<(), String> {
-    use darude_wire::persistent_capnp::persistent;
     if recipient.trim().is_empty() {
         return Err("delegate: recipient must be a grain instance id".into());
     }
@@ -1760,8 +1942,8 @@ async fn delegate_tool(
             }
         }
     };
-    // save() the tool to a durable token (records saved_cap(parent, token)).
-    let saver: persistent::Client = FromClientHook::new(cap);
+    // cap.v1 save() the tool to a durable token (records saved_cap(parent, token)).
+    let saver: cap_v1::Client = FromClientHook::new(cap);
     let saved = saver
         .save_request()
         .send()
@@ -2764,14 +2946,17 @@ async fn llm_for(
     if let Some(hook) = ctx.tagged.borrow().get(&tag) {
         return Ok(FromClientHook::new(hook.add_ref()));
     }
-    // Delegation tagging moved to the generic Taggable interface.
-    // Cast the llm cap to Taggable (the platform caretaker handles
-    // withTag for any wrapped interface) and call it; the returned
-    // opaque Capability is the same llm cap under a tagged grant.
-    let taggable: taggable::Client = FromClientHook::new(root.clone().into_client_hook());
-    let mut req = taggable.with_tag_request();
+    // Delegation tagging is the membrane's cap.v1 attenuate (stage 4:
+    // Taggable.withTag is graveyard): rights=[] keeps the parent's
+    // rights, tag brands calls through the child for attribution. The
+    // returned opaque Capability is the same llm cap under a tagged
+    // grant.
+    tracing::debug!(tag = %tag, "probe: attenuate begin");
+    let edge: cap_v1::Client = FromClientHook::new(root.clone().into_client_hook());
+    let mut req = edge.attenuate_request();
     req.get().set_tag(&tag);
     let resp = req.send().promise.await?;
+    tracing::debug!(tag = %tag, "probe: attenuate done");
     let child: llm_chat_v1::Client = resp.get()?.get_cap().get_as_capability()?;
     let hook = child.into_client_hook();
     ctx.tagged.borrow_mut().insert(tag, hook.add_ref());
@@ -3090,6 +3275,11 @@ async fn handle(
     // the provider's agent loop). The UI fetches this on load; changes
     // are pushed live as `tools` SSE events.
     if method == Method::GET && path == "/api/tools" {
+        // Pull-on-read: the panel is a VIEW of held authority, so
+        // project it fresh — a direct grant mint (a shelf share, a
+        // delegation) has no slot diff to poke us, and the model's
+        // per-turn pull shouldn't be the only fresh reader.
+        ctx.sync_stash_from_self().await;
         return Ok(json_resp(StatusCode::OK, &stash_tools_json(&ctx.stash)));
     }
 
@@ -3369,6 +3559,7 @@ async fn handle(
                 let mut context_msgs = ctx.build_context(&llm, idx).await;
                 // Lead with the user's personality prompt, if any.
                 ctx.prepend_personality(&u.user_id, &mut context_msgs);
+                ctx.prepend_principal_profile(&mut context_msgs).await;
                 // The user's chosen model (empty = upstream default);
                 // the router picks the provider from it.
                 let req_model = ctx.selected_model(&u.user_id);
@@ -3414,6 +3605,11 @@ async fn handle(
                 let mut extra_tools = vec![ctx.self_notify_tool(id, &u)];
                 if let Some(mgr) = ctx.subagent_mgr_tool() {
                     extra_tools.push(mgr);
+                }
+                // The pinned-notes tool (embodied only): the agent's
+                // durable self-configuration write.
+                if let Some(notes) = ctx.notes_tool() {
+                    extra_tools.push(notes);
                 }
                 // Self-discovered leaf tools: caps the agent holds that
                 // aren't already stash tools (docs/self-discovery.md step 3).
@@ -3538,6 +3734,7 @@ fn main() -> Result<()> {
             delegate_cap: Rc::new(RefCell::new(None)),
             requires_gen: Rc::new(Cell::new(0)),
             self_cap: Rc::new(RefCell::new(None)),
+            principal: Rc::new(RefCell::new(None)),
             notify_cap: Rc::new(RefCell::new(None)),
             notified: Rc::new(Cell::new(false)),
             depth,
@@ -3582,7 +3779,7 @@ fn main() -> Result<()> {
                         // holder is written once per boot — background
                         // work attributes as the grain, the honest
                         // actor. The tagged-delegation cache holds
-                        // withTag children of the PREVIOUS root — all
+                        // attenuated children of the PREVIOUS root — all
                         // dead after a rebind — so drop it with the
                         // root it derived from (re-minted per tag on
                         // the next turn).
@@ -3634,22 +3831,10 @@ fn main() -> Result<()> {
                     // per-turn "enumerate Self, lower" tool sourcing.
                     if let Some(sc) = requires.take::<self_::Client>("self") {
                         *ctx_for_factory.self_cap.borrow_mut() = Some(sc.clone());
-                        // Subscribe to authority changes so a severed/rebound
-                        // `llm` backend is re-pulled reactively (migration
-                        // step 5): the platform fires RefreshTrigger, which
-                        // re-pulls the binding via Self. RebindRequires stays
-                        // live as the fallback. Registered per platform
-                        // handshake (self-healing: a stale watch's callback
-                        // dies with its session and deregisters). Best-effort.
-                        let cb: darude_wire::trigger_v1_capnp::trigger::Client =
-                            capnp_rpc::new_client(RefreshTrigger {
-                                app: ctx_for_factory.clone(),
-                            });
-                        let mut wreq = sc.watch_request();
-                        wreq.get().set_cb(cb);
-                        if let Err(e) = wreq.send().promise.await {
-                            tracing::warn!("self.watch register: {e}");
-                        }
+                        // (Self.watch is graveyard — wiring diffs arrive
+                        // as slotBound/slotRevoked through the profile's
+                        // on_slots_changed below, and the per-turn pulls
+                        // are the correctness path regardless.)
                         // Prime the tool stash from Self BEFORE the
                         // handshake completes: a spawned child's tools
                         // (stash grants minted at spawn) must be in
@@ -3675,9 +3860,55 @@ fn main() -> Result<()> {
                         .add("subagent.v1", runner.into_client_hook()))
                 })
             });
+        // Embodiment (docs/grain-abi-v2.md "Basic-chat (machine +
+        // principal)"): declare the `tools` many-slot (the reified
+        // stash — slot-targeted offers land there; the roster reads
+        // both it and the loose entries), and capture the Principal
+        // the registration provisions for `embodied: true`. The agent
+        // re-runs held() per turn — the pull is correctness, slot
+        // callbacks are UX.
+        let principal_cell = ctx.principal.clone();
+        let ctx_for_slots = ctx.clone();
+        let profile = darude_runtime::sessions::GrainProfile {
+            slots: vec![
+                // The model backend — the manifest exit: slots are
+                // code-declared at registration, wired post-launch
+                // through the powerbox.
+                darude_runtime::sessions::SlotDecl {
+                    name: "llm".into(),
+                    interface: "llm.chat.v1".into(),
+                    rights: vec!["complete".into()],
+                    many: false,
+                    doc: "the model backend this chat drives".into(),
+                },
+                darude_runtime::sessions::SlotDecl {
+                    name: "tools".into(),
+                    interface: String::new(),
+                    rights: Vec::new(),
+                    many: true,
+                    doc: "capabilities the agent may lower into model tools".into(),
+                },
+            ],
+            on_registered: Some(Rc::new(move |principal| {
+                use capnp::capability::FromClientHook;
+                let hook = principal.map(|p| p.into_client_hook());
+                let embodied = hook.is_some();
+                *principal_cell.borrow_mut() = hook;
+                tracing::info!(embodied, "basic-chat: registered");
+            })),
+            // Self.watch's successor (graveyard stage 2): the platform
+            // pushes slotBound/slotRevoked diffs; each one re-pulls
+            // bindings + re-projects the tool stash for SSE liveness.
+            on_slots_changed: Some(Rc::new(move |ev| {
+                tracing::info!(slot = %ev.slot, label = %ev.label, bound = ev.bound,
+                    "basic-chat: wiring changed");
+                let app = ctx_for_slots.clone();
+                tokio::task::spawn_local(on_wiring_changed(app));
+            })),
+        };
         tokio::task::spawn_local(async move {
-            if let Err(e) = serve_sessions(factory).await {
-                tracing::warn!("basic-chat: serve_sessions ended: {e}");
+            if let Err(e) = darude_runtime::sessions::serve_grain(factory, profile).await {
+                tracing::warn!("basic-chat: serve_grain ended: {e}");
             }
         });
 
@@ -3723,28 +3954,11 @@ mod tests {
     // A trivial capability get() can hand back — lower_self_tools stores the
     // hook + schema but never calls it, so any cap will do.
     struct NullCap;
-    impl darude_wire::introspectable_capnp::introspectable::Server for NullCap {
-        fn what_am_i(
-            &mut self,
-            _: darude_wire::introspectable_capnp::introspectable::WhatAmIParams,
-            _: darude_wire::introspectable_capnp::introspectable::WhatAmIResults,
-        ) -> capnp::capability::Promise<(), capnp::Error> {
-            capnp::capability::Promise::ok(())
-        }
-    }
+    impl darude_wire::accept_cap_capnp::accept_cap::Server for NullCap {}
 
     // A stub self.v1 server: held() offers a lowerable leaf tool, an llm
     // (infrastructure), and a saved cap; get() vends only the leaf.
     struct StubSelf;
-    impl darude_wire::introspectable_capnp::introspectable::Server for StubSelf {
-        fn what_am_i(
-            &mut self,
-            _: darude_wire::introspectable_capnp::introspectable::WhatAmIParams,
-            _: darude_wire::introspectable_capnp::introspectable::WhatAmIResults,
-        ) -> capnp::capability::Promise<(), capnp::Error> {
-            capnp::capability::Promise::ok(())
-        }
-    }
     impl self_::Server for StubSelf {
         fn held(
             &mut self,
@@ -3764,7 +3978,7 @@ mod tests {
                 e.set_interface(iface);
                 e.set_source(*source);
                 // held() inlines the live cap; a lowerable grant carries one.
-                let cap: darude_wire::introspectable_capnp::introspectable::Client =
+                let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
                     capnp_rpc::new_client(NullCap);
                 e.init_cap().set_as_capability(cap.into_client_hook());
             }
@@ -3779,7 +3993,7 @@ mod tests {
             let label = capnp_rpc::pry!(capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_label()).to_str());
             let mut r = results.get();
             if label == "fetch" {
-                let cap: darude_wire::introspectable_capnp::introspectable::Client =
+                let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
                     capnp_rpc::new_client(NullCap);
                 r.set_found(true);
                 r.init_cap().set_as_capability(cap.into_client_hook());
@@ -3820,15 +4034,6 @@ mod tests {
     struct StubSelfLlm {
         has_llm: bool,
     }
-    impl darude_wire::introspectable_capnp::introspectable::Server for StubSelfLlm {
-        fn what_am_i(
-            &mut self,
-            _: darude_wire::introspectable_capnp::introspectable::WhatAmIParams,
-            _: darude_wire::introspectable_capnp::introspectable::WhatAmIResults,
-        ) -> capnp::capability::Promise<(), capnp::Error> {
-            capnp::capability::Promise::ok(())
-        }
-    }
     impl self_::Server for StubSelfLlm {
         fn held(
             &mut self,
@@ -3852,7 +4057,7 @@ mod tests {
                 e.set_label("backend");
                 e.set_interface("llm.chat.v1");
                 e.set_source(self_::Source::Grant);
-                let cap: darude_wire::introspectable_capnp::introspectable::Client =
+                let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
                     capnp_rpc::new_client(NullCap);
                 e.init_cap().set_as_capability(cap.into_client_hook());
             }
@@ -3867,7 +4072,7 @@ mod tests {
             let label = capnp_rpc::pry!(capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_label()).to_str());
             let mut r = results.get();
             if label == "backend" {
-                let cap: darude_wire::introspectable_capnp::introspectable::Client =
+                let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
                     capnp_rpc::new_client(NullCap);
                 r.set_found(true);
                 r.init_cap().set_as_capability(cap.into_client_hook());

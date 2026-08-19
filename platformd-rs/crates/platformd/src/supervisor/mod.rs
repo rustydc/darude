@@ -148,6 +148,10 @@ pub struct Supervisor {
     /// (FactoryImpl) push StartInstance/OfferCap through it — the same
     /// door the HTTP handlers use.
     cmd_tx: RefCell<Option<tokio::sync::mpsc::UnboundedSender<crate::state::SupervisorCmd>>>,
+    /// Instances whose ABI v2 platform.sock listener is already bound
+    /// (bind once per instance lifetime; relaunches re-dial the same
+    /// socket).
+    platform_listeners: RefCell<std::collections::HashSet<String>>,
     /// Host-side fs.v1 watch registry (docs/fs-caps.md): platform-owned,
     /// polled by a background loop, fired via the durable trigger path.
     /// Threaded into VolumeFsImpl through SynthCtx so watch() can
@@ -294,6 +298,7 @@ impl Supervisor {
             maintenance_holds: RefCell::new(std::collections::HashSet::new()),
             maintenance_released: Notify::new(),
             cmd_tx: RefCell::new(None),
+            platform_listeners: RefCell::new(std::collections::HashSet::new()),
             volume_watch: crate::rpc::volume_watch::VolumeWatchRegistry::new(),
             default_hibernate_idle_secs: std::cell::Cell::new(
                 std::env::var("DARUDE_HIBERNATE_IDLE_SECS")
@@ -521,42 +526,6 @@ impl Supervisor {
                 .map(|s| crate::manifest::grain_owner_roles(&s.manifest.grain))
                 .unwrap_or_default()
         }));
-    }
-
-    /// Open the grain's platform channel and validate its exports
-    /// against the manifest: every declared export (`api:` + hooks)
-    /// must be present, or the grain is not ready. Extra exports are
-    /// tolerated (warned) — the contract is "declared ⊆ exported".
-    pub async fn open_platform_channel(self: &Rc<Self>, instance_id: &str) -> Result<()> {
-        let starter: Rc<dyn InstanceStarter> = Rc::new(SupervisorStarter { sup: self.clone() });
-        let entry = self
-            .sessions
-            .get_or_open_platform_assume_running(instance_id, &starter)
-            .await?;
-        let declared: Vec<String> = self
-            .state
-            .borrow()
-            .get(instance_id)
-            .map(|s| s.manifest.grain.exports())
-            .unwrap_or_default();
-        for want in &declared {
-            if entry.get(want).is_none() {
-                anyhow::bail!(
-                    "grain {instance_id} declares `{want}` (manifest api/hooks) but its                      platform handshake did not export it — declared and exported                      surfaces must match"
-                );
-            }
-        }
-        let extras: Vec<&str> = entry
-            .interface_names()
-            .filter(|n| !declared.iter().any(|d| d == n))
-            .collect();
-        if !extras.is_empty() {
-            tracing::warn!(
-                instance = %instance_id, ?extras,
-                "platform handshake exported interfaces the manifest doesn't declare"
-            );
-        }
-        Ok(())
     }
 
     fn push_snapshot(&self, instance_id: &str) {

@@ -6,9 +6,16 @@
 // This is the *dial* variant (acts as the session client, self-asserting
 // principal/rights from env) — handy for testing against a forgejo-bridge
 // directly. Inside a workspace/devcontainer grain the cap arrives the
-// other way, pushed via `serve_sessions` `requires`; that path is the
+// other way, via the grain's slot wiring; that path is the
 // `workspace-init` sidecar, which reuses this crate's `serve`/`handle`
 // core (see crates/apps/workspace-init).
+//
+// GRAVEYARD (docs/grain-abi-v2.md, stage 3): grains no longer bind a
+// session.sock — the v1 session ABI this dev tool dials is retired, so
+// this binary has nothing to talk to in a stage-3 platform. It keeps
+// compiling as a reference v1 *client* (and for the shared lib), but
+// the production path is workspace-init; a future rewrite would speak
+// the platform HTTP/API surface instead.
 
 use anyhow::{anyhow, Context, Result};
 use capnp_rpc::{rpc_twoparty_capnp, twoparty, RpcSystem};

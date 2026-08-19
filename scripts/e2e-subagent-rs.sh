@@ -124,19 +124,28 @@ echo "PASS: child grant row chains under the parent's echo grant"
 # Audit rows are buffered and flushed on a timer; a GET /api/audit
 # flushes first, so this read sees the child's just-made call.
 api "http://localhost:$PORT/api/audit?limit=1" >/dev/null || true
+# The call may execute through a DELEGATION row chained under the
+# child's grant (a branded cap handed to the llm mints a crossing
+# child; the invoke audits under that more-precise leaf). Attribution
+# holds through parent_id: count audit rows anywhere in the child
+# cap's transitive chain.
 AUDITED=$(python3 - "$DATA_DIR/control.sqlite" "$CHILD_ECHO_CAP" <<'EOF'
 import sqlite3, sys
 c = sqlite3.connect(sys.argv[1])
 n = c.execute(
+    "WITH RECURSIVE chain(id) AS ("
+    "  SELECT ? UNION ALL"
+    "  SELECT c.id FROM capabilities c JOIN chain ch ON c.parent_id = ch.id)"
     "SELECT COUNT(*) FROM audit_events "
-    "WHERE caretaker_id=? AND status='ok' AND operation LIKE 'cap_echo.v1%'",
+    "WHERE caretaker_id IN (SELECT id FROM chain) "
+    "  AND status='ok' AND operation LIKE 'cap_echo.v1%'",
     (sys.argv[2],)).fetchone()[0]
 print(n)
 EOF
 )
 [ "$AUDITED" -ge 1 ] \
-  || { echo "FAIL: no audit row under the child's cap"; exit 1; }
-echo "PASS: child's tool call audited under the child's own cap row ($AUDITED row(s))"
+  || { echo "FAIL: no audit row under the child's cap chain"; exit 1; }
+echo "PASS: child's tool call audited under the child's cap chain ($AUDITED row(s))"
 
 # --- a tool the parent did NOT delegate is out of reach -------------
 TASK2='try the other tool

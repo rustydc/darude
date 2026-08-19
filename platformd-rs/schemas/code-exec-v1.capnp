@@ -16,15 +16,18 @@ using Intro = import "introspectable.capnp";
 using Blob = import "blob.capnp".Blob;
 
 interface CodeExecV1 {
-  # Run `script` to completion. The per-call CapSet is the grain's
-  # static `requires` set plus any caps the caller forwards in
-  # `tools` (the agent's currently-held caps that it chose to delegate
-  # to this script). Each tool becomes a script global named by its
-  # OpaqueCap.label. Returns the repr of the script's final
-  # expression plus captured stdout; failures (exceptions, limit
-  # exceeded, timeout) come back in-band as `error`, not a capnp
-  # error, so the agent gets a result it can debug rather than an
-  # exception that aborts the loop.
+  # Run a Python `script` to completion in the sandbox, with `tools`
+  # (forwarded caps) injected as callable script globals and `blobs` as
+  # binary inputs. Failures come back in-band as `error`, not a capnp
+  # error, so the caller gets a result it can debug.
+  #
+  # The per-call CapSet is the grain's static `requires` set plus any
+  # caps the caller forwards in `tools` (the agent's currently-held
+  # caps that it chose to delegate to this script). Each tool becomes a
+  # script global named by its OpaqueCap.label. Returns the repr of the
+  # script's final expression plus captured stdout; failures
+  # (exceptions, limit exceeded, timeout) come back as `error` rather
+  # than an exception that aborts the loop.
   #
   # `blobs` carries binary payloads into the sandbox: each appears in
   # the script's `blobs` global dict under its name, as a dict
@@ -51,19 +54,22 @@ interface CodeExecV1 {
     stdout @2 :Text;   # captured print() output
     error  @3 :Text;   # non-empty on exception / limit / timeout
     # Caps the script returned (or that appeared anywhere in the
-    # return value's structure). The agent receives these the same
-    # way it receives caps from any typed-cap method return: the
-    # provider mints fresh cap-refs and lowers each cap's interface
-    # to new tools, so the model can keep calling them after the
-    # script exits.
+    # return value's structure), still callable after the script
+    # exits.
+    #
+    # The agent receives these the same way it receives caps from any
+    # typed-cap method return: the provider mints fresh cap-refs and
+    # lowers each cap's interface to new tools, so the model can keep
+    # calling them after the script exits.
     returnCaps @4 :List(Intro.OpaqueCap);
     # Binary payloads the script returned: any bytes value in the
-    # return tree (packaged as an untyped octet-stream Blob), or any
-    # dict shaped {"mimeType", "fileName", "data"} (a typed Blob —
-    # e.g. one that came from a cap call, or that the script built to
-    # give its output a real type). The agent registers each as a
-    # blob-ref the model can view or forward, same as any Blob-typed
-    # method return.
+    # return tree, or any dict shaped {"mimeType", "fileName", "data"}.
+    #
+    # Bare bytes are packaged as an untyped octet-stream Blob; the
+    # dict shape is a typed Blob — e.g. one that came from a cap call,
+    # or that the script built to give its output a real type. The
+    # agent registers each as a blob-ref the model can view or
+    # forward, same as any Blob-typed method return.
     returnBlobs @5 :List(Blob);
   }
 }

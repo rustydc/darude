@@ -24,26 +24,27 @@
 # needs no new agent machinery.
 
 interface UserNotifyV1 {
-  # Ping the grain owner's subscribed devices. `title`/`body` are shown
-  # verbatim on the notification; keep them short (the platform clips
-  # defensively). `tag` is the coalescing key — notifications with the
-  # same tag REPLACE each other on the device rather than stacking, so
-  # a progress-updating agent should reuse one tag. Empty tag = a
-  # per-grain default (still coalesced per grain, not unbounded).
+  # Ping the grain owner's subscribed devices with a notification.
+  # `title`/`body` show verbatim; same-`tag` notifications REPLACE each
+  # other on the device. Returns how many devices accepted — 0 is
+  # success (no subscribed device), so do NOT retry on 0.
   #
-  # Returns how many device subscriptions accepted the delivery. 0 is
-  # success — the owner simply has no subscribed device — so callers
-  # should NOT retry on 0. Errors: severed cap, rate limit exceeded,
-  # or a grain with no resolvable owner (platform-owned grains).
+  # Keep `title`/`body` short (the platform clips defensively). `tag`
+  # is the coalescing key — same-tag notifications replace rather than
+  # stack, so a progress-updating agent should reuse one tag. Empty tag
+  # = a per-grain default (still coalesced per grain, not unbounded).
+  # Errors: severed cap, rate limit exceeded, or a grain with no
+  # resolvable owner (platform-owned grains).
   notify @0 (title :Text, body :Text, tag :Text) -> (delivered :UInt32);
 
   # Retract: close the notification carrying `tag` on ALL of the
-  # owner's devices — the cross-device acknowledgement ("read it on
-  # the phone, the tablet goes quiet"). Delivered as a silent push the
-  # service worker turns into close-by-tag; browsers budget silent
-  # pushes, so call this on real acknowledgement (the owner actually
-  # viewed the thing), not speculatively. Empty tag = the same
-  # per-grain default tag notify() uses. Draws from the same rate
-  # budget and honors the same sever/owner gates as notify().
+  # owner's devices — the cross-device acknowledgement. Call on real
+  # acknowledgement (the owner viewed the thing), not speculatively.
+  # Empty tag = the per-grain default tag notify() uses.
+  #
+  # "Read it on the phone, the tablet goes quiet." Delivered as a
+  # silent push the service worker turns into close-by-tag; browsers
+  # budget silent pushes — hence not speculative. Draws from the same
+  # rate budget and honors the same sever/owner gates as notify().
   dismiss @1 (tag :Text) -> ();
 }

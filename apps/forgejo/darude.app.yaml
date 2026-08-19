@@ -55,16 +55,6 @@ rights: [read, write]
 # (docs/grain-templates.md).
 template: template
 
-# Networking: Forgejo serves on 127.0.0.1:3000. We declare `port: 3000`, so the
-# platform runs the grain behind the static ingress bridge that binds
-# $DARUDE_HTTP_SOCKET and forwards to it — no socat, no /sbin/ip (same path ttyd
-# + rustpad use).
-#
-# Packaging: a self-contained OCI image (runtime: image), built daemonlessly by
-# fetch.sh -> scripts/pack-app-image.sh. Unlike rustpad/memos (a binary + bridge),
-# Forgejo shells out to git and curls its own API at boot, so the image also
-# bundles git (+ /usr/lib/git-core, /usr/share/git-core/templates), curl, and
-# bash (start.sh uses `wait -n`) with their glibc closures — still no host /usr.
 runtime:
   type: image
   image: "darude.local/forgejo"

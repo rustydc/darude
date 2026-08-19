@@ -33,11 +33,13 @@ interface WaveV1 {
   # Requires the `mutate` right.
   appendBlip @4 (req :AppendBlipRequest) -> (resp :AppendBlipResponse);
 
-  # Subscribe to wave-change notifications. The caller hands the
-  # bridge a Subscriber cap; the bridge calls .event(...) once per
-  # delta committed to a matching wavelet. The returned Subscription
-  # cap's lifetime IS the subscription's lifetime — drop it (or have
-  # the broker sever it) and the bridge tears the stream down.
+  # Subscribe to live wave-change notifications: the bridge calls
+  # `subscriber.event(...)` once per delta committed to a matching
+  # wavelet. Drop the returned Subscription to tear the stream down.
+  #
+  # The returned Subscription cap's lifetime IS the subscription's
+  # lifetime — drop it (or have the broker sever it) and the bridge
+  # tears the stream down.
   #
   # Implementation: the bridge holds one long-lived HTTP GET against
   # Wave's /_darude/wave/events SSE stream. DarudeWaveServlet
@@ -46,19 +48,23 @@ interface WaveV1 {
   # wavelet; no ordering guarantee across wavelets.
   subscribe  @5 (req :SubscribeRequest, subscriber :Subscriber) -> (subscription :Subscription);
 
-  # Lightweight text-only change notifications. Same wire mechanism
-  # as subscribe() (the bridge taps the SSE stream once per wave)
-  # but formats each event as a human-readable description that the
-  # LLM can consume directly. listen() is the cap-agnostic shape
+  # Subscribe to lightweight text-only change notifications — each
+  # event a human-readable description the LLM can consume directly.
+  #
+  # Same wire mechanism as subscribe() (the bridge taps the SSE
+  # stream once per wave). listen() is the cap-agnostic shape
   # (rustpad.v1.listen returns the same Subscription type), so an
   # agent can hold one ChangeListener and route both wave + pad
   # events through it.
   listen @7 (listener :ChangeListener) -> (subscription :ChangeSubscription);
 
-  # Open a streaming writer onto an existing blip. Holding the
-  # returned cap holds the writer; every append() commits a small
-  # delta against the blip's current document version. Same OT
-  # rules as any other client edit — concurrent user typing
+  # Open a streaming writer onto an existing blip: each append()
+  # commits a delta at the end of the blip. Requires the `mutate`
+  # right; dropping the returned cap closes the writer.
+  #
+  # Holding the returned cap holds the writer; every append() commits
+  # a small delta against the blip's current document version. Same
+  # OT rules as any other client edit — concurrent user typing
   # transforms against the writer's ops correctly.
   #
   # The Java side handles each append as a document.modify operation
@@ -99,23 +105,27 @@ interface WaveV1 {
   # a range; appendMarkup appends pre-styled content in one call.
 
   # Set annotation `key` to `value` over [start, end) of the blip's
-  # text. Styling keys the Wave client renders live under style/*
-  # (see above); link/manual makes the range a hyperlink. Runs as a
+  # text — styling (style/*) or hyperlinks (link/manual). Requires
+  # the `mutate` right.
+  #
+  # Styling keys the Wave client renders live under style/* (see
+  # above); link/manual makes the range a hyperlink. Runs as a
   # document.modify ANNOTATE op — concurrent user edits OT against
-  # it like any other client edit. Requires the `mutate` right.
+  # it like any other client edit.
   annotate @8 (req :AnnotateRequest) -> ();
 
   # Remove annotation `key` from [start, end) of the blip's text.
   # Requires the `mutate` right.
   clearAnnotation @9 (req :ClearAnnotationRequest) -> ();
 
-  # Append markup to the end of a blip. The markup is parsed as an
-  # XML fragment and appended as a new line. Wave-in-a-Box only
-  # accepts vocabulary that is valid in its conversation document
-  # schema (e.g. <line/> for line breaks); arbitrary HTML styling
-  # tags like <b> are NOT supported — use annotate() for styling.
-  # Invalid markup fails the call without modifying the blip.
-  # Requires the `mutate` right.
+  # Append markup (an XML fragment) to the end of a blip as a new
+  # line. Only conversation-schema vocabulary is accepted — use
+  # annotate() for styling. Requires the `mutate` right.
+  #
+  # Wave-in-a-Box only accepts vocabulary that is valid in its
+  # conversation document schema (e.g. <line/> for line breaks);
+  # arbitrary HTML styling tags like <b> are NOT supported. Invalid
+  # markup fails the call without modifying the blip.
   appendMarkup @10 (req :AppendMarkupRequest) -> ();
 
   # === Durable change notifications (docs/durable-held-caps.md) ===
@@ -146,12 +156,14 @@ interface WaveV1 {
     # The caller's persistable Trigger (a bare Capability so this schema
     # needn't import trigger.v1; the bridge casts it).
     notifyMe @0 :Capability;
-    # Scope: one wave id to watch (change signal = the max blip
-    # lastModified from getWave's view), or empty = the participant's
-    # whole inbox/search view (change signal = the max digest
-    # lastModified the search page reports). The bridge probes AS the
-    # cap's bound participant, so a watch sees exactly what the cap
-    # holder could read.
+    # Scope: one wave id to watch, or empty = the participant's whole
+    # inbox/search view.
+    #
+    # Change signal for one wave = the max blip lastModified from
+    # getWave's view; for the inbox view = the max digest lastModified
+    # the search page reports. The bridge probes AS the cap's bound
+    # participant, so a watch sees exactly what the cap holder could
+    # read.
     waveId @1 :Text;
   }
 
@@ -197,6 +209,7 @@ interface WaveV1 {
 
   interface Subscriber {
     # Called for each wave change matching the subscription filter.
+    #
     # The bridge does NOT retry on call failure — if the caller's
     # cap is severed or unreachable, the next event causes the
     # bridge to drop the subscription (mirroring the cap going

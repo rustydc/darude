@@ -35,13 +35,15 @@ interface WorkspaceV1 {
   # doesn't have to hold a Process cap per child.
   list   @1 () -> (processes :List(ProcessInfo));
 
-  # Re-obtain the handle for a process this grain already tracks. list()
-  # returns plain structs, so without this a fresh consumer (the ttyd
-  # bridge after a page reload) could SEE a running shell but never
-  # re-attach to it, and had to launch a new one — the terminal looked
-  # ephemeral even though the process outlived the connection. Errors if
-  # the id is unknown. 'observe' rights, like list/attach; the returned
-  # handle's mutating methods still enforce 'control' per call.
+  # Re-obtain the live `Process` handle for a process this grain
+  # already tracks, by `id` from list(). Errors if the id is unknown.
+  #
+  # list() returns plain structs, so without this a fresh consumer (the
+  # ttyd bridge after a page reload) could SEE a running shell but
+  # never re-attach to it, and had to launch a new one — the terminal
+  # looked ephemeral even though the process outlived the connection.
+  # 'observe' rights, like list/attach; the returned handle's mutating
+  # methods still enforce 'control' per call.
   open   @7 (id :Text) -> (process :Process);
 
   # File exchange as the platform-shared Blob (blob.capnp): the seam an
@@ -59,33 +61,37 @@ interface WorkspaceV1 {
   # attenuated cap) can browse code without command-execution
   # authority. Mutation (writeFile) requires 'control', same as launch.
 
-  # Read a file, optionally a byte range of it. `offset`/`limit` page
-  # through big files the way Process.output() pages the spool:
-  # limit = 0 means the whole file (an error above the size ceiling —
-  # pass a range to slice instead); limit > 0 returns up to that many
-  # bytes from `offset` (capped at the ceiling per call). `totalBytes`
-  # is the file's full size and `truncated` reports whether the blob
-  # carries less than the whole file, so a caller knows to keep paging.
-  # The blob's mimeType is guessed from the extension (UTF-8 sniff →
+  # Read a file's bytes from `offset`, at most `limit` bytes (0 = the
+  # whole file — an error above the size ceiling; pass a range to
+  # slice instead).
+  #
+  # `offset`/`limit` page through big files the way Process.output()
+  # pages the spool: limit > 0 returns up to that many bytes from
+  # `offset` (capped at the ceiling per call). `totalBytes` is the
+  # file's full size and `truncated` reports whether the blob carries
+  # less than the whole file, so a caller knows to keep paging. The
+  # blob's mimeType is guessed from the extension (UTF-8 sniff →
   # text/plain as fallback); fileName is the path's final segment.
   # Errors if missing or a directory.
   readFile  @2 (path :Text, offset :UInt64, limit :UInt32)
       -> (blob :Blob, totalBytes :UInt64, truncated :Bool);
 
-  # Read a file by LINES — the line-native sibling of readFile, so a
-  # search() hit at line N becomes context with no byte math:
+  # Read a file by lines: up to `maxLines` lines (0 = the 500-line
+  # default) starting at 1-based `startLine` — the line-native sibling
+  # of readFile, ideal for context around a search() hit.
+  #
+  # A search() hit at line N becomes context with no byte math:
   # readLines(path, startLine = N - 5, maxLines = 10). Paths resolve
-  # like readFile's. `startLine` is 1-based (0 reads from the top);
-  # `maxLines` = 0 means the 500-line default, capped at 10000 per
-  # call. `text` is those lines' exact content (terminators included),
-  # decoded lossy-UTF-8; `byteOffset` is the first returned line's
-  # offset in the file — the seam back to readFile's byte paging —
-  # `lineCount` how many lines came back, and `moreLines` whether the
-  # file continues past them. Responses are also byte-bounded (1 MiB,
-  # like Process.output pages): a run of enormous lines returns fewer
-  # than maxLines — possibly one clipped line — with moreLines = true.
-  # A startLine past EOF returns empty, not an error. 'observe'-scoped,
-  # same tier as readFile.
+  # like readFile's. `startLine` = 0 reads from the top; `maxLines` is
+  # capped at 10000 per call. `text` is those lines' exact content
+  # (terminators included), decoded lossy-UTF-8; `byteOffset` is the
+  # first returned line's offset in the file — the seam back to
+  # readFile's byte paging — `lineCount` how many lines came back, and
+  # `moreLines` whether the file continues past them. Responses are
+  # also byte-bounded (1 MiB, like Process.output pages): a run of
+  # enormous lines returns fewer than maxLines — possibly one clipped
+  # line — with moreLines = true. A startLine past EOF returns empty,
+  # not an error. 'observe'-scoped, same tier as readFile.
   readLines @8 (path :Text, startLine :UInt64, maxLines :UInt32)
       -> (text :Text, byteOffset :UInt64, lineCount :UInt32, moreLines :Bool);
 
@@ -94,23 +100,24 @@ interface WorkspaceV1 {
   # file on disk. Requires 'control' rights.
   writeFile @3 (path :Text, blob :Blob) -> ();
 
-  # Run a command to completion and hand back everything: the exit
-  # status plus the COMPLETE captured output (stdout+stderr merged) as
-  # a text/plain Blob. Deliberately not a truncated tail — output is
-  # spooled in full (up to the spool ceiling) so a failure can be
-  # interrogated after the fact instead of re-running: an agent holding
-  # the blob reads slices of it (the error summary at the end first),
-  # and `process.output()` pages the byte-exact spool. The Blob's data
-  # is lossy-UTF-8 (a text payload that is always viewable); raw bytes
-  # live on process.output().
+  # Run a command to completion and return its exit status plus the
+  # complete captured output (stdout+stderr merged) as a text Blob.
+  # `timeoutMs` bounds the wait (0 = 300s default). Requires 'control'.
   #
-  # `timeoutMs` bounds the wait (0 = 300s default). On timeout nothing
-  # is lost: exec returns timedOut = true with the output so far, and
-  # `process` is still running — attach to it, poll process.output(),
-  # signal it, or wait() for it. On completion `process` is the exited
-  # handle (info/output still work). The returned Blob carries at most
-  # the LAST 16 MiB; `outputBytes` is the full spooled size.
-  # Requires 'control' rights, same as launch.
+  # Deliberately not a truncated tail — output is spooled in full (up
+  # to the spool ceiling) so a failure can be interrogated after the
+  # fact instead of re-running: an agent holding the blob reads slices
+  # of it (the error summary at the end first), and `process.output()`
+  # pages the byte-exact spool. The Blob's data is lossy-UTF-8 (a text
+  # payload that is always viewable); raw bytes live on
+  # process.output().
+  #
+  # On timeout nothing is lost: exec returns timedOut = true with the
+  # output so far, and `process` is still running — attach to it, poll
+  # process.output(), signal it, or wait() for it. On completion
+  # `process` is the exited handle (info/output still work). The
+  # returned Blob carries at most the LAST 16 MiB; `outputBytes` is
+  # the full spooled size. Requires 'control' rights, same as launch.
   exec @4 (req :LaunchRequest, timeoutMs :UInt32)
       -> (process :Process, exit :ExitStatus, output :Blob, outputBytes :UInt64, timedOut :Bool);
 
@@ -162,19 +169,24 @@ interface WorkspaceV1 {
       # The matching line's text (long lines clipped server-side).
       text @2 :Text;
       # Absolute byte offset of the matching LINE's first byte in the
-      # file — the seam to readFile's offset/limit: `readFile(path,
-      # offset = byteOffset, limit = N)` reads from the match onward,
-      # and offset = max(0, byteOffset - N) pages context before it.
-      # Lines are how a human reads a match; bytes are how the ranged
+      # file — feed it to readFile's `offset` to read from the match
+      # onward.
+      #
+      # The seam to readFile's offset/limit: `readFile(path, offset =
+      # byteOffset, limit = N)` reads from the match onward, and
+      # offset = max(0, byteOffset - N) pages context before it. Lines
+      # are how a human reads a match; bytes are how the ranged
       # readers address one — a match carries both so no caller has to
       # count newlines to convert.
       byteOffset @3 :UInt64;
-      # Neighboring lines (contextBefore/contextAfter in the request;
-      # clipped like `text`, empty when not requested). Per-match, not
-      # merged blocks: matches closer than the span each carry their
-      # own copy, so a line may repeat across neighbors' context — and
-      # a match line can itself appear in another match's context.
-      # Edges are real: fewer lines come back at file boundaries.
+      # Neighboring lines around the match (contextBefore/contextAfter
+      # in the request; clipped like `text`, empty when not requested).
+      #
+      # Per-match, not merged blocks: matches closer than the span
+      # each carry their own copy, so a line may repeat across
+      # neighbors' context — and a match line can itself appear in
+      # another match's context. Edges are real: fewer lines come back
+      # at file boundaries.
       before @4 :List(Text);
       after @5 :List(Text);
     }
@@ -188,13 +200,14 @@ interface WorkspaceV1 {
     # Current snapshot (pid, argv, running/exit). Cheap; safe to poll.
     info   @0 () -> (info :ProcessInfo);
 
-    # Stream stdout+stderr to `out` as text (UTF-8, lossy on non-UTF-8
-    # bytes) as it arrives (one append per chunk). Replays output already
-    # buffered since launch, then tails live. Multiple attaches fan out
-    # independently. Resolves once attached; the stream continues until the
-    # process exits or the sink is dropped. Use this for display / LLM
-    # context (TextWriter is the shared, tool-lowerable sink); use
-    # attachRaw when byte fidelity matters.
+    # Stream stdout+stderr to `out` as text as it arrives — replays
+    # output already buffered since launch, then tails live until the
+    # process exits or the sink is dropped.
+    #
+    # Output is UTF-8, lossy on non-UTF-8 bytes, one append per chunk.
+    # Multiple attaches fan out independently. Resolves once attached.
+    # Use this for display / LLM context (TextWriter is the shared,
+    # tool-lowerable sink); use attachRaw when byte fidelity matters.
     attach @1 (out :TextWriter) -> ();
 
     # Byte-exact variant of attach: streams the same merged output to a
@@ -217,22 +230,25 @@ interface WorkspaceV1 {
     # immediately if it has already exited.
     wait   @5 () -> (exit :ExitStatus);
 
-    # Page through the process's captured output — the pull-style
-    # sibling of attach, readable at any time (including while the
-    # process runs, so a caller can poll progress without a sink cap).
-    # The spool is byte-exact stdout+stderr since launch, retained in
-    # full up to a ceiling (64 MiB; `spoolTruncated` reports overflow —
-    # the spool keeps the HEAD, the live attach ring keeps the tail).
-    # `limit` = 0 means the 64 KiB default; capped at 1 MiB per call.
-    # Reads are 'observe'-scoped, same as attach.
+    # Page through the process's captured stdout+stderr spool: up to
+    # `limit` bytes (0 = 64 KiB default) from `offset`, readable at
+    # any time — including while the process runs.
+    #
+    # The pull-style sibling of attach: a caller can poll progress
+    # without a sink cap. The spool is byte-exact stdout+stderr since
+    # launch, retained in full up to a ceiling (64 MiB;
+    # `spoolTruncated` reports overflow — the spool keeps the HEAD,
+    # the live attach ring keeps the tail). `limit` is capped at 1 MiB
+    # per call. Reads are 'observe'-scoped, same as attach.
     output @8 (offset :UInt64, limit :UInt32)
         -> (data :Data, totalBytes :UInt64, running :Bool, spoolTruncated :Bool);
 
     # Regex search over this process's spooled output — find the
     # failure in a big log without paging the whole spool through
-    # output(). Same pattern semantics as WorkspaceV1.search
-    # (maxResults 0 = the 200 default, capped at 1000; matches are
-    # spool-ordered, truncated = the cap cut the scan short), but over
+    # output(). Same pattern semantics as WorkspaceV1.search.
+    #
+    # maxResults 0 = the 200 default, capped at 1000; matches are
+    # spool-ordered, truncated = the cap cut the scan short. Searches
     # output bytes rather than a file tree: the spool legitimately
     # carries NULs and terminal escapes, so the scan is lossy-UTF-8
     # line matching with NO binary bail-out — unlike tree search,
@@ -269,22 +285,25 @@ interface WorkspaceV1 {
 
     # === Durable exit notification (docs/durable-held-caps.md) ===
 
-    # Watch this process's exit durably — the durable counterpart to
-    # wait(), which is a live promise that dies with the session when
-    # either grain hibernates. `notifyMe` is a persistable Trigger the
-    # CALLER owns (it implements restorable.v1 so the platform can
-    # rebuild it on wake). The grain save()s it once — getting a durable
-    # token + the caller's wakeup policy — and fires it ONCE when this
-    # process exits, waking a hibernated holder per that policy. The
-    # fired payload is kind "workspace.exited" with nextCursor = the
-    # detection unix millis, plus extra text fields processId, exitCode
-    # and signal. Processes are in-memory: if the workspace grain itself
-    # restarts before the exit was observed, the child is dead by
-    # construction and its id unknown — the watch fires once with
-    # exitCode -1, signal 0 and lost = "true", so the holder still gets
-    # its wakeup and can relaunch. After firing, the watch is spent
-    # (silent); call stop() to drop the row. Registering after the
-    # process already exited is fine — it fires on the next poll.
+    # Watch this process's exit durably: fires the caller's
+    # persistable Trigger ONCE when the process exits, waking a
+    # hibernated holder — the durable counterpart to wait().
+    #
+    # wait() is a live promise that dies with the session when either
+    # grain hibernates. `notifyMe` is a persistable Trigger the CALLER
+    # owns (it implements restorable.v1 so the platform can rebuild it
+    # on wake). The grain save()s it once — getting a durable token +
+    # the caller's wakeup policy — and fires it once on exit, waking a
+    # hibernated holder per that policy. The fired payload is kind
+    # "workspace.exited" with nextCursor = the detection unix millis,
+    # plus extra text fields processId, exitCode and signal. Processes
+    # are in-memory: if the workspace grain itself restarts before the
+    # exit was observed, the child is dead by construction and its id
+    # unknown — the watch fires once with exitCode -1, signal 0 and
+    # lost = "true", so the holder still gets its wakeup and can
+    # relaunch. After firing, the watch is spent (silent); call stop()
+    # to drop the row. Registering after the process already exited is
+    # fine — it fires on the next poll.
     watch @7 (req :WatchRequest) -> (watch :Watch);
 
     # Handle to a live subscription from `watch`.
@@ -316,14 +335,15 @@ interface WorkspaceV1 {
     # $HOME with ~/.local/bin on PATH — that also survives hibernation,
     # whereas anything written outside $HOME does not.
     argv @0 :List(Text);
-    # Working directory. Empty → the grain's HOME, which is the durable
-    # dir (it survives hibernation; the rest of the image rootfs does
-    # not). Bound repos are pre-cloned into ~/repos/<name>, and the
-    # authoritative list — names + clone URLs — is the JSON at
-    # $DARUDE_REPOS (also served at
-    # http://127.0.0.1:9419/_darude/repos). Read it instead of guessing
-    # a path: the names come from how the caps were bound, and a
-    # nonexistent cwd fails the launch.
+    # Working directory. Empty → the grain's HOME; a nonexistent cwd
+    # fails the launch.
+    #
+    # HOME is the durable dir (it survives hibernation; the rest of
+    # the image rootfs does not). Bound repos are pre-cloned into
+    # ~/repos/<name>, and the authoritative list — names + clone URLs
+    # — is the JSON at $DARUDE_REPOS (also served at
+    # http://127.0.0.1:9419/_darude/repos). Read it instead of
+    # guessing a path: the names come from how the caps were bound.
     cwd  @1 :Text;
     # Extra environment, layered on top of the grain's inherited env.
     env  @2 :List(EnvVar);

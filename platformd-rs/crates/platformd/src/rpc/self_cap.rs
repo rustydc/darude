@@ -33,7 +33,6 @@ use super::lazy_provider::{InstanceStarter, LazyProvider};
 use super::session_pool::{PrincipalKey, SessionPool};
 use capnp::private::capability::ClientHook;
 use darude_wire::self_v1_capnp::self_;
-use darude_wire::trigger_v1_capnp::trigger;
 
 pub struct SelfImpl {
     pub db: Db,
@@ -131,7 +130,7 @@ impl SelfImpl {
     /// anything until called — enumerating wakes nothing. None for a
     /// platform-synthesized cap (served by platformd, acquired via requires,
     /// not vendable through Self) or a vend failure.
-    fn vend_entry(&self, entry: &darude_broker::CapDetail) -> Option<Box<dyn ClientHook>> {
+    pub(crate) fn vend_entry(&self, entry: &darude_broker::CapDetail) -> Option<Box<dyn ClientHook>> {
         let interface = entry.interface.as_deref()?;
         match entry.source {
             CapSource::Saved => self.vend_saved(entry, interface),
@@ -265,7 +264,44 @@ impl SelfImpl {
 
     /// The token-addressed core of vend_saved: re-derive a live cap from
     /// a saved-cap token at `interface`. Also serves `restore(token)`.
-    fn vend_token(&self, token: &str, interface: &str) -> Option<Box<dyn ClientHook>> {
+    /// The restore core shared by Self.restore and Principal.restore.
+    /// AUTHORITY: only the holder's OWN saved tokens restore — the
+    /// saved_caps registry is the source of truth for "who holds this
+    /// token"; anyone else's is None, never an existence oracle. A dead
+    /// SturdyRef (severed/forgotten provider side) is GC'd and reports
+    /// None. A trigger token restores as the wakeup-policy-aware
+    /// durable trigger; anything else at its real interface via the
+    /// generic restore-backed caretaker.
+    pub(crate) fn restore_hook(&self, token: &str) -> Option<Box<dyn ClientHook>> {
+        let owned = self
+            .broker
+            .list_saved_caps(&self.subject_id)
+            .ok()
+            .map(|rows| rows.iter().any(|r| r.token == token))
+            .unwrap_or(false);
+        if !owned {
+            return None;
+        }
+        let Some(row) = self.broker.restore_sturdy_ref_privileged(token).ok().flatten() else {
+            let _ = self.broker.delete_saved_cap(&self.subject_id, token);
+            return None;
+        };
+        if row.interface == "trigger.v1" {
+            Some(super::triggers::DurableTriggerHook::new(
+                self.subject_id.clone(),
+                token.to_string(),
+                row.parent_cap_id.clone(),
+                self.db.clone(),
+                self.broker.clone(),
+                self.sessions.clone(),
+                self.starter.clone(),
+            ))
+        } else {
+            self.vend_token(token, &row.interface)
+        }
+    }
+
+    pub(crate) fn vend_token(&self, token: &str, interface: &str) -> Option<Box<dyn ClientHook>> {
         use base64::Engine;
         // The SturdyRef backs the restore: (provider, real interface,
         // sub-object key, sever anchor). Live-filtered — a severed ref is
@@ -319,6 +355,11 @@ impl SelfImpl {
                         broker: self.broker.clone(),
                         holder_instance_id: self.subject_id.clone(),
                         authority_cap_id: auth,
+                        delivery: Some(super::delegate::DeliveryCtx {
+                            db: self.db.clone(),
+                            sessions: self.sessions.clone(),
+                            starter: self.starter.clone(),
+                        }),
                     });
                 c.into_client_hook()
             }
@@ -477,42 +518,39 @@ impl SelfImpl {
         }
     }
 
-    /// The declared requires SLOTS of this principal's manifest —
-    /// (name, interface, rights, many) per interface-typed entry. A
-    /// principal with no manifest (a user) has none. Ordered by name
-    /// (the manifest's BTreeMap order), so held() is deterministic.
+    /// The declared SLOTS of this principal — manifest requires
+    /// first (name-ordered via the BTreeMap, so held() is
+    /// deterministic), then the RUNTIME claims (GrainCtl.declareSlot,
+    /// name-ordered rows), manifest winning name collisions. Each is
+    /// (name, interface, rights, many); a runtime-claimed untyped
+    /// slot carries interface "". A principal with no manifest and no
+    /// claims (a user) has none.
     fn declared_slots(&self) -> Vec<(String, String, Vec<String>, bool)> {
         use crate::manifest::Requirement;
-        let Ok(manifest) = super::offer::read_manifest_for_instance(&self.db, &self.subject_id)
-        else {
-            return Vec::new();
-        };
-        let grain = &manifest.grain;
-        grain
-            .requires
-            .iter()
-            .filter_map(|(logical, req)| match req {
-                Requirement::Interface { interface, rights, many, .. } => Some((
-                    logical.clone(),
-                    interface.clone(),
-                    rights.clone(),
-                    *many,
-                )),
-                Requirement::Egress { .. } => None,
-            })
-            .collect()
-    }
-}
-
-impl darude_wire::introspectable_capnp::introspectable::Server for SelfImpl {
-    fn what_am_i(
-        &mut self,
-        _: darude_wire::introspectable_capnp::introspectable::WhatAmIParams,
-        mut results: darude_wire::introspectable_capnp::introspectable::WhatAmIResults,
-    ) -> Promise<(), capnp::Error> {
-        use capnp::traits::HasTypeId;
-        results.get().set_interface_id(self_::Client::TYPE_ID);
-        Promise::ok(())
+        let mut out: Vec<(String, String, Vec<String>, bool)> =
+            match super::offer::read_manifest_for_instance(&self.db, &self.subject_id) {
+                Ok(manifest) => manifest
+                    .grain
+                    .requires
+                    .iter()
+                    .filter_map(|(logical, req)| match req {
+                        Requirement::Interface { interface, rights, many, .. } => Some((
+                            logical.clone(),
+                            interface.clone(),
+                            rights.clone(),
+                            *many,
+                        )),
+                        Requirement::Egress { .. } => None,
+                    })
+                    .collect(),
+                Err(_) => Vec::new(),
+            };
+        for c in self.broker.list_slot_claims(&self.subject_id).unwrap_or_default() {
+            if !out.iter().any(|(name, ..)| *name == c.name) {
+                out.push((c.name, c.interface, c.rights, c.many));
+            }
+        }
+        out
     }
 }
 
@@ -554,6 +592,13 @@ impl self_::Server for SelfImpl {
             }
         }
 
+        tracing::debug!(
+            subject = %self.subject_id,
+            slots = ?declared.iter().map(|(n, ..)| n.as_str()).collect::<Vec<_>>(),
+            bindings = ?bindings.iter().map(|(k, v)| (*k, v.len())).collect::<Vec<_>>(),
+            stash = stash.len(),
+            "held() projection"
+        );
         let mut out = results.get();
         {
             let mut slots = out.reborrow().init_slots(declared.len() as u32);
@@ -615,6 +660,73 @@ impl self_::Server for SelfImpl {
         Promise::ok(())
     }
 
+    fn announce(
+        &mut self,
+        params: self_::AnnounceParams,
+        _results: self_::AnnounceResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.check_severed());
+        let p = pry!(params.get());
+        let name = pry!(pry!(p.get_name()).to_str()).to_string();
+        let interface_id = p.get_interface_id();
+        let schema = pry!(p.get_schema());
+        if name.is_empty() || interface_id == 0 || schema.is_empty() {
+            return Promise::err(capnp::Error::failed(
+                "announce needs a name, a non-zero interface id, and schema bytes".into(),
+            ));
+        }
+        // A CLAIM by this Self's subject (docs/grain-abi-v2.md): keyed
+        // (grain, name), so re-announcing upserts and other grains'
+        // claims on the same name coexist. Platform-SEEDED interfaces
+        // claim the fact without the bytes — the boot registry is
+        // their authority; merely-compiled app interfaces still ship
+        // theirs. The live registry still replaces bytes only under
+        // the same id (schema evolution on redeploy).
+        let claim_bytes: &[u8] =
+            if darude_wire::platform_seeded(&name) { &[] } else { schema };
+        pry!(self
+            .broker
+            .record_interface_claim(&self.subject_id, &name, interface_id, claim_bytes)
+            .map_err(|e| capnp::Error::failed(format!("announce: {e}"))));
+        if !darude_wire::reregister_schema(&name, interface_id, schema.to_vec()) {
+            return Promise::err(capnp::Error::failed(format!(
+                "announce: {name} already names a different interface"
+            )));
+        }
+        // Freshness: evict this grain's cached sessions DIRECTLY (we
+        // are already on the LocalSet with the pool in hand — no
+        // command hop), so a session opened before the announce can't
+        // keep serving a stale provides map. The next use re-opens
+        // lazily over the v2 registration; the v1-era eager reopen is
+        // graveyard. Only this grain's sessions — self-inflicted,
+        // never cross-grain.
+        self.sessions.evict_grain(&self.subject_id);
+        tracing::info!(grain = %self.subject_id, interface = %name, "self.announce registered");
+        Promise::ok(())
+    }
+
+    fn retract(
+        &mut self,
+        params: self_::RetractParams,
+        _results: self_::RetractResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.check_severed());
+        let name = pry!(pry!(pry!(params.get()).get_name()).to_str()).to_string();
+        if name.is_empty() {
+            return Promise::err(capnp::Error::failed("retract needs a name".into()));
+        }
+        // Only the caller's OWN claim can be retracted — the key is
+        // (subject, name), so this cannot touch another grain's claim
+        // on the same name. Idempotent; live sessions keep serving
+        // (the claim gates future pins, not existing grants).
+        pry!(self
+            .broker
+            .retract_interface_claim(&self.subject_id, &name)
+            .map_err(|e| capnp::Error::failed(format!("retract: {e}"))));
+        tracing::info!(grain = %self.subject_id, interface = %name, "self.retract");
+        Promise::ok(())
+    }
+
     fn restore(
         &mut self,
         params: self_::RestoreParams,
@@ -622,104 +734,21 @@ impl self_::Server for SelfImpl {
     ) -> Promise<(), capnp::Error> {
         pry!(self.check_severed());
         let token = pry!(pry!(pry!(params.get()).get_token()).to_str()).to_string();
-        // AUTHORITY: only the holder's OWN saved tokens restore. The
-        // saved_caps registry is the source of truth for "who holds
-        // this token" — anyone else's token is found=false, never an
-        // oracle for whether it exists.
-        let owned = self
-            .broker
-            .list_saved_caps(&self.subject_id)
-            .ok()
-            .map(|rows| rows.iter().any(|r| r.token == token))
-            .unwrap_or(false);
-        if !owned {
-            results.get().set_found(false);
-            return Promise::ok(());
+        match self.restore_hook(&token) {
+            Some(hook) => {
+                let mut r = results.get();
+                r.set_found(true);
+                r.init_cap().set_as_capability(hook);
+            }
+            None => results.get().set_found(false),
         }
-        // Dead SturdyRef (severed/forgotten provider side): GC the
-        // registry row and report not-found — the same cleanup the
-        // pushed re-vend performed.
-        let Some(row) = self.broker.restore_sturdy_ref_privileged(&token).ok().flatten() else {
-            let _ = self.broker.delete_saved_cap(&self.subject_id, &token);
-            results.get().set_found(false);
-            return Promise::ok(());
-        };
-        // A trigger token restores as the wakeup-policy-aware durable
-        // trigger — fire() re-derives the live cap and lets the Sink's
-        // policy decide queue-vs-wake — exactly what the handshake's
-        // retired `restored` push handed back. Anything else restores at its
-        // real interface via the generic restore-backed caretaker.
-        let hook = if row.interface == "trigger.v1" {
-            super::triggers::DurableTriggerHook::new(
-                self.subject_id.clone(),
-                token.clone(),
-                row.parent_cap_id.clone(),
-                self.db.clone(),
-                self.broker.clone(),
-                self.sessions.clone(),
-                self.starter.clone(),
-            )
-        } else {
-            let Some(h) = self.vend_token(&token, &row.interface) else {
-                results.get().set_found(false);
-                return Promise::ok(());
-            };
-            h
-        };
-        let mut r = results.get();
-        r.set_found(true);
-        r.init_cap().set_as_capability(hook);
         Promise::ok(())
     }
 
-    fn watch(
-        &mut self,
-        params: self_::WatchParams,
-        _results: self_::WatchResults,
-    ) -> Promise<(), capnp::Error> {
-        pry!(self.check_severed());
-        let cb: trigger::Client = pry!(pry!(params.get()).get_cb());
-        let subject = self.subject_id.clone();
-
-        // A broker event listener (Send) can't hold the !Send Trigger cap or
-        // await, so it bridges over an mpsc to a LocalSet task that owns the
-        // cap and fires it. The Subscription lives in that task; when the cap
-        // dies (grain gone/hibernated) the fire fails, the task ends, and the
-        // Subscription drops — deregistering the listener. No leak, no wake.
-        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<()>();
-        let sub = self.broker.subscribe(move |ev| {
-            let hit = match ev {
-                // A cap granted TO me — a new tool/share appeared.
-                darude_broker::BrokerEvent::Mint { subject_id, .. } => *subject_id == subject,
-                // A revoke somewhere — coarse: re-enumerate to see if it was
-                // mine (severs are rare; the poke is cheap).
-                darude_broker::BrokerEvent::Sever { .. } => true,
-                _ => false,
-            };
-            if hit {
-                // Receiver gone (task ended) => ignore.
-                let _ = tx.send(());
-            }
-        });
-
-        tokio::task::spawn_local(async move {
-            // Move the Subscription in so it lives exactly as long as the
-            // firing loop; dropping it here deregisters the listener.
-            let _sub = sub;
-            while rx.recv().await.is_some() {
-                // Coalesce a burst into one poke (a busy authority shouldn't
-                // fire N re-enumerates).
-                while rx.try_recv().is_ok() {}
-                let mut req = cb.trigger_request();
-                req.get().init_payloads(0);
-                if req.send().promise.await.is_err() {
-                    // The callback is dead (holder gone). Stop watching.
-                    break;
-                }
-            }
-        });
-        Promise::ok(())
-    }
+    // watch: GRAVEYARD (stage 2) — authority-change pokes are replaced
+    // by slotBound/slotRevoked diffs (every delivery is a slot binding now
+    // that the offer fork closed) plus per-turn pulls. The schema keeps
+    // the ordinal as a tombstone; callers get Unimplemented.
 
     fn sever(
         &mut self,
@@ -807,6 +836,7 @@ impl self_::Server for SelfImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use darude_wire::trigger_v1_capnp::trigger;
     use darude_broker::GrantParams;
 
     fn run<F: std::future::Future>(f: F) -> F::Output {
@@ -970,13 +1000,13 @@ mod tests {
                 "provider",
                 "id: provider\nname: P\nversion: '0'\n\
                  runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
-                 api: llm.chat.v1\n",
+                     api: llm.chat.v1\n",
             );
             let chat_pkg = mk_pkg(
                 "chat",
                 "id: chat\nname: Chat\nversion: '0'\n\
                  runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
-                 api: subagent.v1\n\
+                     api: subagent.v1\n\
                  requires:\n\
                  \x20\x20llm: { interface: llm.chat.v1, rights: [complete] }\n\
                  \x20\x20web: { interface: web.fetch.v1, many: true }\n\
@@ -994,26 +1024,58 @@ mod tests {
                 .instance
                 .instance_id
                 .clone();
-            let bindings: std::collections::BTreeMap<String, String> =
-                [("llm".to_string(), provider_inst.clone())].into();
-            crate::install::grant_bindings(&db, &b, &chat_inst, &chat_pkg.manifest, &bindings, None)
-                .unwrap();
+            // Wire chat → provider the way the powerbox now does
+            // post-launch (launch wiring is gone): a slot-bound grant.
+            b.grant_capability(&darude_broker::GrantParams {
+                subject_id: chat_inst.clone(),
+                object_id: provider_inst.clone(),
+                rights: vec!["complete".into()],
+                parent_id: None,
+                logical: Some("llm".into()),
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: Some("llm.chat.v1".into()),
+            })
+            .unwrap();
             // An offered tool, held OUTSIDE any slot — the stash.
             mk(&b, &chat_inst, "toolgrain", vec!["use".into()], None, Some("echo"),
                 Some("web.search.v1"), Some("alice"));
+            // A RUNTIME slot claim (GrainCtl.declareSlot) with a
+            // slot-targeted offer bound into it: projects as a slot
+            // exactly like a manifest require.
+            b.record_slot_claim(&chat_inst, &darude_broker::SlotClaim {
+                name: "tools".into(),
+                interface: String::new(),
+                rights: Vec::new(),
+                many: true,
+                doc: String::new(),
+            }).unwrap();
+            mk(&b, &chat_inst, "toolgrain", vec!["use".into()], Some("tools"),
+                Some("fetch"), Some("web.fetch.v1"), Some("alice"));
 
             let auth = mk(&b, &chat_inst, &chat_inst, vec![], None, None, None, None);
             let client: self_::Client = capnp_rpc::new_client(self_impl(&b, &chat_inst, &auth));
             let resp = client.held_request().send().promise.await.unwrap();
             let r = resp.get().unwrap();
 
-            // Slots: the three declared interface-requires, by name.
+            // Slots: the three declared interface-requires plus the
+            // runtime claim, by name.
             let slots = r.get_slots().unwrap();
             let mut by_name = std::collections::HashMap::new();
             for s in slots.iter() {
                 by_name.insert(s.get_name().unwrap().to_str().unwrap().to_string(), s);
             }
-            assert_eq!(by_name.len(), 3, "llm + web + spawner declared");
+            assert_eq!(by_name.len(), 4, "llm + web + spawner declared, tools claimed");
+            // The runtime-claimed untyped many: slot holds its
+            // slot-targeted binding.
+            let tools = &by_name["tools"];
+            assert!(tools.get_many());
+            assert_eq!(tools.get_interface().unwrap().to_str().unwrap(), "");
+            let tb = tools.get_bindings().unwrap();
+            assert_eq!(tb.len(), 1, "the slot-targeted offer fills the claimed slot");
+            assert_eq!(tb.get(0).get_label().unwrap().to_str().unwrap(), "fetch");
+            assert!(tb.get(0).has_cap());
             // Bound singular slot: one binding, live inline cap.
             let llm = &by_name["llm"];
             assert_eq!(llm.get_interface().unwrap().to_str().unwrap(), "llm.chat.v1");
@@ -1041,8 +1103,8 @@ mod tests {
                 .collect();
             assert!(labels.contains(&"echo".to_string()), "offered tool is stash: {labels:?}");
             assert!(
-                !labels.iter().any(|l| l == "llm" || l == "spawner"),
-                "slot bindings must not leak into the stash: {labels:?}"
+                !labels.iter().any(|l| l == "llm" || l == "spawner" || l == "fetch"),
+                "slot bindings (manifest or claimed) must not leak into the stash: {labels:?}"
             );
 
             // The SAME handle carrying a SynthCtx vends the heavy platform
@@ -1098,14 +1160,14 @@ mod tests {
                 "toolprov",
                 "id: toolprov\nname: Tool\nversion: '0'\n\
                  runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
-                 rights: [complete]\n\
+                     rights: [complete]\n\
                  api: llm.chat.v1\n",
             );
             let agent_pkg = mk_pkg(
                 "agent",
                 "id: agent\nname: Agent\nversion: '0'\n\
                  runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
-                 api: subagent.v1\n",
+                     api: subagent.v1\n",
             );
             let tool_inst = crate::install::launch_auto_start_grains(&db, &b, &tool_pkg, &data_dir, &alice.id)
                 .await
@@ -1237,46 +1299,23 @@ mod tests {
     }
 
     #[test]
-    fn watch_fires_the_callback_on_a_grant_to_the_subject() {
-        use std::cell::Cell;
+    fn watch_is_graveyard_and_answers_unimplemented() {
+        // Stage 2 of the sweep (docs/grain-abi-v2.md): the
+        // authority-change poke is replaced by slotBound/slotRevoked
+        // diffs + per-turn pulls. The ordinal is a tombstone.
         run(async {
             let b = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
             let auth = mk(&b, "me", "me", vec![], None, None, None, None);
             let client: self_::Client = capnp_rpc::new_client(self_impl(&b, "me", &auth));
-
-            // A recording callback that counts the pokes it receives.
-            let hits = Rc::new(Cell::new(0usize));
-            struct Rec {
-                hits: Rc<Cell<usize>>,
-            }
-            impl darude_wire::persistent_capnp::persistent::Server for Rec {}
-            impl trigger::Server for Rec {
-                fn trigger(
-                    &mut self,
-                    _: trigger::TriggerParams,
-                    _: trigger::TriggerResults,
-                ) -> Promise<(), capnp::Error> {
-                    self.hits.set(self.hits.get() + 1);
-                    Promise::ok(())
-                }
-            }
-            let cb: trigger::Client = capnp_rpc::new_client(Rec { hits: hits.clone() });
-
+            struct Rec;
+            impl trigger::Server for Rec {}
+            let cb: trigger::Client = capnp_rpc::new_client(Rec);
             let mut req = client.watch_request();
             req.get().set_cb(cb);
-            req.send().promise.await.unwrap();
-
-            // A grant TO "me" emits Mint -> the watch listener pokes the cb.
-            let _g = mk(&b, "me", "toolgrain", vec![], None, Some("new-tool"), Some("web.fetch.v1"), None);
-
-            // Let the bridged spawn_local task run the poke to completion.
-            for _ in 0..100 {
-                if hits.get() > 0 {
-                    break;
-                }
-                tokio::task::yield_now().await;
+            match req.send().promise.await {
+                Err(e) => assert_eq!(e.kind, capnp::ErrorKind::Unimplemented, "{e}"),
+                Ok(_) => panic!("watch should be unimplemented"),
             }
-            assert!(hits.get() >= 1, "watch cb should have been poked on the grant");
         });
     }
 
@@ -1386,7 +1425,6 @@ mod tests {
     // Stage-3 holder-side re-vend fixtures: what the host rebuilds from
     // the recreate key, and the restorable.v1 face that rebuilds it.
     struct RevendLlm;
-    impl darude_wire::persistent_capnp::persistent::Server for RevendLlm {}
     impl darude_wire::llm_chat_v1_capnp::llm_chat_v1::Server for RevendLlm {
         fn chat(
             &mut self,
@@ -1428,33 +1466,27 @@ mod tests {
     #[test]
     fn keyed_crossing_row_revends_restore_backed() {
         use capnp::capability::FromClientHook;
-        use darude_runtime::sessions::{serve_sessions_at, SessionFactory, SessionProvides};
         run(async {
             let b = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
 
-            // The host grain serves restorable.v1 on a real session.sock.
+            // The host grain: a registered v2 grain serving restorable.v1.
             let data_dir =
                 std::env::temp_dir().join(format!("darude-revend-{}", uuid::Uuid::new_v4()));
-            let run_dir = data_dir.join("instances").join("toolhost").join("run");
-            std::fs::create_dir_all(&run_dir).unwrap();
-            let sock = run_dir.join("session.sock");
-            let factory: SessionFactory = Rc::new(move |_ctx| {
-                Box::pin(async move {
+            let pool = Rc::new(SessionPool::new(data_dir));
+            crate::rpc::test_grain::register(
+                &pool,
+                "toolhost",
+                Rc::new(|_args| {
                     let restorer: darude_wire::restorable_capnp::restorable::Client =
                         capnp_rpc::new_client(RevendRestorer);
-                    Ok(SessionProvides::new().add("restorable.v1", restorer.into_client_hook()))
-                })
-            });
-            let sock_for_task = sock.clone();
-            tokio::task::spawn_local(async move {
-                let _ = serve_sessions_at(&sock_for_task, factory).await;
-            });
-            for _ in 0..40 {
-                if sock.exists() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
+                    let mut m: std::collections::HashMap<
+                        String,
+                        Box<dyn capnp::private::capability::ClientHook>,
+                    > = std::collections::HashMap::new();
+                    m.insert("restorable.v1".into(), restorer.into_client_hook());
+                    m
+                }),
+            );
 
             // The rows a stage-2/3 crossing leaves behind: the channel
             // grant and, chained under it, the keyed crossing child whose
@@ -1481,7 +1513,7 @@ mod tests {
             let si = SelfImpl {
                 db: b.db(),
                 broker: b.clone(),
-                sessions: Rc::new(SessionPool::new(data_dir)),
+                sessions: pool,
                 starter: Rc::new(super::super::lazy_provider::NoopStarter),
                 subject_id: "code-exec".into(),
                 principal: PrincipalKey::anonymous(),

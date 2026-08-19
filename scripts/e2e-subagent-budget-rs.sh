@@ -10,8 +10,8 @@
 # capped at its own allowance instead of draining the parent's
 # enforcer.
 #
-# Cluster: individually launched single-grain packages wired at launch
-# (requiresBindings) — fake → enforcer → chat — no multi-grain
+# Cluster: individually launched single-grain packages wired
+# post-launch (powerbox offers) — fake → enforcer → chat — no multi-grain
 # fixture. llm-fake is deterministic (`!tool` directives), so a child
 # turn's token cost is fixed: one echo_ping directive costs 34 tokens.
 #

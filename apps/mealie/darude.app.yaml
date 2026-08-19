@@ -51,21 +51,6 @@ rights: [read, write]
 # chowns the state dir for the uid-911 drop, CAP_KILL is granted for the
 # cross-uid liveness probe, and ready_secs covers the Alembic first boot.
 
-# Packaging: a self-contained OCI image (runtime: image), built
-# daemonlessly by ./build.sh (skopeo + umoci, FROM the upstream Mealie
-# image) — the same toolchain as apps/workspace. We keep the upstream
-# rootfs (so Mealie's own /app/run.sh, Caddy and gunicorn are present)
-# and drop in two static artifacts: the mealie-bridge binary and
-# start.sh. No host /usr is bound.
-#
-# Networking + SSO: Mealie's Caddy serves the SPA + /api on
-# 127.0.0.1:9000. We do NOT declare `port:` (which would make the platform
-# bind $DARUDE_HTTP_SOCKET with a dumb passthrough); instead the grain
-# binds it itself via the `mealie-sso` shim, a tiny reverse proxy that
-# injects the accessor's own Bearer token on /api and stamps the Nuxt
-# SPA's auth cookie — so the human web UI auto-authenticates from the
-# shell as the right user, with no Mealie login page and no first-time
-# setup wizard. start.sh launches it after Mealie is up.
 runtime:
   type: image
   image: "darude.local/mealie"

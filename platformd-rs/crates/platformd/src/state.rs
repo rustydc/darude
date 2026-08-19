@@ -98,6 +98,14 @@ pub enum SupervisorCmd {
         rights: Option<Vec<String>>,
         respond: oneshot::Sender<Result<(), String>>,
     },
+    /// Slot-target a DIRECT grant mint after the fact (a shelf share to
+    /// a grain — the mint happened in the HTTP layer, which has no slot
+    /// machinery): auto-route the row's interface into a matching
+    /// declared slot on the target and push the slotBound diff, or wake
+    /// the target so its stash pull sees the grant. Fire-and-forget —
+    /// the row is already the durable delivery; this only makes the
+    /// landing live. Runs on the LocalSet (session pool is !Send).
+    SlotTargetGrant { cap_id: String, target: String },
     /// Attach an Observer to a grant (docs/audit.md). Validates that
     /// `observer_instance` exports `observer.v1`, mints a durable SturdyRef
     /// for it chained under `cap_id` (so severing the grant tears down the
@@ -113,12 +121,24 @@ pub enum SupervisorCmd {
         gate: bool,
         respond: oneshot::Sender<Result<(), String>>,
     },
-    /// A requires-bound grant (logical set) changed — typically a
-    /// sever — so the holder's open sessions snapshot a stale binding
-    /// set. Evict them and re-handshake the owner session so the
-    /// grain's factory re-runs against the broker's current truth.
-    /// Fire-and-forget; the grant rows are durable either way.
-    RebindRequires { instance_id: String },
+    /// A grain's rows changed under its open sessions — a severed
+    /// binding, a pre-announce provides map — so cached sessions must
+    /// lapse. Evict only: the next use re-opens LAZILY over the v2
+    /// registration and the factory re-runs against the broker's
+    /// current truth. (The v1-era eager re-handshake is graveyard —
+    /// docs/grain-abi-v2.md; RebindRequires was this command's name
+    /// when it still reopened.) Fire-and-forget; rows are durable.
+    ///
+    /// `revoked_binding` — Some((slot, label)) when the change was a
+    /// SEVER of a slot-bound grant: the handler pushes the best-effort
+    /// `Grain.slotRevoked` diff to a registered grain before evicting,
+    /// so a live consumer (a chat's tool list, grist's formula table)
+    /// reacts without polling. Rows stay the truth; a missed push
+    /// reconciles at the next pull.
+    EvictSessions {
+        instance_id: String,
+        revoked_binding: Option<(String, String)>,
+    },
     /// Console: list the introspectable methods (with param JSON
     /// schemas) of the interfaces a grain provides. Pure schema work,
     /// but runs on the LocalSet because SchemaCache is !Send. The HTTP

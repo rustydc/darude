@@ -37,18 +37,6 @@ rights: [read, write, schema]
 # instance at create — no runtime build. Presence of the dir is the only signal.
 template: template
 
-# Packaging: a self-contained OCI image (runtime: image), built daemonlessly by
-# fetch.sh -> scripts/pack-app-image.sh. The heaviest grain: the image bundles
-# node AND python3 (+ its stdlib and Grist's formula-sandbox venv), the built
-# grist-core tree, the bridge, curl, bash and busybox — no host /usr is bound.
-#
-# Networking: Grist serves on 127.0.0.1:8484. We declare `port: 8484`, so the
-# platform's static ingress bridge binds $DARUDE_HTTP_SOCKET and forwards to it
-# (ws upgrades + cold-boot retry included) — no socat, no /sbin/ip. Grist's
-# post-bind doc provisioning happens at PACKAGE-BUILD time only: the template
-# build waits for the `.darude-provisioned` marker start.sh touches (not
-# http.sock readiness), so it seals a fully provisioned home DB. Deployment
-# instances clone that template and skip provisioning entirely.
 runtime:
   type: image
   image: "darude.local/grist"

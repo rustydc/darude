@@ -81,7 +81,7 @@ curl -sf -c "$BCOOK" -X POST -H 'content-type: application/json' \
   "http://localhost:$PORT/login" > /dev/null
 
 # Logged-in redeem follows redirects to the grain URL.
-FINAL=$(curl -sL -b "$BCOOK" -c "$BCOOK" -o /dev/null -w "%{http_code} %{url_effective}" "http://localhost:$PORT$TOKEN_PATH")
+FINAL=$(follow_handoff "$BCOOK" "http://localhost:$PORT$TOKEN_PATH")
 echo "$FINAL" | grep -q "$ACHAT_URL" \
   || { echo "FAIL: redeem didn't land at grain URL; got '$FINAL'"; exit 1; }
 echo "PASS: logged-in redeem landed at the grain ($FINAL)"
@@ -97,7 +97,7 @@ echo "PASS: bob has access; X-Darude-Share-Tag=review reaches the app"
 curl -sf -c "$CCOOK" -X POST -H 'content-type: application/json' \
   --data '{"handle":"carol","password":"password456"}' \
   "http://localhost:$PORT/login" > /dev/null
-curl -sL -b "$CCOOK" -c "$CCOOK" -o /dev/null "http://localhost:$PORT$TOKEN_PATH"
+follow_handoff "$CCOOK" "http://localhost:$PORT$TOKEN_PATH" > /dev/null
 CWHO=$(curl -s -b "$CCOOK" "${ACHAT_URL}api/whoami")
 echo "$CWHO" | grep -q '"username":"carol"' \
   || { echo "FAIL: carol whoami: $CWHO"; exit 1; }
@@ -119,14 +119,14 @@ print(m[0]['id'] if m else '')
 [ -n "$PARENT_CAP" ] || { echo "FAIL: no parent cap"; exit 1; }
 curl -sf -b "$ACOOK" -X POST "http://localhost:$PORT/api/capabilities/$PARENT_CAP/sever" > /dev/null
 
-STATUS=$(curl -sL -b "$BCOOK" -c "$BCOOK" -o /dev/null -w "%{http_code}" "$ACHAT_URL")
+STATUS=$(follow_handoff "$BCOOK" "$ACHAT_URL" | cut -d" " -f1)
 [ "$STATUS" = "403" ] || { echo "FAIL: bob should be 403 post-revoke, got $STATUS"; exit 1; }
-STATUS=$(curl -sL -b "$CCOOK" -c "$CCOOK" -o /dev/null -w "%{http_code}" "$ACHAT_URL")
+STATUS=$(follow_handoff "$CCOOK" "$ACHAT_URL" | cut -d" " -f1)
 [ "$STATUS" = "403" ] || { echo "FAIL: carol should be 403 post-revoke, got $STATUS"; exit 1; }
 echo "PASS: revoke transitively severs bob AND carol"
 
 # Alice (creator) still has direct access.
-curl -sL -b "$ACOOK" -c "$ACOOK" -o /dev/null "$ACHAT_URL"
+follow_handoff "$ACOOK" "$ACHAT_URL" > /dev/null
 AWHO=$(curl -s -b "$ACOOK" "${ACHAT_URL}api/whoami")
 echo "$AWHO" | grep -q '"username":"alice"' \
   || { echo "FAIL: alice lost access after revoke: $AWHO"; exit 1; }

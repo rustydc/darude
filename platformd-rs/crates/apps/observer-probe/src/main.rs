@@ -13,7 +13,7 @@ use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp::Error;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use darude_runtime::{exercise, observer, persistent};
+use darude_runtime::{exercise, observer};
 use std::io::Write;
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -22,7 +22,6 @@ struct Probe {
     log_path: PathBuf,
 }
 
-impl persistent::Server for Probe {}
 
 fn phase_str(p: exercise::Phase) -> &'static str {
     match p {

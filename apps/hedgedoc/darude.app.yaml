@@ -44,17 +44,6 @@ rights: [read, write]
 # (docs/grain-templates.md).
 template: template
 
-# Networking: HedgeDoc serves on 127.0.0.1:3000. We declare `port: 3000`, so the
-# platform runs the grain behind the static ingress bridge that binds
-# $DARUDE_HTTP_SOCKET and forwards to it (websocket/socket.io upgrades included)
-# — no socat, no /sbin/ip.
-#
-# Packaging: a self-contained OCI image (runtime: image), built daemonlessly by
-# fetch.sh -> scripts/pack-app-image.sh. Bundles the node binary, HedgeDoc's
-# built tree (app.js + lib + locales + public + node_modules — the .git and
-# webpack source are left out), the bridge, bash and busybox coreutils. No host
-# /usr is bound. (The tree is large; a `yarn workspaces focus --production`
-# prune could slim node_modules later.)
 runtime:
   type: image
   image: "darude.local/hedgedoc"

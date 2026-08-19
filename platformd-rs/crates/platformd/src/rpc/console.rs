@@ -209,12 +209,21 @@ pub fn list_methods(provided_interfaces: &[String]) -> Result<Json> {
             if tool_schema::struct_has_unsupported(param_schema, &mut Default::default())? {
                 continue;
             }
+            // Docs ride the schema bytes (sourceInfo, injected at
+            // build): the method's own comment plus per-param
+            // descriptions inside the lowered JSON schema. The console
+            // UI renders both.
             methods.push(json!({
                 "name": m.name,
-                "params": tool_schema::lower_struct(param_schema)?,
+                "doc": m.doc,
+                "params": tool_schema::lower_struct(param_schema, Some(&cache))?,
             }));
         }
-        interfaces.push(json!({ "interface": interface, "methods": methods }));
+        interfaces.push(json!({
+            "interface": interface,
+            "doc": info.doc,
+            "methods": methods,
+        }));
     }
     Ok(json!({ "interfaces": interfaces }))
 }
@@ -571,6 +580,27 @@ mod tests {
         // The param schema is a JSON-Schema object with a `req` property.
         assert_eq!(fetch["params"]["type"], "object");
         assert!(fetch["params"]["properties"].get("req").is_some());
+        // Docs from the schema bytes reach the payload: fetch's method
+        // doc, and llm.chat.v1's interface doc + agent()'s method doc.
+        assert!(
+            fetch["doc"].as_str().is_some_and(|d| !d.is_empty()),
+            "fetch doc: {:?}",
+            fetch["doc"]
+        );
+        let out = list_methods(&["llm.chat.v1".into()]).unwrap();
+        let iface = &out["interfaces"].as_array().unwrap()[0];
+        assert!(iface["doc"].as_str().is_some_and(|d| !d.is_empty()), "iface doc");
+        let agent = iface["methods"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|m| m["name"] == "agent")
+            .expect("agent");
+        assert!(
+            agent["doc"].as_str().is_some_and(|d| d.contains("Agentic")),
+            "agent doc: {:?}",
+            agent["doc"]
+        );
     }
 
     #[test]

@@ -18,13 +18,12 @@ name = "code-exec"
 path = "src/main.rs"
 
 [dependencies]
+darude-monty-driver = { path = "../../monty-driver" }
 darude-runtime = { path = "../../runtime" }
 darude-wire = { path = "../../wire" }
 capnp.workspace = true
 capnp-rpc.workspace = true
 tokio.workspace = true
-futures.workspace = true
 anyhow.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
-monty = { git = "https://github.com/pydantic/monty" }

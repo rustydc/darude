@@ -167,11 +167,21 @@ mod tests {
              routes: [{ path: /, type: http }]\n\
              requires:\n  llm: { interface: llm.chat.v1 }\n",
         );
-        // Wire chat → provider the way a requiresBindings launch does:
-        // the minted grant carries NO interface on its row.
-        let bindings: std::collections::BTreeMap<String, String> =
-            [("llm".to_string(), provider_inst.clone())].into();
-        crate::install::grant_bindings(&db, &broker, &chat_inst, &cpkg.manifest, &bindings, None)
+        // A slot grant whose row carries NO interface — the shape the
+        // retired launch wiring minted (offers stamp offer_interface;
+        // this models a legacy row discovery must still resolve).
+        broker
+            .grant_capability(&darude_broker::GrantParams {
+                subject_id: chat_inst.clone(),
+                object_id: provider_inst.clone(),
+                rights: Vec::new(),
+                parent_id: None,
+                logical: Some("llm".into()),
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
             .unwrap();
 
         // The chat holds a cluster-wire `llm` grant with a NULL row interface.

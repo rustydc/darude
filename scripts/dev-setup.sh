@@ -247,23 +247,26 @@ echo "dev-setup: admin '$ADMIN_HANDLE' created (password: $ADMIN_PASSWORD)"
 
 # --- 4. launch + wire the cluster (the recipe pattern) ---------------
 # Individual single-grain packages, wired explicitly: requires bind at
-# launch (requiresBindings), everything else flows through the powerbox
-# — the same dynamic-sharing paths a user or agent would drive by hand.
+# — everything flows through the powerbox post-launch (launch wiring
+# is gone) — the same dynamic-sharing paths a user or agent would
+# drive by hand.
 
-# Launch a package by app_id. $3 (optional) is a requiresBindings JSON
-# object; echoes the new instance id.
-launch_pkg() { # app_id name [requiresBindings-json]
-  local pkg body
+# Launch a package by app_id; echoes the new instance id. Wiring
+# happens afterwards with wire_slot / offer.
+launch_pkg() { # app_id name
+  local pkg
   pkg=$(pkg_for "$1")
   [ -n "$pkg" ] || die "$1 package not in catalog"
-  body=$(python3 -c "
-import json, sys
-b = {'name': sys.argv[1]}
-if len(sys.argv) > 2 and sys.argv[2]:
-    b['requiresBindings'] = json.loads(sys.argv[2])
-print(json.dumps(b))" "$2" "${3:-}")
-  api -X POST -H 'content-type: application/json' --data "$body" \
+  api -X POST -H 'content-type: application/json' \
+    --data "{\"name\":\"$2\"}" \
     "$BASE/api/apps/$pkg/launch" | jq_py "print(json.load(sys.stdin)['instanceId'])"
+}
+
+# Wire source into target's named slot post-launch (powerbox offer).
+wire_slot() { # target source slot
+  api -X POST -H 'content-type: application/json' \
+    --data "{\"target\":\"$1\",\"source\":\"$2\",\"slot\":\"$3\"}" \
+    "$BASE/api/powerbox/offer" >/dev/null || die "wire $3 <- $2"
 }
 
 # Offer source's api cap into target (powerbox). Tool offers land in
@@ -291,11 +294,13 @@ print(sum(1 for i in a if i['status']=='ready'))")
 PROVIDER_ID=$(launch_pkg llm-openai-provider "OpenAI Provider")
 ANTHROPIC_ID=$(launch_pkg llm-anthropic-provider "Anthropic Provider")
 ROUTER_ID=$(launch_pkg llm-router "Model Router")
-CHAT_ID=$(launch_pkg basic-chat "Agent Chat" "{\"llm\":\"$ROUTER_ID\"}")
+CHAT_ID=$(launch_pkg basic-chat "Agent Chat")
 SEARCH_ID=$(launch_pkg web-search "Web Search")
 FETCH_ID=$(launch_pkg web-fetch "Web Fetch")
-CODE_ID=$(launch_pkg code-exec "Code Exec" "{\"web\":\"$FETCH_ID\"}")
-echo "dev-setup: launched providers + router + chat + tools (7 grains)"
+CODE_ID=$(launch_pkg code-exec "Code Exec")
+wire_slot "$CHAT_ID" "$ROUTER_ID" llm
+wire_slot "$CODE_ID" "$FETCH_ID" web
+echo "dev-setup: launched providers + router + chat + tools (7 grains); wired chat→router, code→fetch"
 wait_ready_n 7 60 || true
 
 # Wire it: providers into the router's `providers` slot; tools into

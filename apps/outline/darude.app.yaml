@@ -48,12 +48,6 @@ rights: [read, write]
 # (SECRET_KEY/UTILS_SECRET) live in run/, never sealed (docs/grain-templates.md).
 template: template
 
-# A self-contained OCI image (runtime: image), built daemonlessly by fetch.sh ->
-# scripts/pack-app-image.sh: a whole PostgreSQL server (binaries + pkglibdir
-# contrib modules + share dir + zoneinfo), the node binary, Outline's built tree
-# + node_modules, a redis-server, the outline-bridge sidecar, setpriv (uid-0 ->
-# 999 drop Postgres requires), bash and busybox. A baked /etc/passwd gives uid
-# 999 a real entry. Nothing is bound from the host.
 runtime:
   type: image
   image: "darude.local/outline"

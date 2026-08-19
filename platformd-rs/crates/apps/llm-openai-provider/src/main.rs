@@ -37,7 +37,7 @@ use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use darude_runtime::{llm_chat_v1, persistent};
+use darude_runtime::llm_chat_v1;
 use serde_json::{json, Value};
 
 pub(crate) const DEFAULT_MODEL: &str = "gpt-4o-mini";
@@ -66,7 +66,6 @@ struct OpenAIProvider {
 // "unimplemented" — the platform's caretaker handles save, not the
 // provider (the grain never invokes save against the raw provider; the
 // caretaker wraps it).
-impl persistent::Server for OpenAIProvider {}
 
 impl llm_chat_v1::Server for OpenAIProvider {
     fn chat(

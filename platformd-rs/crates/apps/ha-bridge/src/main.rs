@@ -11,7 +11,7 @@
 //
 // Two jobs:
 //
-//   serve session.sock for capnp homeassistant.v1, translating calls
+//   serve capnp homeassistant.v1 grain sessions, translating calls
 //   to HA's REST API (states/services/history/stored-config) and its
 //   WebSocket API (registries + Lovelace dashboards — surfaces REST
 //   simply doesn't have; see ws.rs); and gate mutations by the
@@ -426,7 +426,7 @@ impl homeassistant_v1::Server for HaBridge {
             let filter = read_filter(req.get_domain()?, req.get_entity_ids()?, req.get_state_changes_only())?;
             let hook = req
                 .get_notify_me()
-                .get_as_capability::<darude_runtime::persistent::Client>()?
+                .get_as_capability::<darude_runtime::cap_v1::Client>()?
                 .into_client_hook();
             Ok::<_, capnp::Error>((req.get_since_millis(), filter, hook))
         })());
@@ -798,7 +798,7 @@ impl homeassistant_v1::Server for HaBridge {
                 .map_err(|e| capnp::Error::failed(format!("homeassistant.v1: {e}")))?;
             let hook = p
                 .get_notify_me()
-                .get_as_capability::<darude_runtime::persistent::Client>()?
+                .get_as_capability::<darude_runtime::cap_v1::Client>()?
                 .into_client_hook();
             Ok::<_, capnp::Error>((url_path, hook))
         })());
@@ -838,7 +838,7 @@ impl homeassistant_v1::Server for HaBridge {
             }
             let hook = p
                 .get_notify_me()
-                .get_as_capability::<darude_runtime::persistent::Client>()?
+                .get_as_capability::<darude_runtime::cap_v1::Client>()?
                 .into_client_hook();
             Ok::<_, capnp::Error>((template, hook))
         })());

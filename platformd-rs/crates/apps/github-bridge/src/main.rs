@@ -800,7 +800,7 @@ impl forgejo_v1::Server for GithubBridge {
             let since = req.get_since_millis();
             let hook = req
                 .get_notify_me()
-                .get_as_capability::<darude_runtime::persistent::Client>()?
+                .get_as_capability::<darude_runtime::cap_v1::Client>()?
                 .into_client_hook();
             Ok::<_, capnp::Error>((since, hook))
         })());

@@ -47,7 +47,10 @@ sleep 1
 # The watcher is isolation-agnostic; the fixture is a busybox+socat image
 # (packed by scripts/pack-first-party.sh) and runs on whatever tier the host
 # has — gVisor by default.
+# DARUDE_PATH_PROXY: this suite drives the grain via /app/<id>/ (curl
+# can't do the subdomain cookie handoff), which is opt-in.
 DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" DARUDE_WORKSPACE="$(pwd)" \
+  DARUDE_PATH_PROXY="${DARUDE_PATH_PROXY:-1}" \
   "$BIN" > "$LOG" 2>&1 &
 PID=$!
 trap "kill $PID 2>/dev/null || true; pkill -9 -f /darude/bin/ 2>/dev/null || true" EXIT
@@ -100,7 +103,15 @@ echo "PASS: marked ready late, no intervention"
 
 # --- 3. the proxy serves it (any subpath; the bare /app/<id>/ root
 # doesn't match the *rest route) ---------------------------------------
-BODY=$(api "http://localhost:$PORT/app/$IID/hello" || true)
+# Brief retry: the ready flip and the proxy's view of it can be a
+# beat apart right at the late transition; serving is what's under
+# test, not the first millisecond after readiness.
+BODY=""
+for _ in 1 2 3 4 5; do
+  BODY=$(api "http://localhost:$PORT/app/$IID/hello" || true)
+  [ "$BODY" = "ok" ] && break
+  sleep 1
+done
 [ "$BODY" = "ok" ] || { echo "FAIL: proxy body '$BODY'"; exit 1; }
 echo "PASS: HTTP proxy serves the grain"
 

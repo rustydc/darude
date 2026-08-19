@@ -31,8 +31,8 @@ use agent_core::ModelInfo;
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use darude_runtime::{llm_chat_v1, persistent};
+use darude_runtime::sessions::{serve_grain, GrainProfile, SessionContext, SessionProvides, SlotDecl};
+use darude_runtime::llm_chat_v1;
 
 /// Aggregated catalog + routing table, built once from the upstreams'
 /// listModels and shared grain-wide (model ids and provider labels are
@@ -70,7 +70,6 @@ impl Router {
     }
 }
 
-impl persistent::Server for Router {}
 
 impl llm_chat_v1::Server for Router {
     fn list_models(
@@ -308,7 +307,23 @@ fn main() -> Result<()> {
         });
 
         tracing::info!("router: ready");
-        serve_sessions(factory).await.map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
+        serve_grain(
+            factory,
+            GrainProfile {
+                // The provider pool — code-declared (the manifest
+                // exit); every binding arrives through the powerbox.
+                slots: vec![SlotDecl {
+                    name: "providers".into(),
+                    interface: "llm.chat.v1".into(),
+                    rights: vec!["complete".into()],
+                    many: true,
+                    doc: "llm providers this router fans out across".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("serve_grain: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())

@@ -31,10 +31,9 @@ routes:
     type: http
 
 requires:
-  workspaces:
-    interface: workspace.v1
-    rights: [observe]
-    many: true
+  # The multi-binding `workspaces` slot is code-declared at
+  # registration (the manifest exit); workspaces are offered in via
+  # the powerbox.
   # The reflective self-discovery handle: initial bindings are pulled
   # from Self.held() (docs/self-discovery.md step 5).
   self: { interface: self.v1, rights: [read] }

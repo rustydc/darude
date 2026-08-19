@@ -115,13 +115,13 @@ thread_local! {
     static WRAP_COUNT: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-/// What the eager crossing-time save learns from the provider
-/// (docs/membrane-completion.md, stage 3): the recreate key plus the
-/// wakeup policy and display name the provider's `save()` response
-/// carries. Armed on the caretaker so (a) a failed captured forward can
-/// restore-and-retry, and (b) a later holder-side `save()` is served
-/// locally — no provider round trip, and it works even after the
-/// captured session died.
+/// What the eager crossing-time probe learns from the provider
+/// (docs/membrane-completion.md stage 3; the stage-4 token split): the
+/// recreate key plus the wakeup policy and display name the provider's
+/// `Recreatable.key()` response carries. Armed on the caretaker so (a)
+/// a failed captured forward can restore-and-retry, and (b) a later
+/// holder-side `save()` is served locally — no provider round trip,
+/// and it works even after the captured session died.
 #[derive(Clone)]
 struct EagerSave {
     key: Vec<u8>,
@@ -228,13 +228,6 @@ fn field_interface_id(field: Field) -> Option<u64> {
     None
 }
 
-/// Persistent type id, looked up at runtime once so we can route
-/// save() calls without typed dispatch.
-fn persistent_type_id() -> u64 {
-    use capnp::traits::HasTypeId;
-    <darude_wire::persistent_capnp::persistent::Client as HasTypeId>::TYPE_ID
-}
-
 /// Map a wire WakeupPolicy to the `(policy_kind, policy_interval_ms)` pair
 /// the `saved_caps` table stores. interval applies only to debounce/digest.
 fn policy_to_db(
@@ -269,13 +262,11 @@ fn trigger_type_id() -> u64 {
     <darude_wire::trigger_v1_capnp::trigger::Client as HasTypeId>::TYPE_ID
 }
 
-/// Taggable type id. The generic caretaker intercepts
-/// Taggable.withTag (method 0) for any wrapped interface — the
-/// platform delegation-tagging primitive, handled exactly like
-/// Persistent.save. No interface-specific knowledge.
-fn taggable_type_id() -> u64 {
+/// cap.v1 type id — the membrane-implemented per-cap surface every
+/// wrapped cap answers (docs/grain-abi-v2.md).
+fn cap_type_id() -> u64 {
     use capnp::traits::HasTypeId;
-    <darude_wire::taggable_capnp::taggable::Client as HasTypeId>::TYPE_ID
+    <darude_wire::cap_v1_capnp::cap::Client as HasTypeId>::TYPE_ID
 }
 
 pub struct GenericCaretaker {
@@ -422,10 +413,10 @@ impl GenericCaretakerHook {
         tokio::task::spawn_local(fire_observer(obs.token, data, broker, sessions, starter));
     }
 
-    /// Persistent.save: mint a SturdyRef pointing at the caretaker's
-    /// underlying (provider, interface, [object_id]) and stuff the
-    /// token bytes into the result builder at the standard
-    /// SaveResults shape (a single Data field at ordinal 0).
+    /// cap.v1 save (direct): mint a SturdyRef pointing at the
+    /// caretaker's underlying (provider, interface, [object_id]) and
+    /// stuff the token bytes into the result builder at the
+    /// SaveResults shape.
     fn handle_save(&self, results: Box<dyn ResultsHook>) -> Promise<(), Error> {
         if self.inner.broker.is_severed(&self.inner.capability_id) {
             return Promise::err(Error::failed(format!(
@@ -464,7 +455,7 @@ impl GenericCaretakerHook {
         // Build the SaveResults shape (token + policy). We use the typed
         // Builder even though we're operating untyped — easier than poking
         // raw AnyPointer field offsets.
-        use darude_wire::persistent_capnp::persistent::save_results;
+        use darude_wire::cap_v1_capnp::cap::save_results;
         use darude_wire::persistent_capnp::wakeup_policy;
         let mut results = results;
         let any = match results.get() {
@@ -477,7 +468,7 @@ impl GenericCaretakerHook {
         Promise::ok(())
     }
 
-    /// Persistent.forget(token): delete the sturdy_refs row this caller
+    /// cap.v1 forget(token): delete the sturdy_refs row this caller
     /// owns, ending the token's durable lifetime. Authorized by ownership
     /// (the grain that saved it) — `forget_sturdy_ref` is the gate.
     /// Idempotent: an unknown / already-forgotten / not-owned token is a
@@ -490,7 +481,7 @@ impl GenericCaretakerHook {
                 self.inner.capability_id
             )));
         }
-        use darude_wire::persistent_capnp::persistent::forget_params;
+        use darude_wire::cap_v1_capnp::cap::forget_params;
         let token = {
             let read = (|| -> Result<String, Error> {
                 let p = params.get()?;
@@ -526,19 +517,21 @@ impl GenericCaretakerHook {
         }
     }
 
-    /// Persistent.save on a CAPTURED (received) cap: forward to the
-    /// provider's own save() — which hands back the **objectId** (recreate
+    /// cap.v1 save on a CAPTURED (received) cap: ask the provider's
+    /// `Recreatable.key()` — which hands back the **objectId** (recreate
     /// key) for its sub-object and the wakeup policy it wants — then the
     /// PLATFORM mints the SturdyRef (exactly like the direct `handle_save`,
     /// only with the provider-supplied objectId), records the holder<->token
     /// saved_cap with that policy, and copies (token, policy) back to the
     /// holder. The provider needs no `Saver`: it returns opaque recreate bytes,
     /// and the caretaker — which holds the broker — does the minting. This is
-    /// Mechanism 1a of docs/durable-held-caps.md.
+    /// Mechanism 1a of docs/durable-held-caps.md, post the stage-4 token
+    /// split: the holder always receives a real platform token, and only
+    /// `Recreatable.key` ever speaks recreate bytes.
     fn handle_captured_save(&self, results: Box<dyn ResultsHook>) -> Promise<(), Error> {
         use base64::Engine;
         use capnp::capability::FromClientHook;
-        use darude_wire::persistent_capnp::persistent;
+        use darude_wire::restorable_capnp::recreatable;
         let me = self.clone();
         Promise::from_future(async move {
             // The armed eager save serves the whole request LOCALLY: the
@@ -554,14 +547,14 @@ impl GenericCaretakerHook {
                     let (upstream, _busy) = me.inner.provider.resolve().await.map_err(|e| {
                         Error::failed(format!("captured save: provider resolution failed: {e}"))
                     })?;
-                    let client: persistent::Client = FromClientHook::new(upstream);
-                    let resp = client.save_request().send().promise.await?;
+                    let client: recreatable::Client = FromClientHook::new(upstream);
+                    let resp = client.key_request().send().promise.await?;
                     let r = resp.get()?;
                     // The provider returns its sub-object's RECREATE KEY
-                    // (objectId) in the `token` Data field — NOT a SturdyRef
-                    // token. The platform mints the real token below, binding
-                    // (provider, interface, objectId).
-                    let key = r.get_token()?.to_vec();
+                    // (objectId) — never a SturdyRef. The platform mints the
+                    // real token below, binding (provider, interface,
+                    // objectId).
+                    let key = r.get_object_id()?.to_vec();
                     let policy = r.get_policy()?;
                     let kind = policy.get_kind().map_err(|_| {
                         Error::failed("captured save: unknown policy kind".into())
@@ -623,7 +616,7 @@ impl GenericCaretakerHook {
                 me.inner.provider.starter.clone(),
             ));
             // Copy (token, policy) through to the holder.
-            use darude_wire::persistent_capnp::persistent::save_results;
+            use darude_wire::cap_v1_capnp::cap::save_results;
             let mut results = results;
             let any = results.get()?;
             let mut out: save_results::Builder = any.init_as();
@@ -638,46 +631,117 @@ impl GenericCaretakerHook {
         })
     }
 
-    /// Taggable.withTag(tag) -> Capability — a platform delegation-
-    /// tagging primitive, NOT a provider call. Mints a broker
-    /// tagged-child cap (parent = this caretaker) and returns a
-    /// child caretaker bound to it, so calls through the child audit
-    /// under the tag (per-user attribution like "alice [agent]").
-    /// Works for any wrapped interface — no interface knowledge —
-    /// the same way handle_save handles Persistent.save.
-    ///
-    /// The returned cap is an opaque Capability; the caller casts it
-    /// back to whatever interface it holds. The child wraps the same
-    /// provider, so it speaks the same interface (plus Taggable +
-    /// Persistent) via the same generic caretaker.
-    fn handle_with_tag(
+    /// cap.v1 describe — the edge's self-description, answered from
+    /// the grant row + the schema registry. No grain wakes; a bare cap
+    /// on any wire is enough for its holder to learn what it is.
+    fn handle_describe(&self, results: Box<dyn ResultsHook>) -> Promise<(), Error> {
+        use darude_wire::cap_v1_capnp::cap::{describe_results, Source};
+        let desc = match self.inner.broker.grant_desc(&self.inner.capability_id) {
+            Ok(Some(d)) => d,
+            Ok(None) => {
+                return Promise::err(Error::failed("describe: grant row not found".into()))
+            }
+            Err(e) => return Promise::err(Error::failed(format!("describe: {e}"))),
+        };
+        // The caretaker's own interface is the authority for a live
+        // edge (the row's offer_interface is a durable hint that may be
+        // absent on older rows). Schema bytes: the live registry
+        // (compiled + announced claims, rehydrated at boot).
+        let iface_name = if desc.interface.is_empty() {
+            self.inner.interface.clone()
+        } else {
+            desc.interface.clone()
+        };
+        let (iface_id, bytes) = darude_wire::schema_for_interface(&iface_name)
+            .map(|(id, b)| (id, b))
+            .unwrap_or((0, &[]));
+        let label = if !desc.offer_label.is_empty() {
+            desc.offer_label.clone()
+        } else if !desc.logical.is_empty() {
+            desc.logical.clone()
+        } else {
+            iface_name.clone()
+        };
+        let mut results = results;
+        let any = match results.get() {
+            Ok(a) => a,
+            Err(e) => return Promise::err(e),
+        };
+        let mut out: describe_results::Builder = any.init_as();
+        out.set_schema(bytes);
+        let mut d = out.init_desc();
+        d.set_label(&label);
+        d.set_interface(&iface_name);
+        d.set_interface_id(iface_id);
+        d.set_source(Source::Grant);
+        d.set_offerer(&desc.offerer);
+        d.set_tag(&desc.tag);
+        d.set_slot(&desc.logical);
+        let mut rl = d.init_rights(desc.rights.len() as u32);
+        for (i, r) in desc.rights.iter().enumerate() {
+            rl.set(i as u32, r.as_str());
+        }
+        Promise::ok(())
+    }
+
+    /// cap.v1 attenuate — mint a narrowed child of THIS edge: rights a
+    /// subset of the grant's own (its interface's vocabulary — never
+    /// translated), tag for attribution (the old Taggable.withTag);
+    /// the child wraps the same provider through a new row parented
+    /// here, so audit brands and sever chains exactly like a tagged
+    /// child.
+    fn handle_attenuate(
         &self,
         params: Box<dyn ParamsHook>,
         results: Box<dyn ResultsHook>,
     ) -> Promise<(), Error> {
-        use darude_wire::taggable_capnp::taggable;
-        let tag: String = {
-            let read = (|| -> Result<String, Error> {
+        use darude_wire::cap_v1_capnp::cap::attenuate_params;
+        let (rights, tag) = {
+            let read = (|| -> Result<(Vec<String>, String), Error> {
                 let p = params.get()?;
-                let typed: taggable::with_tag_params::Reader = p.get_as()?;
-                Ok(typed.get_tag()?.to_str()?.to_string())
+                let typed: attenuate_params::Reader = p.get_as()?;
+                let mut rights = Vec::new();
+                for r in typed.get_rights()?.iter() {
+                    rights.push(r?.to_str()?.to_string());
+                }
+                let tag = typed.get_tag()?.to_str()?.to_string();
+                Ok((rights, tag))
             })();
             match read {
-                Ok(t) => t,
+                Ok(v) => v,
                 Err(e) => return Promise::err(e),
             }
         };
-        let child_cap_id = match self.inner.broker.find_or_create_tagged_child(
+        let parent = match self.inner.broker.grant_desc(&self.inner.capability_id) {
+            Ok(Some(d)) => d,
+            Ok(None) => {
+                return Promise::err(Error::failed("attenuate: grant row not found".into()))
+            }
+            Err(e) => return Promise::err(Error::failed(format!("attenuate: {e}"))),
+        };
+        // Empty = inherit; anything else must subset the parent's own
+        // rights vocabulary.
+        let child_rights = if rights.is_empty() {
+            parent.rights.clone()
+        } else {
+            if let Some(bad) = rights.iter().find(|r| !parent.rights.contains(r)) {
+                return Promise::err(Error::failed(format!(
+                    "attenuate: right `{bad}` is not among this grant's rights {:?}",
+                    parent.rights
+                )));
+            }
+            rights
+        };
+        let child_cap_id = match self.inner.broker.find_or_create_attenuated_child(
             &self.inner.capability_id,
             &tag,
+            &child_rights,
             &self.inner.subject_id,
             &self.inner.provider.provider_id,
         ) {
             Ok(id) => id,
             Err(e) => return Promise::err(Error::failed(e.to_string())),
         };
-        // Child caretaker: same provider/interface, new capability
-        // id so its calls audit under the tagged-child grant.
         let child = GenericCaretaker {
             broker: self.inner.broker.clone(),
             capability_id: child_cap_id,
@@ -689,22 +753,30 @@ impl GenericCaretakerHook {
             delegation_cache: RefCell::new(HashMap::new()),
             eager_restore_key: Rc::new(RefCell::new(None)),
             durable: RefCell::new(None),
-            // A tagged child wraps the same underlying cap, so it keeps
-            // the parent's vat bookkeeping.
             upstream_vat: self.inner.upstream_vat.clone(),
             caller_vat: self.inner.caller_vat.clone(),
         };
         let child_hook = child.into_client_hook();
+        use darude_wire::cap_v1_capnp::cap::attenuate_results;
         let mut results = results;
         let any = match results.get() {
             Ok(a) => a,
             Err(e) => return Promise::err(e),
         };
-        // taggable::withTag returns `cap :Capability` — set the child
-        // hook into the result's capability slot.
-        let typed = any.init_as::<taggable::with_tag_results::Builder>();
+        let typed = any.init_as::<attenuate_results::Builder>();
         typed.get_cap().set_as_capability(child_hook);
         Promise::ok(())
+    }
+
+    /// cap.v1 drop — renounce the edge the CALLER holds: revoked_at on
+    /// this caretaker's own row, taking everything minted under it
+    /// along (the ancestry sever-check). Always safe — authority only
+    /// shrinks — so no right gates it.
+    fn handle_drop(&self) -> Promise<(), Error> {
+        match self.inner.broker.sever(&self.inner.capability_id, "drop") {
+            Ok(()) => Promise::ok(()),
+            Err(e) => Promise::err(Error::failed(format!("drop: {e}"))),
+        }
     }
 
     /// Walk a populated message (a forwarded call's params or results)
@@ -938,8 +1010,23 @@ impl GenericCaretakerHook {
         if let Some(existing) = self.inner.wrap_cache.borrow().get(&key) {
             return Ok(existing.add_ref());
         }
+        // Name the crossing cap's interface: compiled registry, then
+        // the CLAIMS table (a runtime-registered interface a grain
+        // announced — a capscript closure/function interface), then
+        // fall back to this caretaker's own interface for bare caps.
+        // Getting a real name here is what makes a saved sub-cap
+        // introspect as ITSELF later (the claim's bytes describe it),
+        // not as its parent.
         let interface = (cap_interface_id != 0)
-            .then(|| darude_wire::interface_name_for_id(cap_interface_id))
+            .then(|| {
+                darude_wire::interface_name_for_id(cap_interface_id).or_else(|| {
+                    self.inner
+                        .broker
+                        .claim_name_for_interface_id(cap_interface_id)
+                        .ok()
+                        .flatten()
+                })
+            })
             .flatten()
             .unwrap_or_else(|| self.inner.interface.clone());
         // A cap declared as a platform-synth interface must not cross:
@@ -991,27 +1078,28 @@ impl GenericCaretakerHook {
         let raw_for_eager = raw.add_ref();
         let provider = self.inner.provider.with_captured(interface.clone(), raw);
         // Stage 3 (docs/membrane-completion.md): eagerly ask the crossing
-        // cap for its recreate key via the provider's own
-        // Persistent.save(), detached so the crossing never waits on it.
-        // On success the key is armed in-memory (the caretaker can
-        // restore-and-retry after its captured session dies) and recorded
-        // on the row (the durable rebuild recipe). A cap that doesn't
-        // implement Persistent stays captured — the honest escape hatch
-        // for genuinely session-bound objects (sinks, cursors).
+        // cap for its recreate key via the provider's `Recreatable.key()`
+        // (the stage-4 split of the old dual-role save), detached so the
+        // crossing never waits on it. On success the key is armed
+        // in-memory (the caretaker can restore-and-retry after its
+        // captured session dies) and recorded on the row (the durable
+        // rebuild recipe). A cap that doesn't serve Recreatable stays
+        // captured — the honest escape hatch for genuinely session-bound
+        // objects (sinks, cursors).
         let eager_cell: Rc<RefCell<Option<EagerSave>>> = Rc::new(RefCell::new(None));
         {
             let broker = self.inner.broker.clone();
             let row = child_id.clone();
             let cell = eager_cell.clone();
             tokio::task::spawn_local(async move {
-                use darude_wire::persistent_capnp::persistent;
                 use darude_wire::persistent_capnp::wakeup_policy::Kind;
-                let p: persistent::Client = FromClientHook::new(raw_for_eager);
-                let Ok(resp) = p.save_request().send().promise.await else {
+                use darude_wire::restorable_capnp::recreatable;
+                let p: recreatable::Client = FromClientHook::new(raw_for_eager);
+                let Ok(resp) = p.key_request().send().promise.await else {
                     return; // unimplemented / refused → ephemeral
                 };
                 let Ok(reader) = resp.get() else { return };
-                let Ok(tok) = reader.get_token() else { return };
+                let Ok(tok) = reader.get_object_id() else { return };
                 if tok.is_empty() {
                     return;
                 }
@@ -1277,60 +1365,47 @@ impl ClientHook for GenericCaretakerHook {
             )));
         }
         // Durable flip active (captured cap that has been save()d): route
-        // trigger.v1 fires and Persistent calls through the durable wrapper,
-        // whose delivery re-derives the target from the token (surviving the
-        // provider's hibernation/eviction) and honours the wakeup policy.
-        // Calls on the cap's own interface still forward live — durability
-        // is a trigger.v1 delivery concern, and this matches the wrapper the
-        // holder gets re-vended at its next handshake (DurableTriggerHook
-        // speaks exactly trigger.v1 + Persistent).
-        if interface_id == trigger_type_id() || interface_id == persistent_type_id() {
+        // trigger.v1 fires and cap.v1 save/forget through the durable
+        // wrapper, whose delivery re-derives the target from the token
+        // (surviving the provider's hibernation/eviction) and honours the
+        // wakeup policy. Calls on the cap's own interface still forward
+        // live — durability is a trigger.v1 delivery concern, and this
+        // matches the wrapper the holder gets re-vended at its next
+        // handshake (DurableTriggerHook speaks exactly trigger.v1 + the
+        // cap.v1 durability verbs).
+        if interface_id == trigger_type_id()
+            || (interface_id == cap_type_id() && (method_id == 2 || method_id == 3))
+        {
             let durable = self.inner.durable.borrow().as_ref().map(|h| h.add_ref());
             if let Some(hook) = durable {
                 return hook.call(interface_id, method_id, params, results);
             }
         }
-        // Persistent.save (the only Persistent method): the broker
-        // mints a SturdyRef from (provider, interface, object_id). For
-        // a CAPTURED cap (one we wrapped on return) there's no stable
-        // object_id, so the generic ref would point at the wrong
-        // object — instead let save() forward to the provider, which
-        // mints a real token iff it implemented Persistent on that cap
-        // (the tiered, opt-in durability story). Direct caretakers keep
-        // the in-broker save.
-        if interface_id == persistent_type_id()
-            && method_id == 0
-            && self.inner.provider.captured.is_none()
-        {
-            return self.handle_save(results);
-        }
-        // Persistent.save on a CAPTURED cap: forward to the provider (which
-        // mints the token + chooses the wakeup policy for its own
-        // sub-object), then record the holder<->token saved_cap with that
-        // policy so the platform can re-vend + route deliveries. This is the
-        // durable-held-caps path (docs/durable-held-caps.md).
-        if interface_id == persistent_type_id()
-            && method_id == 0
-            && self.inner.provider.captured.is_some()
-        {
-            return self.handle_captured_save(results);
-        }
-        // Persistent.forget (method 1): the explicit end of a token's
-        // durable lifetime. Delete the sturdy_refs row iff the caller owns
-        // it. Same captured/non-captured split as save: a CAPTURED cap
-        // (saved via the provider's own save()) forwards forget() to the
-        // provider; a direct caretaker forgets in-broker here.
-        if interface_id == persistent_type_id()
-            && method_id == 1
-            && self.inner.provider.captured.is_none()
-        {
-            return self.handle_forget(params);
-        }
-        // Taggable.withTag — platform delegation tagging, handled
-        // here (not forwarded) for any wrapped interface, captured or
-        // not. See handle_with_tag.
-        if interface_id == taggable_type_id() && method_id == 0 {
-            return self.handle_with_tag(params, results);
+        // cap.v1 — the membrane-implemented per-cap surface
+        // (docs/grain-abi-v2.md): every wrapped cap answers it, no
+        // schema declares it, and — stage 4 — it is the ONLY durability
+        // and attenuation surface (the Persistent/Taggable mixins are
+        // graveyard). describe/attenuate answer locally from the row +
+        // registry; save on a captured cap asks the provider's
+        // Recreatable.key for recreate bytes, save on a direct caretaker
+        // mints in-broker; drop renounces the caller's own edge.
+        if interface_id == cap_type_id() {
+            return match method_id {
+                0 => self.handle_describe(results),
+                1 => self.handle_attenuate(params, results),
+                2 => {
+                    if self.inner.provider.captured.is_some() {
+                        self.handle_captured_save(results)
+                    } else {
+                        self.handle_save(results)
+                    }
+                }
+                3 => self.handle_forget(params),
+                4 => self.handle_drop(),
+                _ => Promise::err(Error::unimplemented(format!(
+                    "cap.v1 has no method {method_id}"
+                ))),
+            };
         }
 
         let me = self.clone();
@@ -1796,7 +1871,8 @@ mod tests {
     use darude_broker::Db;
     use darude_wire::cap_echo_v1_capnp::cap_echo;
     use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
-    use darude_wire::persistent_capnp::persistent;
+    use darude_wire::cap_v1_capnp::cap as cap_v1;
+    use darude_wire::restorable_capnp::recreatable;
 
     /// Adversarial: an Exercise carries no live capability, ever. The fire
     /// path's ONLY input is `ExerciseData` — plain strings/numbers with no
@@ -1909,7 +1985,6 @@ mod tests {
     // re-wrap. If the inbound rewrap misses it, the provider here calls a
     // RAW cap (no child caretaker, no audit).
     struct ToolCaller;
-    impl persistent::Server for ToolCaller {}
     impl llm_chat_v1::Server for ToolCaller {
         fn agent(
             &mut self,
@@ -2142,7 +2217,6 @@ mod tests {
     struct ForwardingEnforcer {
         upstream: Rc<RefCell<Option<llm_chat_v1::Client>>>,
     }
-    impl persistent::Server for ForwardingEnforcer {}
     impl llm_chat_v1::Server for ForwardingEnforcer {
         fn agent(
             &mut self,
@@ -2187,7 +2261,6 @@ mod tests {
     // streaming loop in miniature. Proves the full agentStream payload (tools
     // list + sink, in one message) survives the chain.
     struct StreamToolCaller;
-    impl persistent::Server for StreamToolCaller {}
     impl llm_chat_v1::Server for StreamToolCaller {
         fn agent_stream(
             &mut self,
@@ -2465,7 +2538,6 @@ mod tests {
     struct RecordingSink {
         log: Rc<RefCell<Vec<String>>>,
     }
-    impl darude_wire::persistent_capnp::persistent::Server for RecordingSink {}
     impl darude_wire::text_writer_capnp::text_writer::Server for RecordingSink {
         fn append(
             &mut self,
@@ -2486,7 +2558,6 @@ mod tests {
     // Mirrors the real chat UI's streaming path. Used to prove the sink cap
     // is re-wrapped when agentStream() crosses the membrane.
     struct SinkCaller;
-    impl persistent::Server for SinkCaller {}
     impl llm_chat_v1::Server for SinkCaller {
         fn agent_stream(
             &mut self,
@@ -2545,7 +2616,6 @@ mod tests {
 
     // A no-op TextWriter for the sink tests.
     struct FakeSink;
-    impl darude_wire::persistent_capnp::persistent::Server for FakeSink {}
     impl darude_wire::text_writer_capnp::text_writer::Server for FakeSink {
         fn append(
             &mut self,
@@ -2611,7 +2681,6 @@ mod tests {
     // the cap cap-echo hands back, so we can prove the RETURNED cap is
     // itself a caretaker (audited + transitively severable).
     struct FakeLlm;
-    impl persistent::Server for FakeLlm {}
     impl llm_chat_v1::Server for FakeLlm {
         fn chat(
             &mut self,
@@ -2625,7 +2694,6 @@ mod tests {
 
     // cap-echo's passthru: hand the passed-in cap straight back.
     struct Echo;
-    impl persistent::Server for Echo {}
     impl cap_echo::Server for Echo {
         fn echo(
             &mut self,
@@ -2975,16 +3043,17 @@ mod tests {
         });
     }
 
-    // A tool that answers its provider-side Persistent.save() with a
+    // A tool that answers the provider-side Recreatable.key() with a
     // recreate key — the stage-3 "eagerly durable" shape.
+    #[derive(Clone)]
     struct KeyedTool;
-    impl persistent::Server for KeyedTool {
-        fn save(
+    impl recreatable::Server for KeyedTool {
+        fn key(
             &mut self,
-            _: persistent::SaveParams,
-            mut results: persistent::SaveResults,
+            _: recreatable::KeyParams,
+            mut results: recreatable::KeyResults,
         ) -> Promise<(), Error> {
-            results.get().set_token(b"rebuild:tool");
+            results.get().set_object_id(b"rebuild:tool");
             Promise::ok(())
         }
     }
@@ -3025,7 +3094,10 @@ mod tests {
                 echo_srv.into_client_hook(),
             ));
 
-            let raw: llm_chat_v1::Client = capnp_rpc::new_client(KeyedTool);
+            let raw: llm_chat_v1::Client = darude_runtime::multiface::client_with_recreatable(
+                llm_chat_v1::ServerDispatch { server: KeyedTool },
+                KeyedTool,
+            );
             let mut p = echo.passthru_request();
             p.get().set_llm(raw);
             p.send().promise.await.expect("passthru");
@@ -3050,7 +3122,6 @@ mod tests {
 
     // A captured cap whose session has died: every call errors.
     struct DeadLlm;
-    impl persistent::Server for DeadLlm {}
     impl llm_chat_v1::Server for DeadLlm {
         fn chat(
             &mut self,
@@ -3063,7 +3134,6 @@ mod tests {
 
     // What the host rebuilds from the recreate key.
     struct RevivedLlm;
-    impl persistent::Server for RevivedLlm {}
     impl llm_chat_v1::Server for RevivedLlm {
         fn chat(
             &mut self,
@@ -3097,16 +3167,13 @@ mod tests {
     // Stage 3 end to end: a keyed captured cap survives its provider
     // session. The captured hook is dead (every call errors), but the
     // caretaker holds an armed recreate key, so the failed forward
-    // restores the sub-object at the cap's HOSTING vat — through a real
-    // session served on session.sock, restorable.restore(key) — and
-    // retries. The caller sees one successful call and the audit shows
-    // one clean invoked/ok pair; without the key this exact call is the
+    // restores the sub-object at the cap's HOSTING vat — through a
+    // fresh v2 session, restorable.restore(key) — and retries. The
+    // caller sees one successful call and the audit shows one clean
+    // invoked/ok pair; without the key this exact call is the
     // "captured caps die with the provider session" limitation.
     #[test]
     fn keyed_captured_cap_survives_dead_session_via_restore_retry() {
-        use darude_runtime::sessions::{
-            serve_sessions_at, SessionContext, SessionFactory, SessionProvides,
-        };
         let rt = tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -3116,30 +3183,21 @@ mod tests {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
             let root = root_cap(&broker);
 
-            // The host grain: serves restorable.v1 on a real session.sock.
+            // The host grain: a registered v2 grain serving restorable.v1.
             let data_dir = std::env::temp_dir()
                 .join(format!("darude-retry-{}", uuid::Uuid::new_v4()));
-            let run = data_dir.join("instances").join("toolhost").join("run");
-            std::fs::create_dir_all(&run).unwrap();
-            let sock = run.join("session.sock");
-            let factory: SessionFactory = Rc::new(move |_ctx: SessionContext| {
-                Box::pin(async move {
+            let pool = Rc::new(SessionPool::new(data_dir));
+            crate::rpc::test_grain::register(
+                &pool,
+                "toolhost",
+                Rc::new(|_args| {
                     let restorer: darude_wire::restorable_capnp::restorable::Client =
                         capnp_rpc::new_client(Restorer);
-                    Ok(SessionProvides::new()
-                        .add("restorable.v1", restorer.into_client_hook()))
-                })
-            });
-            let sock_for_task = sock.clone();
-            tokio::task::spawn_local(async move {
-                let _ = serve_sessions_at(&sock_for_task, factory).await;
-            });
-            for _ in 0..40 {
-                if sock.exists() {
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(25)).await;
-            }
+                    let mut m: HashMap<String, Box<dyn ClientHook>> = HashMap::new();
+                    m.insert("restorable.v1".into(), restorer.into_client_hook());
+                    m
+                }),
+            );
 
             // A caretaker over a DEAD captured hook, key already armed
             // (as the eager save would have left it).
@@ -3148,7 +3206,7 @@ mod tests {
                 "toolhost",
                 "llm.chat.v1",
                 Rc::new(NoopStarter),
-                Rc::new(SessionPool::new(data_dir)),
+                pool,
                 PrincipalKey::anonymous(),
                 Vec::new(),
             );
@@ -3193,7 +3251,7 @@ mod tests {
             // trip, so it succeeds even though the captured session is
             // dead AND DeadLlm never implemented save() ("save() becomes
             // free", docs/membrane-completion.md).
-            let p: persistent::Client = FromClientHook::new(llm.into_client_hook());
+            let p: cap_v1::Client = FromClientHook::new(llm.into_client_hook());
             let saved = p
                 .save_request()
                 .send()
@@ -3252,6 +3310,101 @@ mod tests {
                 offer_interface: None,
             })
             .unwrap()
+    }
+
+    // cap.v1 — the membrane-implemented per-cap surface: describe
+    // answers from the row + registry (no provider involvement),
+    // attenuate mints a narrowed+tagged child that still forwards,
+    // and drop renounces the held edge (transitively, child included).
+    #[test]
+    fn cap_v1_surface_describe_attenuate_drop() {
+        use darude_wire::cap_v1_capnp::cap;
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+            let cap_id = broker
+                .grant_capability(&GrantParams {
+                    subject_id: "alice".into(),
+                    object_id: "llm-grain".into(),
+                    rights: vec!["call".into(), "read".into()],
+                    parent_id: None,
+                    logical: None,
+                    display_tag: None,
+                    offerer_username: Some("bob".into()),
+                    offer_label: Some("llm".into()),
+                    offer_interface: Some("llm.chat.v1".into()),
+                })
+                .unwrap();
+            let raw: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
+            let ct = caretaker_over(&broker, &cap_id, "llm.chat.v1", raw.into_client_hook());
+            let edge: cap::Client = FromClientHook::new(ct.add_ref());
+
+            // describe: the row + registry, no grain in the loop.
+            let resp = edge.describe_request().send().promise.await.expect("describe");
+            {
+                let r = resp.get().unwrap();
+                let d = r.get_desc().unwrap();
+                assert_eq!(d.get_interface().unwrap().to_str().unwrap(), "llm.chat.v1");
+                assert_ne!(d.get_interface_id(), 0);
+                assert_eq!(d.get_label().unwrap().to_str().unwrap(), "llm");
+                assert_eq!(d.get_offerer().unwrap().to_str().unwrap(), "bob");
+                assert_eq!(d.get_rights().unwrap().len(), 2);
+                assert!(!r.get_schema().unwrap().is_empty(), "compiled bytes ride along");
+            }
+
+            // attenuate refuses rights outside the grant's own vocabulary.
+            {
+                let mut a = edge.attenuate_request();
+                a.get().init_rights(1).set(0, "write");
+                let err = match a.send().promise.await {
+                    Err(e) => e,
+                    Ok(_) => panic!("write ⊄ {{call, read}} must refuse"),
+                };
+                assert!(err.to_string().contains("not among"), "{err}");
+            }
+
+            // attenuate to a narrowed, tagged child…
+            let child_hook = {
+                let mut a = edge.attenuate_request();
+                {
+                    let mut p = a.get();
+                    p.set_tag("alice-agent");
+                    p.init_rights(1).set(0, "read");
+                }
+                let resp = a.send().promise.await.expect("attenuate");
+                let r = resp.get().unwrap();
+                r.get_cap().get_as_capability::<llm_chat_v1::Client>().unwrap().into_client_hook()
+            };
+            // …whose describe shows the narrowing, and which still forwards.
+            let child_edge: cap::Client = FromClientHook::new(child_hook.add_ref());
+            {
+                let resp = child_edge.describe_request().send().promise.await.unwrap();
+                let r = resp.get().unwrap();
+                let d = r.get_desc().unwrap();
+                assert_eq!(d.get_tag().unwrap().to_str().unwrap(), "alice-agent");
+                let rights = d.get_rights().unwrap();
+                assert_eq!(rights.len(), 1);
+                assert_eq!(rights.get(0).unwrap().to_str().unwrap(), "read");
+                assert_eq!(d.get_interface().unwrap().to_str().unwrap(), "llm.chat.v1");
+            }
+            {
+                let chat: llm_chat_v1::Client = FromClientHook::new(child_hook.add_ref());
+                let mut req = chat.chat_request();
+                req.get().init_req().set_model("");
+                let resp = req.send().promise.await.expect("child forwards");
+                let text = resp.get().unwrap().get_resp().unwrap().get_text().unwrap();
+                assert_eq!(text.to_str().unwrap(), "fake-llm-reply");
+            }
+
+            // drop the PARENT edge: both parent and child die (ancestry).
+            edge.drop_request().send().promise.await.expect("drop");
+            let err = match child_edge.describe_request().send().promise.await {
+                Err(e) => e,
+                Ok(_) => panic!("child must be severed with its parent"),
+            };
+            assert!(err.to_string().contains("revoked"), "{err}");
+        });
     }
 
     #[test]
@@ -3482,7 +3635,7 @@ mod tests {
                 caller_vat: "alice".into(),
             }
             .into_client_hook();
-            let cap: persistent::Client = FromClientHook::new(hook);
+            let cap: cap_v1::Client = FromClientHook::new(hook);
             let token = cap
                 .save_request()
                 .send()
@@ -3531,7 +3684,7 @@ mod tests {
                 caller_vat: "alice".into(),
             }
             .into_client_hook();
-            let cap: persistent::Client = FromClientHook::new(hook);
+            let cap: cap_v1::Client = FromClientHook::new(hook);
             // save() mints a token...
             let token = cap
                 .save_request()
@@ -3577,16 +3730,17 @@ mod tests {
         // A provider whose persistable cap (llm.chat.v1 extends Persistent)
         // returns its sub-object's RECREATE KEY (objectId) + a debounce(5m)
         // wakeup policy from save(). It mints NO token — the platform does.
+        #[derive(Clone)]
         struct PolicySink;
         impl llm_chat_v1::Server for PolicySink {}
-        impl persistent::Server for PolicySink {
-            fn save(
+        impl recreatable::Server for PolicySink {
+            fn key(
                 &mut self,
-                _params: persistent::SaveParams,
-                mut results: persistent::SaveResults,
+                _params: recreatable::KeyParams,
+                mut results: recreatable::KeyResults,
             ) -> Promise<(), Error> {
                 let mut r = results.get();
-                r.set_token(b"obj-key"); // the recreate key, NOT a SturdyRef
+                r.set_object_id(b"obj-key"); // the recreate key, NOT a SturdyRef
                 let mut pol = r.init_policy();
                 pol.set_kind(wakeup_policy::Kind::Debounce);
                 pol.set_interval_ms(300_000);
@@ -3603,10 +3757,13 @@ mod tests {
             use base64::Engine;
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
             let cap_id = root_cap(&broker);
-            let sink: llm_chat_v1::Client = capnp_rpc::new_client(PolicySink);
+            let sink: llm_chat_v1::Client = darude_runtime::multiface::client_with_recreatable(
+                llm_chat_v1::ServerDispatch { server: PolicySink },
+                PolicySink,
+            );
             // A CAPTURED caretaker over the received cap (the holder is "alice").
             let hook = caretaker_over(&broker, &cap_id, "llm.chat.v1", sink.into_client_hook());
-            let cap: persistent::Client = FromClientHook::new(hook);
+            let cap: cap_v1::Client = FromClientHook::new(hook);
 
             // save() forwards to the provider for its objectId, then the
             // PLATFORM mints the real token (not the provider's recreate key).
@@ -3651,16 +3808,17 @@ mod tests {
         use darude_wire::persistent_capnp::wakeup_policy;
 
         // The caller-hosted persistable cap (llm.chat.v1 extends Persistent).
+        #[derive(Clone)]
         struct CallerHosted;
         impl llm_chat_v1::Server for CallerHosted {}
-        impl persistent::Server for CallerHosted {
-            fn save(
+        impl recreatable::Server for CallerHosted {
+            fn key(
                 &mut self,
-                _params: persistent::SaveParams,
-                mut results: persistent::SaveResults,
+                _params: recreatable::KeyParams,
+                mut results: recreatable::KeyResults,
             ) -> Promise<(), Error> {
                 let mut r = results.get();
-                r.set_token(b"memo-1");
+                r.set_object_id(b"memo-1");
                 r.init_policy().set_kind(wakeup_policy::Kind::Immediate);
                 Promise::ok(())
             }
@@ -3669,8 +3827,7 @@ mod tests {
         // A provider that saves the cap it RECEIVES (a Source's register())
         // and returns the token as its text result.
         struct SavingEcho;
-        impl persistent::Server for SavingEcho {}
-        impl cap_echo::Server for SavingEcho {
+            impl cap_echo::Server for SavingEcho {
             fn echo(
                 &mut self,
                 params: cap_echo::EchoParams,
@@ -3679,7 +3836,7 @@ mod tests {
                 let llm: llm_chat_v1::Client =
                     capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_llm());
                 Promise::from_future(async move {
-                    let p: persistent::Client = FromClientHook::new(llm.client.hook);
+                    let p: cap_v1::Client = FromClientHook::new(llm.client.hook);
                     let resp = p.save_request().send().promise.await?;
                     let token = std::str::from_utf8(resp.get()?.get_token()?)
                         .map_err(|e| Error::failed(format!("token not utf8: {e}")))?
@@ -3706,7 +3863,10 @@ mod tests {
                 echo_client.into_client_hook(),
             ));
 
-            let llm: llm_chat_v1::Client = capnp_rpc::new_client(CallerHosted);
+            let llm: llm_chat_v1::Client = darude_runtime::multiface::client_with_recreatable(
+                llm_chat_v1::ServerDispatch { server: CallerHosted },
+                CallerHosted,
+            );
             let mut req = echo.echo_request();
             {
                 let mut p = req.get();
@@ -3744,16 +3904,17 @@ mod tests {
         use darude_wire::trigger_v1_capnp::trigger;
 
         // Caller-hosted callback: persistable Trigger (save -> memo key).
+        #[derive(Clone)]
         struct CallerTrigger;
         impl trigger::Server for CallerTrigger {}
-        impl persistent::Server for CallerTrigger {
-            fn save(
+        impl recreatable::Server for CallerTrigger {
+            fn key(
                 &mut self,
-                _params: persistent::SaveParams,
-                mut results: persistent::SaveResults,
+                _params: recreatable::KeyParams,
+                mut results: recreatable::KeyResults,
             ) -> Promise<(), Error> {
                 let mut r = results.get();
-                r.set_token(b"memo-1");
+                r.set_object_id(b"memo-1");
                 r.init_policy().set_kind(wakeup_policy::Kind::Immediate);
                 Promise::ok(())
             }
@@ -3766,7 +3927,10 @@ mod tests {
                 _params: self_notify::NotifyMeParams,
                 mut results: self_notify::NotifyMeResults,
             ) -> Promise<(), Error> {
-                let t: trigger::Client = capnp_rpc::new_client(CallerTrigger);
+                let t: trigger::Client = darude_runtime::multiface::client_with_recreatable(
+                    trigger::ServerDispatch { server: CallerTrigger },
+                    CallerTrigger,
+                );
                 results.get().set_callback(t);
                 Promise::ok(())
             }
@@ -3775,8 +3939,7 @@ mod tests {
         // saves the returned callback, returns the token as resp.text —
         // the agent loop's exact shape.
         struct NotifySaver;
-        impl persistent::Server for NotifySaver {}
-        impl llm_chat_v1::Server for NotifySaver {
+            impl llm_chat_v1::Server for NotifySaver {
             fn agent(
                 &mut self,
                 params: llm_chat_v1::AgentParams,
@@ -3789,7 +3952,7 @@ mod tests {
                 Promise::from_future(async move {
                     let resp = sn.notify_me_request().send().promise.await?;
                     let cb: trigger::Client = resp.get()?.get_callback()?;
-                    let p: persistent::Client = FromClientHook::new(cb.client.hook);
+                    let p: cap_v1::Client = FromClientHook::new(cb.client.hook);
                     let saved = p.save_request().send().promise.await?;
                     let token = std::str::from_utf8(saved.get()?.get_token()?)
                         .map_err(|e| Error::failed(format!("token not utf8: {e}")))?
@@ -3854,17 +4017,18 @@ mod tests {
         use darude_wire::persistent_capnp::wakeup_policy;
         use darude_wire::trigger_v1_capnp::trigger;
 
+        #[derive(Clone)]
         struct SavableTrigger {
             fired: Rc<RefCell<usize>>,
         }
-        impl persistent::Server for SavableTrigger {
-            fn save(
+        impl recreatable::Server for SavableTrigger {
+            fn key(
                 &mut self,
-                _params: persistent::SaveParams,
-                mut results: persistent::SaveResults,
+                _params: recreatable::KeyParams,
+                mut results: recreatable::KeyResults,
             ) -> Promise<(), Error> {
                 let mut r = results.get();
-                r.set_token(b"done-1"); // recreate key, NOT a SturdyRef
+                r.set_object_id(b"done-1"); // recreate key, NOT a SturdyRef
                 let mut pol = r.init_policy();
                 pol.set_kind(wakeup_policy::Kind::Debounce);
                 pol.set_interval_ms(60_000);
@@ -3891,8 +4055,11 @@ mod tests {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
             let cap_id = root_cap(&broker);
             let fired = Rc::new(RefCell::new(0usize));
-            let trig: trigger::Client =
-                capnp_rpc::new_client(SavableTrigger { fired: fired.clone() });
+            let st = SavableTrigger { fired: fired.clone() };
+            let trig: trigger::Client = darude_runtime::multiface::client_with_recreatable(
+                trigger::ServerDispatch { server: st.clone() },
+                st,
+            );
             let hook = caretaker_over(&broker, &cap_id, "trigger.v1", trig.into_client_hook());
 
             // Fire BEFORE save: routes live through the captured hook.
@@ -3903,7 +4070,7 @@ mod tests {
             assert_eq!(*fired.borrow(), 1, "pre-save fire is live");
 
             // save(): captured path — platform mints the token AND flips.
-            let pcap: persistent::Client = FromClientHook::new(hook.add_ref());
+            let pcap: cap_v1::Client = FromClientHook::new(hook.add_ref());
             let resp = pcap.save_request().send().promise.await.unwrap();
             let token = std::str::from_utf8(resp.get().unwrap().get_token().unwrap())
                 .unwrap()

@@ -24,7 +24,8 @@ use capnp::Error;
 use capnp_rpc::pry;
 use darude_runtime::introspect::Value;
 use darude_runtime::now_millis;
-use darude_wire::persistent_capnp::{persistent, wakeup_policy};
+use darude_wire::persistent_capnp::wakeup_policy;
+use darude_wire::restorable_capnp::recreatable;
 use darude_wire::restorable_capnp::restorable;
 use darude_wire::self_notify_v1_capnp::self_notify;
 use darude_wire::trigger_v1_capnp::trigger;
@@ -61,20 +62,21 @@ pub fn parse_wake(s: &str) -> (wakeup_policy::Kind, u32) {
     }
 }
 
-/// The memo-carrying callback the agent owns. `save()` returns its recreate
-/// key (memo_id) + policy; `trigger()` re-enters the chat; `forget()` drops
-/// the reminder row.
+/// The memo-carrying callback the agent owns. `Recreatable.key()` returns
+/// its recreate key (memo_id) + policy for the membrane's crossing probe;
+/// `trigger()` re-enters the chat.
+#[derive(Clone)]
 pub struct SelfTrigger {
     pub memo_id: String,
     pub store: Rc<Store>,
     pub fire: Rc<dyn SelfFire>,
 }
 
-impl persistent::Server for SelfTrigger {
-    fn save(
+impl recreatable::Server for SelfTrigger {
+    fn key(
         &mut self,
-        _params: persistent::SaveParams,
-        mut results: persistent::SaveResults,
+        _params: recreatable::KeyParams,
+        mut results: recreatable::KeyResults,
     ) -> Promise<(), Error> {
         // objectId = memo_id (the platform mints the token); policy from the
         // wake string the agent chose at notifyMe time; name = the reminder's
@@ -85,7 +87,7 @@ impl persistent::Server for SelfTrigger {
         let wake = row.as_ref().map(|r| r.wake.clone()).unwrap_or_default();
         let (kind, interval) = parse_wake(&wake);
         let mut r = results.get();
-        r.set_token(self.memo_id.as_bytes());
+        r.set_object_id(self.memo_id.as_bytes());
         if let Some(memo) = row.as_ref().map(|r| r.memo.trim()).filter(|s| !s.is_empty()) {
             // A display label, so keep it short.
             let name: String = memo.chars().take(60).collect();
@@ -94,17 +96,6 @@ impl persistent::Server for SelfTrigger {
         let mut pol = r.init_policy();
         pol.set_kind(kind);
         pol.set_interval_ms(interval);
-        Promise::ok(())
-    }
-
-    fn forget(
-        &mut self,
-        _params: persistent::ForgetParams,
-        _results: persistent::ForgetResults,
-    ) -> Promise<(), Error> {
-        // The platform's durable wrapper does the real forget (sturdy_ref +
-        // saved_cap); if forget reaches us, drop our reminder row too.
-        let _ = self.store.delete_reminder(&self.memo_id);
         Promise::ok(())
     }
 }
@@ -142,7 +133,6 @@ pub struct Restorer {
     pub fire: Rc<dyn SelfFire>,
 }
 
-impl persistent::Server for Restorer {}
 impl restorable::Server for Restorer {
     fn restore(
         &mut self,
@@ -150,11 +140,17 @@ impl restorable::Server for Restorer {
         mut results: restorable::RestoreResults,
     ) -> Promise<(), Error> {
         let memo_id = String::from_utf8_lossy(pry!(pry!(params.get()).get_object_id())).to_string();
-        let t: trigger::Client = capnp_rpc::new_client(SelfTrigger {
+        let st = SelfTrigger {
             memo_id,
             store: self.store.clone(),
             fire: self.fire.clone(),
-        });
+        };
+        // Two faces on one cap (stage 4, no extends): trigger.v1 for
+        // fires, Recreatable for the membrane's crossing probe.
+        let t: trigger::Client = darude_runtime::multiface::client_with_recreatable(
+            trigger::ServerDispatch { server: st.clone() },
+            st,
+        );
         results.get().get_cap().set_as_capability(t.into_client_hook());
         Promise::ok(())
     }
@@ -196,11 +192,17 @@ impl self_notify::Server for SelfNotifyImpl {
         if let Err(e) = self.store.insert_reminder(&row) {
             return Promise::err(Error::failed(format!("notifyMe: store: {e}")));
         }
-        let t: trigger::Client = capnp_rpc::new_client(SelfTrigger {
+        let st = SelfTrigger {
             memo_id,
             store: self.store.clone(),
             fire: self.fire.clone(),
-        });
+        };
+        // Two faces on one cap (stage 4, no extends): trigger.v1 for
+        // fires, Recreatable for the membrane's crossing probe.
+        let t: trigger::Client = darude_runtime::multiface::client_with_recreatable(
+            trigger::ServerDispatch { server: st.clone() },
+            st,
+        );
         results.get().set_callback(t);
         Promise::ok(())
     }
@@ -272,11 +274,12 @@ mod tests {
             assert_eq!(all[0].conversation_id, "c1");
             assert_eq!(all[0].wake, "debounce:300000");
 
-            // save() returns the recreate key (memo_id) + the debounce policy.
-            let pclient: persistent::Client = FromClientHook::new(callback.client.hook.add_ref());
-            let saved = pclient.save_request().send().promise.await.unwrap();
+            // Recreatable.key() returns the recreate key (memo_id) + the
+            // debounce policy — what the membrane's crossing probe reads.
+            let pclient: recreatable::Client = FromClientHook::new(callback.client.hook.add_ref());
+            let saved = pclient.key_request().send().promise.await.unwrap();
             let sr = saved.get().unwrap();
-            assert_eq!(std::str::from_utf8(sr.get_token().unwrap()).unwrap(), memo_id);
+            assert_eq!(std::str::from_utf8(sr.get_object_id().unwrap()).unwrap(), memo_id);
             let pol = sr.get_policy().unwrap();
             assert!(matches!(pol.get_kind().unwrap(), wakeup_policy::Kind::Debounce));
             assert_eq!(pol.get_interval_ms(), 300000);

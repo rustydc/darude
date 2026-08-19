@@ -99,7 +99,7 @@ echo "PASS: bob logged in"
 
 # Bob blocked from alice's chat without a share. The grain bounces to
 # /_handoff which returns 403. -L follows; status returned is the final.
-STATUS=$(curl -sL -b "$BCOOK" -c "$BCOOK" -o /dev/null -w "%{http_code}" "$ACHAT_URL")
+STATUS=$(follow_handoff "$BCOOK" "$ACHAT_URL" | cut -d" " -f1)
 [ "$STATUS" = "403" ] || { echo "FAIL: bob should be 403 on alice's grain, got $STATUS"; exit 1; }
 echo "PASS: bob blocked from alice's chat (403 from /_handoff)"
 
@@ -126,7 +126,7 @@ echo "PASS: bob is read-only (send → 403)"
 # Sever the share. Next bob request to grain re-checks access → 403.
 SHARE_CAP=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/capabilities" | python3 -c "import sys,json;c=json.load(sys.stdin);print([x['id'] for x in c if x['object_id']=='$ACHAT_ID' and x.get('logical')!='owner'][0])")
 curl -sf -b "$ACOOK" -X POST "http://localhost:$PORT/api/capabilities/$SHARE_CAP/sever" > /dev/null
-STATUS=$(curl -sL -b "$BCOOK" -c "$BCOOK" -o /dev/null -w "%{http_code}" "$ACHAT_URL")
+STATUS=$(follow_handoff "$BCOOK" "$ACHAT_URL" | cut -d" " -f1)
 [ "$STATUS" = "403" ] || { echo "FAIL: bob should be 403 after sever, got $STATUS"; exit 1; }
 echo "PASS: sever-the-share blocks bob again"
 

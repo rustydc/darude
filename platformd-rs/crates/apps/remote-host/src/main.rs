@@ -8,7 +8,7 @@
 //
 // Two jobs, the ha-bridge shape:
 //
-//   * serve session.sock for capnp workspace.v1, backed by an SSH
+//   * serve capnp workspace.v1 grain sessions, backed by an SSH
 //     transport (crate::ssh) whose bytes ride the per-grain egress
 //     proxy's CONNECT tunnel — no new platform machinery, since the
 //     proxy's tunnel is already protocol- and port-blind. Rights gate
@@ -91,7 +91,7 @@ fn main() -> Result<()> {
             ));
         }
 
-        // workspace.v1 on the session socket. observe = read-only
+        // workspace.v1 grain sessions. observe = read-only
         // (list/info/attach/output, readFile/readLines, search/glob,
         // searchOutput, watch); control gates launch/exec/writeFile/write/
         // signal/resize — `owner` implies control (the shell console

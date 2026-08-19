@@ -51,6 +51,9 @@ interface OutlineV1 {
 
   # === Change feed (read) ===
 
+  # List document change events since a cursor (createdAt millis). Call
+  # after a `watch` notification to learn what changed.
+  #
   # Idempotent drain: the changes since a cursor, newest-relevant first
   # filtered. Maps onto Outline's `POST /api/events.list` (sorted by
   # createdAt; cursor = createdAt millis). The Sink calls this after a
@@ -62,14 +65,18 @@ interface OutlineV1 {
 
   # === Durable change notifications (write-ish: needs the `watch` right) ===
 
-  # Subscribe to durable change notifications. `notifyMe` is a persistable
-  # Trigger the CALLER owns (it must implement restorable.v1 so the platform
-  # can rebuild it on wake). The bridge `save()`s it once — getting a durable
-  # token + the caller's wakeup policy — and on each (coalesced) change fires
-  # it with a cursor payload, waking the caller per that policy. This is the
-  # durable-held-caps "receive, save, call, forget" flow
-  # (platformd-rs/docs/durable-held-caps.md); the bridge needs no Deliver or
-  # Saver cap. Returns a `Watch` to stop the subscription.
+  # Subscribe durably to change notifications; `notifyMe` fires
+  # (coalesced, with a cursor) on each change until the returned
+  # `Watch` is stopped.
+  #
+  # `notifyMe` is a persistable Trigger the CALLER owns (it must
+  # implement restorable.v1 so the platform can rebuild it on wake).
+  # The bridge `save()`s it once — getting a durable token + the
+  # caller's wakeup policy — and on each (coalesced) change fires it
+  # with a cursor payload, waking the caller per that policy. This is
+  # the durable-held-caps "receive, save, call, forget" flow
+  # (platformd-rs/docs/durable-held-caps.md); the bridge needs no
+  # Deliver or Saver cap. Returns a `Watch` to stop the subscription.
   watch @7 (req :WatchRequest) -> (watch :Watch);
 
   # Handle to a live subscription created by `watch`.

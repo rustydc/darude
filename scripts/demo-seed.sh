@@ -859,24 +859,26 @@ if [ -n "$(pkg_for basic-chat)" ] && [ -n "$(pkg_for llm-enforcer)" ] \
       kapi -X POST "$BASE/api/instances/$id/restart" >/dev/null 2>&1 || true
     done
   else
-    klaunch() { # app_id name [requiresBindings-json]
-      local pkg body
+    klaunch() { # app_id name
+      local pkg
       pkg=$(pkg_for "$1")
-      body=$(python3 -c "
-import json, sys
-b = {'name': sys.argv[1]}
-if len(sys.argv) > 2 and sys.argv[2]:
-    b['requiresBindings'] = json.loads(sys.argv[2])
-print(json.dumps(b))" "$2" "${3:-}")
-      kapi -X POST -H 'content-type: application/json' --data "$body" \
+      kapi -X POST -H 'content-type: application/json' \
+        --data "{\"name\":\"$2\"}" \
         "$BASE/api/apps/$pkg/launch" | jq_py "print(json.load(sys.stdin)['instanceId'])"
+    }
+    kwire() { # target source slot — post-launch powerbox wiring
+      kapi -X POST -H 'content-type: application/json' \
+        --data "{\"target\":\"$1\",\"source\":\"$2\",\"slot\":\"$3\"}" \
+        "$BASE/api/powerbox/offer" >/dev/null
     }
     KID_PROVIDER=$(klaunch llm-openai-provider "CASE (OpenAI)") \
       || die "kid provider launch"
-    KID_ENFORCER=$(klaunch llm-enforcer "CASE (enforcer)" "{\"llm\":\"$KID_PROVIDER\"}") \
+    KID_ENFORCER=$(klaunch llm-enforcer "CASE (enforcer)") \
       || die "kid enforcer launch"
-    KID_CHAT=$(klaunch basic-chat "CASE" "{\"llm\":\"$KID_ENFORCER\"}") \
+    kwire "$KID_ENFORCER" "$KID_PROVIDER" llm || die "kid enforcer wiring"
+    KID_CHAT=$(klaunch basic-chat "CASE") \
       || die "kid chat launch"
+    kwire "$KID_CHAT" "$KID_ENFORCER" llm || die "kid chat wiring"
     note "launched @$KID_HANDLE's CASE cluster (provider → enforcer → chat)…"
   fi
 

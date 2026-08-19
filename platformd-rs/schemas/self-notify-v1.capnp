@@ -18,12 +18,16 @@
 using Trigger = import "trigger-v1.capnp".Trigger;
 
 interface SelfNotify {
-  # Mint a durable callback into THIS agent. `memo` is the instruction to
-  # replay when it fires (e.g. "re-summarize the roadmap and post to #eng").
-  # `wake` is the agent's disruptability, lowered to a Persistent.WakeupPolicy
+  # Mint a durable callback into THIS agent: when a sink fires the
+  # returned Trigger, the agent is re-entered with `memo` (your
+  # instruction to replay) plus the sink's payload. Pass the Trigger to
+  # any sink that takes one.
+  #
+  # `memo` example: "re-summarize the roadmap and post to #eng".
+  # `wake` is the agent's disruptability, lowered to a WakeupPolicy
   # by the grain — one of:
   #   "immediate" | "debounce:<ms>" | "digest:<ms>" | "piggyback"
-  # The returned Trigger is the cap the model passes to a sink; the agent
-  # implements restorable.v1 so the platform can rebuild it on wake.
+  # The agent implements restorable.v1 so the platform can rebuild the
+  # callback on wake.
   notifyMe @0 (memo :Text, wake :Text) -> (callback :Trigger);
 }

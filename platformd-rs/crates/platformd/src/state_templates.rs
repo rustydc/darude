@@ -18,7 +18,7 @@
 // denied its instance inputs: a synthetic (never persisted) instance row
 // spawned through the normal supervisor path with every `requires` cap
 // withheld (no grant rows exist for the synthetic id) and egress forced off,
-// run to the normal readiness signal (session.sock — bound last, after the
+// run to the normal readiness signal (v2 registration — sent last, after the
 // grain's first-boot init), stopped through the SIGTERM hibernation path, and
 // sealed only after a clean stop. Grains are owner-agnostic platform-wide, so
 // there is no identity to withhold. The app runs ONE startup flow and never
@@ -42,7 +42,7 @@ use crate::supervisor::{AppInstanceRow, InstanceStatus, Supervisor};
 
 /// How long the build may take to reach readiness. Matches the
 /// supervisor's extended template-build readiness deadline (180s — the
-/// grain binds session.sock only after its first-boot init completes, so
+/// grain registers only after its first-boot init completes, so
 /// readiness can exceed the normal 30s) plus margin — if the readiness
 /// probe gave up, we will too.
 const BUILD_READY_TIMEOUT: Duration = Duration::from_secs(190);
@@ -282,7 +282,7 @@ fn dump_grain_log_tail(log_path: &Path, n: usize) {
 
 /// Boot → readiness → SIGTERM → cleanly stopped, against the synthetic row.
 /// The build is an ORDINARY boot (docs/grain-templates.md): the
-/// grain runs its one startup flow, and binds session.sock (its handshake
+/// grain runs its one startup flow, and registers (its readiness
 /// listener) LAST, after first-boot init — so readiness is the seal trigger
 /// and "ready" means "fully provisioned." No build-mode env, no marker file.
 async fn drive_build(sup: &Rc<Supervisor>, row: AppInstanceRow) -> Result<()> {
@@ -303,7 +303,7 @@ async fn drive_build(sup: &Rc<Supervisor>, row: AppInstanceRow) -> Result<()> {
             .await;
         sup.discard_instance_state(&id);
         return Err(anyhow!(
-            "build grain never became ready (did not bind session.sock, or exited \
+            "build grain never became ready (never registered, or exited \
              first, within {BUILD_READY_TIMEOUT:?})"
         ));
     }

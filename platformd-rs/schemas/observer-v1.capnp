@@ -9,12 +9,11 @@
 # audit/metering/notification/enforcement all become ordinary, revocable
 # delegations rather than platform subsystems.
 #
-# `extends(Persistent)` so an Observer can be save()d for a durable token
-# and delivered to across the observer grain's hibernation (see
-# docs/audit.md "Hibernation" — durability is a property of *saving* the
-# Observer, not of this interface).
-
-using Persistent = import "persistent.capnp".Persistent;
+# An Observer can be save()d for a durable token — via the membrane's
+# `cap.v1` save, not a mixin here — and delivered to across the
+# observer grain's hibernation (see docs/audit.md "Hibernation" —
+# durability is a property of *saving* the Observer, not of this
+# interface).
 
 # An inert, self-describing record of ONE capability exercise.
 #
@@ -25,11 +24,12 @@ using Persistent = import "persistent.capnp".Persistent;
 # params/responses" (docs/audit.md content capture) means a richer
 # descriptor here — never live references.
 struct Exercise {
-  # The exercised caretaker's own capability id (the grant being used) and
-  # the acting persona, kept distinct so the record separates *who acted*
-  # from *whose authority they used* — the acts-as split the embodiment
-  # model makes and the old flat audit row collapsed. `subject` is the
-  # holder the caretaker is bound to.
+  # The exercised caretaker's own capability id — the grant being used.
+  # Kept distinct from `actor` (the acting persona) so the record
+  # separates *who acted* from *whose authority they used*.
+  #
+  # The acts-as split the embodiment model makes and the old flat audit
+  # row collapsed. `subject` is the holder the caretaker is bound to.
   authorityCapId @0 :Text;
   actor          @1 :Text;
   subject        @2 :Text;
@@ -50,11 +50,14 @@ struct Exercise {
   # Caps that crossed in the observed message, as inert placeholders only.
   caps @10 :List(CapRef);
 
-  # Opt-in content capture (docs/audit.md), empty unless the grant's observer
-  # was attached with `capture`. Redacted JSON of the call's params and (on a
-  # successful forward) its results — with any capability rendered as a "«cap»"
-  # placeholder string, never a live reference. So capture enriches the
-  # descriptor without ever making it non-inert.
+  # Redacted JSON of the observed call's params — opt-in content
+  # capture (docs/audit.md), empty unless the grant's observer was
+  # attached with `capture`.
+  #
+  # `resultsJson` likewise carries the results on a successful forward.
+  # Any capability is rendered as a "«cap»" placeholder string, never a
+  # live reference — so capture enriches the descriptor without ever
+  # making it non-inert.
   paramsJson  @11 :Text;
   resultsJson @12 :Text;
 
@@ -72,17 +75,20 @@ struct Exercise {
   }
 }
 
-interface Observer extends(Persistent) {
+interface Observer {
   # Post-call, async, fire-and-forget. `events` is a batch — coalesced
   # delivery, mirroring trigger.v1 — so a busy grant costs one re-entry per
   # flush, not one per call. Returns nothing: observation, not a request.
   fire @0 (events :List(Exercise)) -> ();
 
-  # Pre-call, awaited. `allow = false` refuses the observed call before it
-  # is forwarded (`reason` surfaces to the caller as the failure text). An
-  # Observer with no gate policy returns `allow = true`. This is the
-  # enforcement half (the llm-enforcer's pre-call gate, generalized); it
-  # puts the observer grain in the synchronous call path, so it is opt-in
-  # and lands after `fire` (docs/audit.md migration).
+  # Pre-call veto, awaited: return `allow = false` to refuse the
+  # observed call before it is forwarded (`reason` surfaces to the
+  # caller as the failure text). An Observer with no gate policy
+  # returns `allow = true`.
+  #
+  # This is the enforcement half (the llm-enforcer's pre-call gate,
+  # generalized); it puts the observer grain in the synchronous call
+  # path, so it is opt-in and lands after `fire` (docs/audit.md
+  # migration).
   gate @1 (event :Exercise) -> (allow :Bool, reason :Text);
 }

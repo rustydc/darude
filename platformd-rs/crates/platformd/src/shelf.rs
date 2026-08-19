@@ -333,7 +333,6 @@ pub async fn spawn_from_package(
     user: &crate::users::UserRow,
     package_id: &str,
     display_name: Option<&str>,
-    bindings: &std::collections::BTreeMap<String, String>,
 ) -> Result<Vec<crate::install::LaunchedGrain>, SpawnError> {
 
     if !may_launch_package(broker, user, package_id) {
@@ -374,37 +373,11 @@ pub async fn spawn_from_package(
             tracing::warn!("rename launched instance {}: {e}", only.instance.instance_id);
         }
     }
-    // Requires bindings are OPTIONAL launch-time sugar, never an
-    // obligation: every slot — singular or `many:` — may launch
-    // unbound and be wired (or rewired) later through the powerbox.
-    // A grain must survive an unbound slot anyway, because any
-    // binding can be severed at any moment; boot is not special.
-    //
-    // Auth on bindings: caller must have access to every grain
-    // they bind into (owner OR share-grantee).
-    if !user.is_admin {
-        for (logical, grain_id) in bindings {
-            let has = crate::owners::check_app_access(broker, db, &user.id, grain_id)
-                .ok()
-                .flatten()
-                .is_some();
-            if !has {
-                return Err(SpawnError {
-                    status: 403,
-                    msg: format!("no access to grain bound at requires.{logical}"),
-                });
-            }
-        }
-    }
-    crate::install::grant_bindings(
-        db,
-        broker,
-        &only.instance.instance_id,
-        &manifest,
-        bindings,
-        Some(&user.id),
-    )
-    .map_err(|e| SpawnError::bad(e.to_string()))?;
+    // No launch-time wiring: every slot — singular or `many:` —
+    // launches unbound and is wired (or rewired) afterwards through
+    // the powerbox (the one wiring path). A grain must survive an
+    // unbound slot anyway, because any binding can be severed at any
+    // moment; boot is not special.
 
     // Start everything.
     if let Some(tx) = supervisor_tx {

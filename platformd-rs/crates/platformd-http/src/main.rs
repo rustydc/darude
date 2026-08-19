@@ -97,11 +97,12 @@ async fn run() -> Result<()> {
     let broker = Arc::new(Broker::new(db.clone())?);
     // State templates are package-build artifacts now (cloned at instance
     // create), so there is no runtime build to sweep here.
-    // Rehydrate the wire schema registry from grain-declared interface
+    // Rehydrate the wire schema registry from grain-claimed interface
     // schemas persisted in prior sessions, so a grain's interfaces are
     // introspectable/offerable right after boot — without contacting the
-    // grain first. (First-wins keeps built-ins authoritative.)
-    match broker.list_interface_schemas() {
+    // grain first. (First-wins keeps built-ins authoritative; the list
+    // is newest-first, so among duplicate claims the newest bytes win.)
+    match broker.list_interface_claims() {
         Ok(rows) => {
             for (name, id, bytes) in rows {
                 darude_wire::register_schema(&name, id, bytes);
@@ -336,6 +337,28 @@ async fn run() -> Result<()> {
                         .map_err(|e| e.to_string());
                         let _ = respond.send(result);
                     }
+                    state::SupervisorCmd::SlotTargetGrant { cap_id, target } => {
+                        // Fire-and-forget: the row is the durable
+                        // delivery; routing + the slotBound push only
+                        // make it land live. Detached so a slow wake
+                        // never blocks the command loop.
+                        let db = sup.db();
+                        let broker = sup.broker();
+                        let sessions = sup.sessions();
+                        let starter: std::rc::Rc<dyn rpc::InstanceStarter> =
+                            std::rc::Rc::new(supervisor::SupervisorStarter {
+                                sup: sup.clone(),
+                            });
+                        tokio::task::spawn_local(async move {
+                            if let Err(e) = rpc::offer::slot_target_grant(
+                                &cap_id, &target, &db, &broker, sessions, starter,
+                            )
+                            .await
+                            {
+                                tracing::warn!(target = %target, "slot-target grant: {e}");
+                            }
+                        });
+                    }
                     state::SupervisorCmd::AttachObserver {
                         cap_id,
                         observer_instance,
@@ -380,24 +403,17 @@ async fn run() -> Result<()> {
                         .await;
                         let _ = respond.send(result);
                     }
-                    state::SupervisorCmd::RebindRequires { instance_id } => {
-                        let sup = sup.clone();
-                        tokio::task::spawn_local(async move {
-                            sup.sessions().evict_grain(&instance_id);
-                            let principal =
-                                rpc::offer::owner_principal_for(&sup.db(), &instance_id);
-                            let starter: std::rc::Rc<dyn rpc::InstanceStarter> =
-                                std::rc::Rc::new(supervisor::SupervisorStarter {
-                                    sup: sup.clone(),
-                                });
-                            if let Err(e) = sup
-                                .sessions()
-                                .get_or_open(&instance_id, &principal, &[], &starter)
-                                .await
-                            {
-                                tracing::warn!(%instance_id, "rebind requires: {e}");
-                            }
-                        });
+                    state::SupervisorCmd::EvictSessions { instance_id, revoked_binding } => {
+                        // Push the slotRevoked diff FIRST (the send
+                        // queues on the registered connection before
+                        // eviction touches anything), then evict —
+                        // cached sessions ran their factory against
+                        // the old rows and must lapse; the next use
+                        // re-opens LAZILY over the v2 registration.
+                        if let Some((slot, label)) = revoked_binding {
+                            sup.sessions().push_slot_revoked(&instance_id, &slot, &label);
+                        }
+                        sup.sessions().evict_grain(&instance_id);
                     }
                     state::SupervisorCmd::QuiesceInstance { instance_id, respond } => {
                         // Spawned: the quiesce awaits a graceful stop
@@ -657,6 +673,10 @@ fn maybe_seed_defaults(
         "platformd-rs/crates/apps/web-fetch",
         "platformd-rs/crates/apps/web-search",
         "platformd-rs/crates/apps/code-exec",
+        // CapsScript — persistent user-editable scripts whose namespace
+        // is the grain's stash (docs/capscript.md): share a cap in, its
+        // label is a script global, every call an audited crossing.
+        "platformd-rs/crates/apps/capscript",
         // Workspace monitor — a read-only process dashboard across every
         // workspace that offers its workspace.v1 cap into the monitor's
         // `workspaces` slot (`many:`).

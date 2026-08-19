@@ -20,7 +20,7 @@ using Intro = import "introspectable.capnp";
 using Trigger = import "trigger-v1.capnp";
 using Observer = import "observer-v1.capnp";
 
-interface Self extends(Intro.Introspectable) {
+interface Self {
   # Enumerate this principal's authority surface in ONE response — the
   # discovery walk (Broker::held_caps + the platformd interface/rights
   # resolution), partitioned into the two kinds of holding:
@@ -44,23 +44,26 @@ interface Self extends(Intro.Introspectable) {
   # provider ("restored on use, not on list").
   held @0 () -> (slots :List(Slot), entries :List(Entry));
 
-  # Vend a live cap for the entry labelled `label`. This is where a saved
-  # cap is restored (and its provider potentially woken) and a held grant
-  # is wrapped in a fresh caretaker — the cap comes back membraned, dialed
-  # under the grant's own rights, exactly as a handshake binding would.
-  # `interfaceId` + `schema` package it so the caller can lower it into an
-  # agent tool (an OpaqueCap) without compile-time knowledge of the type.
-  # `found` is false (and cap null) when no held entry carries that label.
+  # Vend a live cap for the held entry labelled `label` — use after
+  # held() to actually obtain and call something you hold. `found` is
+  # false (and cap null) when no held entry carries that label.
+  #
+  # This is where a saved cap is restored (and its provider potentially
+  # woken) and a held grant is wrapped in a fresh caretaker — the cap
+  # comes back membraned, dialed under the grant's own rights, exactly
+  # as a handshake binding would. `interfaceId` + `schema` package it so
+  # the caller can lower it into an agent tool (an OpaqueCap) without
+  # compile-time knowledge of the type.
   get @1 (label :Text) -> (cap :Capability, interfaceId :UInt64, schema :Data, found :Bool);
 
-  # Subscribe to authority changes: `cb` is fired (coalesced) whenever a
-  # cap is granted to this principal or a cap is revoked node-wide, so the
-  # holder re-runs held() to pick up the change. A LIVE subscription — it
-  # lasts while the caller's session (and this Self cap) does; the callback
-  # dying (grain gone / hibernated) tears the subscription down. It does
-  # NOT wake a hibernated holder (that needs a durable callback — a later
-  # step); a grain that re-enumerates each turn doesn't need it. The fire
-  # carries no payload — it's a "re-enumerate" poke, not a diff.
+
+  # GRAVEYARD (docs/grain-abi-v2.md, stage 2): the authority-change
+  # poke is gone.
+  #
+  # Replaced by Grain.slotBound/slotRevoked diffs (every delivery is
+  # a slot binding now that the offer fork closed) plus the per-turn
+  # pulls embodiments do anyway. Ordinal kept as a tombstone; the
+  # platform answers Unimplemented.
   watch @2 (cb :Trigger.Trigger) -> ();
 
   # -- The operations half (docs/self-discovery.md, "The Self metacap") --
@@ -78,23 +81,54 @@ interface Self extends(Intro.Introspectable) {
   sever @3 (target :Capability) -> ();
 
   # Re-derive a live cap from a durable saved-cap TOKEN this principal
-  # holds (docs/durable-held-caps.md, docs/self-discovery.md step 5 —
-  # the pull that retires the handshake's `restored` re-vend). Only the
-  # holder's OWN tokens restore (`found` is false for anyone else's, or
-  # for a token whose SturdyRef was severed/forgotten — which is also
-  # GC'd, exactly like the push path did). A trigger token comes back as
-  # the wakeup-policy-aware durable trigger (fire() applies the Sink's
-  # policy — queue vs wake); any other saved cap comes back as a
-  # restore-backed caretaker at its real interface. Lazy either way:
-  # nothing is dialed until the returned cap is called.
+  # holds. Only the holder's OWN tokens restore — `found` is false for
+  # anyone else's, or for a severed/forgotten token. Lazy: nothing is
+  # dialed until the returned cap is called.
+  #
+  # (docs/durable-held-caps.md, docs/self-discovery.md step 5 — the
+  # pull that retires the handshake's `restored` re-vend.) A token
+  # whose SturdyRef was severed/forgotten is also GC'd, exactly like
+  # the push path did. A trigger token comes back as the wakeup-policy-
+  # aware durable trigger (fire() applies the Sink's policy — queue vs
+  # wake); any other saved cap comes back as a restore-backed caretaker
+  # at its real interface. Lazy either way.
   restore @5 (token :Text) -> (cap :Capability, found :Bool);
 
-  # Attach `observer` to `target` (docs/audit.md): every call through the
-  # target grant fires the observer, with optional content `capture` and a
-  # pre-call `gate` veto. The observation is chained under the target grant,
-  # so severing the grant tears it down too. Needs `observe`.
+  # Attach `observer` to `target`: every call through the target grant
+  # fires the observer, with optional content `capture` and a pre-call
+  # `gate` veto. Needs `observe`.
+  #
+  # (docs/audit.md.) The observation is chained under the target grant,
+  # so severing the grant tears it down too.
   observe @4 (target :Capability, observer :Observer.Observer,
               capture :Bool, gate :Bool) -> ();
+
+  # Register an interface this grain NOW serves — the runtime sibling
+  # of the handshake's provides list, for a grain whose served surface
+  # changed after boot (capscript deploying a project's synthesized
+  # interface, docs/capscript.md).
+  #
+  # Same registration path and rules as the handshake batch: provenance
+  # is the CALLER (the Self cap is per-grain, so the claim can't be
+  # forged), a name registered by a different grain is not overwritable
+  # (first-registrant-wins — no shadowing llm.chat.v1), and
+  # re-announcing under the same name and id REPLACES the stored schema
+  # bytes (schema evolution on redeploy). Carries no cap: live impls
+  # still reach consumers only through session handshakes; announce
+  # moves the DURABLE fact ("this grain serves X") the moment it
+  # becomes true. The platform also nudges this grain's cached sessions
+  # to re-open, so a session opened before the announce can't keep
+  # serving a stale provides map.
+  announce @6 (name :Text, interfaceId :UInt64, schema :Data) -> ();
+
+  # Retract a claim announce (or a handshake) made — the explicit end
+  # of "this grain serves `name`". Only the caller's OWN claim;
+  # idempotent.
+  #
+  # The registry keys claims per (grain, name), so retracting cannot
+  # touch another grain's claim on the same name. Live sessions keep
+  # serving; the claim gates future pins, not existing grants.
+  retract @7 (name :Text) -> ();
 
   # One declared requires slot, with its live fill state. `name` is the
   # manifest logical; `interface`/`rights`/`many` are the DECLARATION
@@ -124,11 +158,13 @@ interface Self extends(Intro.Introspectable) {
     offerer     @5 :Text;
     tag         @6 :Text;
     # The LIVE cap for this entry — a lazy caretaker that dials nothing
-    # until called (a grant forwards to its provider; a SAVED cap wakes the
-    # provider + restore()s the sub-object on first call, at its real
-    # interface). So enumerating still wakes nothing — the "wake" only ever
-    # happens on use, for either kind. Null for a cap the platform can't vend
-    # through Self (a platform-synthesized manager — acquired via requires).
+    # until called. Null for a cap the platform can't vend through Self
+    # (a platform-synthesized manager — acquired via requires).
+    #
+    # (A grant forwards to its provider; a SAVED cap wakes the provider
+    # + restore()s the sub-object on first call, at its real interface.)
+    # So enumerating still wakes nothing — the "wake" only ever happens
+    # on use, for either kind.
     cap         @7 :Capability;
   }
 

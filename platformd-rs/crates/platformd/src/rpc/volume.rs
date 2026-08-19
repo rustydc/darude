@@ -613,17 +613,18 @@ impl fs_v1::Server for VolumeFsImpl {
                 "fs: watch is unavailable on this handle".into(),
             ));
         };
-        // The caller's persistable Trigger. save()ing it mints a durable
-        // token (the caretaker forwards save() to the Sink for its
-        // recreate key + wakeup policy — docs/durable-held-caps.md), so
-        // fires survive the consumer's hibernation.
+        // The caller's persistable Trigger. cap.v1 save()ing it mints a
+        // durable token (the membrane asks the Sink's Recreatable.key
+        // for its recreate key + wakeup policy —
+        // docs/durable-held-caps.md), so fires survive the consumer's
+        // hibernation.
         let notify = pry!((|| {
-            Ok::<darude_runtime::persistent::Client, Error>(
+            Ok::<darude_runtime::cap_v1::Client, Error>(
                 params
                     .get()?
                     .get_req()?
                     .get_notify_me()
-                    .get_as_capability::<darude_runtime::persistent::Client>()?,
+                    .get_as_capability::<darude_runtime::cap_v1::Client>()?,
             )
         })());
         let db = self.db.clone();
@@ -669,7 +670,7 @@ pub struct WatchImpl {
     token: String,
     reg: Rc<super::volume_watch::VolumeWatchRegistry>,
     db: Db,
-    notify: darude_runtime::persistent::Client,
+    notify: darude_runtime::cap_v1::Client,
 }
 
 impl fs_v1::watch::Server for WatchImpl {

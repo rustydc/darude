@@ -205,7 +205,10 @@ durable caps) and return `SessionProvides`.
   answer for genuinely session-bound objects (sinks, cursors).
 - Method-design conventions that keep the LLM lowering sane (flat
   requests, `updateMask` for partial updates, paging, schema-comment
-  style — the comments ARE the tool descriptions the model reads):
+  style — the comments ARE the tool descriptions the model reads, and
+  the FIRST paragraph of each block is the one the model pays for in
+  every prompt: keep it a 1–2 sentence caller-facing summary, detail
+  below; the build warns past 250 chars):
   `docs/tool-calling-conventions.md`.
 
 ## 6. Egress

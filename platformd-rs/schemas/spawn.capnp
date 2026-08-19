@@ -93,13 +93,18 @@ struct SpawnGrant {
 }
 
 interface Spawn {
-  # Instantiate a previously-installed package. `packageId` must
-  # name a row in the platform's app_packages table; `interface`
-  # picks which of the package's provided interfaces the returned
-  # cap is typed against (the package must advertise it). An empty
-  # packageId is shorthand for "my own package" when the cap's
-  # allowlist has exactly one entry (the sibling-only default), so
-  # a grain can self-spawn without knowing its package id.
+  # Instantiate a previously-installed package and return a fresh
+  # cap to the new instance, typed against one of the package's
+  # provided interfaces. Default-deny: fails if `packageId` is
+  # outside this cap's scope.
+  #
+  # `packageId` must name a row in the platform's app_packages
+  # table; `interface` picks which of the package's provided
+  # interfaces the returned cap is typed against (the package must
+  # advertise it). An empty packageId is shorthand for "my own
+  # package" when the cap's allowlist has exactly one entry (the
+  # sibling-only default), so a grain can self-spawn without knowing
+  # its package id.
   #
   # `params` are opaque grain-init bytes — written to the new
   # instance's state directory as `init.dat` before its
@@ -153,13 +158,16 @@ interface Spawn {
     spawnMask :List(Text),
   ) -> (cap :Capability, instanceId :Text);
 
-  # What can this cap spawn, right now? Explicit entries verbatim,
-  # plus — for a star-scoped cap — every visible (non-hidden)
-  # package the owning user may currently launch, evaluated live
-  # (the same projection the user's own shelf shows them). This is
-  # the discovery surface: an agent lists, picks a package and an
-  # api, then spawns. Blocked-in-the-ledger packages are filtered
-  # out, so the list is honest about what a spawn would allow.
+  # List what this cap can spawn, right now. This is the discovery
+  # surface: an agent lists, picks a package and an api, then
+  # spawns.
+  #
+  # Explicit scope entries appear verbatim, plus — for a star-scoped
+  # cap — every visible (non-hidden) package the owning user may
+  # currently launch, evaluated live (the same projection the user's
+  # own shelf shows them). Blocked-in-the-ledger packages are
+  # filtered out, so the list is honest about what a spawn would
+  # allow.
   list @1 () -> (packages :List(SpawnablePackage));
 }
 

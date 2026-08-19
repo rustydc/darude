@@ -15,12 +15,26 @@
 // the holder already holds — a fail-closed gate: a revoked Delegate cap
 // can mint nothing.
 
+use std::rc::Rc;
 use std::sync::Arc;
 
 use capnp::capability::Promise;
 use capnp_rpc::pry;
-use darude_broker::Broker;
+use darude_broker::{Broker, Db};
 use darude_wire::delegate_v1_capnp::delegate;
+
+/// Post-mint delivery plumbing: with this present, a fresh delegation
+/// is SLOT-TARGETED at the recipient (auto-routed into a matching
+/// declared slot, slotBound diff pushed) instead of sitting as an
+/// unslotted grant until the recipient's next pull — the stage-2
+/// graveyard tail. Absent in bare unit tests, where the rows alone are
+/// under test.
+#[derive(Clone)]
+pub struct DeliveryCtx {
+    pub db: Db,
+    pub sessions: Rc<super::session_pool::SessionPool>,
+    pub starter: Rc<dyn super::lazy_provider::InstanceStarter>,
+}
 
 pub struct DelegateImpl {
     pub broker: Arc<Broker>,
@@ -33,6 +47,8 @@ pub struct DelegateImpl {
     /// retroactively revoke already-made delegations — those chain under
     /// the holder's own hold on each source cap, not under this grant.
     pub authority_cap_id: String,
+    /// See DeliveryCtx. None = rows only (tests).
+    pub delivery: Option<DeliveryCtx>,
 }
 
 impl delegate::Server for DelegateImpl {
@@ -61,11 +77,26 @@ impl delegate::Server for DelegateImpl {
             rights.push(pry!(pry!(r).to_str()).to_string());
         }
 
-        let (_grant, recipient_token) = pry!(self
+        let (grant, recipient_token) = pry!(self
             .broker
             .delegate_held(&self.holder_instance_id, token, &recipient, &rights)
             .map_err(|e| capnp::Error::failed(format!("delegate: {e}"))));
         results.get().set_recipient_token(recipient_token.as_bytes());
+        // Slot-target the recipient's grant, detached: the token return
+        // must not wait on the recipient's wiring, and the row is the
+        // durable delivery either way.
+        if let Some(ctx) = self.delivery.clone() {
+            let broker = self.broker.clone();
+            tokio::task::spawn_local(async move {
+                if let Err(e) = super::offer::slot_target_grant(
+                    &grant, &recipient, &ctx.db, &broker, ctx.sessions, ctx.starter,
+                )
+                .await
+                {
+                    tracing::warn!(recipient = %recipient, "delegate: slot-target: {e}");
+                }
+            });
+        }
         Promise::ok(())
     }
 }
@@ -120,6 +151,7 @@ mod tests {
                 broker: b.clone(),
                 holder_instance_id: "holder".into(),
                 authority_cap_id: auth.clone(),
+                delivery: None,
             });
 
             let mut req = client.delegate_request();
@@ -159,6 +191,7 @@ mod tests {
                 broker: b.clone(),
                 holder_instance_id: "holder".into(),
                 authority_cap_id: auth,
+                delivery: None,
             });
             let mut req = client.delegate_request();
             req.get().set_token(foreign.as_bytes());
@@ -188,6 +221,7 @@ mod tests {
                 broker: b.clone(),
                 holder_instance_id: "holder".into(),
                 authority_cap_id: auth,
+                delivery: None,
             });
             let mut req = client.delegate_request();
             req.get().set_token(src.as_bytes());

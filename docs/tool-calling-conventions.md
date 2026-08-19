@@ -34,7 +34,23 @@ interface WebFetchV1 {
 }
 ```
 
-## Two conventions shared by *all* surfaces
+## Three conventions shared by *all* surfaces
+
+0. **The first doc paragraph is the description.** Schema doc comments
+   travel in the schema bytes themselves (the build injects the
+   source-extracted comments into each CGR's `sourceInfo` —
+   `crates/schema-docs`), and every lowering reads them: the **first
+   paragraph** of a method's comment block becomes the LLM tool
+   description and the editor-completion detail; the first paragraph of
+   a field's block becomes the param's JSON-Schema `description`. So
+   write it as a 1–2 sentence **caller-facing summary** — what the
+   method does and when to reach for it, ≤250 chars reflowed (the build
+   warns above that) — and demote design rationale, wire mechanics, and
+   edge-case discussion to paragraph two onward, where hover and the
+   source reader still get them but prompts don't pay for them.
+   Paragraph breaks inside a block are a `#`-only line; an *empty
+   source line* detaches the whole block from its declaration, so keep
+   blocks contiguous.
 
 1. **Single-struct unwrap.** A method shaped `m (req :T) -> (resp :U)` is
    addressed by `T`'s **inner fields** directly, and the result reads back
@@ -49,6 +65,25 @@ interface WebFetchV1 {
    by `json_to_value`. Caps inside params/results lower to **cap-ref
    strings** (e.g. `cap://rustpad` — handle-named, stable across turns;
    see docs/agent-tool-stability.md), never inline objects.
+3. **The universal cap surface.** Every membraned cap answers cap.v1
+   (`describe` / `attenuate` / `save` / `forget` / `drop`) without any
+   schema declaring it — the caretaker implements it, so synthesized
+   interfaces get it for free (docs/grain-abi-v2.md). Script-side, the
+   driver puts these on every cap dataclass with schema-first
+   precedence (a cap's own method of the same name wins):
+   `await lens.save()`, `narrowed = await sheet.attenuate(rights=[...],
+   tag="alice")`. `attenuate`'s child serves the parent's interface —
+   the driver re-brands the returned cap accordingly.
+4. **The OpaqueCap result shape.** A result struct of exactly one
+   capability field plus `interfaceId :UInt64` and `schema :Data`
+   (optionally `found :Bool`) is a cap traveling *with its schema* —
+   `Self.get` and capscript's `getFunction` both answer it. Surfaces
+   that can hold live caps reify it: the Monty driver loads the inline
+   schema, registers the cap, and hands the script **the callable
+   object itself** (`None` when `found` is false) instead of a dict
+   (`opaque_triple_to_monty`, crates/monty-driver). Note the wire drops
+   null pointer fields, so a not-found answer reads back as just
+   `interfaceId`/`found` — `interfaceId` is the marker field.
 
 ## At a glance
 

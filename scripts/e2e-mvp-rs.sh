@@ -57,10 +57,61 @@ echo "PASS: launched provider + enforcer + chat ($CHAT_ID)"
 e2e_wait_ready 3
 echo "PASS: all three instances ready"
 
+# --- the shell's principal view (docs/grain-abi-v2.md "Principal"):
+# the SAME projections that answer an embodied grain's Principal serve
+# the logged-in user — whoami says user, held() shows the owner caps,
+# granted() shows the launch wiring chained under the user's access
+# (the chat instance holds its llm binding out of alice's authority).
+PRINC=$(api "http://localhost:$PORT/api/principal")
+echo "$PRINC" | python3 -c "
+import json,sys
+p = json.load(sys.stdin)
+assert p['whoami']['kind'] == 'user', p['whoami']
+assert p['whoami']['name'], p['whoami']
+held = p['held']
+assert len(held) >= 3, f'owner caps expected in held: {held}'
+granted = p['granted']
+assert any(g['subject'] == '$CHAT_ID' and g['slot'] == 'llm' for g in granted), \
+    f'chat llm binding should be a granted edge: {granted}'
+" || { echo "FAIL: /api/principal view: $PRINC"; exit 1; }
+echo "PASS: user principal view — whoami/held/granted from the shared projections"
+
 # Send a message through the chain.
 REPLY=$(api -X POST -H 'content-type: application/json' \
   --data '{"content":"hello"}' \
   "http://localhost:$PORT/app/$CHAT_ID/api/conversations/c1/send")
+# --- the minimal persona (docs/grain-abi-v2.md "Agents under v2"):
+# the owner sets the persona through the shell (never the grain UI);
+# the agent writes its own pinned notes THROUGH ITS TOOL — the
+# tool-driven memory write landing on the principal row.
+api -X PUT -H 'content-type: application/json' \
+  --data '{"persona":"You are a pirate. Address the crew accordingly."}' \
+  "http://localhost:$PORT/api/instances/$CHAT_ID/profile" >/dev/null \
+  || { echo "FAIL: PUT persona"; exit 1; }
+PROF=$(api "http://localhost:$PORT/api/instances/$CHAT_ID/profile")
+echo "$PROF" | python3 -c "
+import json,sys
+p = json.load(sys.stdin)
+assert p['persona'].startswith('You are a pirate'), p
+assert p['notes'] == '', p
+" || { echo "FAIL: persona round-trip: $PROF"; exit 1; }
+# The directive rides on its own line: the chat prefixes the sender's
+# name onto the first line ("Alice: …"), and the fake's parser wants
+# a line that STARTS with !tool.
+NOTES_REPLY=$(api -X POST -H 'content-type: application/json' \
+  --data '{"content":"\n!tool notes_write {\"notes\":\"Humor setting: 75%\"}"}' \
+  "http://localhost:$PORT/app/$CHAT_ID/api/conversations/c1/send")
+echo "$NOTES_REPLY" | grep -q "fake-tools" \
+  || { echo "FAIL: notes tool turn: $NOTES_REPLY"; exit 1; }
+PROF=$(api "http://localhost:$PORT/api/instances/$CHAT_ID/profile")
+echo "$PROF" | python3 -c "
+import json,sys
+p = json.load(sys.stdin)
+assert p['notes'] == 'Humor setting: 75%', p
+assert p['persona'].startswith('You are a pirate'), p
+" || { echo "FAIL: notes did not land on the principal row: $PROF"; exit 1; }
+echo "PASS: persona owner-set via shell; agent wrote its notes through the tool"
+
 # basic-chat is multi-user: each user turn is prefixed with the sender's
 # display name (here "Alice") so the model — and the fake echo — see it.
 echo "chat reply: $REPLY"

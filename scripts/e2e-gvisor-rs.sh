@@ -180,9 +180,12 @@ loggrep() { sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -qE "$1"; }
 loggrep 'runtime=Runsc' || { echo "FAIL: not launched under runtime=Runsc"; exit 1; }
 echo "PASS: supervisor selected runtime=Runsc"
 
-loggrep '(session opened|platform channel opened).*llm\.chat\.v1' \
-  || { echo "FAIL: session_bootstrap handshake didn't complete (no provides llm.chat.v1)"; tail -20 "$LOG"; exit 1; }
-echo "PASS: real session_bootstrap completed across the gVisor boundary (provides llm.chat.v1)"
+# v1 grains log the session handshake with the provided interface;
+# an ABI v2 grain's equivalent evidence is its registration announce
+# (dial-in + announced llm.chat.v1 across the sandbox boundary).
+loggrep '(session opened|platform channel opened|grain v2: announced).*llm\.chat\.v1' \
+  || { echo "FAIL: grain handshake/registration didn't complete (no llm.chat.v1)"; tail -20 "$LOG"; exit 1; }
+echo "PASS: real grain handshake completed across the gVisor boundary (llm.chat.v1)"
 
 # And that runsc actually ran (defense against a silent fallback).
 pgrep -f "$RUNSC" >/dev/null && echo "PASS: runsc sandbox process is live" || true
@@ -253,9 +256,9 @@ done
 [ "$WF_READY" = 1 ] || { echo "FAIL: web-fetch never reached ready under gVisor egress"; tail -40 "$LOG"; exit 1; }
 echo "PASS: egress grain reached ready under gVisor (bridge launched + handshook)"
 
-loggrep '(session opened|platform channel opened).*web\.fetch\.v1' \
-  || { echo "FAIL: web-fetch session_bootstrap didn't complete"; tail -20 "$LOG"; exit 1; }
-echo "PASS: web-fetch session_bootstrap completed across the gVisor boundary"
+loggrep '(session opened|platform channel opened|grain v2: announced).*web\.fetch\.v1' \
+  || { echo "FAIL: web-fetch handshake/registration didn't complete"; tail -20 "$LOG"; exit 1; }
+echo "PASS: web-fetch handshake completed across the gVisor boundary"
 
 # Its OCI bundle proves the egress wiring: argv[0] is the bridge and the host
 # forward-proxy UDS is reachable (the run dir carrying egress.sock is bound rw
@@ -307,20 +310,16 @@ else
 id: itest-image
 name: itest-image
 version: 0.0.1
-default_grain: app
-grains:
-  - id: app
-    auto_start: true
-    runtime:
-      type: image
-      image: "darude.test/itest@$IMG_DIGEST"
-      archive: "img.tar"
-      command: ["/bin/busybox", "httpd", "-f", "-v", "-p", "8080", "-h", "/srv"]
-      port: 8080
-    routes:
-      - { path: /, type: http }
-    requires:
-      net: { egress: true }
+runtime:
+  type: image
+  image: "darude.test/itest@$IMG_DIGEST"
+  archive: "img.tar"
+  command: ["/bin/busybox", "httpd", "-f", "-v", "-p", "8080", "-h", "/srv"]
+  port: 8080
+routes:
+  - { path: /, type: http }
+requires:
+  net: { egress: true }
 YAML
   # The app dir holds the image bytes; make it readable by the (non-root)
   # platformd user that will skopeo-copy them.
@@ -421,17 +420,14 @@ else
 id: itest-llmfake
 name: itest-llmfake
 version: 0.0.1
-default_grain: app
-grains:
-  - id: app
-    auto_start: true
-    runtime:
-      type: image
-      image: "darude.local/llm-fake@$LF_DIGEST"
-      archive: "img.tar"
-      command: ["/llm-fake"]
-    api: llm.chat.v1
-    rights: [complete]
+rights: [complete]
+runtime:
+  type: image
+  image: "darude.local/llm-fake@$LF_DIGEST"
+  archive: "img.tar"
+  command: ["/llm-fake"]
+routes: []
+api: llm.chat.v1
 YAML
   [ -n "$RUN_AS" ] && chmod -R a+rX "$LF_APP"
   LF_TGZ=$(mktemp --suffix=.tgz); tar -czf "$LF_TGZ" -C "$LF_APP" .
@@ -450,12 +446,15 @@ YAML
   done
   [ "$LF_READY" = 1 ] || { echo "FAIL: packed llm-fake image never reached ready"; tail -40 "$LOG"; exit 1; }
   echo "PASS: packed first-party grain (llm-fake) ready as a scratch image under runsc"
-  # The capnp handshake completed for the *image* instance: a second
-  # platform-channel open exporting llm.chat.v1 beyond the binary
-  # llm-fake at the top (readiness = the platform handshake now).
-  N=$(sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -cE '(session opened|platform channel opened).*llm\.chat\.v1' || true)
+  # The registration announce completed for the *image* instance: a
+  # second llm.chat.v1 surface beyond the catalog llm-fake at the top.
+  # (The mixed-fleet leg died with graveyard stage 3 — the v1 session
+  # ABI is retired, so the uploaded fixture registers v2 like the
+  # catalog grain.)
+  N=$(sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" \
+    | grep -cE '(session opened|platform channel opened|grain v2: announced).*llm\.chat\.v1' || true)
   [ "${N:-0}" -ge 2 ] \
-    || { echo "FAIL: image llm-fake didn't complete session_bootstrap (llm.chat.v1 handshakes=$N)"; tail -20 "$LOG"; exit 1; }
+    || { echo "FAIL: image llm-fake didn't complete its handshake (llm.chat.v1 surfaces=$N)"; tail -20 "$LOG"; exit 1; }
   echo "PASS: uploaded llm-fake image handshakes llm.chat.v1 across the gVisor boundary"
 fi
 

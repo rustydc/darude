@@ -5,10 +5,9 @@
 #
 # Design contract:
 #
-#   1. Every cap that wants to be discoverable extends Introspectable.
-#      `whatAmI()` returns its main-interface type ID. Useful when
-#      someone hands you a typed cap and you want to know what
-#      interface it implements without taking it apart manually.
+#   1. (GRAVEYARD, stage 4: `interface Introspectable` / whatAmI is
+#      dead — the membrane's `cap.v1` describe() answers "what am I
+#      holding" for every platform-tracked cap, no mixin required.)
 #
 #   2. Caps that flow across an RPC boundary as "opaque" (the agent
 #      case, dynamic shelves, ad-hoc sharing) are passed as OpaqueCap.
@@ -42,10 +41,6 @@
 #      OpenAI tool-definition JSON (see the llm-openai-provider grain's
 #      tool_schema), and passes the result to the model.
 
-interface Introspectable {
-  whatAmI @0 () -> (interfaceId :UInt64);
-}
-
 # A capability paired with enough info to interpret it dynamically.
 # Used as the return type of shelf.list() and anywhere else a method
 # wants to hand back a cap whose interface the caller doesn't know
@@ -59,9 +54,11 @@ struct OpaqueCap {
   label       @2 :Text;
   # Serialized capnp::schema::CodeGeneratorRequest containing the
   # interface identified by `interfaceId` plus every type it
-  # transitively references. Required on first per-connection-
-  # direction send of this interfaceId, MAY be empty thereafter
-  # (the receiver caches). See SchemaCache helper for the
-  # bookkeeping.
+  # transitively references — enough to interpret and call the cap
+  # dynamically.
+  #
+  # Required on first per-connection-direction send of this
+  # interfaceId, MAY be empty thereafter (the receiver caches). See
+  # SchemaCache helper for the bookkeeping.
   schema      @3 :Data;
 }

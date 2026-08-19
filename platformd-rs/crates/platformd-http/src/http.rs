@@ -1281,7 +1281,7 @@ async fn route_app_proxy(
     };
     // Proxy only while Ready (docs/grain-templates.md). http.sock
     // is a data plane that may bind before provisioning finishes; Ready
-    // (= session.sock for RPC grains) is the gate that means "fully up." A
+    // (= v2 registration for RPC grains) is the gate that means "fully up." A
     // not-Ready instance hibernated or is mid-provisioning — wake it
     // (ensure_running blocks until Ready) before proxying.
     if !matches!(entry.status, darude_platformd_lib::supervisor::InstanceStatus::Ready) {
@@ -2053,6 +2053,7 @@ async fn route_api_shelf_share_post(
                 _ => return err(StatusCode::BAD_REQUEST, "no such user"),
             };
             shelves::share_shelf(&state.broker, &state.db, &user, &shelf_id, &target, &body.rights)
+                .map(|cap_id| (cap_id, None))
         }
         (None, Some(instance_id)) => shelves::share_shelf_with_grain(
             &state.broker,
@@ -2061,11 +2062,23 @@ async fn route_api_shelf_share_post(
             &shelf,
             instance_id,
             &body.rights,
-        ),
+        )
+        .map(|cap_id| (cap_id, Some(instance_id.clone()))),
         _ => return err(StatusCode::BAD_REQUEST, "pass exactly one of handle / instanceId"),
     };
     match shared {
-        Ok(cap_id) => {
+        Ok((cap_id, grain_target)) => {
+            // A share to a GRAIN is a direct mint the HTTP layer can't
+            // route — hand it to the supervisor to slot-target (bind
+            // into a matching declared slot + push the slotBound diff,
+            // else wake the grain so its stash pull sees it).
+            // Fire-and-forget: the row is already the durable delivery.
+            if let (Some(target), Some(tx)) = (grain_target, state.supervisor_tx.as_ref()) {
+                let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::SlotTargetGrant {
+                    cap_id: cap_id.clone(),
+                    target,
+                });
+            }
             state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
             json(StatusCode::OK, serde_json::json!({ "ok": true, "capabilityId": cap_id }))
         }
@@ -2739,17 +2752,10 @@ async fn route_api_apps_list(
 #[derive(Deserialize, Default)]
 struct LaunchPayload {
     /// Display name for the new instance (defaults to the app id).
+    /// The only launch input: launch-time wiring is gone — every slot
+    /// launches unbound and is wired afterwards through the powerbox.
     #[serde(default)]
     name: Option<String>,
-    /// OPTIONAL launch-time sugar: logical-name → grain id for any
-    /// interface-typed `requires:` entry the caller wants pre-wired.
-    /// Nothing is mandatory — every slot may launch unbound and be
-    /// wired (or rewired) later through the powerbox; a grain must
-    /// survive an unbound slot anyway since any binding can be
-    /// severed. There's no platform-side auto-binding — the caller
-    /// picks each binding explicitly.
-    #[serde(default, rename = "requiresBindings", alias = "requires_bindings")]
-    requires_bindings: std::collections::BTreeMap<String, String>,
 }
 
 /// Build the JSON response for a launched package: an `instances[]`
@@ -2797,10 +2803,11 @@ fn launched_response(
     )
 }
 
-/// Launches the package's grain, applying any optional ad-hoc
-/// `requiresBindings` — the basic-chat-picks-its-llm flow. The
-/// caller owns the launched grain; unbound slots are wired later
-/// through the powerbox.
+/// Launches the package's grain. Launch-time wiring is gone
+/// (docs/grain-abi-v2.md): the caller owns the launched grain, every
+/// slot launches unbound, and wiring happens afterwards through the
+/// powerbox — the basic-chat-picks-its-llm flow is a launch followed
+/// by slot-targeted offers.
 /// Whether `user` may instantiate `package_id` (published ⇒ any real
 /// user; restricted ⇒ holds a launch grant; admins always). The gate
 /// lives at the HTTP doors only — never inside launch_auto_start_grains,
@@ -2837,7 +2844,6 @@ async fn route_api_apps_launch(
         &user,
         &package_id,
         body.name.as_deref(),
-        &body.requires_bindings,
     )
     .await
     {
@@ -4976,6 +4982,116 @@ fn is_owner(state: &AppState, user_id: &str, instance_id: &str) -> bool {
     })
 }
 
+/// GET /api/instances/:id/profile — the grain principal's persona
+/// row, owner-visible (docs/grain-abi-v2.md "Agents under v2": the
+/// owner manages the agent from the shell's principal page without
+/// entering any grain's UI). `persona` is the owner's field; `notes`
+/// is the agent's own, shown read-only here.
+async fn route_api_instance_profile_get(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin && !is_owner(&state, &user.id, &instance_id) {
+        return err(StatusCode::FORBIDDEN, "not the owner");
+    }
+    match state.broker.principal_profile(&instance_id) {
+        Ok((persona, notes)) => json(
+            StatusCode::OK,
+            serde_json::json!({ "persona": persona, "notes": notes }),
+        ),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct ProfileBody {
+    persona: String,
+}
+
+/// PUT /api/instances/:id/profile — set the OWNER-controlled persona
+/// (injected by the grain as a system prompt). The agent's `notes`
+/// field is not writable here — that write is the agent's own act,
+/// through Principal.updateNotes.
+async fn route_api_instance_profile_put(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+    axum::extract::Json(body): axum::extract::Json<ProfileBody>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin && !is_owner(&state, &user.id, &instance_id) {
+        return err(StatusCode::FORBIDDEN, "not the owner");
+    }
+    match state.broker.set_principal_persona(&instance_id, &body.persona) {
+        Ok(()) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
+        Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
+    }
+}
+
+/// /api/principal — the logged-in USER's principal view, served by
+/// the SAME projections the capnp Principal answers an embodied grain
+/// with (docs/grain-abi-v2.md, "Principal"): whoami_info, the held
+/// discovery walk, granted_edges. A user is a principal whose client
+/// happens to be the shell — this endpoint is that sentence as code.
+/// /api/capabilities remains the admin's raw-table view.
+async fn route_api_principal(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let whoami = darude_platformd_lib::rpc::principal::whoami_info(&state.db, &user.id);
+    let held = match darude_platformd_lib::rpc::discovery::enumerate_held(
+        &state.db,
+        &state.broker,
+        &user.id,
+        &[],
+    ) {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("held: {e:#}")),
+    };
+    let granted = match darude_platformd_lib::rpc::principal::granted_edges(&state.broker, &user.id)
+    {
+        Ok(v) => v,
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("granted: {e:#}")),
+    };
+    let desc_json = |c: &darude_broker::CapDetail| {
+        serde_json::json!({
+            "label": c.label.as_deref().unwrap_or(""),
+            "interface": c.interface.as_deref().unwrap_or(""),
+            "rights": c.rights,
+            "source": match c.source {
+                darude_broker::CapSource::Grant => "grant",
+                darude_broker::CapSource::Saved => "saved",
+            },
+            "offerer": c.offerer_username.as_deref().unwrap_or(""),
+            "tag": c.display_tag.as_deref().unwrap_or(""),
+            "slot": c.logical.as_deref().unwrap_or(""),
+            "capId": c.cap_id,
+            "object": c.object_id,
+        })
+    };
+    json(
+        StatusCode::OK,
+        serde_json::json!({
+            "whoami": whoami,
+            "held": held.iter().map(desc_json).collect::<Vec<_>>(),
+            "granted": granted.iter().map(|e| {
+                let mut d = desc_json(&e.detail);
+                d["subject"] = serde_json::json!(e.holder);
+                d
+            }).collect::<Vec<_>>(),
+        }),
+    )
+}
+
 async fn route_api_capabilities(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -5182,15 +5298,17 @@ async fn route_sever_capability(
     if !user.is_admin {
         return err(StatusCode::FORBIDDEN, "admin only");
     }
-    // Requires-bound rows (logical set) feed session handshakes; note
-    // the holder before severing so we can re-handshake it after.
-    let requires_holder: Option<String> = state
+    // Slot-bound rows (logical set) feed live consumers; note the
+    // holder AND the binding (slot, label) before severing so the
+    // handler can push the slotRevoked diff and evict.
+    let bound: Option<(String, String, Option<String>)> = state
         .db
-        .with(|c| -> Result<Option<String>> {
+        .with(|c| -> Result<Option<(String, String, Option<String>)>> {
             Ok(c.query_row(
-                "SELECT subject_id FROM capabilities WHERE id = ?1 AND logical IS NOT NULL",
+                "SELECT subject_id, logical, offer_label
+                 FROM capabilities WHERE id = ?1 AND logical IS NOT NULL",
                 rusqlite::params![cap_id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .ok())
         })
@@ -5198,12 +5316,16 @@ async fn route_sever_capability(
         .flatten();
     match state.broker.sever(&cap_id, &format!("by user {}", user.handle)) {
         Ok(_) => {
-            // A severed requires binding must leave the holder's live
-            // sessions, not just its future ones: evict + re-handshake
-            // so the grain's factory re-runs minus the revoked cap.
-            if let (Some(holder), Some(tx)) = (requires_holder, state.supervisor_tx.as_ref()) {
-                let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::RebindRequires {
+            // A severed slot binding must leave the holder's live view,
+            // not just its future ones: push the best-effort
+            // slotRevoked diff and evict so the next factory run sees
+            // the broker's current truth.
+            if let (Some((holder, slot, label)), Some(tx)) = (bound, state.supervisor_tx.as_ref())
+            {
+                let label = label.filter(|l| !l.is_empty()).unwrap_or_else(|| slot.clone());
+                let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::EvictSessions {
                     instance_id: holder,
+                    revoked_binding: Some((slot, label)),
                 });
             }
             json(StatusCode::OK, serde_json::json!({"ok": true}))
@@ -5625,7 +5747,7 @@ async fn route_grain_subdomain(
         return err(StatusCode::SERVICE_UNAVAILABLE, "no http route");
     };
     // Proxy only while Ready (same gate as the path-based proxy above):
-    // http.sock is a data plane; Ready (= session.sock for RPC grains) is
+    // http.sock is a data plane; Ready (= v2 registration for RPC grains) is
     // the readiness signal. A not-Ready instance hibernated or is
     // mid-provisioning — wake it (ensure_running blocks until Ready) first.
     if !matches!(entry.status, darude_platformd_lib::supervisor::InstanceStatus::Ready) {
@@ -5865,7 +5987,7 @@ async fn route_api_powerbox_offer(
             label: body.label,
             parent_id,
             // Threaded into the caretaker so its first resolve dials
-            // the source grain's session.sock as this principal — the
+            // a session on the source grain as this principal — the
             // grain returns a cap already scoped to the offerer
             // (e.g. wave's X-Darude-Username) without a per-interface
             // shim on the platform side.
@@ -6425,6 +6547,11 @@ pub fn build_router(state: AppState) -> Router {
             get(route_api_volume_fs_download).put(route_api_volume_fs_upload),
         )
         .route("/api/volumes/:volume_id/fs/mkdir", post(route_api_volume_fs_mkdir))
+        .route("/api/principal", get(route_api_principal))
+        .route(
+            "/api/instances/:id/profile",
+            get(route_api_instance_profile_get).put(route_api_instance_profile_put),
+        )
         .route("/api/capabilities", get(route_api_capabilities))
         .route(
             "/api/capabilities/:cap_id/sever",

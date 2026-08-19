@@ -12,18 +12,18 @@
 //
 // This is the one path the in-process component tests can't model: a real
 // process that is SIGTERM'd and then re-launched by the restore, talking to
-// the platform over its real session.sock across the sandbox boundary.
+// the platform over its registered v2 connection across the sandbox boundary.
 //
 // Isolation is selectable via DARUDE_SMOKE_ISOLATION: `hostkernel` (crun) and
 // `gvisor` (runsc, default) both pass — the grain binds the short in-sandbox
-// /darude/run/session.sock and the platform dials the host path it maps to.
+// the host-bound /darude/run/platform.sock and registers across the boundary.
 // (Keep `data_dir` short: a unix socket path is capped at ~108 bytes (SUN_LEN),
 // and the 36-char instance uuid in the dialed path eats most of it.)
 //
 // Gated on DARUDE_SMOKE_GRAIN=1 so a normal `cargo test` run skips it (it needs
-// runsc/crun + skopeo + umoci and spawns real processes). The grain ships the
-// way every grain does: a static-musl binary packed `FROM scratch` by
-// scripts/pack-oci.sh into the archive the manifest references.
+// runsc/crun + skopeo + umoci and spawns real processes). The grain is the
+// sibling test bin (glibc), packed with its ldd closure by
+// scripts/pack-app-image.sh into the archive the manifest references.
 
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
@@ -138,10 +138,10 @@ fn durable_gvisor_smoke() {
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let ws = workspace_root();
-        // The data dir must be SHORT: the platform dials
-        // <data_dir>/instances/<uuid-36>/run/session.sock, and a unix socket
+        // The data dir must be SHORT: the platform binds
+        // <data_dir>/instances/<uuid-36>/run/platform.sock, and a unix socket
         // path is capped at ~108 bytes (SUN_LEN). The 36-char instance uuid +
-        // "/instances//run/session.sock" already eats ~64, so keep the base
+        // "/instances//run/platform.sock" already eats ~65, so keep the base
         // tiny. (Production data dirs like /var/lib/darude stay well under.)
         let data_dir = std::env::temp_dir()
             .join(format!("dg{}", &uuid::Uuid::new_v4().simple().to_string()[..6]));
@@ -175,16 +175,18 @@ fn durable_gvisor_smoke() {
             .join(format!("gsmoke-app-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&app_dir).unwrap();
         let pack = std::process::Command::new("bash")
-            .arg(ws.join("scripts/pack-oci.sh"))
-            .arg("--bin").arg(&bin)
-            .arg("--at").arg("/durable-smoke-grain")
+            .arg(ws.join("scripts/pack-app-image.sh"))
+            // pack-app-image (not pack-oci): CARGO_BIN_EXE builds are
+            // glibc-dynamic, so the image needs the ldd closure + ELF
+            // interpreter, not a FROM-scratch single file.
+            .arg("--bin").arg(format!("{}:/durable-smoke-grain", bin.display()))
             .arg("--name").arg("darude.local/durable-smoke")
             .arg("--out").arg(app_dir.join("img.tar"))
             .output()
-            .expect("run pack-oci.sh");
+            .expect("run pack-app-image.sh");
         assert!(
             pack.status.success(),
-            "pack-oci.sh failed: {}",
+            "pack-app-image.sh failed: {}",
             String::from_utf8_lossy(&pack.stderr)
         );
         let manifest = "id: durable-smoke\n\
@@ -196,6 +198,8 @@ fn durable_gvisor_smoke() {
                image: darude.local/durable-smoke\n  \
                archive: img.tar\n  \
                command: [\"/durable-smoke-grain\"]\n\
+             hooks:\n  \
+               restore: true\n\
              hibernate:\n  \
                idle_secs: 1\n\
              permissions:\n  \

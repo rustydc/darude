@@ -34,14 +34,14 @@ pub fn resolve_from_host_path(name: &str) -> Option<String> {
 // kernel, the fail-safe default) and `crun` (the host kernel, admin-granted)
 // are both OCI runtimes: they run a bundle (config.json + a rootfs), not a
 // bare argv, so one `build_oci_config` serves both. The grain ABI is identical
-// across tiers — same `/darude/run/session.sock` listener, same bootstrap — so
+// across tiers — same `/darude/run/platform.sock` dial-in, same bootstrap — so
 // the supervisor maps the same grain facts onto either launcher.
 //
 // The shape: the image's rootfs (writable via a runsc overlay or a crun
 // reflink clone), the state/run dirs bind-mounted writable (the run dir is
-// where `session.sock` lands), no network (proxied egress rides the
-// bind-mounted proxy UDS in that run dir, reached via `--host-uds`), and OCI
-// resource limits (load-bearing once grains are hostile).
+// where `platform.sock`/`http.sock` land), no network (proxied egress rides
+// the bind-mounted proxy UDS in that run dir, reached via `--host-uds`), and
+// OCI resource limits (load-bearing once grains are hostile).
 // ---------------------------------------------------------------------------
 
 /// One bind mount in the grain's OCI sandbox: the writable state/run dirs
@@ -85,8 +85,9 @@ pub struct OciGrainSpec {
     pub command: Vec<String>,
     pub env: Vec<(String, String)>,
     /// Writable bind mounts — at minimum the state and run dirs; the run
-    /// dir is where the grain binds `session.sock`, which the host then
-    /// dials (the `--host-uds` channel; see `runsc_global_flags`).
+    /// dir carries the host-bound `platform.sock` the grain dials, and any
+    /// sockets the grain itself binds host-visible (`http.sock`) — both
+    /// directions ride the `--host-uds` channel (see `runsc_global_flags`).
     pub binds: Vec<OciBind>,
     pub cwd: String,
     /// The container's hostname — what a shell prompt inside the grain
@@ -390,8 +391,9 @@ pub fn resolve(class: TrustClass) -> Runtime {
 
 /// runsc global flags (before the subcommand) that realize the grain
 /// isolation model. `--host-uds=all` is the crux: it lets the sandbox
-/// *create* a host-visible `session.sock` the host dials (Darude grains
-/// listen). `--network=none` is the empty-netns analogue.
+/// *open* the host-bound `platform.sock` (Darude grains dial in to
+/// register) and *create* host-visible sockets of its own (`http.sock`).
+/// `--network=none` is the empty-netns analogue.
 ///
 /// `overlay` is the `--overlay2` medium. A `Binary` grain passes `"none"`:
 /// its rootfs is empty + readonly and every write target is a bound dir, so
@@ -454,7 +456,7 @@ mod tests {
             rootfs: PathBuf::from("/bundle/rootfs"),
             root_readonly: true,
             command: vec!["/darude/bin/llm-fake".into()],
-            env: vec![("DARUDE_SESSION_SOCKET".into(), "/darude/run/session.sock".into())],
+            env: vec![("DARUDE_PLATFORM_SOCKET".into(), "/darude/run/platform.sock".into())],
             binds: vec![
                 OciBind { source: "/state".into(), destination: "/darude/state".into(), readonly: false },
                 OciBind { source: "/run".into(), destination: "/darude/run".into(), readonly: false },
@@ -512,7 +514,7 @@ mod tests {
         assert_eq!(c["process"]["terminal"], serde_json::json!(false));
         assert_eq!(c["process"]["args"], serde_json::json!(["/darude/bin/llm-fake"]));
         let env = c["process"]["env"].as_array().unwrap();
-        assert!(env.iter().any(|e| e == "DARUDE_SESSION_SOCKET=/darude/run/session.sock"));
+        assert!(env.iter().any(|e| e == "DARUDE_PLATFORM_SOCKET=/darude/run/platform.sock"));
         // Least privilege: all capability sets empty.
         for set in ["bounding", "effective", "inheritable", "permitted"] {
             assert_eq!(c["process"]["capabilities"][set], serde_json::json!([]));
@@ -566,8 +568,8 @@ mod tests {
 
     #[test]
     fn oci_config_binds_run_dir_writable() {
-        // The run dir (where session.sock lands) must be a writable bind —
-        // that's the host-visible socket the platform dials.
+        // The run dir (where platform.sock/http.sock land) must be a
+        // writable bind — that's the socket channel between host and grain.
         let c = build_oci_config(&base_oci());
         let mounts = c["mounts"].as_array().unwrap();
         let run = mounts

@@ -52,8 +52,11 @@ interface SessionBootstrap {
   ) -> (provides :List(Provided));
 
   # The PLATFORM CHANNEL — dialed once per process boot by platformd
-  # itself, before any user session. Carries the instance-lifecycle
-  # facts a grain needs exactly once per boot:
+  # itself, before any user session: delivers instance-lifecycle
+  # facts and collects the grain's exports. Completing it with every
+  # declared export present IS readiness.
+  #
+  # It carries the facts a grain needs exactly once per boot:
   #   - `requires`: the manifest bindings, bound to the INSTANCE (an
   #     anonymous principal — background work attributes as the grain,
   #     which is the honest actor; per-user attribution rides user
@@ -62,9 +65,8 @@ interface SessionBootstrap {
   #     factories construct their complete surface.
   # The grain returns its EXPORTS — the declared `api:` plus each
   # `hooks:` interface — which platformd validates against the
-  # manifest: completing this handshake with every declared export
-  # present IS readiness. Platform work (spawn provisioning, wakes)
-  # lands on this channel; it no longer borrows an owner's principal.
+  # manifest. Platform work (spawn provisioning, wakes) lands on
+  # this channel; it no longer borrows an owner's principal.
   #
   # User sessions still call handshake() above, now carrying ONLY
   # principal + rights (their `requires` list is empty): a user
@@ -79,14 +81,16 @@ interface SessionBootstrap {
   struct Provided {
     name @0 :Text;
     cap  @1 :Capability;
-    # The interface's capnp type id and its serialized
-    # CodeGeneratorRequest (CGR) schema bytes. The grain fills these
-    # from its own schema source, so platformd can introspect/offer the
-    # interface without compiling it in (it registers them in the wire
-    # schema registry on handshake). Both MAY be empty/0 for interfaces
-    # platformd already knows (the registry's first-wins keeps its
-    # built-in) — they only matter the first time a third-party
-    # interface is seen.
+    # The interface's capnp type id, paired with `schema` — its
+    # serialized CodeGeneratorRequest (CGR) bytes — so platformd can
+    # introspect/offer the interface without compiling it in. Both
+    # MAY be empty/0 for interfaces platformd already knows.
+    #
+    # The grain fills these from its own schema source; platformd
+    # registers them in the wire schema registry on handshake. The
+    # registry's first-wins keeps its built-in for known interfaces —
+    # the pair only matters the first time a third-party interface
+    # is seen.
     interfaceId @2 :UInt64;
     schema      @3 :Data;
   }
@@ -102,12 +106,14 @@ interface SessionBootstrap {
   struct Required {
     name @0 :Text;
     cap  @1 :Capability;
-    # Per-binding label, for `many:` requires where several caps share
-    # one logical name: the offer label (powerbox) or the providing
-    # sibling's grain id (install-time `from:` wiring). The grain uses
-    # it to tell bindings apart (e.g. the LLM router groups a model
-    # catalog by it). Empty for singular requires — readers fall back
-    # to `name`.
+    # Per-binding label, for `many:` requires where several caps
+    # share one logical name. Empty for singular requires — readers
+    # fall back to `name`.
+    #
+    # The label is the offer label (powerbox) or the providing
+    # sibling's grain id (install-time `from:` wiring). The grain
+    # uses it to tell bindings apart (e.g. the LLM router groups a
+    # model catalog by it).
     label @2 :Text;
   }
 }

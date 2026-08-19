@@ -25,15 +25,18 @@
 # than you hold, and you can always take it back.
 interface Delegate {
   # Delegate the saved sub-cap named by `token` (a SturdyRef you got
-  # from `save()`) to `recipient` (a grain instance id — e.g. the
-  # `instanceId` a `spawn()` returned). `rights` attenuates: the
-  # recipient's grant carries at most these rights (empty = inherit the
-  # source grant's rights). Errors if you don't actually hold `token`.
+  # from `save()`) to `recipient` (a grain instance id). `rights`
+  # attenuates (empty = inherit the source grant's rights). Returns
+  # the recipient's own re-vend token.
   #
-  # Returns the recipient's OWN re-vend token: the string it will see
-  # keyed in its `restored` handshake map, so you can tell it which of
-  # its saved caps this is. It is an identifier to pass along, not extra
-  # authority — restore stays owned by the recipient.
+  # `recipient` is e.g. the `instanceId` a `spawn()` returned. The
+  # recipient's grant carries at most the given rights. Errors if you
+  # don't actually hold `token`.
+  #
+  # The returned token is the recipient's OWN re-vend token: the string
+  # it will see keyed in its `restored` handshake map, so you can tell
+  # it which of its saved caps this is. It is an identifier to pass
+  # along, not extra authority — restore stays owned by the recipient.
   delegate @0 (token :Data, recipient :Text, rights :List(Text))
     -> (recipientToken :Data);
 }

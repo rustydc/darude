@@ -23,7 +23,7 @@ use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use darude_runtime::{llm_chat_v1, persistent};
+use darude_runtime::llm_chat_v1;
 use serde_json::{json, Value};
 
 pub(crate) const DEFAULT_MODEL: &str = "claude-haiku-4-5";
@@ -42,7 +42,6 @@ struct AnthropicProvider {
     models: Rc<RefCell<Option<Vec<agent_core::ModelInfo>>>>,
 }
 
-impl persistent::Server for AnthropicProvider {}
 
 impl llm_chat_v1::Server for AnthropicProvider {
     fn chat(

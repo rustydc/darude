@@ -14,6 +14,15 @@
 pub mod accept_cap_capnp {
     include!(concat!(env!("OUT_DIR"), "/accept_cap_capnp.rs"));
 }
+pub mod agent_notes_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/agent_notes_v1_capnp.rs"));
+}
+pub mod cap_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/cap_v1_capnp.rs"));
+}
+pub mod grain_v2_capnp {
+    include!(concat!(env!("OUT_DIR"), "/grain_v2_capnp.rs"));
+}
 pub mod blob_capnp {
     include!(concat!(env!("OUT_DIR"), "/blob_capnp.rs"));
 }
@@ -77,9 +86,6 @@ pub mod spawn_capnp {
 pub mod subagent_capnp {
     include!(concat!(env!("OUT_DIR"), "/subagent_capnp.rs"));
 }
-pub mod taggable_capnp {
-    include!(concat!(env!("OUT_DIR"), "/taggable_capnp.rs"));
-}
 pub mod text_writer_capnp {
     include!(concat!(env!("OUT_DIR"), "/text_writer_capnp.rs"));
 }
@@ -116,6 +122,10 @@ pub mod fs_v1_capnp {
 /// their own bridge crates, not here.
 pub const ACCEPT_CAP_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/accept-cap.schema.bin"));
+pub const AGENT_NOTES_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/agent-notes-v1.schema.bin"));
+pub const CAP_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/cap-v1.schema.bin"));
 pub const CAP_ECHO_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/cap-echo-v1.schema.bin"));
 pub const CHANGE_LISTENER_SCHEMA: &[u8] =
@@ -148,8 +158,6 @@ pub const SPAWN_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/spawn.schema.bin"));
 pub const SUBAGENT_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/subagent.schema.bin"));
-pub const TAGGABLE_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/taggable.schema.bin"));
 pub const TEXT_WRITER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/text-writer.schema.bin"));
 pub const BYTE_WRITER_SCHEMA: &[u8] =
@@ -210,6 +218,8 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
             };
         }
         compiled!("accept_cap.v1", accept_cap_capnp::accept_cap::Client, ACCEPT_CAP_SCHEMA);
+        compiled!("agent_notes.v1", agent_notes_v1_capnp::agent_notes::Client, AGENT_NOTES_V1_SCHEMA);
+        compiled!("cap.v1", cap_v1_capnp::cap::Client, CAP_V1_SCHEMA);
         compiled!("cap_echo.v1", cap_echo_v1_capnp::cap_echo::Client, CAP_ECHO_V1_SCHEMA);
         compiled!("change_listener.v1", change_listener_capnp::change_listener::Client, CHANGE_LISTENER_SCHEMA);
         compiled!("delegate.v1", delegate_v1_capnp::delegate::Client, DELEGATE_V1_SCHEMA);
@@ -266,6 +276,9 @@ pub fn compiled_schema_for_interface(name: &str) -> Option<(u64, &'static [u8])>
 /// id->name mapping, not provided by a single app.)
 const PLATFORM_SEEDED: &[&str] = &[
     "accept_cap.v1",
+    // The membrane-implemented per-cap surface (docs/grain-abi-v2.md):
+    // seeded so describe/attenuate lower and introspect platform-wide.
+    "cap.v1",
     "change_listener.v1",
     "llm.chat.v1",
     "saver.v1",
@@ -288,6 +301,11 @@ const PLATFORM_SEEDED: &[&str] = &[
     // tool ships as an OpaqueCap the platform must be able to name.
     "subagent.v1",
     "subagent_mgr.v1",
+    // The agent's pinned-notes tool (docs/grain-abi-v2.md "Agents
+    // under v2"): an in-process shim the chat lowers, whose CAP
+    // crosses the membrane into the llm like any tool — the platform
+    // must introspect it to mediate the call, same as subagent_mgr.
+    "agent_notes.v1",
     // Shelf + Factory are platform-served (the user's home + the
     // catalog's app-classes); their caps flow to grains as OpaqueCaps
     // (shelf entries), so the platform must name and describe them.
@@ -338,6 +356,15 @@ fn registry() -> &'static RwLock<Registry> {
     })
 }
 
+/// Is `name` platform-seeded — resolvable from the registry at boot
+/// with no grain's help? The announce bytes-elision keys on THIS, not
+/// on "compiled": an app-defined interface (cap_echo.v1) is compiled
+/// into every workspace binary yet the platform deliberately learns
+/// app schemas only from grains, so its announce must ship the bytes.
+pub fn platform_seeded(name: &str) -> bool {
+    PLATFORM_SEEDED.contains(&name)
+}
+
 /// Register an interface's CGR schema bytes at runtime, keyed by its
 /// capnp type id (with the name as a descriptor). First-wins on EITHER
 /// axis: a grain can't shadow a built-in's name, nor reuse a type id
@@ -365,6 +392,28 @@ pub fn register_schema(name: &str, id: u64, bytes: Vec<u8>) {
     let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
     reg.by_name.insert(name.to_string(), SchemaEntry { id, bytes: leaked });
     reg.id_to_name.insert(id, name.to_string());
+}
+
+/// Re-register an interface whose SCHEMA EVOLVED under the same name
+/// and id — the `Self.announce` path for a redeployed capscript
+/// project (methods appended, id stable). Unlike `register_schema`
+/// (strictly first-wins, so a built-in can't be shadowed), this
+/// REPLACES the stored bytes — but only when the name is new or
+/// already maps to the SAME id, so it can never repoint a name at a
+/// different interface. Returns false (and changes nothing) on an id
+/// mismatch. The replaced bytes leak like all registry bytes: bounded
+/// by deploys, intentional.
+pub fn reregister_schema(name: &str, id: u64, bytes: Vec<u8>) -> bool {
+    let mut reg = registry().write().unwrap();
+    if let Some(existing) = reg.by_name.get(name) {
+        if existing.id != id {
+            return false;
+        }
+    }
+    let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
+    reg.by_name.insert(name.to_string(), SchemaEntry { id, bytes: leaked });
+    reg.id_to_name.entry(id).or_insert_with(|| name.to_string());
+    true
 }
 
 /// Map an interface name (the same string used in manifest `requires:`
@@ -402,6 +451,12 @@ pub fn schema_for_interface_id(id: u64) -> Option<&'static [u8]> {
     let reg = registry().read().unwrap();
     reg.id_to_name.get(&id).and_then(|n| reg.by_name.get(n)).map(|e| e.bytes)
 }
+
+// Doc comments are no longer a side table here: build.rs injects the
+// schema-source-extracted docs into each emitted CGR's sourceInfo
+// (darude-schema-docs), so the `*_SCHEMA` bytes themselves carry them.
+// Consumers read docs off the loaded schema via
+// `darude_runtime::introspect::SchemaCache`.
 
 #[cfg(test)]
 mod tests {

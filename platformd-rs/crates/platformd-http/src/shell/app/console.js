@@ -56,6 +56,25 @@ function collectField(node) {
 
 // --- recursive schema → form widget -----------------------------------
 
+// Docs ride the schemas now (sourceInfo → per-param `description`, and
+// the methods payload carries `doc` per method/interface). Params show
+// the first sentence inline (full text on hover); the method's doc
+// renders under the picker.
+function firstPara(doc) {
+  if (!doc) return "";
+  return doc.split(/\n\s*\n/)[0].replace(/\s*\n\s*/g, " ").trim();
+}
+function docLabel(label, schema) {
+  if (!label) return null;
+  const d = schema && schema.description;
+  return html`<label title=${d || undefined}>${label}</label>`;
+}
+function docHint(schema) {
+  const d = schema && schema.description;
+  if (!d) return null;
+  return html`<div class="status" style="font-size:11px;white-space:normal;max-width:520px;" title=${d}>${d}</div>`;
+}
+
 let arrayKeySeq = 0;
 
 function ScalarField({ label, schema, path }) {
@@ -66,7 +85,7 @@ function ScalarField({ label, schema, path }) {
       ${schema.enum.map((v) => html`<option key=${v} value=${v}>${v}</option>`)}
     </select>`;
     return html`<div class="con-field" data-path=${path} data-kind="enum">
-      ${label ? html`<label>${label}</label>` : null}${input}
+      ${docLabel(label, schema)}${input}${docHint(schema)}
     </div>`;
   }
   let kind = "string";
@@ -80,7 +99,7 @@ function ScalarField({ label, schema, path }) {
     input = html`<input class="con-input" type="text" placeholder=${schema.contentEncoding === "base64" ? "base64" : undefined} />`;
   }
   return html`<div class="con-field" data-path=${path} data-kind=${kind}>
-    ${label ? html`<label>${label}</label>` : null}${input}
+    ${docLabel(label, schema)}${input}${docHint(schema)}
   </div>`;
 }
 
@@ -171,7 +190,7 @@ function CapRefField({ label, schema, path, grains, stashedCaps }) {
     </div>`;
   }
   return html`<div class="con-field" data-path=${path} data-kind="capref">
-    ${label ? html`<label>${label}</label>` : null}
+    ${docLabel(label, schema)}
     <select class="con-input">
       <option value="">(none)</option>
       ${grains
@@ -189,7 +208,7 @@ function ArrayField({ label, schema, path, grains, stashedCaps }) {
   const [items, setItems] = useState([]);
   const itemSchema = schema.items || {};
   return html`<div class="con-field" data-path=${path} data-kind="array">
-    ${label ? html`<label>${label}</label>` : null}
+    ${docLabel(label, schema)}
     <div class="con-array-items">
       ${items.map(
         (key) => html`<div key=${key} style="display:flex;gap:6px;align-items:flex-start;margin:2px 0;">
@@ -215,7 +234,8 @@ export function SchemaField({ label, schema, path, grains, stashedCaps, flex }) 
     const props = schema.properties || {};
     return html`<div class="con-field" data-path=${path} data-kind="object" style=${style}>
       <fieldset data-kind="object" style="border:1px solid var(--border);border-radius:6px;padding:8px;margin:6px 0;">
-        ${label ? html`<legend style="font-size:12px">${label}</legend>` : null}
+        ${label ? html`<legend style="font-size:12px" title=${schema.description || undefined}>${label}</legend>` : null}
+        ${docHint(schema)}
         ${Object.keys(props).map(
           (key) => html`<${SchemaField} key=${key} label=${key} schema=${props[key]} path=${path + "." + key} grains=${grains} stashedCaps=${stashedCaps} />`,
         )}
@@ -255,7 +275,7 @@ export function ConsoleTab() {
     const out = [];
     for (const iface of d.interfaces || []) {
       for (const m of iface.methods || []) {
-        out.push({ interface: iface.interface, name: m.name, params: m.params });
+        out.push({ interface: iface.interface, name: m.name, params: m.params, doc: m.doc });
       }
     }
     return out;
@@ -371,6 +391,9 @@ export function ConsoleTab() {
       <select value=${String(methodIdx)} onChange=${(e) => setMethodIdx(parseInt(e.target.value, 10))}>
         ${methods.map((m, idx) => html`<option key=${idx} value=${String(idx)}>${m.interface} · ${m.name}</option>`)}
       </select>
+      ${method && method.doc
+        ? html`<div class="status" style="white-space:normal;max-width:640px;" title=${method.doc}>${firstPara(method.doc)}</div>`
+        : null}
 
       <div ref=${formRef} key=${`${grainId}:${methodIdx}:${stashedCaps.length}`}>
         ${method

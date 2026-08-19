@@ -9,7 +9,7 @@ use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use darude_runtime::{llm_chat_v1, persistent};
+use darude_runtime::llm_chat_v1;
 use darude_wire::text_writer_capnp::text_writer;
 use futures::future::LocalBoxFuture;
 use std::rc::Rc;
@@ -230,7 +230,6 @@ impl ModelClient for ScriptClient {
 // LlmChatV1 extends(Persistent); the default save() returns
 // "unimplemented" which is what we want — the platform's caretaker
 // (not the raw provider) handles save.
-impl persistent::Server for FakeLlm {}
 
 impl llm_chat_v1::Server for FakeLlm {
     fn chat(
@@ -249,19 +248,36 @@ impl llm_chat_v1::Server for FakeLlm {
                 break;
             }
         }
+        // Test hook: a prompt starting "delay:<ms> " answers after that
+        // pause — lets e2e scripts hold a run open while the harness
+        // does something out-of-band (stop a grain, revoke a grant).
+        let delay_ms: u64 = last_user
+            .strip_prefix("delay:")
+            .and_then(|r| r.split_whitespace().next())
+            .and_then(|n| n.parse().ok())
+            .unwrap_or(0);
         let text = format!("fake-echo: {last_user}");
-        let mut resp = results.get().init_resp();
-        resp.set_text(&text);
-        resp.set_model("gpt-4o-mini-fake");
-        resp.set_input_tokens(last_user.len() as u32);
-        resp.set_output_tokens(last_user.len() as u32 + 11);
-        resp.set_provider_response_id(format!("fake-{}", now_millis()));
+        let fill = move |mut results: llm_chat_v1::ChatResults| {
+            let mut resp = results.get().init_resp();
+            resp.set_text(&text);
+            resp.set_model("gpt-4o-mini-fake");
+            resp.set_input_tokens(last_user.len() as u32);
+            resp.set_output_tokens(last_user.len() as u32 + 11);
+            resp.set_provider_response_id(format!("fake-{}", now_millis()));
+        };
+        if delay_ms > 0 {
+            return Promise::from_future(async move {
+                tokio::time::sleep(std::time::Duration::from_millis(delay_ms.min(30_000))).await;
+                fill(results);
+                Ok(())
+            });
+        }
+        fill(results);
         Promise::ok(())
     }
 
-    // withTag is gone from llm.chat.v1 — delegation tagging is now
-    // the generic Taggable interface, handled entirely by the
-    // platform caretaker (taggable.capnp). Providers never see it.
+    // Delegation tagging is the membrane's cap.v1 attenuate, handled
+    // entirely by the platform caretaker. Providers never see it.
 
     fn list_models(
         &mut self,

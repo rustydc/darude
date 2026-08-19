@@ -32,4 +32,5 @@ operational-transform = { version = "0.6", features = ["serde"] }
 regex = "1.10"
 
 [build-dependencies]
+darude-schema-docs = { path = "../../schema-docs" }
 capnpc = "0.20"

@@ -49,7 +49,7 @@ use anyhow::{anyhow, Result};
 use capnp::capability::FromClientHook;
 use darude_forgejo_git_shim::{forgejo_v1, serve, RepoEntry, Repos};
 use darude_runtime::rights;
-use darude_runtime::sessions::{serve_sessions, SessionContext, SessionFactory, SessionProvides};
+use darude_runtime::sessions::{serve_grain, GrainProfile, SessionContext, SessionFactory, SessionProvides, SlotDecl};
 use darude_runtime::watch::WatchSet;
 use darude_runtime::workspace_v1;
 use std::collections::HashSet;
@@ -525,8 +525,24 @@ fn main() -> Result<()> {
             })
         });
         tokio::task::spawn_local(async move {
-            if let Err(e) = serve_sessions(factory).await {
-                tracing::warn!("workspace-init: serve_sessions ended: {e}");
+            let profile = GrainProfile {
+                // The git connections — code-declared (the manifest
+                // exit); forgejo grains are offered in via the
+                // powerbox (read → clone, write → push).
+                slots: vec![SlotDecl {
+                    name: "repos".into(),
+                    interface: "forgejo.v1".into(),
+                    // Minimum a binding needs: read binds-and-clones;
+                    // a read+write cap still pushes. Declaring write
+                    // here would make read-only repos unbindable.
+                    rights: vec!["read".into()],
+                    many: true,
+                    doc: "forgejo repos served as local git remotes".into(),
+                }],
+                ..Default::default()
+            };
+            if let Err(e) = serve_grain(factory, profile).await {
+                tracing::warn!("workspace-init: serve_grain ended: {e}");
             }
         });
 

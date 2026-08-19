@@ -19,11 +19,14 @@ fn main() {
         "accept-cap.capnp",
         "blob.capnp",
         "byte-writer.capnp",
+        "agent-notes-v1.capnp",
+        "cap-v1.capnp",
         "cap-echo-v1.capnp",
         "change-listener.capnp",
         "code-exec-v1.capnp",
         "delegate-v1.capnp",
         "fs-v1.capnp",
+        "grain-v2.capnp",
         "llm-chat-v1.capnp",
         "introspectable.capnp",
         "observer-v1.capnp",
@@ -39,7 +42,6 @@ fn main() {
         "powerbox-request.capnp",
         "spawn.capnp",
         "subagent.capnp",
-        "taggable.capnp",
         "text-writer.capnp",
         "trigger-v1.capnp",
         "user-notify-v1.capnp",
@@ -58,11 +60,32 @@ fn main() {
     }
     cmd.run().expect("capnpc failed");
 
-    // 2. Also drop the raw CodeGeneratorRequest bytes for each file
-    // into OUT_DIR. `capnp compile -o-` writes the binary
+    // 2. Also drop the CodeGeneratorRequest bytes for each file into
+    // OUT_DIR. `capnp compile -o-` writes the binary
     // CodeGeneratorRequest to stdout — we capture it per-file so a
     // sender can ship just the relevant schema (not every interface
-    // in the workspace) when packaging a cap as an OpaqueCap.
+    // in the workspace) when packaging a cap as an OpaqueCap. Before
+    // writing, each CGR's sourceInfo is REBUILT from the schema
+    // sources (darude-schema-docs): capnp's native docComment rule
+    // can't represent this repo's comment-before-declaration style,
+    // so the source text is the doc authority and the emitted bytes
+    // are made self-describing — docs travel wherever the schema
+    // does. Rows cover every schema file, so imported nodes (blob in
+    // llm-chat's CGR, …) get their docs too.
+    let mut doc_rows = Vec::new();
+    for f in files {
+        let src = std::fs::read_to_string(schemas_dir.join(f)).expect("read schema source");
+        darude_schema_docs::extract(f, &src, &mut doc_rows);
+    }
+    // Summary-convention nudge (docs/grain-authoring.md): the first
+    // paragraph is the LLM-facing description, so it should stay a
+    // 1–2 sentence summary. Warn, never fail.
+    for msg in darude_schema_docs::lint_first_paragraphs(
+        &doc_rows,
+        darude_schema_docs::LINT_MAX_FIRST_PARAGRAPH,
+    ) {
+        println!("cargo:warning=schema-docs: {msg}");
+    }
     for f in files {
         let p = schemas_dir.join(f);
         let stem = std::path::Path::new(f)
@@ -84,6 +107,8 @@ fn main() {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        std::fs::write(&dest, output.stdout).expect("write schema bytes");
+        let injected = darude_schema_docs::inject(&output.stdout, &doc_rows)
+            .expect("inject schema docs");
+        std::fs::write(&dest, injected).expect("write schema bytes");
     }
 }

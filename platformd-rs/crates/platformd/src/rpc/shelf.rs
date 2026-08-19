@@ -19,7 +19,6 @@ use capnp::capability::Promise;
 use capnp::private::capability::ClientHook;
 use capnp_rpc::pry;
 use darude_broker::{Broker, Db};
-use darude_wire::introspectable_capnp::introspectable;
 use darude_wire::shelf_capnp::{factory, shelf};
 use std::path::PathBuf;
 use std::rc::Rc;
@@ -115,18 +114,6 @@ fn grain_entry_hook(
         rights,
     );
     mint_caretaker(&ctx.broker, &row, interface, &user.id, session_id, provider)
-}
-
-impl introspectable::Server for ShelfImpl {
-    fn what_am_i(
-        &mut self,
-        _: introspectable::WhatAmIParams,
-        mut results: introspectable::WhatAmIResults,
-    ) -> Promise<(), capnp::Error> {
-        use capnp::traits::HasTypeId;
-        results.get().set_interface_id(shelf::Client::TYPE_ID);
-        Promise::ok(())
-    }
 }
 
 impl shelf::Server for ShelfImpl {
@@ -301,18 +288,6 @@ pub struct FactoryImpl {
     pub session_id: String,
 }
 
-impl introspectable::Server for FactoryImpl {
-    fn what_am_i(
-        &mut self,
-        _: introspectable::WhatAmIParams,
-        mut results: introspectable::WhatAmIResults,
-    ) -> Promise<(), capnp::Error> {
-        use capnp::traits::HasTypeId;
-        results.get().set_interface_id(factory::Client::TYPE_ID);
-        Promise::ok(())
-    }
-}
-
 impl factory::Server for FactoryImpl {
     fn describe(
         &mut self,
@@ -395,7 +370,6 @@ impl factory::Server for FactoryImpl {
                 &user,
                 &package_id,
                 (!display_name.is_empty()).then_some(display_name.as_str()),
-                &std::collections::BTreeMap::new(),
             )
             .await
             .map_err(|e| capnp::Error::failed(format!("factory spawn: {e}")))?;
@@ -490,18 +464,6 @@ impl NamedShelfImpl {
             ));
         }
         Ok(())
-    }
-}
-
-impl introspectable::Server for NamedShelfImpl {
-    fn what_am_i(
-        &mut self,
-        _: introspectable::WhatAmIParams,
-        mut results: introspectable::WhatAmIResults,
-    ) -> Promise<(), capnp::Error> {
-        use capnp::traits::HasTypeId;
-        results.get().set_interface_id(shelf::Client::TYPE_ID);
-        Promise::ok(())
     }
 }
 

@@ -1,10 +1,10 @@
 // capnp-rpc bridge — platformd's side of every grain-to-grain link.
 //
-// Each app instance binds its own UDS at <run_dir>/session.sock and
-// serves a `SessionBootstrap` server. platformd dials per
-// (principal, rights) tuple; the grain returns provides scoped to
-// that session and receives requires (caps the platform supplies)
-// pre-bound to the same principal.
+// platformd binds a per-grain UDS at <run_dir>/platform.sock; the
+// grain dials it and REGISTERS a Grain cap when its init is done
+// (docs/grain-abi-v2.md — registration is readiness). Sessions are
+// objects: initSession per (principal, rights) tuple over the
+// registered connection, interfaces pulled with Session.get.
 //
 // capnp-rpc-rust runs on tokio's LocalSet because Client / RpcSystem
 // are !Send. HTTP (axum) is fine alongside — its handlers are Send,
@@ -14,12 +14,14 @@ pub mod console;
 pub mod delegate;
 pub mod discovery;
 pub mod generic_caretaker;
+pub mod grain_v2;
 pub mod lazy_provider;
 pub mod offer;
 pub mod notify;
 pub mod powerbox;
 pub mod session_pool;
 pub mod schedule;
+pub mod principal;
 pub mod self_cap;
 pub mod shelf;
 pub mod spawner;
@@ -84,3 +86,86 @@ pub use lazy_provider::{
 pub use session_pool::{PrincipalKey, SessionPool};
 #[allow(unused_imports)]
 pub use generic_caretaker::mint_caretaker;
+
+/// In-process fake v2 grain for unit tests (graveyard stage 3: the
+/// old harness served a real v1 session.sock; the v2 pool holds
+/// HOOKS, so tests register a local grain::Server directly — no
+/// sockets, and the same object-session semantics production uses).
+#[cfg(test)]
+pub(crate) mod test_grain {
+    use capnp::capability::Promise;
+    use capnp::private::capability::ClientHook;
+    use capnp_rpc::pry;
+    use darude_wire::grain_v2_capnp::{grain, session};
+    use std::collections::HashMap;
+    use std::rc::Rc;
+
+    /// What one initSession looked like, handed to the session fn.
+    pub struct TestSessionArgs {
+        pub username: String,
+        pub rights: Vec<String>,
+        pub is_platform: bool,
+    }
+
+    /// Builds the provides map for one session — the fake factory.
+    pub type TestSessionFn =
+        Rc<dyn Fn(TestSessionArgs) -> HashMap<String, Box<dyn ClientHook>>>;
+
+    struct TestGrain {
+        f: TestSessionFn,
+    }
+
+    impl grain::Server for TestGrain {
+        fn init_session(
+            &mut self,
+            params: grain::InitSessionParams,
+            mut results: grain::InitSessionResults,
+        ) -> Promise<(), capnp::Error> {
+            let p = pry!(params.get());
+            let pr = pry!(p.get_principal());
+            let username = pry!(pry!(pr.get_username()).to_str()).to_string();
+            let mut rights = Vec::new();
+            for r in pry!(p.get_rights()).iter() {
+                rights.push(pry!(pry!(r).to_str()).to_string());
+            }
+            let provides = (self.f)(TestSessionArgs {
+                username,
+                rights,
+                is_platform: p.get_is_platform(),
+            });
+            let client: session::Client = capnp_rpc::new_client(TestSession { provides });
+            results.get().set_session(client);
+            Promise::ok(())
+        }
+    }
+
+    struct TestSession {
+        provides: HashMap<String, Box<dyn ClientHook>>,
+    }
+
+    impl session::Server for TestSession {
+        fn get(
+            &mut self,
+            params: session::GetParams,
+            mut results: session::GetResults,
+        ) -> Promise<(), capnp::Error> {
+            let name = pry!(pry!(pry!(params.get()).get_interface()).to_str()).to_string();
+            let mut r = results.get();
+            match self.provides.get(&name) {
+                Some(hook) => {
+                    r.set_found(true);
+                    r.get_cap().set_as_capability(hook.add_ref());
+                }
+                None => r.set_found(false),
+            }
+            Promise::ok(())
+        }
+    }
+
+    /// Register the fake grain into the pool under `grain_id`.
+    pub fn register(pool: &super::session_pool::SessionPool, grain_id: &str, f: TestSessionFn) {
+        use capnp::capability::FromClientHook;
+        let client: grain::Client = capnp_rpc::new_client(TestGrain { f });
+        pool.v2_register(grain_id, client.into_client_hook());
+    }
+}

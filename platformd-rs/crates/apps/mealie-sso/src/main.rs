@@ -569,7 +569,7 @@ async fn main() -> Result<()> {
     let admin_user = std::env::var("MEALIE_USERNAME").unwrap_or_else(|_| DEFAULT_USER.to_string());
     let admin_pass =
         std::env::var("MEALIE_PASSWORD").unwrap_or_else(|_| DEFAULT_PASSWORD.to_string());
-    // The derivation secret sits next to session.sock in run/ by default
+    // The derivation secret sits in run/ (next to platform.sock) by default
     // (per-instance, never template-sealed); start.sh sets the var
     // explicitly.
     let secret_path = std::env::var("MEALIE_SSO_SECRET").unwrap_or_else(|_| {
