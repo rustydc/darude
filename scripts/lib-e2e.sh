@@ -6,13 +6,12 @@
 # using these. A script with extra stray processes to reap lists their
 # `pkill -f` patterns in E2E_KILL_EXTRA (space-separated).
 
-# Build the release platformd if it isn't already there.
+# Build the release platformd. Always invoke cargo — its own freshness
+# check makes the no-op case sub-second, and gating on `[ -x "$BIN" ]`
+# meant an edited source tree silently tested last build's binary.
 e2e_build_bin() {
-  if [ ! -x "$BIN" ]; then
-    echo "rebuilding platformd..."
-    (cd platformd-rs && cargo build --release --bin platformd --bins) || {
-      echo "FAIL: cargo build"; exit 1; }
-  fi
+  (cd platformd-rs && cargo build --release --bin platformd --bins) || {
+    echo "FAIL: cargo build"; exit 1; }
 }
 
 # Kill any leftover platformd + grain processes (plus E2E_KILL_EXTRA).
