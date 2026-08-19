@@ -16,7 +16,7 @@ user, with read-vs-write decided by the darude grant.
                                                     │ X-Darude-Permissions: read | read,write | owner
                                                     │ (platformd's proxy injects on every UI/API request)
                                                     │
-   agent / other grain ──capnp──> session.sock <──── forgejo-bridge
+   agent / other grain ──capnp──> platformd ──platform.sock──> forgejo-bridge
                                                       │  X-Darude-Username: <principal>
                                                       │  X-Darude-Permissions: <grant rights>
                                                       └──http──> forgejo:3000
@@ -29,8 +29,8 @@ user, with read-vs-write decided by the darude grant.
   `127.0.0.1:3000`, backed by **SQLite** (no separate DB process —
   grain-per-repo is small). One repository per grain; this
   grain *is* one repo.
-* **forgejo-bridge** — capnp ↔ REST. Serves `forgejo.v1` on
-  `session.sock`. Stamps the **calling session's** handle + grant rights
+* **forgejo-bridge** — capnp ↔ REST. Registers `forgejo.v1` over the grain's `platform.sock`
+  (dial-out; registration = readiness). Stamps the **calling session's** handle + grant rights
   on every API call (real per-accessor authorship) and rejects mutations
   through a read-only cap up front.
 * **socat** — UDS↔TCP bridge for the HTTP UI route. Same trick `miniflux`,

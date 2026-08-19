@@ -18,7 +18,7 @@ talk to.
 ```
    browser ──http──> http.sock ──socat──> memos:5230
                                               │
-   agent / other grain ──capnp──> session.sock <──── memos-bridge
+   agent / other grain ──capnp──> platformd ──platform.sock──> memos-bridge
                                                       │ (REST/HTTP)
                                                       └──> memos:5230
 ```
@@ -26,8 +26,8 @@ talk to.
 * **memos** — upstream Go binary, listens on `127.0.0.1:5230`.
 * **socat** — bridges the UDS `http.sock` the platform proxies to
   memos' TCP port. Same trick `wave` uses.
-* **memos-bridge** — capnp ↔ REST. Serves `memos.v1` on
-  `session.sock`. Per-session it looks up (or auto-provisions) a
+* **memos-bridge** — capnp ↔ REST. Registers `memos.v1` over the grain's `platform.sock`
+  (dial-out; registration = readiness). Per-session it looks up (or auto-provisions) a
   memos user matching the principal, mints an access token, and
   attaches the bearer to every outbound REST call. So memos sees
   the right `creator` on writes and the right visibility scope on

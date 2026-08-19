@@ -15,7 +15,7 @@ Request node a flow runs is mediated by the per-grain forward proxy.
                                               │ (platformd's proxy injects; the editor's
                                               │  header Passport strategy reads them)
                                               │
-   agent / other grain ──capnp──> session.sock <──── nodered-bridge
+   agent / other grain ──capnp──> platformd ──platform.sock──> nodered-bridge
                                                       │  X-Darude-Username: <principal>
                                                       └──http──> nodered:1880 (Admin API)
 
@@ -25,8 +25,8 @@ Request node a flow runs is mediated by the per-grain forward proxy.
 
 * **node-red** — upstream npm package, listens on `127.0.0.1:1880`. One
   instance per grain; this grain *is* one flow workspace.
-* **nodered-bridge** — capnp ↔ Admin API. Serves `nodered.v1` **and**
-  `accept_cap.v1` on `session.sock`. Stamps the **calling session's**
+* **nodered-bridge** — capnp ↔ Admin API. Registers `nodered.v1` over the grain's
+  `platform.sock` (dial-out; registration = readiness). Stamps the **calling session's**
   handle on `X-Darude-Username` for every Admin API call, enforces
   read-vs-write from the grant's rights, and runs the tool inlet (see
   below) over a local Unix socket.

@@ -22,8 +22,8 @@ rights: [read, write]
 # SilverBullet serves TCP-only on 127.0.0.1:3000. We declare
 # `port: 3000`, so the platform runs the grain behind the static
 # ingress bridge that binds $DARUDE_HTTP_SOCKET and forwards to it —
-# the same path memos + rustpad use. silverbullet-bridge owns
-# session.sock.
+# the same path memos + rustpad use. silverbullet-bridge registers
+# the capnp surface over platform.sock.
 #
 # egress stays false (the default — no `requires.net`): plugs/libraries
 # that would dial out aren't installable without it, and the bundled

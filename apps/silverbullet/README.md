@@ -16,15 +16,16 @@ interface for other grains (and the agent) to read and write pages.
 ```
    browser ──http──> http.sock ──ingress bridge──> silverbullet:3000
                                                        │
-   agent / other grain ──capnp──> session.sock <── silverbullet-bridge
+   agent / other grain ──capnp──> platformd ──platform.sock──> silverbullet-bridge
                                                        │ (HTTP /.fs)
                                                        └──> silverbullet:3000
 ```
 
 * **silverbullet** — upstream release binary, listens on
   `127.0.0.1:3000`, space at `/darude/state/space`.
-* **silverbullet-bridge** — capnp ↔ the `/.fs` HTTP file API. Serves
-  `silverbullet.v1` on `session.sock`. Mutations are gated by the
+* **silverbullet-bridge** — capnp ↔ the `/.fs` HTTP file API. Registers
+  `silverbullet.v1` over the grain's `platform.sock` (dial-out;
+  registration = readiness). Mutations are gated by the
   session's rights, frozen at handshake: `write` (or `owner`) unlocks
   them, so a `read` grant is a genuinely read-only view of the space.
 

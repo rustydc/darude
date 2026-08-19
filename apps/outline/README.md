@@ -70,7 +70,7 @@ never sees a login page and asset/XHR requests don't loop.
 ## `outline.v1` (the capnp surface)
 
 A Rust sidecar — `platformd-rs/crates/apps/outline-bridge`, launched last by
-`start.sh` — serves `outline.v1` on `session.sock`. Methods:
+`start.sh` — registers `outline.v1` over the grain's `platform.sock`. Methods:
 
 - **read** (`read` right): `listCollections`, `listDocuments`, `getDocument`,
   `search`.

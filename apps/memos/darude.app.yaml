@@ -15,7 +15,8 @@ rights: [read, write]
 # Memos serves TCP-only (Go net/http) on 127.0.0.1:5230. We declare
 # `port: 5230`, so the platform runs the grain behind the static ingress
 # bridge that binds $DARUDE_HTTP_SOCKET and forwards to it — no socat, no
-# /sbin/ip (the same path ttyd + rustpad use). memos-bridge owns session.sock.
+# /sbin/ip (the same path ttyd + rustpad use). memos-bridge registers the
+# capnp surface over platform.sock.
 #
 # Packaging: a self-contained OCI image (runtime: image), built daemonlessly
 # by fetch.sh -> scripts/pack-app-image.sh from host artifacts (the Go binary
