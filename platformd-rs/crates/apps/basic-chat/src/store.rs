@@ -223,6 +223,8 @@ impl Store {
             // columns existed / when the vendor reports none).
             "ALTER TABLE steps ADD COLUMN cache_read_tokens INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE steps ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0",
+            // Per-user agent step budget (0 = provider default).
+            "ALTER TABLE settings ADD COLUMN max_steps INTEGER NOT NULL DEFAULT 0",
         ] {
             if let Err(e) = conn.execute(stmt, []) {
                 let msg = e.to_string();
@@ -290,6 +292,29 @@ impl Store {
             "INSERT INTO settings (user_id, personality) VALUES (?1, ?2)
              ON CONFLICT(user_id) DO UPDATE SET personality = excluded.personality",
             params![user_id, personality],
+        )?;
+        Ok(())
+    }
+
+    /// The user's agent step budget per turn (0 = provider default).
+    pub fn get_max_steps(&self, user_id: &str) -> rusqlite::Result<u32> {
+        self.conn
+            .borrow()
+            .query_row(
+                "SELECT max_steps FROM settings WHERE user_id = ?1",
+                params![user_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map(|o| o.unwrap_or_default())
+    }
+
+    /// Set the user's agent step budget (0 resets to the provider default).
+    pub fn set_max_steps(&self, user_id: &str, max_steps: u32) -> rusqlite::Result<()> {
+        self.conn.borrow().execute(
+            "INSERT INTO settings (user_id, personality, max_steps) VALUES (?1, '', ?2)
+             ON CONFLICT(user_id) DO UPDATE SET max_steps = excluded.max_steps",
+            params![user_id, max_steps],
         )?;
         Ok(())
     }
