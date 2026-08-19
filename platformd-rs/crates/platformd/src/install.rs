@@ -10,19 +10,13 @@
 //   create_instance      — create one running-instance row + state dirs
 //                          from an installed package. Pure side-effect;
 //                          no broker grants, no supervisor start.
-//   grant_bindings       — apply `requires_bindings` for an instance:
-//                          for each (logical, grain_id) pair, look up
-//                          the matching requires entry on the manifest,
-//                          validate the binding grain provides the
-//                          required interface, then mint a broker grant
-//                          chaining parent_id from the binder's access.
 //
 // Composition: the launch path (POST /api/apps/:id/launch) runs
-//   create_instance → grant_bindings → supervisor start. No platform-
-//   side auto-binding — the caller decides every binding explicitly,
-//   even if there's only one candidate to pick. (No layering
-//   violations of the form "the platform knows interface X belongs
-//   with grain Y.")
+//   create_instance → supervisor start. There is NO launch-time
+//   wiring: every slot launches unbound and is wired afterwards
+//   through the powerbox offer path (rpc::offer_cap) — the one wiring
+//   mechanism, boot not special. No platform-side auto-binding —
+//   the user decides every binding explicitly.
 
 use anyhow::{anyhow, Context, Result};
 use darude_broker::Db;
@@ -309,7 +303,7 @@ pub struct LaunchedGrain {
 /// user-notify/delegate/self). Returns the launched instance; the
 /// caller starts it. There is no install-time wiring — a package IS
 /// one grain since multi-grain packages were retired, and every
-/// cross-grain edge is made at runtime (launch requiresBindings,
+/// cross-grain edge is made at runtime (powerbox offers,
 /// powerbox offers).
 pub async fn launch_auto_start_grains(
     db: &Db,
@@ -350,78 +344,6 @@ pub async fn launch_auto_start_grains(
     }
 
     Ok(launched)
-}
-
-/// Apply `requires_bindings` to a newly-created instance. For each
-/// pair, look up the manifest's matching requires entry, verify the
-/// binding grain advertises the required interface, then mint a
-/// broker grant subject=instance → object=binding, parent_id chained
-/// from the binder's own access.
-///
-/// `binder_user_id` is used to walk the binder's access (so revoking
-/// the user's source share also severs anything they bound it into);
-/// pass `None` when the platform itself does the binding (seed
-/// singletons), which yields parent_id=None.
-pub fn grant_bindings(
-    db: &Db,
-    broker: &darude_broker::Broker,
-    instance_id: &str,
-    manifest: &Manifest,
-    bindings: &std::collections::BTreeMap<String, String>,
-    binder_user_id: Option<&str>,
-) -> Result<()> {
-    use crate::manifest::Requirement;
-    // Bindings apply to the instance's grain. Callers operate on
-    // single-grain (flat) manifests today, so the primary grain is
-    // the right requires map.
-    let grain_requires = &manifest.grain.requires;
-    for (logical, binding_grain) in bindings {
-        let req = grain_requires.get(logical).ok_or_else(|| {
-            anyhow!("manifest has no requires entry `{logical}`")
-        })?;
-        let Requirement::Interface { interface, rights, .. } = req else {
-            return Err(anyhow!(
-                "requires.{logical} is not an interface entry; can't bind"
-            ));
-        };
-        // Validate the binding grain actually advertises the
-        // requested interface. We read its manifest off disk via
-        // the offer module's helper — same source of truth used by
-        // the powerbox path.
-        let bindee_manifest = crate::rpc::offer::read_manifest_for_instance(db, binding_grain)
-            .with_context(|| format!("read manifest for binding grain {binding_grain}"))?;
-        if !bindee_manifest
-            .grain
-            .exports()
-            .iter()
-            .any(|e| crate::rpc::same_interface(e, interface))
-        {
-            return Err(anyhow!(
-                "grain {binding_grain} does not advertise interface {interface}"
-            ));
-        }
-        // parent_id: chain through the binder's own access. None when
-        // the binder is the platform itself (seed time), or when the
-        // user owns the binding grain (their access has no cap row).
-        let parent_id = binder_user_id.and_then(|uid| {
-            crate::owners::check_app_access_full(broker, db, uid, binding_grain)
-                .ok()
-                .flatten()
-                .and_then(|g| g.cap_id)
-        });
-        broker.grant_capability(&darude_broker::GrantParams {
-            subject_id: instance_id.to_string(),
-            object_id: binding_grain.clone(),
-            rights: rights.clone(),
-            parent_id,
-            logical: Some(logical.clone()),
-            display_tag: None,
-                    offerer_username: None,
-                    offer_label: None,
-                    offer_interface: None,
-        })?;
-    }
-    Ok(())
 }
 
 /// Auto-grant Spawn caps for any `requires:` entries in the
@@ -730,11 +652,11 @@ mod tests {
         assert_eq!(slugify_app_id(""), "app");
     }
 
-    /// Launch two single-grain packages and wire them the way a
-    /// requiresBindings launch does (grant_bindings — the only wiring
-    /// path left now that install-time `from:` is gone). The consumer's
-    /// `llm` require becomes a broker grant subject=consumer →
-    /// object=provider under the declared logical name.
+    /// Launch two single-grain packages and wire them the way the
+    /// shell now does — POST-LAUNCH, through the powerbox offer path
+    /// (launch wiring is gone). The consumer's `llm` slot becomes a
+    /// broker grant subject=consumer → object=provider under the
+    /// declared logical name.
     #[test]
     fn launch_and_bind_wires_the_chain() {
         let tmp = std::env::temp_dir().join(format!("darude-cluster-{}", Uuid::new_v4()));
@@ -761,10 +683,11 @@ mod tests {
             "provider",
             "id: provider\nname: P\nversion: '0'\n\
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
+             rights: [complete]\n\
              abi: 2\n\
              api: llm.chat.v1\n",
         );
-        let (cpkg, consumer_inst) = mk(
+        let (_cpkg, consumer_inst) = mk(
             "consumer",
             "id: consumer\nname: C\nversion: '0'\n\
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
@@ -772,9 +695,52 @@ mod tests {
              requires:\n  llm: { interface: llm.chat.v1, rights: [complete] }\n",
         );
 
-        let bindings: std::collections::BTreeMap<String, String> =
-            [("llm".to_string(), provider_inst.clone())].into();
-        grant_bindings(&db, &broker, &consumer_inst, &cpkg.manifest, &bindings, None).unwrap();
+        let broker = std::sync::Arc::new(broker);
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let sessions = std::rc::Rc::new(crate::rpc::SessionPool::new(data_dir.clone()));
+            let starter: std::rc::Rc<dyn crate::rpc::InstanceStarter> =
+                std::rc::Rc::new(crate::rpc::NoopStarter);
+            crate::rpc::offer_cap(
+                crate::rpc::OfferParams {
+                    target: consumer_inst.clone(),
+                    source: provider_inst.clone(),
+                    interface: None,
+                    slot: Some("llm".into()),
+                    label: None,
+                    parent_id: None,
+                    offerer_username: None,
+                    rights: None,
+                },
+                &db,
+                &broker,
+                sessions.clone(),
+                starter.clone(),
+            )
+            .await
+            .unwrap();
+
+            // Offering a grain that doesn't export the interface refuses.
+            let err = crate::rpc::offer_cap(
+                crate::rpc::OfferParams {
+                    target: provider_inst.clone(),
+                    source: consumer_inst.clone(),
+                    interface: Some("llm.chat.v1".into()),
+                    slot: Some("llm".into()),
+                    label: None,
+                    parent_id: None,
+                    offerer_username: None,
+                    rights: None,
+                },
+                &db,
+                &broker,
+                sessions,
+                starter,
+            )
+            .await
+            .unwrap_err();
+            assert!(err.to_string().contains("does not export"), "got: {err}");
+        });
 
         // consumer→provider grant exists with logical "llm".
         let wired: i64 = db.with(|c| {
@@ -787,13 +753,6 @@ mod tests {
             .unwrap()
         });
         assert_eq!(wired, 1, "consumer wired to provider");
-
-        // Binding a grain that doesn't advertise the interface refuses.
-        let bad: std::collections::BTreeMap<String, String> =
-            [("llm".to_string(), consumer_inst.clone())].into();
-        let err = grant_bindings(&db, &broker, &provider_inst, &cpkg.manifest, &bad, None)
-            .unwrap_err();
-        assert!(err.to_string().contains("does not advertise"), "got: {err}");
     }
 
     #[test]

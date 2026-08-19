@@ -465,7 +465,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
     // Multi-grain packages are gone: a package IS one grain. Reject the
     // retired shape with a pointer instead of silently mis-parsing.
     // Composition happens at runtime — launch each grain's package and
-    // wire with requiresBindings / powerbox offers (the recipe pattern).
+    // wire post-launch with powerbox offers (the recipe pattern).
     if raw_m.grains.is_some() || raw_m.default_grain.is_some() {
         return Err(anyhow!(
             "manifest: `grains:`/`default_grain:` are gone — multi-grain packages \
@@ -619,13 +619,13 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
                 })
                 .unwrap_or_default();
             // `from:` (install-time sibling wiring) died with
-            // multi-grain packages — bind at launch (requiresBindings)
+            // multi-grain packages — wire post-launch (powerbox offers)
             // or via the powerbox instead.
             if entry.get(Yaml::String("from".into())).is_some() {
                 return Err(anyhow!(
                     "manifest: requires.{logical}.from is gone — install-time sibling \
-                     wiring was retired with multi-grain packages. Bind at launch \
-                     (requiresBindings) or offer via the powerbox"
+                     wiring was retired with multi-grain packages. Wire post-launch \
+                     via the powerbox"
                 ));
             }
             let many = entry
@@ -1042,7 +1042,7 @@ grains:
 "#;
         let err = parse(yaml).unwrap_err().to_string();
         assert!(err.contains("multi-grain"), "got: {err}");
-        assert!(err.contains("requiresBindings"), "got: {err}");
+        assert!(err.contains("powerbox"), "got: {err}");
     }
 
     #[test]

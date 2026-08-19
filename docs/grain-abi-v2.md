@@ -608,6 +608,12 @@ Each corpse, with cause of death:
   names; claims are per-(grain, name).
 - **Socket-existence readiness + `ready_secs` heuristics** —
   registration is readiness.
+- **Launch-time wiring (`requiresBindings` / `grant_bindings`)** —
+  boot was the last "special" wiring moment. Every slot launches
+  unbound and is wired afterwards through the powerbox offer path
+  (the shell's launch dialog still asks, but its picks are ordinary
+  post-launch slot-targeted offers). One wiring mechanism, one code
+  path, and the manifest-exit's launch-ordering problem dissolves.
 - **`persistent.capnp`'s dual-role token** — split into `Cap.save`
   (platform token) and `Recreatable.key` (recreate bytes).
 

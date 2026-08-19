@@ -369,13 +369,26 @@ pub async fn offer_cap(
             offer_label: Some(label.clone()),
             offer_interface: Some(primary_iface.clone()),
         })?;
-        // Liveness. ABI v2: the running grain gets a best-effort
-        // slotBound push carrying the new caretaker — the row stays
-        // the durable truth, the registration snapshot reconciles any
-        // missed push (docs/grain-abi-v2.md). v1: open sessions
-        // snapshotted the old binding set at handshake time, so evict
-        // and immediately re-open the PLATFORM CHANNEL (bindings are
-        // its facts) so the grain's factory re-runs with the new set.
+        // Liveness: the running grain gets a best-effort slotBound
+        // push carrying the new caretaker — the row stays the durable
+        // truth, the next registration snapshot reconciles any missed
+        // push (docs/grain-abi-v2.md).
+        //
+        // A target mid-boot needs care: the launch-then-wire flow
+        // (launch wiring is gone — the shell fires offers right after
+        // the launch POST returns) can land here BEFORE the target's
+        // registration, and the row may ALSO have missed that
+        // registration's snapshot (minted between resolve and
+        // register). So when the target isn't registered yet, wake it
+        // and WAIT for the registration, then push into it — otherwise
+        // the grain would run half-wired until its next boot, with
+        // only pull-on-read views covering the gap.
+        if !sessions.is_v2(&target) {
+            sessions.evict_grain(&target);
+            if let Err(e) = sessions.get_or_open_platform(&target, &starter).await {
+                tracing::warn!(target = %target, "slot bind: wake for registration: {e}");
+            }
+        }
         if sessions.is_v2(&target) {
             if let Err(e) =
                 push_slot_bound(&cap_id, &slot, &label, db, broker, &sessions, &starter, &target)
@@ -392,11 +405,6 @@ pub async fn offer_cap(
             // session's initSession, so a SlotSet-reading factory
             // sees the new binding too.
             sessions.evict_grain(&target);
-        } else {
-            sessions.evict_grain(&target);
-            if let Err(e) = sessions.get_or_open_platform(&target, &starter).await {
-                tracing::warn!(target = %target, "slot bind: platform re-handshake: {e}");
-            }
         }
         tracing::info!(
             target = %target, source = %source, iface = %primary_iface, slot = %slot,
@@ -505,6 +513,14 @@ pub async fn slot_target_grant(
         return Ok(None);
     };
     broker.bind_slot(cap_id, &slot)?;
+    // Same mid-boot care as offer_cap: an unregistered target is woken
+    // and awaited so the push lands instead of silently missing.
+    if !sessions.is_v2(target) {
+        sessions.evict_grain(target);
+        if let Err(e) = sessions.get_or_open_platform(target, &starter).await {
+            tracing::warn!(target = %target, "slot-target: wake for registration: {e}");
+        }
+    }
     if sessions.is_v2(target) {
         if let Err(e) =
             push_slot_bound(cap_id, &slot, &label, db, broker, &sessions, &starter, target).await

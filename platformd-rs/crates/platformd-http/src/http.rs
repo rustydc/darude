@@ -2752,17 +2752,10 @@ async fn route_api_apps_list(
 #[derive(Deserialize, Default)]
 struct LaunchPayload {
     /// Display name for the new instance (defaults to the app id).
+    /// The only launch input: launch-time wiring is gone — every slot
+    /// launches unbound and is wired afterwards through the powerbox.
     #[serde(default)]
     name: Option<String>,
-    /// OPTIONAL launch-time sugar: logical-name → grain id for any
-    /// interface-typed `requires:` entry the caller wants pre-wired.
-    /// Nothing is mandatory — every slot may launch unbound and be
-    /// wired (or rewired) later through the powerbox; a grain must
-    /// survive an unbound slot anyway since any binding can be
-    /// severed. There's no platform-side auto-binding — the caller
-    /// picks each binding explicitly.
-    #[serde(default, rename = "requiresBindings", alias = "requires_bindings")]
-    requires_bindings: std::collections::BTreeMap<String, String>,
 }
 
 /// Build the JSON response for a launched package: an `instances[]`
@@ -2810,10 +2803,11 @@ fn launched_response(
     )
 }
 
-/// Launches the package's grain, applying any optional ad-hoc
-/// `requiresBindings` — the basic-chat-picks-its-llm flow. The
-/// caller owns the launched grain; unbound slots are wired later
-/// through the powerbox.
+/// Launches the package's grain. Launch-time wiring is gone
+/// (docs/grain-abi-v2.md): the caller owns the launched grain, every
+/// slot launches unbound, and wiring happens afterwards through the
+/// powerbox — the basic-chat-picks-its-llm flow is a launch followed
+/// by slot-targeted offers.
 /// Whether `user` may instantiate `package_id` (published ⇒ any real
 /// user; restricted ⇒ holds a launch grant; admins always). The gate
 /// lives at the HTTP doors only — never inside launch_auto_start_grains,
@@ -2850,7 +2844,6 @@ async fn route_api_apps_launch(
         &user,
         &package_id,
         body.name.as_deref(),
-        &body.requires_bindings,
     )
     .await
     {

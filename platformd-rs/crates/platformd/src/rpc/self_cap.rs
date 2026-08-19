@@ -1026,10 +1026,20 @@ mod tests {
                 .instance
                 .instance_id
                 .clone();
-            let bindings: std::collections::BTreeMap<String, String> =
-                [("llm".to_string(), provider_inst.clone())].into();
-            crate::install::grant_bindings(&db, &b, &chat_inst, &chat_pkg.manifest, &bindings, None)
-                .unwrap();
+            // Wire chat → provider the way the powerbox now does
+            // post-launch (launch wiring is gone): a slot-bound grant.
+            b.grant_capability(&darude_broker::GrantParams {
+                subject_id: chat_inst.clone(),
+                object_id: provider_inst.clone(),
+                rights: vec!["complete".into()],
+                parent_id: None,
+                logical: Some("llm".into()),
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: Some("llm.chat.v1".into()),
+            })
+            .unwrap();
             // An offered tool, held OUTSIDE any slot — the stash.
             mk(&b, &chat_inst, "toolgrain", vec!["use".into()], None, Some("echo"),
                 Some("web.search.v1"), Some("alice"));

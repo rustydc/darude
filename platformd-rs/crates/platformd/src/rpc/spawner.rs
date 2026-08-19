@@ -1166,8 +1166,8 @@ mod tests {
     use super::*;
 
     /// Stand up the chat-stack fixture — provider → enforcer → chat as
-    /// THREE single-grain packages wired at launch (grant_bindings,
-    /// the requiresBindings path) — plus a "child" instance of the
+    /// THREE single-grain packages wired post-launch (slot-bound
+    /// grants, the powerbox shape) — plus a "child" instance of the
     /// chat package, and return everything a mint_spawn_grant call
     /// needs. The chat instance plays the SPAWNER; its launch-bound
     /// `llm` grant row (rights ["complete"]) is the cap being
@@ -1236,14 +1236,25 @@ mod tests {
              \x20\x20spawner: { interface: spawn.v1 }\n",
         );
 
-        // Wire the chain the way a launch does (requiresBindings).
-        let bind = |inst: &str, m: &crate::manifest::Manifest, target: &str| {
-            let bindings: std::collections::BTreeMap<String, String> =
-                [("llm".to_string(), target.to_string())].into();
-            crate::install::grant_bindings(&db, &broker, inst, m, &bindings, None).unwrap();
+        // Wire the chain the way the powerbox now does post-launch
+        // (launch wiring is gone): slot-bound grants into `llm`.
+        let bind = |inst: &str, target: &str| {
+            broker
+                .grant_capability(&darude_broker::GrantParams {
+                    subject_id: inst.to_string(),
+                    object_id: target.to_string(),
+                    rights: vec!["complete".into()],
+                    parent_id: None,
+                    logical: Some("llm".into()),
+                    display_tag: None,
+                    offerer_username: None,
+                    offer_label: None,
+                    offer_interface: Some("llm.chat.v1".into()),
+                })
+                .unwrap();
         };
-        bind(&enforcer_inst, &enforcer_pkg.manifest, &provider_inst);
-        bind(&chat_inst, &chat_pkg.manifest, &enforcer_inst);
+        bind(&enforcer_inst, &provider_inst);
+        bind(&chat_inst, &enforcer_inst);
 
         // A fresh instance of the chat package plays the spawned child.
         let child = rt

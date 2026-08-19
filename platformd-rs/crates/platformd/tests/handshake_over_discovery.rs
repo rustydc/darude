@@ -38,9 +38,9 @@ fn handshake_requires_are_sourced_from_discovery() {
         let broker = Arc::new(Broker::new(db.clone()).unwrap());
         let data_dir = tmp.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
-        // Two single-grain packages wired at launch (grant_bindings —
-        // the requiresBindings path), the only wiring left since
-        // multi-grain packages were retired.
+        // Two single-grain packages, wired POST-LAUNCH the way the
+        // powerbox does (launch wiring is gone) — a slot-bound grant
+        // into chat's `llm`.
         let mk = |id: &str, yaml: &str| {
             let dir = tmp.join(id);
             std::fs::create_dir_all(&dir).unwrap();
@@ -77,9 +77,18 @@ fn handshake_requires_are_sourced_from_discovery() {
                 .instance
                 .instance_id
                 .clone();
-        let bindings: std::collections::BTreeMap<String, String> =
-            [("llm".to_string(), provider_inst.clone())].into();
-        install::grant_bindings(&db, &broker, &chat_inst, &chat_pkg.manifest, &bindings, None)
+        broker
+            .grant_capability(&darude_broker::GrantParams {
+                subject_id: chat_inst.clone(),
+                object_id: provider_inst.clone(),
+                rights: Vec::new(),
+                parent_id: None,
+                logical: Some("llm".into()),
+                display_tag: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: Some("llm.chat.v1".into()),
+            })
             .unwrap();
 
         let sup = Rc::new(Supervisor::new(

@@ -370,7 +370,6 @@ impl factory::Server for FactoryImpl {
                 &user,
                 &package_id,
                 (!display_name.is_empty()).then_some(display_name.as_str()),
-                &std::collections::BTreeMap::new(),
             )
             .await
             .map_err(|e| capnp::Error::failed(format!("factory spawn: {e}")))?;

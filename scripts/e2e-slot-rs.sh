@@ -3,8 +3,8 @@
 # powerbox, on individually launched single-grain packages (no
 # multi-grain wiring; install-time `from:` lists are gone).
 #
-# Cluster: llm-fake + llm-router + basic-chat, wired at launch
-# (chat's `llm` require binds to the router via requiresBindings). The
+# Cluster: llm-fake + llm-router + basic-chat, wired post-launch
+# (chat's `llm` slot binds to the router via a powerbox offer). The
 # router's `providers` slot (`many: true`) starts legitimately EMPTY —
 # every binding arrives at runtime through the powerbox.
 #

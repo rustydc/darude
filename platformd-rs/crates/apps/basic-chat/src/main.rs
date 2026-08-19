@@ -1262,6 +1262,7 @@ impl AppCtx {
     /// empty. Applied to the context the model sees, never the
     /// stored transcript.
     async fn prepend_principal_profile(&self, msgs: &mut Vec<Message>) {
+        tracing::debug!("probe: profile begin");
         let Some(pc) = self.principal_client() else { return };
         let resp = match pc.profile_request().send().promise.await {
             Ok(r) => r,
@@ -1387,6 +1388,7 @@ impl AppCtx {
     /// fails it logs and falls back to sending the full tail — never
     /// drops content.
     async fn build_context(&self, llm: &llm_chat_v1::Client, idx: usize) -> Vec<Message> {
+        tracing::debug!("probe: build_context begin");
         // Snapshot the conversation, dropping the borrow before any await.
         let (mut covered, mut summary_text, messages, conv_id) = {
             let room = self.room.borrow();
@@ -2949,10 +2951,12 @@ async fn llm_for(
     // rights, tag brands calls through the child for attribution. The
     // returned opaque Capability is the same llm cap under a tagged
     // grant.
+    tracing::debug!(tag = %tag, "probe: attenuate begin");
     let edge: cap_v1::Client = FromClientHook::new(root.clone().into_client_hook());
     let mut req = edge.attenuate_request();
     req.get().set_tag(&tag);
     let resp = req.send().promise.await?;
+    tracing::debug!(tag = %tag, "probe: attenuate done");
     let child: llm_chat_v1::Client = resp.get()?.get_cap().get_as_capability()?;
     let hook = child.into_client_hook();
     ctx.tagged.borrow_mut().insert(tag, hook.add_ref());

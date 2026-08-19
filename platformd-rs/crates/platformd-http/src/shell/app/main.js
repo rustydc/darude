@@ -277,12 +277,24 @@ function App() {
     const ph = { key: `launching:${packageId}:${Date.now()}`, name: (f && f.label) || (app && app.name) || packageId };
     setLaunching((l) => [...l, ph]);
     try {
-      const body = {};
-      if (bindings) body.requiresBindings = bindings;
-      const r = await post(`/api/apps/${packageId}/launch`, body);
+      const r = await post(`/api/apps/${packageId}/launch`, {});
       if (!r.ok) {
         alert(r.data.error || "launch failed");
         return;
+      }
+      // Launch-time wiring is gone: the dialog's picks become
+      // ordinary POST-LAUNCH powerbox offers, slot-targeted by name —
+      // the same door any later rewire uses. The rows are durable;
+      // the grain picks them up at registration.
+      if (bindings) {
+        for (const [slot, source] of Object.entries(bindings)) {
+          const o = await post("/api/powerbox/offer", {
+            target: r.data.instanceId,
+            source,
+            slot,
+          });
+          if (!o.ok) alert(`wiring ${slot}: ${o.data.error || "offer failed"}`);
+        }
       }
       await refreshLists();
       const inst = grainsRef.current.find((i) => i.id === r.data.instanceId);

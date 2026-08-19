@@ -159,38 +159,66 @@ launch_fake_llm() {
     | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])"
 }
 
-# Launch a basic-chat instance bound to the given llm grain. Echoes
-# the new instance id. There's no auto-binding for llm anymore —
-# callers pass an explicit instance id (the provider singleton, or
-# their own enforcer instance, etc.).
+# Wire `source` into `target`'s slot post-launch through the powerbox
+# offer door — launch wiring is gone; this is the ONE wiring path.
+wire_slot() {
+  local cookies="$1" port="$2" target="$3" source="$4" slot="$5"
+  curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
+    --data "{\"target\":\"$target\",\"source\":\"$source\",\"slot\":\"$slot\"}" \
+    "http://localhost:$port/api/powerbox/offer" >/dev/null
+}
+
+# Launch a basic-chat instance and wire its `llm` slot to the given
+# grain post-launch (the powerbox path — launch wiring is gone).
+# Echoes the new instance id.
 launch_basic_chat() {
   local cookies="$1" port="$2" llm_instance_id="$3"
-  local pkg
+  local pkg inst
   pkg=$(find_package "$cookies" "$port" basic-chat)
   if [ -z "$pkg" ]; then
     echo "launch_basic_chat: basic-chat package not in /api/apps" >&2
     return 1
   fi
-  curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
-    --data "{\"name\":\"basic-chat\",\"requiresBindings\":{\"llm\":\"$llm_instance_id\"}}" \
+  inst=$(curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
+    --data '{"name":"basic-chat"}' \
     "http://localhost:$port/api/apps/$pkg/launch" \
-    | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])"
+    | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])" 2>/dev/null \
+    || true)
+  if [ -z "$inst" ]; then
+    echo "launch_basic_chat: launch failed" >&2
+    return 1
+  fi
+  wire_slot "$cookies" "$port" "$inst" "$llm_instance_id" llm || {
+    echo "launch_basic_chat: llm wiring offer failed" >&2
+    return 1
+  }
+  echo "$inst"
 }
 
-# Launch an enforcer instance bound to the given upstream llm grain
-# (typically the provider singleton). Echoes the new instance id.
+# Launch an enforcer instance and wire its `llm` slot to the given
+# upstream grain post-launch (typically the provider singleton).
+# Echoes the new instance id.
 launch_enforcer() {
   local cookies="$1" port="$2" upstream_llm_id="$3"
-  local pkg
+  local pkg inst
   pkg=$(find_package "$cookies" "$port" llm-enforcer)
   if [ -z "$pkg" ]; then
     echo "launch_enforcer: llm-enforcer package not in /api/apps" >&2
     return 1
   fi
-  curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
-    --data "{\"name\":\"llm-enforcer\",\"requiresBindings\":{\"llm\":\"$upstream_llm_id\"}}" \
+  inst=$(curl -sf -b "$cookies" -X POST -H 'content-type: application/json' \
+    --data '{"name":"llm-enforcer"}' \
     "http://localhost:$port/api/apps/$pkg/launch" \
-    | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])"
+    | python3 -c "import sys,json;print(json.load(sys.stdin)['instanceId'])")
+  if [ -z "$inst" ]; then
+    echo "launch_enforcer: launch failed" >&2
+    return 1
+  fi
+  wire_slot "$cookies" "$port" "$inst" "$upstream_llm_id" llm || {
+    echo "launch_enforcer: llm wiring offer failed" >&2
+    return 1
+  }
+  echo "$inst"
 }
 
 # Shared helpers for e2e scripts that exercise the subdomain routing.
