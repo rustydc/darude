@@ -266,21 +266,19 @@ impl PrincipalInfo {
 }
 
 /// Everything one session needs: identity, rights, and the
-/// requires caps platformd handed over.
+/// slot-delivered requires caps.
 ///
 /// Two channels share this shape (and the one factory):
-///   - the PLATFORM CHANNEL (`is_platform == true`), dialed once per
-///     boot: `requires` is populated (the platform-synth bootstrap;
-///     provider slots merge in via `pull_from_self`), `rights` is the
-///     grain's full owner vocabulary, and the returned provides are
-///     the grain's exports (validated against the manifest —
-///     completing it is readiness);
+///   - the PLATFORM CHANNEL (`is_platform == true`): the session
+///     platformd itself opens, once per boot, right after
+///     registration — the same context the registration-time announce
+///     pass runs the factory under;
 ///   - USER SESSIONS (`is_platform == false`), per (principal,
-///     rights): `requires` is EMPTY — a user session is an
-///     attribution + rights view, never a delivery vehicle. Grains
-///     that stash bindings in instance state (`if let Some(x) =
-///     requires.take(..)`) work unchanged: the platform channel fills
-///     the stash once, and user sessions simply find nothing to take.
+///     rights): an attribution + rights view.
+/// Both see the same `requires`: the registered slot snapshot, cloned
+/// per session (`requires_from`). Grains that stash bindings in
+/// instance state (`if let Some(x) = requires.take(..)`) work
+/// unchanged — every factory run sees the full snapshot.
 ///
 /// (The push-era `restored` re-vend is gone: a grain re-derives its
 /// saved caps via `Self.restore(token)` — `WatchSet::rearm_from_self`.)
@@ -355,9 +353,9 @@ pub struct SlotEvent {
 }
 
 /// What a grain asserts about itself at registration, beyond its
-/// manifest. ABI v1 grains have no registration to carry it, so a
-/// non-empty profile there is a configuration error worth a warning,
-/// not silence.
+/// manifest: runtime slot declarations plus the registration-time
+/// callbacks. The declarations ride the registerGrain call itself, so
+/// the platform records them before readiness fires.
 #[derive(Clone, Default)]
 pub struct GrainProfile {
     pub slots: Vec<SlotDecl>,

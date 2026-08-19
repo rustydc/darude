@@ -133,8 +133,10 @@ provider gates its own surface on them (the forgejo bridge's
 
 ## Delivery: how a row becomes a live cap in a grain
 
-A grain receives caps in exactly one way: the **session handshake** on
-its `session.sock`. Image packaging swaps the rootfs, not the session
+A grain receives caps in exactly one way: **slot bindings over its
+registered ABI v2 connection** — the snapshot in the `registerGrain`
+response, plus best-effort `slotBound` diffs while it stays registered
+(docs/grain-abi-v2.md). Image packaging swaps the rootfs, not the grain
 ABI. The flow, for a slot-routed cap:
 
 ```mermaid
@@ -149,9 +151,8 @@ sequenceDiagram
     P->>B: grant row (subject=@coder, parent=caller's cap)
     Note over P: target is an agent → deliver to bound grains
     P->>B: grant row (subject=workspace, logical=repos,<br/>parent=@coder's share, offerer=@coder)
-    P->>W: evict session + re-handshake
     Note over P,W: resolver walks workspace's cap rows,<br/>mints one caretaker per row
-    P->>W: SessionRequires { repos: [(label, caretaker)] }
+    P->>W: slotBound(repos, label, caretaker)<br/>(or the snapshot at the next registerGrain)
     W->>W: serve git shim :9419, pre-clone ~/repos/<label>
     W->>P: git push → caretaker (sever-check + audit)
     P->>F: forgejo.v1 gitRpc on session dialed as @coder,<br/>rights = the GRANT's rights
@@ -161,10 +162,10 @@ The mechanics (`rpc/session_pool.rs`,
 `supervisor/resolvers.rs::SupervisorRequiresResolver`):
 
 - **The broker row IS the delivery** for slot binds — no accept call.
-  The offer path writes the row, then best-effort evicts the target's
-  session and re-opens it so the grain's factory re-runs with the new
-  binding set. A durable grant that misses the nudge is picked up at the
-  next natural handshake.
+  The offer path writes the row, then best-effort pushes a `slotBound`
+  diff to the registered grain (waking an unregistered target first so
+  the push lands). A durable grant that misses the diff is picked up in
+  the snapshot at the grain's next registration.
 - The resolver walks `capabilities` rows for the grain (subject), skips
   rows whose `logical` the manifest no longer declares, skips rows
   failing rights coverage, and mints a session-bound caretaker per row.
@@ -177,11 +178,12 @@ The mechanics (`rpc/session_pool.rs`,
   (powerbox/agent deliveries), else the session's own principal. This is
   why a push from the workspace reaches Forgejo *as `@coder`*: the cap
   carries its actor.
-- Each handshake's requires set is **complete — replace, don't append**
-  (`runtime/src/sessions.rs`). Corollary: never dial a grain's
-  `session.sock` with an empty requires set "just to call provides";
-  you'd wipe its bindings. Drive grains through the console
-  (`POST /api/grain/:id/invoke`), which goes through a caretaker.
+- Each registration's slot snapshot is **complete — replace, don't
+  append** (`runtime/src/sessions.rs`): a re-registration after
+  hibernation converges on the platform's current truth, squaring away
+  any drift the best-effort diffs left. Drive grains through the
+  console (`POST /api/grain/:id/invoke`), which goes through a
+  caretaker.
 - Accept-channel caps (the chat's tools) arrive differently: the wrapped
   cap is pushed through the receiver's `accept_cap.v1` with the label
   and schema; receivers dedup on `(source, interface)`.

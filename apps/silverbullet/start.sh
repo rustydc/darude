@@ -30,7 +30,8 @@ mkdir -p "$SPACE_DIR"
 # sandbox would contain it, but grains don't get ambient shell at all.
 export SB_SHELL_BACKEND=off
 
-# capnp sidecar (silverbullet.v1): serves session.sock, translating
+# capnp sidecar (silverbullet.v1): registers over $DARUDE_PLATFORM_SOCKET
+# (registration = readiness), translating
 # page/file calls to the /.fs API on 127.0.0.1:3000. Optional — the
 # HTTP UI works without it; we just don't vend the capnp surface. It
 # connects lazily, so order doesn't matter.

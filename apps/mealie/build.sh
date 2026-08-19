@@ -73,8 +73,8 @@ echo "build: done ($(du -h "$OUT" | cut -f1), $DIGEST)."
 
 # Build the sealed state template at PACKAGE TIME (docs/grain-templates.md):
 # boot the grain once from the just-staged img.tar, let the Alembic migration
-# chain + default-admin seed run (readiness = the bridge binding session.sock,
-# LAST), seal state/ as ./template/. Ships with the package and is cloned into
+# chain + default-admin seed run (readiness = the bridge's registerGrain call,
+# made LAST), seal state/ as ./template/. Ships with the package and is cloned into
 # every instance at create — the runtime never builds it. Mealie's JWT-signing
 # key is never in the seal: start.sh points DATA_DIR/.secret at a run/ file,
 # and run/ is never sealed. Needs the platformd binary + runsc.

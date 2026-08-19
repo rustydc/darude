@@ -65,10 +65,10 @@ The **caretaker** layer (`crates/platformd/src/rpc`) is the live half of
 the membrane. Every capability a grain holds against another grain is, in
 fact, a `GenericCaretaker` wrapping a `LazyProvider`. The caretaker
 intercepts each call to check severance, write an audit row, and forward to
-the upstream; it also intercepts a few interface-agnostic methods —
-`Persistent.save()` mints a SturdyRef, `Taggable.withTag()` mints a tagged
-child capability — so those work uniformly on any wrapped interface without
-per-interface code. The `LazyProvider` underneath holds only identity
+the upstream; it also intercepts the membrane-implemented `cap.v1` methods
+— `Cap.save()` mints a SturdyRef, `Cap.attenuate()` mints a narrowed,
+tagged child capability — so those work uniformly on any wrapped interface
+without per-interface code. The `LazyProvider` underneath holds only identity
 (provider grain id, interface name, optional sub-object blob) plus a
 session binding, never a baked-in connection; on every call it re-resolves
 through the session pool, which transparently wakes the provider if it has
@@ -88,12 +88,14 @@ cap.
 ## Grains: the applications
 
 A grain is one application instance — per-user, sandboxed, and ordinarily
-asleep. Grains are described by a manifest that declares what each grain
-`provides` (interfaces it serves), what it `requires` (interfaces it needs,
-which platformd supplies as caps — a singular binding, or a `many: true`
-slot holding 0..N typed caps of one interface, grown at runtime by
-powerbox offers routed into it), its runtime (always `image` — one OCI
-image), its HTTP routes, and its hibernation policy.
+asleep. Grains are described by a manifest that declares the grain's capnp
+surface (`api:` and friends — the served interfaces themselves are claimed
+at registration via `GrainCtl.announce`), the platform-synthesized caps it
+`requires` (self, spawner, …), its runtime (always `image` — one OCI
+image), its HTTP routes, and its hibernation policy. Slots — the typed
+purposes other grains' caps are offered into, singular or `many:`, grown
+at runtime by powerbox offers routed into them — are declared by the
+grain's own code at registration, not in the manifest.
 Grains are mutually distrusting and isolated: the OCI bundle
 (`crates/sandbox`) gives each one its own mount, pid and user namespaces —
 run by `runsc` (gVisor, the default) or `crun` (host kernel, by admin
@@ -101,14 +103,21 @@ grant) — and `egress: false` means an empty network namespace, so a
 no-egress grain physically cannot reach the network: isolation by
 construction, not by policy check.
 
-Every grain speaks exactly one protocol to platformd: the
-**SessionBootstrap** handshake, served on the grain's `session.sock`.
-platformd dials once per `(principal, rights)` tuple; the grain returns the
-`provides` caps scoped to that session and receives its `requires` caps
-pre-bound to the same principal, so the grain's own outgoing calls
-auto-attribute to the right user. Per-session state (cursors, identity)
-lives on the per-session server objects the grain builds in response to the
-handshake — two users of the same grain get two connections and two
+Every grain speaks exactly one bootstrap protocol to platformd: the ABI v2
+**dial-in registration** (`docs/grain-abi-v2.md`). The supervisor binds a
+per-grain `platform.sock` into the grain's run dir before spawning it;
+when — and only when — its initialization is done, the grain dials that
+socket and calls `Bootstrap.registerGrain`. **The register call arriving
+is readiness** — no socket polling, no ready-file. The response carries
+the grain's `GrainCtl` (for announcing served interfaces and declaring
+slots) plus a snapshot of its current slot wiring; later wiring changes
+arrive as `slotBound`/`slotRevoked` diffs on the same connection, and a
+re-registration after hibernation carries a fresh snapshot. Sessions are
+objects, not connections: platformd calls `initSession` once per
+`(principal, rights)` tuple over the registered connection and pulls
+interfaces from the returned session with `Session.get`. Per-session
+state (cursors, identity) lives on the per-session server objects the
+grain builds in `initSession` — two users of the same grain get two
 independent object trees, with no shared state to race. A grain's
 authority is exactly the union of what it can serve and the caps it was
 handed; it has no other reach.

@@ -31,15 +31,20 @@ A grain is one sandboxed process tree plus three contracts:
   identity* (§4). Declaring `port:` in the manifest instead makes the
   platform bridge the socket to your TCP port for you.
 - **Capability surface** (optional but what makes a grain
-  agent-usable) — a capnp interface served on
-  `$DARUDE_SESSION_SOCKET` (§5). **Readiness = this socket binding**
-  (or `http.sock` for bridge-less grains), so serve it last, after
-  everything it depends on is actually up.
+  agent-usable) — a capnp interface registered by dialing
+  `$DARUDE_PLATFORM_SOCKET` and calling `Bootstrap.registerGrain`
+  (§5). **Readiness = the register call arriving** (for HTTP-only
+  grains with no capnp surface, `http.sock` binding is the gate), so
+  register last, after everything the surface depends on is actually
+  up.
 
 Environment a grain can rely on: `DARUDE_STATE_DIR`,
-`DARUDE_SESSION_SOCKET`, `DARUDE_HTTP_SOCKET`, `DARUDE_INSTANCE_ID`,
-`DARUDE_GRAIN_HOST` / `DARUDE_GRAIN_URL` (its public origin), and —
-egress grains only — `HTTPS_PROXY` (§6). Everything else in the
+`DARUDE_RUN_DIR` (the ephemeral run dir for sockets and derived
+secrets — never templated, never cloned), `DARUDE_INSTANCE_ID`,
+`DARUDE_HTTP_SOCKET` (when the manifest has an HTTP surface),
+`DARUDE_PLATFORM_SOCKET` (when it has a capnp surface),
+`DARUDE_GRAIN_HOST` / `DARUDE_GRAIN_URL` (its public origin, when
+routed), and — egress grains only — `HTTPS_PROXY` (§6). Everything else in the
 image's env is yours to define; image grains get the *platform's*
 manifest `command` env, not the image's baked `ENV` (restate what you
 need in `start.sh` — mealie's does).
@@ -112,15 +117,16 @@ its own). Worked example and full rules: `grain-templates.md`.
 
 ## 3. Readiness
 
-- The gate is `session.sock` (bridge grains) or `http.sock`. Bind it
-  **last** — after migrations, after the upstream app answers, after
-  the bridge can actually serve a session. A socket that binds early
-  makes the platform proxy requests into a half-booted app.
+- The gate is `registerGrain` (bridge grains) or `http.sock` (grains
+  with no capnp surface). Register **last** — after migrations, after
+  the upstream app answers, after the bridge can actually serve a
+  session. A grain that registers early makes the platform proxy
+  requests into a half-booted app.
 - Set `ready_secs` with a cold-cache margin. Measured live: a mealie
   template *wake* under gVisor took ~35s warm and **~125s** on a
   cold-cache host. The supervisor now treats a missed gate as an
-  alert, not a verdict (the grain is still promoted when the socket
-  appears late), but everything queued on readiness — powerbox
+  alert, not a verdict (the grain is still promoted when registration
+  arrives late), but everything queued on readiness — powerbox
   replay, HTTP wake — stalls until then. Budget 2–4× your warm
   number.
 - Hibernation (`hibernate.idle_secs`) is not opt-in polish; the shell
@@ -157,52 +163,60 @@ Two hard-won notes on the public/single-account models:
 ## 5. The bridge: sessions, schemas, rights
 
 The capnp bridge is what makes your grain a *tool* and not just a
-website. Serve sessions with `darude_runtime::sessions::serve_sessions`;
-per session you get a `SessionContext` (principal, rights, restored
-durable caps) and return `SessionProvides`.
+website. Serve it with `darude_runtime::sessions::serve_sessions`
+(or `serve_grain` with a `GrainProfile` if you declare runtime
+slots): it dials `$DARUDE_PLATFORM_SOCKET` and registers — that
+register call is your readiness signal — and per session your factory
+gets a `SessionContext` (principal, rights, the slot-delivered
+`requires`) and returns `SessionProvides`
+(`platformd-rs/crates/apps/memos-bridge` is the worked example).
 
-- **Ship your schema in the handshake.**
+- **Ship your schema in the announce.**
   `SessionProvides::add_with_schema(name, cap, TYPE_ID, CGR_BYTES)`
   with the compiled CGR bytes `include_bytes!`d from your build.rs
-  output. This is how the platform *learns* `yourapp.v1` at runtime —
-  the powerbox can't offer, the agent can't introspect, and
+  output. Right after registration the runtime runs your factory once
+  (platform context) and `GrainCtl.announce`s each named provide —
+  this is how the platform *learns* `yourapp.v1` at runtime: the
+  powerbox can't offer, the agent can't introspect, and
   `docs/tool-calling-conventions.md` can't lower an interface the
-  registry never saw. No schema registered ⇒
-  `POST /api/powerbox/offer` fails with
-  `no schema registered for interface yourapp.v1`.
-- **Your first session opens ~400ms after ready, against a virgin
-  app.** The platform warms an owner session immediately at
-  readiness. If your session-open path depends on the app being
-  "used once" — hedgedoc's fixed note only exists after the first
-  HTTP visit, and its auto-create answers with a cookie-less 302 —
-  that first session fails, and with it the schema registration
-  above. Make session-open self-sufficient on a fresh instance
+  claims table never saw. No claim ⇒ `POST /api/powerbox/offer` fails
+  with `source grain <id> does not export interface yourapp.v1, and
+  has not announced serving it`.
+- **Your factory runs immediately at registration, against a virgin
+  app** — the announce pass above, and an eager `initSession` can
+  arrive the instant readiness lands. If your session-open path
+  depends on the app being "used once" — hedgedoc's fixed note only
+  exists after the first HTTP visit, and its auto-create answers with
+  a cookie-less 302 — those first runs fail, and with them the schema
+  claim above. Make session-open self-sufficient on a fresh instance
   (retry through the app's lazy-init, or do the init in start.sh).
 - **Enforce rights in the bridge.** `ctx.rights` carries the grant's
   rights verbatim; the read/write split is *yours* to enforce
   (`deny_if_readonly` in the mealie/hedgedoc bridges is the
-  pattern). The manifest's `provides:` comment should say exactly
+  pattern). The manifest's `rights:` comment should say exactly
   what each right unlocks — the launch dialog and share UI render
   from it.
 - **Sessions are ephemeral; grants are durable.** capnp references
-  die on restart/hibernate; the broker re-mints caretakers and
-  *replays* offered caps on wake (waking your grain first if it has
-  to). Anything you must re-deliver across wakes rides that replay —
-  never grain-side state. For "call me when something changes"
+  die on restart/hibernate; the grant *rows* are the truth, and your
+  next `registerGrain` gets the current slot snapshot re-minted from
+  them (waking your grain first if it has to). Anything you must
+  re-deliver across wakes rides that reconciliation — never
+  grain-side state. For "call me when something changes"
   across hibernation, implement `watch` per
   `platformd-rs/docs/durable-held-caps.md`, plus an idempotent
   `changesSince(cursor)` drain.
 - **Recreate keys are a compatibility surface.** Any cap your grain
-  vends may be eagerly `save()`d by the platform the moment it crosses
-  the membrane (docs/membrane-completion.md): your `Persistent.save()`
-  answer — the objectId your `restorable.restore()` rebuilds from — is
-  recorded durably and will be presented back after restarts,
-  hibernation, and package upgrades. Make keys stable *names*
-  (`pad:default`, `watch:<inbox>`), never memory addresses or
-  session-relative handles, and keep `restore(key)` working across
-  versions (version the key format if its shape changes). Refusing or
-  not implementing `save()` just leaves the cap ephemeral — the right
-  answer for genuinely session-bound objects (sinks, cursors).
+  vends may be eagerly probed for its recreate key by the platform the
+  moment it crosses the membrane (docs/membrane-completion.md): your
+  `Recreatable.key()` answer — the objectId your
+  `restorable.restore()` rebuilds from — is recorded durably and will
+  be presented back after restarts, hibernation, and package upgrades.
+  Make keys stable *names* (`pad:default`, `watch:<inbox>`), never
+  memory addresses or session-relative handles, and keep
+  `restore(key)` working across versions (version the key format if
+  its shape changes). Not implementing `Recreatable` just leaves the
+  cap ephemeral — the right answer for genuinely session-bound
+  objects (sinks, cursors).
 - Method-design conventions that keep the LLM lowering sane (flat
   requests, `updateMask` for partial updates, paging, schema-comment
   style — the comments ARE the tool descriptions the model reads, and
@@ -294,8 +308,8 @@ Boot matrix — all five, not just the first:
 Capability surface:
 
 - [ ] `POST /api/powerbox/offer` into a basic-chat succeeds right
-      after first ready (proves the handshake registered the schema
-      on a virgin instance).
+      after first ready (proves the registration-time announce claimed
+      the schema on a virgin instance).
 - [ ] The offered tools appear in the chat's `/api/tools` and a
       scripted `!tool` turn (llm-fake) dispatches one end-to-end.
 - [ ] A `read`-rights offer refuses every mutating method with a

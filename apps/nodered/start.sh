@@ -12,7 +12,8 @@
 #      X-Darude-Username + X-Darude-Permissions (passwordless, per-accessor
 #      read/write); the bridge's Admin API calls authenticate via the same
 #      handle header (full perms, bridge enforces read/write).
-#   3. nodered-bridge serves session.sock for capnp nodered.v1, stamping
+#   3. nodered-bridge registers the capnp nodered.v1 surface over
+#      $DARUDE_PLATFORM_SOCKET (registration = readiness), stamping
 #      the calling session's handle on every Admin API call.
 #   4. The editor UI is exposed via the static ingress bridge: the manifest
 #      declares `port: 1880`, so the platform binds $DARUDE_HTTP_SOCKET and

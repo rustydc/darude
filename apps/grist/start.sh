@@ -219,9 +219,9 @@ GRIST_PID=$!
 # Grist's slow cold boot. No socat, no /sbin/ip.
 #
 # http.sock is a pure DATA plane: the platform proxies it only while the
-# grain is Ready, and readiness is signalled by session.sock (the
-# grist-bridge, launched last in section 5 — AFTER the doc bootstrap in
-# section 4). So "ready" means "fully provisioned," readiness is also the
+# grain is Ready, and readiness is signalled by registration (the
+# grist-bridge's registerGrain call, launched last in section 5 — AFTER the
+# doc bootstrap in section 4). So "ready" means "fully provisioned," readiness is also the
 # template build's seal trigger, and there is no provisioning marker.
 # Deployment instances clone the sealed template, so they never
 # re-provision (section 4 finds the doc-id file and no-ops).
@@ -362,10 +362,10 @@ fi
 DOC_ID="$(cat "$DOC_ID_FILE")"
 
 # --- 5. launch grist-bridge ---
-# Launched LAST, after the doc bootstrap (section 4) — it binds
-# $DARUDE_SESSION_SOCKET (the grist.v1 / accept_cap.v1 capnp surface), so
-# session.sock appearing is the platform's readiness signal AND the
-# template build's seal trigger: "ready" means the home DB + doc are
+# Launched LAST, after the doc bootstrap (section 4) — it dials
+# $DARUDE_PLATFORM_SOCKET and registers (the grist.v1 / accept_cap.v1 capnp
+# surface), so its registerGrain call is the platform's readiness signal AND
+# the template build's seal trigger: "ready" means the home DB + doc are
 # fully provisioned. No separate marker file.
 if [ -x "$GRIST_BRIDGE" ]; then
   DARUDE_GRIST_DOC_ID="$DOC_ID" \
