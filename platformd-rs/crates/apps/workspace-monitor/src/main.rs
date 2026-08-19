@@ -21,7 +21,7 @@ use std::convert::Infallible;
 use std::rc::Rc;
 
 use anyhow::{anyhow, Result};
-use darude_runtime::sessions::{serve_sessions, SessionContext, SessionFactory, SessionProvides};
+use darude_runtime::sessions::{serve_grain, GrainProfile, SessionContext, SessionFactory, SessionProvides, SlotDecl};
 use darude_runtime::workspace_v1;
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
@@ -98,8 +98,20 @@ fn main() -> Result<()> {
             })
         });
         tokio::task::spawn_local(async move {
-            if let Err(e) = serve_sessions(factory).await {
-                tracing::warn!("workspace-monitor: serve_sessions ended: {e}");
+            let profile = GrainProfile {
+                // The monitored fleet — code-declared (the manifest
+                // exit); each workspace is offered in via the powerbox.
+                slots: vec![SlotDecl {
+                    name: "workspaces".into(),
+                    interface: "workspace.v1".into(),
+                    rights: vec!["observe".into()],
+                    many: true,
+                    doc: "workspace grains this monitor watches".into(),
+                }],
+                ..Default::default()
+            };
+            if let Err(e) = serve_grain(factory, profile).await {
+                tracing::warn!("workspace-monitor: serve_grain ended: {e}");
             }
         });
 

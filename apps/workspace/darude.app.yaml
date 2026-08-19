@@ -13,9 +13,9 @@
 # install-time wiring is gone).
 #
 # The grain entrypoint is workspace-init, which:
-#   - receives the bound forgejo.v1 caps via `requires: repos` (a `many`
-#     require) over serve_sessions — the only way caps reach a process in
-#     an image grain; image-packaging swaps the rootfs, not the session ABI,
+#   - receives the bound forgejo.v1 caps through its code-declared
+#     `repos` slot (a `many:` slot) — the only way caps reach a process
+#     in an image grain; image-packaging swaps the rootfs, not the ABI,
 #   - serves them as localhost git remotes on 127.0.0.1:9419, routed by
 #     `<name>` (no git credentials in the container — the cap is the
 #     authority), with discovery at /_darude/repos and in $DARUDE_REPOS,
@@ -91,22 +91,11 @@ requires:
   # The reflective self-discovery handle: the pull-first watch re-arm
   # re-derives saved-token Triggers via Self.restore (docs/self-discovery.md).
   self: { interface: self.v1, rights: [read] }
-  # The git connection(s). A `many` require: bind any number of forgejo
-  # grains (read → clone, write → push). Unbound by default — bind by
-  # hand or via the powerbox. workspace-init resolves each repo's
-  # canonical name (getRepo) and serves them at
+  # The git connections (`repos`, forgejo.v1 many:) are code-declared
+  # by workspace-init at registration (the manifest exit) and offered
+  # in via the powerbox — read → clone, read+write → push. Served at
   # http://127.0.0.1:9419/<owner>/<repo>.git, discoverable at
   # /_darude/repos and in $DARUDE_REPOS.
-  repos:
-    interface: forgejo.v1
-    many: true
-    # Declared rights are the MINIMUM a grant needs to bind (the
-    # supervisor skips grants missing a declared right); the grant's
-    # own rights ride through to the session untouched. Declare read
-    # only: a read-only cap binds and clones, a read+write cap still
-    # pushes. Declaring write here would make read-only repos
-    # unbindable, contradicting "read → clone" above.
-    rights: [read]
   # An optional mounted filesystem (docs/fs-caps.md): bind a platform
   # volume OR a grain-served fs.v1 (e.g. the remote-host sshfs provider)
   # and it appears at /mnt inside the shell — the agent reads and edits

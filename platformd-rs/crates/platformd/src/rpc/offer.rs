@@ -322,6 +322,25 @@ pub async fn offer_cap(
         broker.list_slot_claims(&target).unwrap_or_default(),
         &primary_iface,
     );
+    // Slots are code-declared (the manifest exit): a NEVER-registered
+    // target has no claims yet, so an offer racing its first boot (the
+    // launch-then-wire flow) would mis-route to the stash — or hard-fail
+    // an explicit slot pick — for want of rows that are milliseconds
+    // away. Wake it and await the registration (claims are recorded
+    // inside registerGrain, before readiness), then re-gather. A
+    // previously-run grain needs no wake: its claims persist.
+    if candidates.is_empty() && !matches!(params.slot.as_deref(), Some("")) {
+        if !sessions.is_v2(&target) {
+            if let Err(e) = sessions.get_or_open_platform(&target, &starter).await {
+                tracing::warn!(target = %target, "offer: wake for slot claims: {e}");
+            }
+        }
+        merge_slot_claims(
+            &mut candidates,
+            broker.list_slot_claims(&target).unwrap_or_default(),
+            &primary_iface,
+        );
+    }
     let chosen_slot = route_offer(
         params.slot.as_deref(),
         &candidates,

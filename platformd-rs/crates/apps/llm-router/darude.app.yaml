@@ -37,13 +37,10 @@ routes: []
 
 api: llm.chat.v1
 
-# The multi-binding provider slot. Legitimately empty at launch; the
-# powerbox binds providers at runtime.
 requires:
-  providers:
-    interface: llm.chat.v1
-    rights: [complete]
-    many: true
+  # The multi-binding `providers` slot is code-declared at
+  # registration (the manifest exit); the powerbox binds providers at
+  # runtime, and it is legitimately empty at launch.
   # The reflective self-discovery handle: initial bindings are pulled
   # from Self.held() (docs/self-discovery.md step 5).
   self: { interface: self.v1, rights: [read] }

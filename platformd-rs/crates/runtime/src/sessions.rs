@@ -464,6 +464,24 @@ pub async fn serve_grain_v2(
 
     let mut req = bootstrap.register_grain_request();
     req.get().set_grain(grain_client);
+    {
+        // The grain's needs-claims ride the register call itself (the
+        // manifest exit): the platform records them BEFORE readiness
+        // fires, so an offer that awaited this registration can route
+        // against the slots immediately — one sync point.
+        let mut decls = req.get().init_slot_decls(profile.slots.len() as u32);
+        for (i, s) in profile.slots.iter().enumerate() {
+            let mut d = decls.reborrow().get(i as u32);
+            d.set_name(&s.name);
+            d.set_interface(&s.interface);
+            d.set_many(s.many);
+            d.set_doc(&s.doc);
+            let mut r = d.init_rights(s.rights.len() as u32);
+            for (j, right) in s.rights.iter().enumerate() {
+                r.set(j as u32, right.as_str());
+            }
+        }
+    }
     let resp = req.send().promise.await.map_err(|e| anyhow!("registerGrain: {e}"))?;
     let r = resp.get()?;
     let ctl: grain_ctl::Client = r.get_ctl()?;
@@ -500,28 +518,6 @@ pub async fn serve_grain_v2(
             None
         };
         cb(principal);
-    }
-
-    // Declare the profile's runtime slots — the grain's needs-claims,
-    // mirroring the serves-claims announce below. Re-declaring on
-    // every registration upserts, which is exactly the reconciliation
-    // rows want.
-    for s in &profile.slots {
-        let mut req = ctl.declare_slot_request();
-        {
-            let mut d = req.get().init_slot();
-            d.set_name(&s.name);
-            d.set_interface(&s.interface);
-            d.set_many(s.many);
-            d.set_doc(&s.doc);
-            let mut r = d.init_rights(s.rights.len() as u32);
-            for (i, right) in s.rights.iter().enumerate() {
-                r.set(i as u32, right.as_str());
-            }
-        }
-        if let Err(e) = req.send().promise.await {
-            tracing::warn!(slot = %s.name, "grain v2: declareSlot: {e}");
-        }
     }
 
     // Auto-announce this grain's serves-claims: run the factory once

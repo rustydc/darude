@@ -109,10 +109,34 @@ impl bootstrap::Server for BootstrapImpl {
         params: bootstrap::RegisterGrainParams,
         mut results: bootstrap::RegisterGrainResults,
     ) -> Promise<(), capnp::Error> {
-        let grain_hook = {
+        let (grain_hook, slot_decls) = {
             let p = pry!(params.get());
             let g = pry!(p.get_grain());
-            capnp::capability::FromClientHook::into_client_hook(g)
+            // The grain's needs-claims, carried in the register call
+            // (the manifest exit) — decoded here, recorded below
+            // BEFORE readiness fires so an offer that awaited this
+            // registration can route against them immediately.
+            let mut decls: Vec<darude_broker::SlotClaim> = Vec::new();
+            for d in pry!(p.get_slot_decls()).iter() {
+                let name = pry!(pry!(d.get_name()).to_str()).to_string();
+                if name.is_empty() {
+                    continue;
+                }
+                let interface = pry!(pry!(d.get_interface()).to_str()).to_string();
+                let doc = pry!(pry!(d.get_doc()).to_str()).to_string();
+                let mut rights = Vec::new();
+                for r in pry!(d.get_rights()).iter() {
+                    rights.push(pry!(pry!(r).to_str()).to_string());
+                }
+                decls.push(darude_broker::SlotClaim {
+                    name,
+                    interface,
+                    rights,
+                    many: d.get_many(),
+                    doc,
+                });
+            }
+            (capnp::capability::FromClientHook::into_client_hook(g), decls)
         };
         let instance_id = self.instance_id.clone();
         let pool = self.pool.clone();
@@ -122,7 +146,16 @@ impl bootstrap::Server for BootstrapImpl {
         let mk_principal = self.mk_principal.clone();
         let my_gen = self.my_generation.clone();
         Promise::from_future(async move {
-            // Slot snapshot: the manifest requires, resolved for the
+            // Record the needs-claims first: readiness (below) is the
+            // signal offer routing awaits, so the claims must be rows
+            // by the time it fires.
+            for c in &slot_decls {
+                if let Err(e) = broker.record_slot_claim(&instance_id, c) {
+                    tracing::warn!(instance = %instance_id, slot = %c.name,
+                        "grain v2: register slot claim: {e}");
+                }
+            }
+            // Slot snapshot: the declared wiring, resolved for the
             // grain's own (anonymous) principal — v2 delivers wiring
             // once, at the sync point.
             let slots = resolver

@@ -16,7 +16,7 @@ use capnp::private::capability::ClientHook;
 use capnp_rpc::pry;
 use darude_monty_driver::{drive, CapSet, NamedBlob};
 use darude_runtime::code_exec_v1;
-use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::sessions::{serve_grain, GrainProfile, SessionContext, SessionProvides, SlotDecl};
 use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -220,9 +220,23 @@ fn main() -> Result<()> {
                 })
             });
         tracing::info!("code-exec: ready");
-        serve_sessions(factory)
-            .await
-            .map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
+        serve_grain(
+            factory,
+            GrainProfile {
+                // Outbound fetch for scripts — code-declared (the
+                // manifest exit), wired post-launch via the powerbox.
+                slots: vec![SlotDecl {
+                    name: "web".into(),
+                    interface: "web.fetch.v1".into(),
+                    rights: vec!["fetch".into()],
+                    many: false,
+                    doc: "the web.fetch backend scripts may call".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("serve_grain: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())

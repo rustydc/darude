@@ -16,11 +16,11 @@
 # is snapshotted, so nothing goes stale, and the rebind nudge has no
 # reason to exist for a v2 grain.
 #
-# v1 (session.capnp) and v2 run side by side, selected per grain by
-# `abi: 2` in the manifest: platformd binds platform.sock and sets
-# DARUDE_PLATFORM_SOCKET only for v2 grains, and the runtime's
-# serve_sessions helper dials-and-registers when the env var is
-# present, so most grains convert by manifest edit alone.
+# The v1 session ABI is retired (graveyard stage 3): `abi: 2` in the
+# manifest is what makes platformd bind platform.sock and set
+# DARUDE_PLATFORM_SOCKET, and any grain with a capnp surface must
+# declare it — the runtime's serve_grain refuses to run without the
+# env var.
 
 using P = import "principal.capnp";
 using C = import "cap-v1.capnp";
@@ -31,10 +31,17 @@ interface Bootstrap {
   # for claims; `principal` is null unless the manifest declares
   # `embodied: true` — identity is provisioned at birth, not wired.
   #
-  # Slots are the manifest requires bindings, each pre-resolved —
+  # `slotDecls` is the grain's needs-claims, carried IN the register
+  # call (the manifest exit: slots are code-declared, not manifest
+  # entries) and recorded BEFORE readiness fires — so anything that
+  # awaited this grain's registration can route offers against its
+  # slots without a second sync point. Upserted per registration;
+  # GrainCtl.declareSlot remains for slots grown later at runtime.
+  #
+  # Response `slots` are the wiring bindings, each pre-resolved —
   # rows projected once at the sync point. A re-registration (wake,
   # restart) replaces the previous one and carries fresh slots.
-  registerGrain @0 (grain :Grain)
+  registerGrain @0 (grain :Grain, slotDecls :List(SlotDecl))
       -> (ctl :GrainCtl, slots :List(SlotBinding), principal :Principal);
 }
 
@@ -159,8 +166,8 @@ struct SlotDecl {
 }
 
 # One wiring binding, as delivered at registration. `slot` is the
-# manifest requires logical; `label` distinguishes bindings of a
-# `many:` slot (== slot for singular ones).
+# declared slot name; `label` distinguishes bindings of a `many:`
+# slot (== slot for singular ones).
 struct SlotBinding {
   slot  @0 :Text;
   label @1 :Text;

@@ -3870,13 +3870,25 @@ fn main() -> Result<()> {
         let principal_cell = ctx.principal.clone();
         let ctx_for_slots = ctx.clone();
         let profile = darude_runtime::sessions::GrainProfile {
-            slots: vec![darude_runtime::sessions::SlotDecl {
-                name: "tools".into(),
-                interface: String::new(),
-                rights: Vec::new(),
-                many: true,
-                doc: "capabilities the agent may lower into model tools".into(),
-            }],
+            slots: vec![
+                // The model backend — the manifest exit: slots are
+                // code-declared at registration, wired post-launch
+                // through the powerbox.
+                darude_runtime::sessions::SlotDecl {
+                    name: "llm".into(),
+                    interface: "llm.chat.v1".into(),
+                    rights: vec!["complete".into()],
+                    many: false,
+                    doc: "the model backend this chat drives".into(),
+                },
+                darude_runtime::sessions::SlotDecl {
+                    name: "tools".into(),
+                    interface: String::new(),
+                    rights: Vec::new(),
+                    many: true,
+                    doc: "capabilities the agent may lower into model tools".into(),
+                },
+            ],
             on_registered: Some(Rc::new(move |principal| {
                 use capnp::capability::FromClientHook;
                 let hook = principal.map(|p| p.into_client_hook());

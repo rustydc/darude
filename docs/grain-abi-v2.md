@@ -581,10 +581,24 @@ Each corpse, with cause of death:
   resolver, `RequiredCap`, per-session re-push) — rows were already
   the truth; slots return as runtime declarations + snapshot + diffs,
   without the second projection.
-- **Slots in the manifest at all** — the code is the authority on its
-  own needs; static declarations drift, and runtime-grown slots
-  (plugin hosts) were foreclosed. `declareSlot` mirrors `announce`;
-  the manifest ends as pure sandbox structure.
+- **Slots in the manifest at all** — LANDED for provider slots: the
+  code is the authority on its own needs, declared as `SlotDecl`s
+  carried IN `registerGrain` (recorded before readiness fires, so an
+  offer that awaited a cold target's registration routes immediately;
+  `declareSlot` remains for slots grown later — plugin hosts). The
+  fleet's llm/web/providers/workspaces/repos slots moved into
+  `GrainProfile`; claims persist across hibernation, so routing never
+  wakes a previously-run grain. What legitimately stays in the
+  manifest is install-reviewed authority and sandbox structure:
+  platform-synth requires (self/spawner/notify/delegate — grants the
+  installer consents to), `net:` egress, and `mount:` slots (bind
+  mounts need pre-boot structure). Spawn slot deliveries land under
+  the spawner's asserted name pre-boot; the child's own declaration
+  binds them at registration, and the consumer-side pull enforces its
+  declared rights minimum. A launch-dialog picker for a never-run
+  package would need slot knowledge before first boot — deliberately
+  NOT solved by learning from the fleet; later, a package template
+  may record its registration info.
 - **The provides/exports lists and their reader** — replaced by
   `Session.get` pull + `announce`. Nothing snapshotted, nothing
   stale.

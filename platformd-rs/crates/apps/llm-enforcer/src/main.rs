@@ -15,7 +15,7 @@
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
+use darude_runtime::sessions::{serve_grain, GrainProfile, SessionContext, SessionProvides, SlotDecl};
 use darude_runtime::llm_chat_v1;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -294,9 +294,23 @@ fn main() -> Result<()> {
                 })
             });
         tracing::info!("enforcer: ready (budget={budget_tokens} tokens)");
-        serve_sessions(factory)
-            .await
-            .map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
+        serve_grain(
+            factory,
+            GrainProfile {
+                // The upstream model backend — code-declared (the
+                // manifest exit), wired post-launch via the powerbox.
+                slots: vec![SlotDecl {
+                    name: "llm".into(),
+                    interface: "llm.chat.v1".into(),
+                    rights: vec!["complete".into()],
+                    many: false,
+                    doc: "the upstream llm this enforcer fronts".into(),
+                }],
+                ..Default::default()
+            },
+        )
+        .await
+        .map_err(|e| anyhow::anyhow!("serve_grain: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())

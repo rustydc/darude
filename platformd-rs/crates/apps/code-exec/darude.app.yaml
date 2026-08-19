@@ -34,9 +34,8 @@ runtime:
 api: code.exec.v1
 
 requires:
-  web:
-    interface: web.fetch.v1
-    rights: [fetch]
+  # The `web` slot is code-declared at registration (the manifest
+  # exit) and wired post-launch via the powerbox.
   # The reflective self-discovery handle: initial bindings are pulled
   # from Self.held() (docs/self-discovery.md step 5).
   self: { interface: self.v1, rights: [read] }
