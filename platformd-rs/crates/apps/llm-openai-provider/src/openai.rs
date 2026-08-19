@@ -10,6 +10,7 @@
 // both flavors return the identical non-streamed shape and the
 // adapter's parsing is shared.
 
+use agent_core::http_retry::send_with_retry;
 use anyhow::{anyhow, Result};
 use futures::future::LocalBoxFuture;
 use futures::StreamExt;
@@ -51,22 +52,9 @@ pub async fn list_models(client: &reqwest::Client, api_key: &str) -> Result<Vec<
 /// POST `body` and return the parsed JSON response. Rejects on a
 /// non-2xx status with the status + a prefix of the body.
 pub async fn post(client: &reqwest::Client, api_key: &str, body: &Value) -> Result<Value> {
-    let res = client
-        .post(ENDPOINT)
-        .bearer_auth(api_key)
-        .json(body)
-        .send()
-        .await
-        .map_err(|e| anyhow!("openai request: {e}"))?;
-    if !res.status().is_success() {
-        let status = res.status();
-        let text = res.text().await.unwrap_or_default();
-        return Err(anyhow!(
-            "openai {}: {}",
-            status,
-            text.chars().take(500).collect::<String>()
-        ));
-    }
+    let res =
+        send_with_retry("openai", || client.post(ENDPOINT).bearer_auth(api_key).json(body))
+            .await?;
     let j: Value = res.json().await.map_err(|e| anyhow!("openai parse: {e}"))?;
     finished_response(j)
 }
@@ -81,22 +69,11 @@ pub async fn post_stream(
     body: &Value,
     mut on_chunk: impl FnMut(String) -> LocalBoxFuture<'static, Result<()>>,
 ) -> Result<Value> {
-    let res = client
-        .post(ENDPOINT)
-        .bearer_auth(api_key)
-        .json(body)
-        .send()
-        .await
-        .map_err(|e| anyhow!("openai request: {e}"))?;
-    if !res.status().is_success() {
-        let status = res.status();
-        let text = res.text().await.unwrap_or_default();
-        return Err(anyhow!(
-            "openai {}: {}",
-            status,
-            text.chars().take(500).collect::<String>()
-        ));
-    }
+    // Retries cover request establishment only; once the stream has
+    // begun, an error mid-stream propagates (no partial replay).
+    let res =
+        send_with_retry("openai", || client.post(ENDPOINT).bearer_auth(api_key).json(body))
+            .await?;
 
     let mut final_response: Option<Value> = None;
 

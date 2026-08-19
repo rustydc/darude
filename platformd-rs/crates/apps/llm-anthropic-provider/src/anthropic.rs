@@ -4,6 +4,7 @@
 // `content` block array + `usage`), so the adapter's response parsing
 // is identical for both — same trick openai.rs uses.
 
+use agent_core::http_retry::send_with_retry;
 use anyhow::{anyhow, Result};
 use futures::future::LocalBoxFuture;
 use futures::StreamExt;
@@ -71,15 +72,7 @@ pub async fn post(
     body: &Value,
     beta: Option<&str>,
 ) -> Result<Value> {
-    let res = request(client, api_key, body, beta)
-        .send()
-        .await
-        .map_err(|e| anyhow!("anthropic request: {e}"))?;
-    if !res.status().is_success() {
-        let status = res.status();
-        let text = res.text().await.unwrap_or_default();
-        return Err(anyhow!("anthropic {}: {}", status, text.chars().take(500).collect::<String>()));
-    }
+    let res = send_with_retry("anthropic", || request(client, api_key, body, beta)).await?;
     res.json::<Value>().await.map_err(|e| anyhow!("anthropic parse: {e}"))
 }
 
@@ -93,15 +86,9 @@ pub async fn post_stream(
     beta: Option<&str>,
     mut on_chunk: impl FnMut(String) -> LocalBoxFuture<'static, Result<()>>,
 ) -> Result<Value> {
-    let res = request(client, api_key, body, beta)
-        .send()
-        .await
-        .map_err(|e| anyhow!("anthropic request: {e}"))?;
-    if !res.status().is_success() {
-        let status = res.status();
-        let text = res.text().await.unwrap_or_default();
-        return Err(anyhow!("anthropic {}: {}", status, text.chars().take(500).collect::<String>()));
-    }
+    // Retries cover request establishment only; once the stream has
+    // begun, an error mid-stream propagates (no partial replay).
+    let res = send_with_retry("anthropic", || request(client, api_key, body, beta)).await?;
 
     // Content blocks accumulate by index; text blocks stream, tool_use
     // blocks collect their input JSON fragments.

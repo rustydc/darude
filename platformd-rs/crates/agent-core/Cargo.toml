@@ -17,6 +17,14 @@ anyhow.workspace = true
 tracing.workspace = true
 serde_json.workspace = true
 futures.workspace = true
+# http-retry only — the LLM providers' shared transient-failure
+# backoff. Kept behind a feature so the non-HTTP consumers (basic-chat,
+# llm-router, llm-fake) don't pull an HTTP stack.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json", "stream"], optional = true }
+tokio = { workspace = true, optional = true }
+
+[features]
+http-retry = ["dep:reqwest", "dep:tokio"]
 
 [dev-dependencies]
 capnp-rpc.workspace = true
