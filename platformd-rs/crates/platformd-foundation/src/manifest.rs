@@ -321,9 +321,20 @@ pub enum Requirement {
 }
 
 // Serde shapes for the typed pass. `requires` is decoded separately
-// (manually) because it's heterogeneous, so it's absent here.
+// (manually) because it's heterogeneous — the field below only claims
+// the key so deny_unknown_fields accepts it. Unknown top-level keys
+// are a hard parse error for the same reason `Hooks` makes them one:
+// a typo'd (or imagined) key must fail at install, not silently no-op
+// — a manifest once shipped a whole `secrets:` block the platform
+// never read.
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct RawManifest {
+    /// Claimed for deny_unknown_fields only; decode_requires reads the
+    /// raw YAML node.
+    #[serde(default)]
+    #[allow(dead_code)]
+    requires: Option<serde_yaml::Value>,
     id: String,
     name: String,
     version: String,
@@ -1230,6 +1241,14 @@ caps: [{caps}]
     fn unknown_hook_key_is_a_parse_error() {
         let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: image, image: darude.local/t, command: [\"./x\"] }\nhooks: { accept_capz: true }\n";
         assert!(parse(yaml).is_err(), "typo'd hook must fail at parse");
+    }
+
+    #[test]
+    fn unknown_top_level_key_is_a_parse_error() {
+        let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: image, image: darude.local/t, command: [\"./x\"] }\nsecrets: [{ id: t }]\n";
+        assert!(parse(yaml).is_err(), "unknown top-level key must fail at parse");
+        let yaml = "id: x\nname: X\nversion: \"0\"\nruntime: { type: image, image: darude.local/t, command: [\"./x\"] }\nready_sec: 60\n";
+        assert!(parse(yaml).is_err(), "typo'd top-level key must fail at parse");
     }
 
     #[test]
