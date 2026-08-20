@@ -19,11 +19,11 @@ use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::web_fetch_v1;
 use std::rc::Rc;
 
-/// Default + hard cap on returned *text* body bytes. Keeps one big
-/// page from blowing the model's context window. A request's maxBytes
-/// can lower this but not raise it past the hard ceiling.
-const DEFAULT_MAX_BYTES: usize = 64 * 1024;
-const HARD_MAX_BYTES: usize = 1024 * 1024;
+/// Default + ceiling on returned *text* body bytes. Keeps one big page
+/// from blowing the model's context window. A request's maxBytes can
+/// lower the default but not raise it past the ceiling.
+const DEFAULT_TEXT_BYTES: usize = 64 * 1024;
+const MAX_TEXT_BYTES: usize = 1024 * 1024;
 
 /// Cap on a binary (image/PDF) response, which rides the `blob` field
 /// whole rather than being truncated. Deliberately the agent loop's
@@ -32,10 +32,10 @@ const HARD_MAX_BYTES: usize = 1024 * 1024;
 /// this grain rejects exactly what could not have been viewed — no
 /// band of images the loop would render fine but the fetch declines.
 ///
-/// Separate from HARD_MAX_BYTES because the two bound different
-/// things: text competes for context (where 1 MiB is already far past
-/// the 32 KiB the loop inlines), while a blob is named by a ref and
-/// costs context only when viewed.
+/// Separate from MAX_TEXT_BYTES, and larger, because the two bound
+/// different things: text competes for context (where 1 MiB is already
+/// far past the 32 KiB the loop inlines), while a blob is named by a
+/// ref and costs context only when viewed.
 const MAX_BLOB_BYTES: usize = 4 * 1024 * 1024;
 const FETCH_TIMEOUT_SECS: u64 = 20;
 
@@ -53,9 +53,9 @@ impl web_fetch_v1::Server for WebFetch {
         let url = pry!(pry!(req.get_url()).to_str()).to_string();
         let requested = req.get_max_bytes() as usize;
         let max_bytes = if requested == 0 {
-            DEFAULT_MAX_BYTES
+            DEFAULT_TEXT_BYTES
         } else {
-            requested.min(HARD_MAX_BYTES)
+            requested.min(MAX_TEXT_BYTES)
         };
         let client = self.client.clone();
 
@@ -294,10 +294,10 @@ mod tests {
     fn binary_under_the_blob_cap_returns_a_blob() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        // Over HARD_MAX_BYTES (the text ceiling), under MAX_BLOB_BYTES:
-        // the whole point of splitting the two constants.
+        // Over MAX_TEXT_BYTES, under MAX_BLOB_BYTES: the whole point of
+        // splitting the two constants.
         let png = vec![0x89u8; 2 * 1024 * 1024];
-        assert!(png.len() > HARD_MAX_BYTES && png.len() < MAX_BLOB_BYTES);
+        assert!(png.len() > MAX_TEXT_BYTES && png.len() < MAX_BLOB_BYTES);
 
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
