@@ -1488,15 +1488,15 @@ fn floor_char_boundary(s: &str, mut i: usize) -> usize {
 /// the model's context as its own tool call, so there is nothing to
 /// inline and nothing for `blob_forget` to blank.
 fn builtin_blob_create(st: &mut AgentState, args: &Value) -> Value {
+    // Empty `text` is a real payload — writeFile(path, it) is how you
+    // make a .gitkeep or truncate a file — and stays one all the way
+    // out: params resolve from the registry straight into the capnp
+    // struct, so the provider-side blank filter (which exists for
+    // forgotten conversation blobs) never sees it. A missing `text` is
+    // a malformed call, which is a different thing.
     let Some(text) = args.get("text").and_then(Value::as_str) else {
         return json!({ "error": "blob_create needs `text` (the payload's content)" });
     };
-    // An empty payload is indistinguishable from an unset Blob field or
-    // a forgotten one (both are empty `data`), and providers skip those
-    // at render time — so it would vanish rather than arrive.
-    if text.is_empty() {
-        return json!({ "error": "blob_create needs non-empty `text`" });
-    }
     let requested = args.get("mimeType").and_then(Value::as_str).unwrap_or("").trim();
     let mime = if requested.is_empty() { "text/plain" } else { requested };
     let normalized = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
@@ -2386,6 +2386,21 @@ mod tests {
         assert!(fields.iter().any(|(k, v)| k == "data" && v == &IValue::Data(vec![7, 8])));
         // An unknown ref drops the field rather than sending garbage.
         assert!(json_to_field_value(&json!("blob://999"), blob_type, &st).is_none());
+
+        // An empty payload resolves like any other: it reaches the
+        // grain as a real (empty) Blob — writeFile of it makes an empty
+        // file — rather than being mistaken for an absent argument.
+        let empty = register_blob(
+            &mut st,
+            Part::Blob {
+                mime_type: "text/plain".into(),
+                file_name: ".gitkeep".into(),
+                data: vec![],
+            },
+        );
+        let v = json_to_field_value(&json!(empty), blob_type, &st).expect("resolved");
+        let IValue::Struct(fields) = v else { panic!("expected struct") };
+        assert!(fields.iter().any(|(k, v)| k == "data" && v == &IValue::Data(vec![])));
     }
 
     #[test]
@@ -2420,13 +2435,21 @@ mod tests {
         // the model must never transcribe bytes itself.
         let out = builtin_blob_create(&mut st, &json!({ "text": "x", "mimeType": "image/png" }));
         assert!(out["error"].as_str().unwrap().contains("code-execution"), "{out}");
-        // Empty text would be indistinguishable from an unset or
-        // forgotten payload (providers skip empty-data blobs).
-        let out = builtin_blob_create(&mut st, &json!({ "text": "" }));
-        assert!(out["error"].as_str().unwrap().contains("non-empty"), "{out}");
+        // A missing `text` is malformed; an EMPTY one is a real payload
+        // (writeFile of it makes an empty file), and survives as one —
+        // param resolution reads the registry directly, so the
+        // provider-side blank filter never applies.
         assert!(builtin_blob_create(&mut st, &json!({}))["error"].is_string());
-        // None of the refusals consumed an id.
-        assert_eq!(st.next_blob_id, 3);
+        let empty = builtin_blob_create(&mut st, &json!({ "text": "", "fileName": ".gitkeep" }));
+        let id = empty["blobRef"].as_str().expect("minted");
+        assert_eq!(empty["totalBytes"], 0);
+        assert!(matches!(
+            st.blob_registry.get(id),
+            Some(Part::Blob { data, .. }) if data.is_empty()
+        ));
+        // Only the refusals skipped an id: text/csv, hi, then .gitkeep.
+        assert_eq!(id, "blob://3");
+        assert_eq!(st.next_blob_id, 4);
     }
 
     /// Walk nested struct fields (lists step into their element type)

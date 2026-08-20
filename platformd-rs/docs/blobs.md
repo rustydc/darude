@@ -140,15 +140,23 @@ request's own state. Turns that only call builtins don't consume `max_steps`
   as the model's own tool call, so there is nothing to inline and no location
   to track.
 
-  Two refusals are load-bearing rather than defensive. **Non-text mime is
-  rejected**, pointing at code-exec instead: the design's whole premise is
-  that models don't carry bytes, and a base64/hex `encoding` param would be a
-  standing invitation to transcribe them — a hallucinated character mid-string
-  corrupts silently, with no error anywhere. Binary authorship stays with the
-  sandboxes, which return real bytes through `returnBlobs`. **Empty `text` is
-  rejected** because an empty-`data` Blob is exactly what an unset field and a
-  forgotten payload look like (invariant 3), and adapters skip those — the
-  blob would silently never arrive.
+  The one refusal is **non-text mime**, which points at code-exec instead:
+  the design's whole premise is that models don't carry bytes, and a
+  base64/hex `encoding` param would be a standing invitation to transcribe
+  them — a hallucinated character mid-string corrupts silently, with no error
+  anywhere. Binary authorship stays with the sandboxes, which return real
+  bytes through `returnBlobs`.
+
+  Empty `text` is *not* refused: it is a real payload, and `writeFile` of it
+  is how a `.gitkeep` gets made or a file gets truncated. It survives as one,
+  too — the blank-payload rules elsewhere don't reach it. `blob_is_blank`
+  (provider-side) filters forgotten blobs out of *conversation replay*, and a
+  `blob_create`d blob is ref-only, so it is never in the conversation to be
+  filtered; param resolution reads the registry straight into the capnp
+  struct, with no emptiness test on the way. What is genuinely asymmetric is
+  the *return* leg: `try_extract_blob` reads empty `data` as an unset field,
+  so an empty file read back arrives as `null` rather than as an empty blob.
+  That predates this tool and applies to any empty file however it was made.
 - **`blob_forget(ref)`** — the context-budget release valve, semantics above.
 - **`expand(handle)`** — lazy tool loading. When the granted caps lower to
   more than `DEFAULT_LAZY_TOOL_THRESHOLD` (24) tools, methods are parked in
