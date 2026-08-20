@@ -219,6 +219,27 @@ interface WorkspaceV1 {
     # Feed `data` to the process's stdin.
     write  @2 (data :Data) -> ();
 
+    # Close the process's stdin, delivering EOF — the final step after
+    # write(): a command that reads stdin to its end (sort, wc, cat >
+    # file) cannot finish until this is called. Idempotent; errors on a
+    # PTY process (write the Ctrl-D byte 0x04 there instead).
+    #
+    # Killing a read-to-EOF consumer to unblock it discards its work
+    # (sort emits nothing until EOF), which is why this exists. A later
+    # write() errors with "stdin closed". A PTY master genuinely has no
+    # half-close — closing it hangs up the whole terminal — hence the
+    # in-band refusal steering to the terminal-native VEOF byte at the
+    # start of a line. Requires 'control', same as write.
+    #
+    # exec() closes the child's stdin itself right after spawn: its
+    # Process cap is only handed back at completion or timeout, so no
+    # caller could ever have fed it, and an open stdin only makes
+    # stdin-readers hang the full timeout. Batch commands therefore run
+    # with `< /dev/null` semantics, and a write() on the handle exec
+    # returns after a timeout errors with "stdin closed". (Pipe-backed
+    # exec only; a PTY exec keeps its terminal open until exit.)
+    closeStdin @10 () -> ();
+
     # Resize the controlling terminal (PTY launches only; a no-op error on
     # a pipe-backed process).
     resize @3 (cols :UInt16, rows :UInt16) -> ();

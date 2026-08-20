@@ -207,6 +207,12 @@ impl workspace_v1::Server for WorkspaceV1Impl {
             // exec() is run-to-completion, so it stays on a live channel
             // (low latency; if you're awaiting it you're connected).
             let id = mgr.launch(spec).await.map_err(|e| Error::failed(e.to_string()))?;
+            // Same as the local grain: nothing can feed an exec'd stdin
+            // (the Process cap only comes back at completion/timeout),
+            // so close it for `< /dev/null` semantics instead of letting
+            // a read-to-EOF command hang the whole timeout. PTY execs
+            // refuse the close and keep their old behavior.
+            let _ = mgr.close_stdin(&id).await;
             let waited = tokio::time::timeout(
                 std::time::Duration::from_millis(timeout_ms as u64),
                 mgr.wait(&id),
@@ -567,6 +573,21 @@ impl workspace_v1::process::Server for ProcessImpl {
         let id = self.id.clone();
         Promise::from_future(async move {
             mgr.resize(&id, cols, rows).await.map_err(|e| Error::failed(e.to_string()))
+        })
+    }
+
+    fn close_stdin(
+        &mut self,
+        _params: workspace_v1::process::CloseStdinParams,
+        _results: workspace_v1::process::CloseStdinResults,
+    ) -> Promise<(), Error> {
+        if !self.allow_control {
+            return Promise::err(Error::failed("closeStdin requires 'control' rights".into()));
+        }
+        let mgr = self.mgr.clone();
+        let id = self.id.clone();
+        Promise::from_future(async move {
+            mgr.close_stdin(&id).await.map_err(|e| Error::failed(e.to_string()))
         })
     }
 

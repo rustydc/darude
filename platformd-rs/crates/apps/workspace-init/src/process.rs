@@ -413,6 +413,27 @@ impl ProcessManager {
         }
     }
 
+    /// Close the process's stdin so it sees EOF — the step a
+    /// read-to-EOF consumer (sort, wc, cat > file) is waiting on
+    /// before it can finish. Dropping the ChildStdin closes the pipe's
+    /// write end; idempotent, since closing what's already closed
+    /// changes nothing the child can observe. A PTY master has no
+    /// half-close (closing it hangs up the whole terminal), so PTY
+    /// launches error with the terminal-native alternative instead.
+    pub async fn close_stdin(&self, id: &str) -> Result<()> {
+        let h = self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))?;
+        match &h.stdin {
+            Stdin::Pipe(pipe) => {
+                pipe.lock().await.take();
+                Ok(())
+            }
+            Stdin::Pty(_) => Err(anyhow!(
+                "a PTY has no stdin close; send EOF by writing the VEOF byte 0x04 \
+                 (Ctrl-D) at the start of a line"
+            )),
+        }
+    }
+
     /// Send a signal to the process. No-op for an already-exited process;
     /// errors only on an unknown id.
     pub fn signal(&self, id: &str, sig: i32) -> Result<()> {
@@ -770,6 +791,45 @@ mod tests {
         mgr.signal(&id, libc::SIGTERM).unwrap();
         let exit = mgr.wait(&id).await.unwrap();
         assert_eq!(exit.signal, libc::SIGTERM);
+    }
+
+    #[tokio::test]
+    async fn close_stdin_delivers_eof_so_sort_can_finish() {
+        // sort is the canonical read-to-EOF consumer: it emits nothing
+        // until stdin closes, so this exercises exactly the step that
+        // was missing — without close_stdin, wait() here blocks forever.
+        let mgr = ProcessManager::new(std::env::temp_dir());
+        let id = mgr.launch(spec(&["sort"])).unwrap();
+        mgr.write(&id, b"banana\napple\n").await.unwrap();
+        let mut stream = mgr.subscribe(&id).unwrap();
+        mgr.close_stdin(&id).await.unwrap();
+        let exit = mgr.wait(&id).await.unwrap();
+        assert_eq!(exit.code, 0);
+        let got = read_until(&mut stream, "banana").await;
+        assert!(got.contains("apple\nbanana"), "got={got:?}");
+        // Idempotent: closing closed stdin is fine...
+        mgr.close_stdin(&id).await.unwrap();
+        // ...and a write after the close hits the (previously
+        // unreachable) closed-stdin error rather than a broken pipe.
+        let err = mgr.write(&id, b"late").await.unwrap_err().to_string();
+        assert!(err.contains("stdin closed"), "err={err}");
+    }
+
+    #[tokio::test]
+    async fn close_stdin_refuses_a_pty() {
+        // A PTY master has no half-close — closing it hangs up the whole
+        // terminal — so the refusal must point at the terminal-native
+        // EOF instead.
+        let mgr = ProcessManager::new(std::env::temp_dir());
+        let mut s = spec(&["cat"]);
+        s.pty = true;
+        s.cols = 80;
+        s.rows = 24;
+        let id = mgr.launch(s).unwrap();
+        let err = mgr.close_stdin(&id).await.unwrap_err().to_string();
+        assert!(err.contains("VEOF"), "err={err}");
+        mgr.signal(&id, libc::SIGKILL).unwrap();
+        let _ = mgr.wait(&id).await;
     }
 
     #[tokio::test]

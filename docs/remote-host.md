@@ -136,6 +136,7 @@ The method mapping, with the honest caveats:
 | `launch` (pty) / `exec` | live SSH exec/PTY channel; output → a local spool + broadcast tail (as workspace-init) |
 | `launch` (non-pty) | **detached**: `setsid` on the host, output → a host logfile; tracked by pid (see "Process lifetime") |
 | `write` / `resize` | channel stdin / window-change (live only; a detached proc has no stdin — clear error) |
+| `closeStdin` | channel EOF (live non-PTY; idempotent). Detached: no-op Ok — stdin was `/dev/null` from launch. PTY: in-band refusal, send the VEOF byte via `write` instead |
 | `signal` | live: SSH signal message; **detached: an exact `kill(2)`** on the host process group |
 | `readFile` / `readLines` / `writeFile` | SFTP, with an exec (`tail`/`cat`/`tee`) fallback for appliance sshds |
 | `search` / `glob` | remote `rg` when present, degrade to `grep -rn` / `find` |

@@ -131,6 +131,10 @@ struct LiveProc {
     pty: bool,
     /// The channel write half — stdin, signal, resize.
     write: AsyncMutex<russh::ChannelWriteHalf<client::Msg>>,
+    /// Set once close_stdin has sent the channel EOF, making the close
+    /// idempotent — russh would happily send CHANNEL_EOF twice, but
+    /// what a second one does is the server's guess, so don't.
+    stdin_eof: std::sync::atomic::AtomicBool,
     buffered: Arc<Mutex<Buffered>>,
     spool_path: PathBuf,
     exit_rx: watch::Receiver<Option<Exit>>,
@@ -378,6 +382,7 @@ impl RemoteManager {
             started_at: now_epoch(),
             pty: spec.pty,
             write: AsyncMutex::new(write_half),
+            stdin_eof: std::sync::atomic::AtomicBool::new(false),
             buffered,
             spool_path,
             exit_rx,
@@ -577,6 +582,32 @@ impl RemoteManager {
                 "stdin unavailable on a detached process — launch with pty for an \
                  interactive session"
             )),
+        }
+    }
+
+    /// Close a live process's stdin: send the SSH channel EOF, which the
+    /// remote sshd turns into a stdin close — the read-to-EOF consumer
+    /// (sort, wc, cat > file) finishes instead of hanging. Idempotent
+    /// via `stdin_eof`. PTY sessions refuse, like the local grain: a
+    /// terminal's EOF is the VEOF byte, not a channel event. Detached
+    /// processes launch with stdin on /dev/null, so theirs was closed
+    /// by construction — Ok, nothing to do.
+    pub async fn close_stdin(&self, id: &str) -> Result<()> {
+        match self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))? {
+            Proc::Live(h) => {
+                if h.pty {
+                    return Err(anyhow!(
+                        "a PTY has no stdin close; send EOF by writing the VEOF byte \
+                         0x04 (Ctrl-D) at the start of a line"
+                    ));
+                }
+                if h.stdin_eof.swap(true, Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let w = h.write.lock().await;
+                w.eof().await.map_err(|e| anyhow!("stdin eof: {e}"))
+            }
+            Proc::Detached(_) => Ok(()),
         }
     }
 

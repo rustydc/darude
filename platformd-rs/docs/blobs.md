@@ -293,6 +293,14 @@ The model isn't the only consumer — the user should see what the agent saw.
   byte-exact spool at any time, including mid-run — pull-style progress
   without a sink cap.
 
+  The input side is symmetric: `launch` + `Process.write` +
+  `Process.closeStdin` is a real pipe into a command (`sort`, `cat >
+  file`) — the close delivers the EOF a read-to-EOF consumer needs
+  before it can finish. exec() closes its child's stdin at spawn
+  (`< /dev/null` semantics): its Process cap only comes back at
+  completion or timeout, so nothing could ever have fed it, and an
+  open stdin only made stdin-readers hang the full timeout.
+
 Both are pure schema+grain work; the agent plumbing (param lowering, result
 extraction, UI delivery) engaged automatically.
 

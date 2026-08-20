@@ -242,6 +242,15 @@ impl workspace_v1::Server for WorkspaceV1Impl {
         let watches = self.watches.clone();
         let allow_control = self.allow_control;
         Promise::from_future(async move {
+            // exec's Process cap is only handed back at completion or
+            // timeout, so nothing could ever feed this stdin — leaving
+            // it open just makes a read-to-EOF command (sort, wc) hang
+            // the whole timeout. Close it now for `< /dev/null` batch
+            // semantics. Errors are deliberately dropped: a PTY exec
+            // refuses the close (a master has no half-close, and
+            // closing it would hang up the terminal mid-run), keeping
+            // its old behavior; an unknown id surfaces via wait().
+            let _ = mgr.close_stdin(&id).await;
             let waited = tokio::time::timeout(
                 std::time::Duration::from_millis(timeout_ms as u64),
                 mgr.wait(&id),
@@ -670,6 +679,21 @@ impl workspace_v1::process::Server for ProcessImpl {
         })
     }
 
+    fn close_stdin(
+        &mut self,
+        _params: workspace_v1::process::CloseStdinParams,
+        _results: workspace_v1::process::CloseStdinResults,
+    ) -> Promise<(), Error> {
+        if !self.allow_control {
+            return Promise::err(Error::failed("closeStdin requires 'control' rights".into()));
+        }
+        let mgr = self.mgr.clone();
+        let id = self.id.clone();
+        Promise::from_future(async move {
+            mgr.close_stdin(&id).await.map_err(|e| Error::failed(e.to_string()))
+        })
+    }
+
     fn resize(
         &mut self,
         params: workspace_v1::process::ResizeParams,
@@ -927,6 +951,42 @@ mod tests {
     // exec runs to completion and returns the exit status plus the FULL
     // output as a text blob — stderr included, nothing truncated — and
     // the exited process handle still serves output() pages.
+    #[tokio::test]
+    async fn exec_of_a_stdin_reader_returns_instead_of_hanging() {
+        // `wc -c` reads stdin to EOF. Before exec closed the child's
+        // stdin at spawn, this hung the full timeout and came back
+        // timedOut; now it gets `< /dev/null` semantics and finishes
+        // immediately, counting zero bytes.
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let mgr = ProcessManager::new(std::env::temp_dir());
+                let ws: workspace_v1::Client = capnp_rpc::new_client(WorkspaceV1Impl::new(
+                    mgr,
+                    "tester".into(),
+                    true,
+                    test_watches("exec-stdin"),
+                ));
+                let mut req = ws.exec_request();
+                {
+                    let mut r = req.get().init_req();
+                    let mut a = r.reborrow().init_argv(2);
+                    a.set(0, "wc");
+                    a.set(1, "-c");
+                }
+                // Bounded so a regression fails the assertions in 10s
+                // rather than stalling the suite for the 300s default.
+                req.get().set_timeout_ms(10_000);
+                let reply = req.send().promise.await.unwrap();
+                let r = reply.get().unwrap();
+                assert!(!r.get_timed_out(), "exec hung on an open stdin");
+                assert_eq!(r.get_exit().unwrap().get_code(), 0);
+                let blob = r.get_output().unwrap();
+                let text = std::str::from_utf8(blob.get_data().unwrap()).unwrap();
+                assert_eq!(text.trim(), "0", "output: {text:?}");
+            })
+            .await;
+    }
+
     #[tokio::test]
     async fn exec_returns_exit_and_complete_output() {
         tokio::task::LocalSet::new()
