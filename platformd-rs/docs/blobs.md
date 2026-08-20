@@ -192,8 +192,11 @@ let it pull? — is decided per payload:
 Constants (agent-core): `TEXT_INLINE_BYTES` = `TEXT_VIEW_DEFAULT_LIMIT` =
 32 KiB, `MAX_TOOL_BLOB_BYTES` = 4 MiB, `DEFAULT_LAZY_TOOL_THRESHOLD` = 24.
 Elsewhere: basic-chat caps uploads at 8 MiB × 8 attachments; workspace
-`readFile` caps at 16 MiB; mime is normalized (`split(';')`, lowercased)
-before any dispatch.
+`readFile` caps at 16 MiB; web-fetch caps a binary response at
+`MAX_TOOL_BLOB_BYTES` exactly, so it declines only what the loop would
+refuse to show anyway (its separate 1 MiB `maxBytes` ceiling bounds *text*
+bodies, which compete for context in a way a ref does not); mime is
+normalized (`split(';')`, lowercased) before any dispatch.
 
 ## Provider rendering
 

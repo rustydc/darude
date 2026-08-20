@@ -19,11 +19,24 @@ use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::web_fetch_v1;
 use std::rc::Rc;
 
-/// Default + hard cap on returned body bytes. Keeps one big page
-/// from blowing the model's context window. A request's maxBytes
+/// Default + hard cap on returned *text* body bytes. Keeps one big
+/// page from blowing the model's context window. A request's maxBytes
 /// can lower this but not raise it past the hard ceiling.
 const DEFAULT_MAX_BYTES: usize = 64 * 1024;
 const HARD_MAX_BYTES: usize = 1024 * 1024;
+
+/// Cap on a binary (image/PDF) response, which rides the `blob` field
+/// whole rather than being truncated. Deliberately the agent loop's
+/// MAX_TOOL_BLOB_BYTES: below it the loop shows the payload to the
+/// model, above it the loop refuses anyway, so matching the two means
+/// this grain rejects exactly what could not have been viewed — no
+/// band of images the loop would render fine but the fetch declines.
+///
+/// Separate from HARD_MAX_BYTES because the two bound different
+/// things: text competes for context (where 1 MiB is already far past
+/// the 32 KiB the loop inlines), while a blob is named by a ref and
+/// costs context only when viewed.
+const MAX_BLOB_BYTES: usize = 4 * 1024 * 1024;
 const FETCH_TIMEOUT_SECS: u64 = 20;
 
 struct WebFetch {
@@ -74,11 +87,11 @@ impl web_fetch_v1::Server for WebFetch {
                             Ok(bytes) => {
                                 resp.set_status(status);
                                 resp.set_content_type(&content_type);
-                                if bytes.len() > HARD_MAX_BYTES {
+                                if bytes.len() > MAX_BLOB_BYTES {
                                     resp.set_error(format!(
                                         "binary response of {} bytes exceeds the {} byte cap",
                                         bytes.len(),
-                                        HARD_MAX_BYTES,
+                                        MAX_BLOB_BYTES,
                                     ));
                                 } else {
                                     resp.set_error("");
@@ -269,6 +282,64 @@ mod tests {
             let r = resp.get().unwrap().get_resp().unwrap();
             assert_eq!(r.get_status(), 0);
             assert!(r.get_error().unwrap().to_str().unwrap().contains("http(s)"));
+        });
+    }
+
+    /// A binary response in the band the blob cap opened — bigger than
+    /// the text ceiling, smaller than MAX_BLOB_BYTES — comes back as a
+    /// populated blob rather than an in-band size error. This is the
+    /// range the agent loop would happily show the model, so a refusal
+    /// here would be the grain second-guessing a limit it doesn't own.
+    #[test]
+    fn binary_under_the_blob_cap_returns_a_blob() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        // Over HARD_MAX_BYTES (the text ceiling), under MAX_BLOB_BYTES:
+        // the whole point of splitting the two constants.
+        let png = vec![0x89u8; 2 * 1024 * 1024];
+        assert!(png.len() > HARD_MAX_BYTES && png.len() < MAX_BLOB_BYTES);
+
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let local = tokio::task::LocalSet::new();
+        local.block_on(&rt, async {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body = png.clone();
+            tokio::task::spawn_local(async move {
+                if let Ok((mut s, _)) = listener.accept().await {
+                    let mut buf = [0u8; 1024];
+                    let _ = s.read(&mut buf).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: image/png\r\nContent-Length: {}\r\n\
+                         Connection: close\r\n\r\n",
+                        body.len()
+                    );
+                    let _ = s.write_all(head.as_bytes()).await;
+                    let _ = s.write_all(&body).await;
+                    let _ = s.flush().await;
+                }
+            });
+
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(10))
+                .build()
+                .unwrap();
+            let cap: web_fetch_v1::Client = capnp_rpc::new_client(WebFetch { client });
+            let mut req = cap.fetch_request();
+            req.get().init_req().set_url(format!("http://{addr}/cat.png"));
+            let resp = req.send().promise.await.unwrap();
+            let r = resp.get().unwrap().get_resp().unwrap();
+
+            assert_eq!(r.get_error().unwrap().to_str().unwrap(), "");
+            assert_eq!(r.get_status(), 200);
+            let blob = r.get_blob().unwrap();
+            assert_eq!(blob.get_mime_type().unwrap().to_str().unwrap(), "image/png");
+            assert_eq!(blob.get_file_name().unwrap().to_str().unwrap(), "cat.png");
+            assert_eq!(blob.get_data().unwrap().len(), png.len());
+            // Binary rides `blob`, never the text body, and is never
+            // truncated — so `truncated` stays false at any size.
+            assert_eq!(r.get_body().unwrap().to_str().unwrap(), "");
+            assert!(!r.get_truncated());
         });
     }
 
