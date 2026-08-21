@@ -419,10 +419,12 @@ pub struct StepParams<'a> {
     pub model: &'a str,
     pub temperature: Option<f32>,
     pub max_output_tokens: Option<u32>,
-    /// "" = the provider/model's default behavior; else "low" /
-    /// "medium" / "high" (validated at the wire boundary). Adapters
-    /// map it to their vendor's reasoning knob and skip `temperature`
-    /// where the vendor rejects the combination.
+    /// "" (default: reasoning models reason — adaptive where asking
+    /// is free, server defaults elsewhere), "none" (explicitly off,
+    /// best-effort), or "low" / "medium" / "high" (validated at the
+    /// wire boundary). Adapters map tiers to their vendor's reasoning
+    /// knob and then skip `temperature`, which vendors reject
+    /// alongside explicit reasoning.
     pub reasoning_effort: &'a str,
     pub sink: Option<&'a text_writer::Client>,
 }
@@ -630,8 +632,8 @@ pub struct AgentInput {
     pub model: String,
     pub temperature: Option<f32>,
     pub max_output_tokens: Option<u32>,
-    /// "" (provider/model default) or "low" / "medium" / "high" —
-    /// see `StepParams::reasoning_effort`.
+    /// "" (default), "none", or "low" / "medium" / "high" — see
+    /// `StepParams::reasoning_effort`.
     pub reasoning_effort: String,
     pub max_steps: u32,
     /// Pre-registered blobs (id, payload): conversation attachments the
@@ -2180,9 +2182,10 @@ pub fn read_agent_request(req: llm_chat_v1::agent_request::Reader) -> capnp::Res
     // Validate at the wire boundary so a typo'd effort fails the call
     // loudly instead of being silently dropped by every adapter.
     let reasoning_effort = req.get_reasoning_effort()?.to_str()?.to_string();
-    if !matches!(reasoning_effort.as_str(), "" | "low" | "medium" | "high") {
+    if !matches!(reasoning_effort.as_str(), "" | "none" | "low" | "medium" | "high") {
         return Err(capnp::Error::failed(format!(
-            "unknown reasoningEffort {reasoning_effort:?} (expected \"\", \"low\", \"medium\", or \"high\")"
+            "unknown reasoningEffort {reasoning_effort:?} \
+             (expected \"\", \"none\", \"low\", \"medium\", or \"high\")"
         )));
     }
     Ok(AgentInput {
@@ -2579,8 +2582,10 @@ mod tests {
             let r = msg.get_root_as_reader::<llm_chat_v1::agent_request::Reader>().unwrap();
             read_agent_request(r)
         };
-        // The default (unset/empty) and the three tiers parse...
+        // The default (unset/empty), the off switch, and the tiers
+        // parse...
         assert_eq!(build("").unwrap().reasoning_effort, "");
+        assert_eq!(build("none").unwrap().reasoning_effort, "none");
         assert_eq!(build("low").unwrap().reasoning_effort, "low");
         assert_eq!(build("high").unwrap().reasoning_effort, "high");
         // ...and a typo fails the call at the wire boundary.

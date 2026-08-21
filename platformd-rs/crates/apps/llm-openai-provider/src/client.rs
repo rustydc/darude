@@ -67,12 +67,17 @@ impl ModelClient for OpenAIClient {
             if !tools.is_empty() || !deferred.is_empty() {
                 body["tool_choice"] = json!("auto");
             }
-            let reasoning = !reasoning_effort.is_empty() && supports_reasoning(model);
+            // Only explicit tiers ride the wire. "" defers to the
+            // server default (reasoning models reason on their own);
+            // "none" has nothing to map to — the o-series can't
+            // disable reasoning — so it degrades to the default too.
+            // Non-reasoning models (gpt-4o…) reject the param
+            // outright, so skip rather than fail the whole turn.
+            let tiered = matches!(reasoning_effort, "low" | "medium" | "high");
+            let reasoning = tiered && supports_reasoning(model);
             if reasoning {
                 body["reasoning"] = json!({ "effort": reasoning_effort });
-            } else if !reasoning_effort.is_empty() {
-                // Non-reasoning models (gpt-4o…) reject the param
-                // outright, so skip rather than fail the whole turn.
+            } else if tiered {
                 tracing::debug!("openai: {model} has no reasoning knob; effort ignored");
             }
             // Reasoning models reject sampling temperature; the

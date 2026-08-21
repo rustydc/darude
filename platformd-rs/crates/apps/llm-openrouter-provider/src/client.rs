@@ -60,16 +60,21 @@ impl ModelClient for OpenRouterClient {
                 body["tools"] = Value::Array(tool_arr);
                 body["tool_choice"] = json!("auto");
             }
-            let reasoning = !reasoning_effort.is_empty();
+            // OpenRouter's unified reasoning param: it normalizes the
+            // effort to each vendor's knob (a thinking budget for
+            // Anthropic models, effort for OpenAI, …) and ignores it
+            // on models with no reasoning support. "" defers to each
+            // model's own default; "none" is the unified off switch
+            // (best-effort — always-on reasoners ignore it).
+            let reasoning = matches!(reasoning_effort, "low" | "medium" | "high");
             if reasoning {
-                // OpenRouter's unified reasoning param: it normalizes
-                // the effort to each vendor's knob (a thinking budget
-                // for Anthropic models, effort for OpenAI, …) and
-                // ignores it on models with no reasoning support.
                 body["reasoning"] = json!({ "effort": reasoning_effort });
+            } else if reasoning_effort == "none" {
+                body["reasoning"] = json!({ "enabled": false });
             }
             // Reasoning and sampling temperature don't combine on
-            // several upstream vendors; the requested effort wins.
+            // several upstream vendors; an explicitly requested effort
+            // wins.
             if !reasoning {
                 if let Some(t) = temperature {
                     body["temperature"] = json!(t);
