@@ -90,11 +90,12 @@ First-party grains (`platformd-rs/crates/apps/`):
   history with auto-compaction; no egress, no LLM SDK. Doubles as the
   subagent body: it provides `subagent.v1` (`run(task)` over capnp), so
   a spawned copy is an assignable worker with a browsable transcript.
-- **llm-openai-provider** / **llm-anthropic-provider** — hold the API
-  key (entered via the grain's own web UI; it lives only in the grain's
-  private state, never seeded from the platform environment), have
-  egress, make the outbound call. The trust terminus: key + egress live
-  here and nowhere else.
+- **llm-openai-provider** / **llm-anthropic-provider** /
+  **llm-openrouter-provider** — hold the API key (entered via the
+  grain's own web UI; it lives only in the grain's private state, never
+  seeded from the platform environment), have egress, make the outbound
+  call. The trust terminus: key + egress live here and nowhere else.
+  The OpenRouter grain opens many vendors' models behind one key.
 - **llm-enforcer** — no secret, no egress; *provides and consumes*
   `llm.chat.v1`; tracks tokens / enforces a token budget (a hard
   ceiling, read per-instance from `init.dat` or `DARUDE_BUDGET_TOKENS`).
