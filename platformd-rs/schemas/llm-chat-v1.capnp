@@ -164,6 +164,24 @@ interface LlmChatV1 {
     # handles were expanded from the step trace (a toolResult step
     # with toolName "expand").
     expandedHandles @7 :List(Text);
+
+    # Reasoning depth: "" (the default — reasoning models reason at
+    # the vendor's own depth), "none" (explicitly off, best-effort),
+    # or a tier "low" / "medium" / "high".
+    #
+    # The default means reasoning-capable models reason: providers
+    # enable adaptive thinking where asking is free (Anthropic 4.6+,
+    # unless the caller set a temperature — the knobs conflict there)
+    # and defer to server defaults elsewhere (OpenAI reasoning models
+    # are on by default). Models that would need a fixed thinking
+    # budget (older Claude) stay off unless a tier is set. "none" maps
+    # to the vendor's off switch where one exists and is ignored on
+    # models that always reason (Fable, o-series). A tier maps to the
+    # vendor's knob (Anthropic thinking + effort or budget_tokens;
+    # OpenAI/OpenRouter reasoning.effort) and disables `temperature`,
+    # which vendors reject alongside explicit reasoning. Relays
+    # (enforcer, router) pass the field through untouched.
+    reasoningEffort @8 :Text;
   }
 
   struct AgentResponse {

@@ -15,7 +15,8 @@
 #   - umoci — unpacks OCI images for the `runtime: image` packaging
 #     (skopeo pulls, umoci unpacks) — release binary into /usr/local/bin.
 #   - Rust via rustup, then `rustup show` to pin whatever the
-#     workspace's rust-toolchain.toml asks for.
+#     workspace's rust-toolchain.toml asks for (+ the musl target
+#     and clippy on that pinned toolchain).
 #   - The real `yarn` (the JS package manager) via corepack —
 #     NOT Ubuntu's `yarn` package, which is cmdtest's shell-test
 #     tool and collides on the name. If cmdtest yarn is detected
@@ -328,6 +329,13 @@ note "rustc:  $(rustc --version)"
 ( cd "$(dirname "$0")/../platformd-rs" \
   && rustup target add x86_64-unknown-linux-musl >/dev/null 2>&1 || true )
 note "rust target: x86_64-unknown-linux-musl (static egress bridge)"
+
+# clippy rides the same pinned toolchain (`cargo clippy` from anywhere
+# in the workspace resolves through rust-toolchain.toml, so the
+# component has to live there, not on the default toolchain).
+( cd "$(dirname "$0")/../platformd-rs" \
+  && rustup component add clippy >/dev/null 2>&1 || true )
+note "rust component: clippy"
 
 # --- corepack: yarn + pnpm --------------------------------------
 

@@ -160,7 +160,7 @@ mod tests {
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
              api: llm.chat.v1\n",
         );
-        let (cpkg, chat_inst) = mk(
+        let (_cpkg, chat_inst) = mk(
             "chat",
             "id: chat\nname: Chat\nversion: '0'\n\
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\

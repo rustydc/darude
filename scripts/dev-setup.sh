@@ -7,12 +7,12 @@
 #   3. boot platformd and mint the first admin via /setup
 #   4. launch and wire the agent cluster as INDIVIDUAL single-grain
 #      packages — the recipe pattern (no multi-grain package):
-#        providers (openai + anthropic) → offered into the router's
+#        providers (openai + anthropic + openrouter) → offered into the router's
 #        `providers` slot; chat bound to the router at launch; the
 #        tool grains (search, fetch, code) offered into the chat via
 #        the powerbox — same wiring the platform's own dynamic sharing
 #        uses, nothing install-time
-#   5. populate the OpenAI / Anthropic / Brave API keys into the
+#   5. populate the OpenAI / Anthropic / OpenRouter / Brave API keys into the
 #      grains that hold them (grain-private state files, then a
 #      restart so each grain reloads its key)
 #   6. leave platformd RUNNING and print where to point your browser
@@ -23,6 +23,7 @@
 #
 #   OPENAI_API_KEY       -> the OpenAI provider grain (+ optional OPENAI_MODEL)
 #   ANTHROPIC_API_KEY    -> the Anthropic provider grain (+ ANTHROPIC_MODEL)
+#   OPENROUTER_API_KEY   -> the OpenRouter provider grain (+ OPENROUTER_MODEL)
 #   BRAVE_SEARCH_API_KEY -> the web-search grain
 #
 # Usage:
@@ -293,6 +294,7 @@ print(sum(1 for i in a if i['status']=='ready'))")
 
 PROVIDER_ID=$(launch_pkg llm-openai-provider "OpenAI Provider")
 ANTHROPIC_ID=$(launch_pkg llm-anthropic-provider "Anthropic Provider")
+OPENROUTER_ID=$(launch_pkg llm-openrouter-provider "OpenRouter Provider")
 ROUTER_ID=$(launch_pkg llm-router "Model Router")
 CHAT_ID=$(launch_pkg basic-chat "Agent Chat")
 SEARCH_ID=$(launch_pkg web-search "Web Search")
@@ -300,21 +302,22 @@ FETCH_ID=$(launch_pkg web-fetch "Web Fetch")
 CODE_ID=$(launch_pkg code-exec "Code Exec")
 wire_slot "$CHAT_ID" "$ROUTER_ID" llm
 wire_slot "$CODE_ID" "$FETCH_ID" web
-echo "dev-setup: launched providers + router + chat + tools (7 grains); wired chat→router, code→fetch"
-wait_ready_n 7 60 || true
+echo "dev-setup: launched providers + router + chat + tools (8 grains); wired chat→router, code→fetch"
+wait_ready_n 8 60 || true
 
 # Wire it: providers into the router's `providers` slot; tools into
 # the chat's stash. Labels are the tool handles the model sees.
 offer "$ROUTER_ID" "$PROVIDER_ID"  openai
 offer "$ROUTER_ID" "$ANTHROPIC_ID" anthropic
+offer "$ROUTER_ID" "$OPENROUTER_ID" openrouter
 offer "$CHAT_ID"   "$SEARCH_ID"    search
 offer "$CHAT_ID"   "$FETCH_ID"     fetch
 offer "$CHAT_ID"   "$CODE_ID"      code
-echo "dev-setup: wired chat → router → {openai, anthropic}; tools offered into the chat"
+echo "dev-setup: wired chat → router → {openai, anthropic, openrouter}; tools offered into the chat"
 
 # --- 5. populate keys ------------------------------------------------
 echo "dev-setup: populating API keys"
-OK_OPENAI=no; OK_BRAVE=no; OK_ANTHROPIC=no
+OK_OPENAI=no; OK_BRAVE=no; OK_ANTHROPIC=no; OK_OPENROUTER=no
 if [ -n "${OPENAI_API_KEY:-}" ] && [ -n "$PROVIDER_ID" ]; then
   write_key "$PROVIDER_ID" openai_key "$OPENAI_API_KEY"
   [ -n "$OPENAI_MODEL" ] && write_key "$PROVIDER_ID" openai_model "$OPENAI_MODEL"
@@ -341,8 +344,17 @@ else
   echo "  Anthropic: skipped (set ANTHROPIC_API_KEY to enable)"
 fi
 
-# Both providers serve chat turns behind the model router (chat →
-# router → { openai, anthropic }) — they are NOT tools in the chat's
+if [ -n "${OPENROUTER_API_KEY:-}" ] && [ -n "$OPENROUTER_ID" ]; then
+  write_key "$OPENROUTER_ID" openrouter_key "$OPENROUTER_API_KEY"
+  [ -n "${OPENROUTER_MODEL:-}" ] && write_key "$OPENROUTER_ID" openrouter_model "$OPENROUTER_MODEL"
+  reload_grain "$OPENROUTER_ID" "OpenRouter provider"
+  OK_OPENROUTER=yes
+else
+  echo "  OpenRouter: skipped (set OPENROUTER_API_KEY to enable)"
+fi
+
+# The providers serve chat turns behind the model router (chat →
+# router → { openai, anthropic, openrouter }) — they are NOT tools in the chat's
 # stash. More providers can be added the same way this script wired
 # these: powerbox-offer any llm.chat.v1 grain at the router and it
 # auto-routes into the `providers` slot.
@@ -393,7 +405,7 @@ EOF
 [ -n "$PROVIDER_ID" ]  && echo "    OpenAI key UI      $BASE/app/$PROVIDER_ID/"
 cat <<EOF
 
-  Keys set: OpenAI=$OK_OPENAI  Anthropic=$OK_ANTHROPIC  Brave=$OK_BRAVE
+  Keys set: OpenAI=$OK_OPENAI  Anthropic=$OK_ANTHROPIC  OpenRouter=$OK_OPENROUTER  Brave=$OK_BRAVE
 EOF
 [ -n "$TARS_ID" ] && cat <<EOF
 

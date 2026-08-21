@@ -13,10 +13,9 @@
 // full conversation resent each step, encrypted reasoning content
 // requested so nothing depends on server-side state.
 
-use agent_core::{ModelClient, ModelTurn, Part, ToolCall, ToolDef, Turn};
+use agent_core::{ModelClient, ModelTurn, Part, StepParams, ToolCall, ToolDef, Turn};
 use anyhow::{anyhow, Result};
 use base64::prelude::*;
-use darude_wire::text_writer_capnp::text_writer;
 use futures::future::LocalBoxFuture;
 use serde_json::{json, Value};
 
@@ -29,16 +28,17 @@ pub struct OpenAIClient {
 }
 
 impl ModelClient for OpenAIClient {
-    fn step<'a>(
-        &'a self,
-        conv: &'a [Turn],
-        tools: &'a [ToolDef],
-        deferred: &'a [ToolDef],
-        model: &'a str,
-        temperature: Option<f32>,
-        max_output_tokens: Option<u32>,
-        sink: Option<&'a text_writer::Client>,
-    ) -> LocalBoxFuture<'a, Result<ModelTurn>> {
+    fn step<'a>(&'a self, p: StepParams<'a>) -> LocalBoxFuture<'a, Result<ModelTurn>> {
+        let StepParams {
+            conv,
+            tools,
+            deferred,
+            model,
+            temperature,
+            max_output_tokens,
+            reasoning_effort,
+            sink,
+        } = p;
         Box::pin(async move {
             let model = if model.is_empty() { DEFAULT_MODEL } else { model };
             let mut body = json!({
@@ -67,8 +67,25 @@ impl ModelClient for OpenAIClient {
             if !tools.is_empty() || !deferred.is_empty() {
                 body["tool_choice"] = json!("auto");
             }
-            if let Some(t) = temperature {
-                body["temperature"] = json!(t);
+            // Only explicit tiers ride the wire. "" defers to the
+            // server default (reasoning models reason on their own);
+            // "none" has nothing to map to — the o-series can't
+            // disable reasoning — so it degrades to the default too.
+            // Non-reasoning models (gpt-4o…) reject the param
+            // outright, so skip rather than fail the whole turn.
+            let tiered = matches!(reasoning_effort, "low" | "medium" | "high");
+            let reasoning = tiered && supports_reasoning(model);
+            if reasoning {
+                body["reasoning"] = json!({ "effort": reasoning_effort });
+            } else if tiered {
+                tracing::debug!("openai: {model} has no reasoning knob; effort ignored");
+            }
+            // Reasoning models reject sampling temperature; the
+            // requested effort wins.
+            if !reasoning {
+                if let Some(t) = temperature {
+                    body["temperature"] = json!(t);
+                }
             }
             if let Some(m) = max_output_tokens {
                 body["max_output_tokens"] = json!(m);
@@ -94,6 +111,14 @@ impl ModelClient for OpenAIClient {
             Ok(parse_response(&resp))
         })
     }
+}
+
+/// OpenAI models that accept the Responses `reasoning` param — the
+/// o-series and the gpt-5 family. Chat models without a reasoning mode
+/// (gpt-4o…) 400 on the param, so the caller gates on this instead of
+/// passing the effort through blindly. Extend as models ship.
+fn supports_reasoning(model: &str) -> bool {
+    ["o1", "o3", "o4", "gpt-5"].iter().any(|p| model.starts_with(p))
 }
 
 /// One input content part for a message part. `in_tool_result`
@@ -488,6 +513,16 @@ mod tests {
         let items = conv_to_openai(&conv);
         assert_eq!(items.len(), 1);
         assert_eq!(items[0]["role"], "system");
+    }
+
+    #[test]
+    fn reasoning_support_is_gated_by_model_family() {
+        assert!(supports_reasoning("o3-mini"));
+        assert!(supports_reasoning("gpt-5"));
+        assert!(supports_reasoning("gpt-5-mini"));
+        assert!(!supports_reasoning("gpt-4o"));
+        assert!(!supports_reasoning("gpt-4o-mini"));
+        assert!(!supports_reasoning(""));
     }
 
     #[test]

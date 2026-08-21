@@ -79,6 +79,10 @@ impl VolumeWatchRegistry {
         self.watches.borrow().len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.watches.borrow().is_empty()
+    }
+
     /// Tokens to FIRE now: subtrees whose signature changed AND whose
     /// last fire was more than `cooldown_ms` ago. A changed-but-cooling
     /// subtree keeps its old signature (stays "dirty") so it fires on

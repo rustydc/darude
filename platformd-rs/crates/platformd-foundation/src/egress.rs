@@ -1354,7 +1354,7 @@ fn check_host(
 ) -> Result<Target, Deny> {
     let host = host.trim_end_matches('.'); // drop FQDN trailing dot
     let is_ip_literal = is_ip_literal(host);
-    fn applicable(entry: &String, proto: Proto) -> Option<&str> {
+    fn applicable(entry: &str, proto: Proto) -> Option<&str> {
         entry_for_proto(entry, proto)
     }
 
@@ -1453,10 +1453,11 @@ fn ip_is_blocked(ip: IpAddr, allow_private: bool) -> bool {
 /// past a naive v6 filter:
 ///   * `::ffff:a.b.c.d`  — v4-mapped (the common one)
 ///   * `::a.b.c.d`       — v4-compatible (`::/96`, deprecated but still
-///                          routed on some stacks)
+///     routed on some stacks)
 ///   * `64:ff9b::a.b.c.d` — the NAT64 well-known prefix (`64:ff9b::/96`);
-///                          on a host with a NAT64 gateway this reaches the
-///                          embedded v4, so `64:ff9b::7f00:1` is loopback.
+///     on a host with a NAT64 gateway this reaches the embedded v4, so
+///     `64:ff9b::7f00:1` is loopback.
+///
 /// `Ipv6Addr::to_ipv4()` catches the first two (mapped *and* compatible);
 /// NAT64 has a non-zero high word, so it needs an explicit test.
 fn embedded_ipv4(v6: Ipv6Addr) -> Option<Ipv4Addr> {

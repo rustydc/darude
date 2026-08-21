@@ -16,6 +16,7 @@ members = [
     "crates/apps/llm-fake",
     "crates/apps/llm-openai-provider",
     "crates/apps/llm-anthropic-provider",
+    "crates/apps/llm-openrouter-provider",
     "crates/apps/llm-router",
     "crates/apps/basic-chat",
     "crates/apps/grist-bridge",

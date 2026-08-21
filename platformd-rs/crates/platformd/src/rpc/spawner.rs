@@ -1244,7 +1244,7 @@ mod tests {
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
              api: llm.chat.v1\n",
         );
-        let (enforcer_pkg, enforcer_inst) = mk(
+        let (_enforcer_pkg, enforcer_inst) = mk(
             "enforcer",
             "id: enforcer\nname: Enforcer\nversion: '0'\n\
              runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\

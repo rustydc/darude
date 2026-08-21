@@ -658,6 +658,7 @@ fn maybe_seed_defaults(
         // users powerbox them into other grains.
         "platformd-rs/crates/apps/llm-openai-provider",
         "platformd-rs/crates/apps/llm-anthropic-provider",
+        "platformd-rs/crates/apps/llm-openrouter-provider",
         "platformd-rs/crates/apps/llm-router",
         "platformd-rs/crates/apps/llm-enforcer",
         "platformd-rs/crates/apps/llm-fake",

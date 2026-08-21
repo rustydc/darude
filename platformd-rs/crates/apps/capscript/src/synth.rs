@@ -30,8 +30,7 @@
 // side is dynamic anyway. Returns map the same way into a single
 // `result` field.
 
-use capnp::message::ReaderOptions;
-use capnp::schema_capnp::{code_generator_request, node, type_, value};
+use capnp::schema_capnp::{code_generator_request, node};
 use capnp::serialize;
 use std::collections::BTreeMap;
 
@@ -526,7 +525,7 @@ pub fn synthesize(
         for (i, (name, fid)) in fn_ifaces.iter().enumerate() {
             let mut inode = nodes.reborrow().get((2 + 2 * count + i) as u32);
             inode.set_id(*fid);
-            inode.set_display_name(&format!("{file_display}:Fn.{name}"));
+            inode.set_display_name(format!("{file_display}:Fn.{name}"));
             inode.set_scope_id(file_id);
             let iface = inode.init_interface();
             let mut methods = iface.init_methods(1);
@@ -614,7 +613,7 @@ fn build_closure_nodes(
     {
         let mut inode = nodes.reborrow().get(at);
         inode.set_id(iface_id);
-        inode.set_display_name(&format!("{file_display}:Closure.{}", site.path));
+        inode.set_display_name(format!("{file_display}:Closure.{}", site.path));
         inode.set_scope_id(file_id);
         let iface = inode.init_interface();
         let mut methods = iface.init_methods(1);

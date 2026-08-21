@@ -22,7 +22,7 @@ mod ui;
 
 use anyhow::Result;
 use capnp::capability::FromClientHook;
-use darude_monty_driver::{drive, CapSet};
+use darude_monty_driver::CapSet;
 use darude_runtime::self_;
 use darude_runtime::sessions::{SessionContext, SessionProvides};
 use serde::{Deserialize, Serialize};

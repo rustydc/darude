@@ -1186,6 +1186,26 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-llm-openrouter-provider"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "capnp",
+ "capnp-rpc",
+ "darude-agent-core",
+ "darude-runtime",
+ "darude-wire",
+ "futures",
+ "reqwest",
+ "serde_json",
+ "tokio",
+ "tokio-util",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "darude-llm-router"
 version = "0.0.0"
 dependencies = [

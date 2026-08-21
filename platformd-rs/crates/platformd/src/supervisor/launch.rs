@@ -862,8 +862,8 @@ impl Supervisor {
     /// Resolve a grain-served fs.v1 provider's face into a client the
     /// FUSE bridge drives. The client is a generic caretaker over a
     /// LazyProvider::direct, so every FUSE op re-resolves the provider —
-    /// waking it if hibernated, surviving its restart — and sever-checks
-    /// + audits like any cross-grain call (the "wake-on-call caretaker"
+    /// waking it if hibernated, surviving its restart — and sever-checks +
+    /// audits like any cross-grain call (the "wake-on-call caretaker"
     /// the bridge doc-comment expects). Dials the provider as the grant's
     /// offerer, mirroring self_cap::vend_grant's principal rule.
     async fn resolve_fs_provider(

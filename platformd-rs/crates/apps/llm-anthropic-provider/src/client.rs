@@ -19,10 +19,9 @@
 // prior step, thinking blocks included) so signed thinking state
 // round-trips through multi-step tool use.
 
-use agent_core::{ModelClient, ModelTurn, Part, ToolCall, ToolDef, Turn};
+use agent_core::{ModelClient, ModelTurn, Part, StepParams, ToolCall, ToolDef, Turn};
 use anyhow::{anyhow, Result};
 use base64::prelude::*;
-use darude_wire::text_writer_capnp::text_writer;
 use futures::future::LocalBoxFuture;
 use serde_json::{json, Value};
 
@@ -50,22 +49,107 @@ fn supports_tool_stream(model: &str) -> bool {
         .any(|p| model.starts_with(p))
 }
 
+/// Models on the adaptive-thinking API (the 4.6 generation onward):
+/// reasoning is asked for with `thinking: {type: "adaptive"}` plus
+/// `output_config.effort`, and the legacy `budget_tokens` shape is
+/// rejected. Earlier thinking-capable models (haiku-4-5, sonnet-4-5,
+/// opus-4-5, …) still take `{type: "enabled", budget_tokens}`.
+/// Extend as models ship.
+fn uses_adaptive_thinking(model: &str) -> bool {
+    [
+        "claude-opus-4-6",
+        "claude-opus-4-7",
+        "claude-opus-4-8",
+        "claude-sonnet-4-6",
+        "claude-opus-5",
+        "claude-sonnet-5",
+        "claude-fable-5",
+        "claude-mythos-5",
+    ]
+    .iter()
+    .any(|p| model.starts_with(p))
+}
+
+/// Models where thinking cannot be disabled (`{type: "disabled"}` is
+/// rejected — it is always on). "none" degrades to omitting the param.
+fn always_thinks(model: &str) -> bool {
+    ["claude-fable-5", "claude-mythos-5"].iter().any(|p| model.starts_with(p))
+}
+
+/// Legacy thinking budget for an effort tier (API minimum is 1024,
+/// and the budget must stay below `max_tokens` — apply_reasoning bumps
+/// `max_tokens` by the budget so the answer keeps its full room).
+fn thinking_budget(effort: &str) -> u32 {
+    match effort {
+        "low" => 2048,
+        "medium" => 8192,
+        _ => 16384,
+    }
+}
+
+/// Apply the request's reasoning effort to `body` (which already
+/// carries `max_tokens`). Returns true when thinking was explicitly
+/// tiered on — the caller must then leave `temperature` unset (the
+/// API rejects the combination).
+///
+/// "" is the stack's default: reasoning models reason. On the
+/// adaptive generation that costs nothing to ask for — the model
+/// decides per turn whether and how much to think — so it goes on,
+/// unless the caller steered sampling (`sampling` = a temperature is
+/// set; the two knobs conflict, and an absent effort defers to the
+/// explicit temperature). Legacy models stay off by default: their
+/// thinking needs a fixed budget, a flat cost bump nobody asked for.
+///
+/// "none" is the explicit off switch, best-effort: `{type:
+/// "disabled"}` where the API accepts it, omitted on models that
+/// always think and on legacy models (already off).
+fn apply_reasoning(body: &mut Value, model: &str, effort: &str, sampling: bool) -> bool {
+    let modern = uses_adaptive_thinking(model);
+    match effort {
+        "" => {
+            if modern && !sampling {
+                body["thinking"] = json!({ "type": "adaptive" });
+            }
+            false
+        }
+        "none" => {
+            if modern && !always_thinks(model) {
+                body["thinking"] = json!({ "type": "disabled" });
+            }
+            false
+        }
+        _ => {
+            if modern {
+                body["thinking"] = json!({ "type": "adaptive" });
+                body["output_config"] = json!({ "effort": effort });
+            } else {
+                let budget = thinking_budget(effort);
+                let max = body["max_tokens"].as_u64().unwrap_or(DEFAULT_MAX_TOKENS as u64) as u32;
+                body["max_tokens"] = json!(max.saturating_add(budget));
+                body["thinking"] = json!({ "type": "enabled", "budget_tokens": budget });
+            }
+            true
+        }
+    }
+}
+
 pub struct AnthropicClient {
     pub api_key: String,
     pub http: reqwest::Client,
 }
 
 impl ModelClient for AnthropicClient {
-    fn step<'a>(
-        &'a self,
-        conv: &'a [Turn],
-        tools: &'a [ToolDef],
-        deferred: &'a [ToolDef],
-        model: &'a str,
-        temperature: Option<f32>,
-        max_output_tokens: Option<u32>,
-        sink: Option<&'a text_writer::Client>,
-    ) -> LocalBoxFuture<'a, Result<ModelTurn>> {
+    fn step<'a>(&'a self, p: StepParams<'a>) -> LocalBoxFuture<'a, Result<ModelTurn>> {
+        let StepParams {
+            conv,
+            tools,
+            deferred,
+            model,
+            temperature,
+            max_output_tokens,
+            reasoning_effort,
+            sink,
+        } = p;
         Box::pin(async move {
             let model = if model.is_empty() { DEFAULT_MODEL } else { model };
             let modern = supports_tool_stream(model);
@@ -104,8 +188,14 @@ impl ModelClient for AnthropicClient {
             if !tool_arr.is_empty() {
                 body["tools"] = Value::Array(tool_arr);
             }
-            if let Some(t) = temperature {
-                body["temperature"] = json!(t);
+            let reasoning =
+                apply_reasoning(&mut body, model, reasoning_effort, temperature.is_some());
+            // Thinking and sampling temperature are mutually exclusive
+            // on this API; an explicitly requested effort wins.
+            if !reasoning {
+                if let Some(t) = temperature {
+                    body["temperature"] = json!(t);
+                }
             }
             mark_incremental_cache(&mut body);
             let beta = modern.then_some(TOOL_STREAM_BETA);
@@ -517,6 +607,67 @@ mod tests {
         assert!(!supports_tool_stream("claude-haiku-4-5"));
         assert!(!supports_tool_stream("claude-sonnet-4-6"));
         assert!(!supports_tool_stream(""));
+    }
+
+    #[test]
+    fn reasoning_maps_to_adaptive_thinking_on_modern_models() {
+        let mut body = json!({ "model": "claude-opus-4-8", "max_tokens": 4096 });
+        assert!(apply_reasoning(&mut body, "claude-opus-4-8", "high", false));
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert_eq!(body["output_config"]["effort"], "high");
+        // No budget shape, and max_tokens untouched (adaptive needs no
+        // headroom bump).
+        assert!(body["thinking"].get("budget_tokens").is_none());
+        assert_eq!(body["max_tokens"], 4096);
+    }
+
+    #[test]
+    fn reasoning_maps_to_budget_thinking_on_legacy_models() {
+        let mut body = json!({ "model": "claude-haiku-4-5", "max_tokens": 4096 });
+        assert!(apply_reasoning(&mut body, "claude-haiku-4-5", "medium", false));
+        assert_eq!(body["thinking"]["type"], "enabled");
+        assert_eq!(body["thinking"]["budget_tokens"], 8192);
+        // The budget must stay below max_tokens: the answer's room is
+        // preserved by bumping the cap by the budget.
+        assert_eq!(body["max_tokens"], 4096 + 8192);
+    }
+
+    #[test]
+    fn default_effort_turns_adaptive_on_where_asking_is_free() {
+        // Modern model, no caller temperature: adaptive by default,
+        // at the vendor's own depth (no output_config).
+        let mut body = json!({ "model": "claude-sonnet-4-6", "max_tokens": 4096 });
+        assert!(!apply_reasoning(&mut body, "claude-sonnet-4-6", "", false));
+        assert_eq!(body["thinking"]["type"], "adaptive");
+        assert!(body.get("output_config").is_none());
+        assert_eq!(body["max_tokens"], 4096);
+        // A caller-set temperature defers: the knobs conflict, and an
+        // absent effort loses to an explicit temperature.
+        let mut body = json!({ "model": "claude-sonnet-4-6", "max_tokens": 4096 });
+        assert!(!apply_reasoning(&mut body, "claude-sonnet-4-6", "", true));
+        assert!(body.get("thinking").is_none());
+        // Legacy models stay off by default (thinking there is a flat
+        // budget cost, opt-in only).
+        let mut body = json!({ "model": "claude-haiku-4-5", "max_tokens": 4096 });
+        assert!(!apply_reasoning(&mut body, "claude-haiku-4-5", "", false));
+        assert!(body.get("thinking").is_none());
+        assert_eq!(body["max_tokens"], 4096);
+    }
+
+    #[test]
+    fn none_disables_thinking_where_the_api_allows() {
+        // Modern model: the explicit off switch.
+        let mut body = json!({ "model": "claude-opus-4-8", "max_tokens": 4096 });
+        assert!(!apply_reasoning(&mut body, "claude-opus-4-8", "none", false));
+        assert_eq!(body["thinking"]["type"], "disabled");
+        // Always-thinking models reject "disabled" — omit instead.
+        let mut body = json!({ "model": "claude-fable-5", "max_tokens": 4096 });
+        assert!(!apply_reasoning(&mut body, "claude-fable-5", "none", false));
+        assert!(body.get("thinking").is_none());
+        // Legacy models are already off — nothing to send.
+        let mut body = json!({ "model": "claude-haiku-4-5", "max_tokens": 4096 });
+        assert!(!apply_reasoning(&mut body, "claude-haiku-4-5", "none", false));
+        assert!(body.get("thinking").is_none());
     }
 
     #[test]

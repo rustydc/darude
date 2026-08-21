@@ -236,8 +236,8 @@ print([i['owner_id'] for i in a if i['id']=='$CHAT_ID'][0])")
   # The cluster is individually launched single-grain packages
   # (dev-setup's recipe): everything agent-shaped the owner runs.
   ids=$(api "$BASE/api/instances" | jq_py "
-CLUSTER={'llm-openai-provider','llm-anthropic-provider','llm-router',
-         'basic-chat','web-search','web-fetch','code-exec'}
+CLUSTER={'llm-openai-provider','llm-anthropic-provider','llm-openrouter-provider',
+         'llm-router','basic-chat','web-search','web-fetch','code-exec'}
 a=json.load(sys.stdin)
 print(' '.join(i['id'] for i in a if i.get('app_id') in CLUSTER and i.get('owner_id')=='$owner'))")
   for id in $ids; do
@@ -258,7 +258,7 @@ print(' '.join(i['id'] for i in a if i.get('app_id') in CLUSTER and i.get('owner
 GRANTED_DIGESTS=""
 if [ "${DEMO_HOST_TIER:-1}" = 1 ]; then
   ISOLATION=$(api "$BASE/api/admin/isolation")
-  for app_id in llm-openai-provider llm-anthropic-provider llm-router \
+  for app_id in llm-openai-provider llm-anthropic-provider llm-openrouter-provider llm-router \
                 web-search web-fetch code-exec \
                 mealie photoprism basic-chat memos grist miniflux; do
     PKG=$(pkg_for "$app_id")

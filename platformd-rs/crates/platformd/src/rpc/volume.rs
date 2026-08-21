@@ -621,14 +621,12 @@ impl fs_v1::Server for VolumeFsImpl {
         // for its recreate key + wakeup policy —
         // docs/durable-held-caps.md), so fires survive the consumer's
         // hibernation.
-        let notify = pry!((|| {
-            Ok::<darude_runtime::cap_v1::Client, Error>(
-                params
-                    .get()?
-                    .get_req()?
-                    .get_notify_me()
-                    .get_as_capability::<darude_runtime::cap_v1::Client>()?,
-            )
+        let notify = pry!((|| -> Result<_, Error> {
+            params
+                .get()?
+                .get_req()?
+                .get_notify_me()
+                .get_as_capability::<darude_runtime::cap_v1::Client>()
         })());
         let db = self.db.clone();
         let volume_id = self.volume_id.clone();

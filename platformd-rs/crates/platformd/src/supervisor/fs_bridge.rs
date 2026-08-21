@@ -112,7 +112,7 @@ fn mkattr(ino: u64, a: &AttrData) -> FileAttr {
     FileAttr {
         ino,
         size: a.size,
-        blocks: (a.size + 511) / 512,
+        blocks: a.size.div_ceil(512),
         atime: mtime,
         mtime,
         ctime: mtime,
@@ -175,10 +175,8 @@ impl BridgeFs {
             .filter_map(|(&ino, p)| {
                 if p == from {
                     Some((ino, to.to_string()))
-                } else if let Some(rest) = p.strip_prefix(&from_slash) {
-                    Some((ino, format!("{to}/{rest}")))
                 } else {
-                    None
+                    p.strip_prefix(&from_slash).map(|rest| (ino, format!("{to}/{rest}")))
                 }
             })
             .collect();
