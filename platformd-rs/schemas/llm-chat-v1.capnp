@@ -164,6 +164,18 @@ interface LlmChatV1 {
     # handles were expanded from the step trace (a toolResult step
     # with toolName "expand").
     expandedHandles @7 :List(Text);
+
+    # Reasoning depth for models that support it: "" (the default —
+    # the provider/model's own default behavior), "low", "medium", or
+    # "high".
+    #
+    # Each provider maps it to its vendor's knob (Anthropic adaptive
+    # thinking + effort, or a thinking budget on older models;
+    # OpenAI/OpenRouter reasoning.effort); on models with no reasoning
+    # support it is ignored. Relays (enforcer, router) pass it through
+    # untouched. Setting an effort disables `temperature` where the
+    # vendor rejects the combination.
+    reasoningEffort @8 :Text;
   }
 
   struct AgentResponse {

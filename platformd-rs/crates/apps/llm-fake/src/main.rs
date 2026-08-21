@@ -4,13 +4,12 @@
 // fake mode produces so MVP-era assertions
 // (fake-echo: <msg>, model=gpt-4o-mini-fake, etc.) still hold.
 
-use agent_core::{ModelClient, ModelTurn, ToolCall, ToolDef, Turn};
+use agent_core::{ModelClient, ModelTurn, StepParams, ToolCall, Turn};
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::llm_chat_v1;
-use darude_wire::text_writer_capnp::text_writer;
 use futures::future::LocalBoxFuture;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -55,16 +54,8 @@ fn parse_directives(msg: &str) -> Vec<ToolCall> {
 }
 
 impl ModelClient for DirectiveClient {
-    fn step<'a>(
-        &'a self,
-        conv: &'a [Turn],
-        _tools: &'a [ToolDef],
-        _deferred: &'a [ToolDef],
-        _model: &'a str,
-        _temperature: Option<f32>,
-        _max_output_tokens: Option<u32>,
-        _sink: Option<&'a text_writer::Client>,
-    ) -> LocalBoxFuture<'a, Result<ModelTurn>> {
+    fn step<'a>(&'a self, p: StepParams<'a>) -> LocalBoxFuture<'a, Result<ModelTurn>> {
+        let conv = p.conv;
         Box::pin(async move {
             // Count only the turns THIS agent invocation produced: the
             // chat hands us the full conversation history, so anything
@@ -178,16 +169,8 @@ struct ScriptClient {
 }
 
 impl ModelClient for ScriptClient {
-    fn step<'a>(
-        &'a self,
-        conv: &'a [Turn],
-        _tools: &'a [ToolDef],
-        _deferred: &'a [ToolDef],
-        _model: &'a str,
-        _temperature: Option<f32>,
-        _max_output_tokens: Option<u32>,
-        sink: Option<&'a text_writer::Client>,
-    ) -> LocalBoxFuture<'a, Result<ModelTurn>> {
+    fn step<'a>(&'a self, p: StepParams<'a>) -> LocalBoxFuture<'a, Result<ModelTurn>> {
+        let StepParams { conv, sink, .. } = p;
         Box::pin(async move {
             let since = conv
                 .iter()

@@ -22,10 +22,9 @@
 // round-trips through multi-step tool use — OpenRouter's replay
 // convention for the vendors that require it.
 
-use agent_core::{ModelClient, ModelTurn, Part, ToolCall, ToolDef, Turn};
+use agent_core::{ModelClient, ModelTurn, Part, StepParams, ToolCall, ToolDef, Turn};
 use anyhow::{anyhow, Result};
 use base64::prelude::*;
-use darude_wire::text_writer_capnp::text_writer;
 use futures::future::LocalBoxFuture;
 use serde_json::{json, Value};
 
@@ -38,17 +37,11 @@ pub struct OpenRouterClient {
 }
 
 impl ModelClient for OpenRouterClient {
-    fn step<'a>(
-        &'a self,
-        conv: &'a [Turn],
-        tools: &'a [ToolDef],
-        deferred: &'a [ToolDef],
-        model: &'a str,
-        temperature: Option<f32>,
-        max_output_tokens: Option<u32>,
-        sink: Option<&'a text_writer::Client>,
-    ) -> LocalBoxFuture<'a, Result<ModelTurn>> {
-        let _ = deferred; // no deferred-declaration channel in chat-completions
+    fn step<'a>(&'a self, p: StepParams<'a>) -> LocalBoxFuture<'a, Result<ModelTurn>> {
+        // No deferred-declaration channel in chat-completions.
+        let StepParams {
+            conv, tools, model, temperature, max_output_tokens, reasoning_effort, sink, ..
+        } = p;
         Box::pin(async move {
             let model = if model.is_empty() { DEFAULT_MODEL } else { model };
             let (messages, folded) = conv_to_openrouter(conv);
@@ -67,8 +60,20 @@ impl ModelClient for OpenRouterClient {
                 body["tools"] = Value::Array(tool_arr);
                 body["tool_choice"] = json!("auto");
             }
-            if let Some(t) = temperature {
-                body["temperature"] = json!(t);
+            let reasoning = !reasoning_effort.is_empty();
+            if reasoning {
+                // OpenRouter's unified reasoning param: it normalizes
+                // the effort to each vendor's knob (a thinking budget
+                // for Anthropic models, effort for OpenAI, …) and
+                // ignores it on models with no reasoning support.
+                body["reasoning"] = json!({ "effort": reasoning_effort });
+            }
+            // Reasoning and sampling temperature don't combine on
+            // several upstream vendors; the requested effort wins.
+            if !reasoning {
+                if let Some(t) = temperature {
+                    body["temperature"] = json!(t);
+                }
             }
             if let Some(m) = max_output_tokens {
                 body["max_tokens"] = json!(m);

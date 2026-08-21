@@ -402,7 +402,8 @@ pub struct ModelTurn {
     pub model: String,
 }
 
-/// The vendor-specific seam. One method: perform a single model turn.
+/// One model turn's inputs, bundled so a new knob is one field here
+/// instead of a re-threaded signature through every adapter.
 ///
 /// `tools` is the small inline set (loop builtins like blob_view /
 /// expand) — always part of the vendor tool array. `deferred` is every
@@ -411,22 +412,28 @@ pub struct ModelTurn {
 /// `Turn::ToolsAdded` entries in `conv`, so adapters can render tool
 /// availability positionally (deferred declarations + in-stream
 /// additions) instead of mutating the tool array between steps.
+pub struct StepParams<'a> {
+    pub conv: &'a [Turn],
+    pub tools: &'a [ToolDef],
+    pub deferred: &'a [ToolDef],
+    pub model: &'a str,
+    pub temperature: Option<f32>,
+    pub max_output_tokens: Option<u32>,
+    /// "" = the provider/model's default behavior; else "low" /
+    /// "medium" / "high" (validated at the wire boundary). Adapters
+    /// map it to their vendor's reasoning knob and skip `temperature`
+    /// where the vendor rejects the combination.
+    pub reasoning_effort: &'a str,
+    pub sink: Option<&'a text_writer::Client>,
+}
+
+/// The vendor-specific seam. One method: perform a single model turn.
 ///
 /// Returns a `LocalBoxFuture` (not `async fn`) so the trait is
 /// object-safe — the loop calls it through `&dyn ModelClient` — and so
 /// the future can stay `!Send`, matching capnp's single-threaded model.
 pub trait ModelClient {
-    #[allow(clippy::too_many_arguments)]
-    fn step<'a>(
-        &'a self,
-        conv: &'a [Turn],
-        tools: &'a [ToolDef],
-        deferred: &'a [ToolDef],
-        model: &'a str,
-        temperature: Option<f32>,
-        max_output_tokens: Option<u32>,
-        sink: Option<&'a text_writer::Client>,
-    ) -> LocalBoxFuture<'a, Result<ModelTurn>>;
+    fn step<'a>(&'a self, p: StepParams<'a>) -> LocalBoxFuture<'a, Result<ModelTurn>>;
 }
 
 // -- loop inputs / outputs -----------------------------------------
@@ -569,6 +576,7 @@ struct AgentState {
     reported_model: String,
     temperature: Option<f32>,
     max_output_tokens: Option<u32>,
+    reasoning_effort: String,
     max_steps: u32,
     steps: Vec<StepRecord>,
     final_text: String,
@@ -596,6 +604,7 @@ impl AgentState {
             reported_model: String::new(),
             temperature: None,
             max_output_tokens: None,
+            reasoning_effort: String::new(),
             max_steps: DEFAULT_MAX_STEPS,
             steps: Vec::new(),
             final_text: String::new(),
@@ -621,6 +630,9 @@ pub struct AgentInput {
     pub model: String,
     pub temperature: Option<f32>,
     pub max_output_tokens: Option<u32>,
+    /// "" (provider/model default) or "low" / "medium" / "high" —
+    /// see `StepParams::reasoning_effort`.
+    pub reasoning_effort: String,
     pub max_steps: u32,
     /// Pre-registered blobs (id, payload): conversation attachments the
     /// caller replays by reference instead of re-inlining bytes.
@@ -655,6 +667,7 @@ pub async fn run_agent(
         model,
         temperature,
         max_output_tokens,
+        reasoning_effort,
         max_steps,
         seed_blobs,
         lazy_tool_threshold,
@@ -665,6 +678,7 @@ pub async fn run_agent(
     st.model = model;
     st.temperature = temperature;
     st.max_output_tokens = max_output_tokens;
+    st.reasoning_effort = reasoning_effort;
 
     // Pre-registered blobs: attachments the caller replays by
     // reference (their ids are stated inline in the message text).
@@ -855,15 +869,16 @@ async fn run_loop(
         }
         // Borrows of `st` here end at the `.await`, before we mutate it.
         let turn = match client
-            .step(
-                &st.conversation,
-                &st.tools,
-                &st.deferred,
-                &st.model,
-                st.temperature,
-                st.max_output_tokens,
+            .step(StepParams {
+                conv: &st.conversation,
+                tools: &st.tools,
+                deferred: &st.deferred,
+                model: &st.model,
+                temperature: st.temperature,
+                max_output_tokens: st.max_output_tokens,
+                reasoning_effort: &st.reasoning_effort,
                 sink,
-            )
+            })
             .await
         {
             Ok(t) => t,
@@ -2162,12 +2177,21 @@ pub fn read_agent_request(req: llm_chat_v1::agent_request::Reader) -> capnp::Res
     }
     let temp = req.get_temperature();
     let max_out = req.get_max_output_tokens();
+    // Validate at the wire boundary so a typo'd effort fails the call
+    // loudly instead of being silently dropped by every adapter.
+    let reasoning_effort = req.get_reasoning_effort()?.to_str()?.to_string();
+    if !matches!(reasoning_effort.as_str(), "" | "low" | "medium" | "high") {
+        return Err(capnp::Error::failed(format!(
+            "unknown reasoningEffort {reasoning_effort:?} (expected \"\", \"low\", \"medium\", or \"high\")"
+        )));
+    }
     Ok(AgentInput {
         messages,
         tools,
         model: req.get_model()?.to_str()?.to_string(),
         temperature: if temp.is_nan() { None } else { Some(temp) },
         max_output_tokens: (max_out != 0).then_some(max_out),
+        reasoning_effort,
         max_steps: req.get_max_steps(),
         seed_blobs,
         lazy_tool_threshold: DEFAULT_LAZY_TOOL_THRESHOLD,
@@ -2229,16 +2253,8 @@ pub struct FakeClient {
 }
 
 impl ModelClient for FakeClient {
-    fn step<'a>(
-        &'a self,
-        conv: &'a [Turn],
-        tools: &'a [ToolDef],
-        _deferred: &'a [ToolDef],
-        _model: &'a str,
-        _temperature: Option<f32>,
-        _max_output_tokens: Option<u32>,
-        _sink: Option<&'a text_writer::Client>,
-    ) -> LocalBoxFuture<'a, Result<ModelTurn>> {
+    fn step<'a>(&'a self, p: StepParams<'a>) -> LocalBoxFuture<'a, Result<ModelTurn>> {
+        let StepParams { conv, tools, .. } = p;
         Box::pin(async move {
             // Step index = number of assistant turns already in the conv.
             let step_no = conv.iter().filter(|t| matches!(t, Turn::Assistant { .. })).count();
@@ -2299,6 +2315,7 @@ mod tests {
             model: String::new(),
             temperature: None,
             max_output_tokens: None,
+            reasoning_effort: String::new(),
             max_steps,
             seed_blobs: vec![],
             lazy_tool_threshold: DEFAULT_LAZY_TOOL_THRESHOLD,
@@ -2548,6 +2565,30 @@ mod tests {
             other => panic!("expected blob, got {other:?}"),
         }
         assert_eq!(got.joined_text(), "hello");
+    }
+
+    #[test]
+    fn agent_request_validates_reasoning_effort() {
+        let build = |effort: &str| {
+            let mut msg = capnp::message::Builder::new_default();
+            {
+                let mut b = msg.init_root::<llm_chat_v1::agent_request::Builder>();
+                b.set_temperature(f32::NAN);
+                b.set_reasoning_effort(effort);
+            }
+            let r = msg.get_root_as_reader::<llm_chat_v1::agent_request::Reader>().unwrap();
+            read_agent_request(r)
+        };
+        // The default (unset/empty) and the three tiers parse...
+        assert_eq!(build("").unwrap().reasoning_effort, "");
+        assert_eq!(build("low").unwrap().reasoning_effort, "low");
+        assert_eq!(build("high").unwrap().reasoning_effort, "high");
+        // ...and a typo fails the call at the wire boundary.
+        let err = match build("hgih") {
+            Err(e) => e.to_string(),
+            Ok(_) => panic!("typo'd effort must fail"),
+        };
+        assert!(err.contains("reasoningEffort"), "{err}");
     }
 
     #[test]
