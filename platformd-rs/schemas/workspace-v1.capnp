@@ -55,7 +55,7 @@ interface WorkspaceV1 {
   # and launch() can already touch anything inside it.
   #
   # Rights split: reading the tree (readFile / readLines / search /
-  # glob) is
+  # glob / stat / listDir) is
   # 'observe'-scoped, like reading process output — so a read-only
   # holder (the monitor, or an explorer subagent delegated an
   # attenuated cap) can browse code without command-execution
@@ -129,9 +129,50 @@ interface WorkspaceV1 {
 
   # List files under the tree matching a glob (e.g. "**/*.rs" or
   # "src/**"), gitignore-respecting, paths sorted, relative to the
-  # searched root. 'observe'-scoped, same tier as search.
-  glob @6 (pattern :Text, path :Text, maxResults :UInt32)
+  # searched root. `includeIgnored` widens the walk exactly as
+  # SearchRequest's flag does. 'observe'-scoped, same tier as search.
+  glob @6 (pattern :Text, path :Text, maxResults :UInt32, includeIgnored :Bool)
       -> (paths :List(Text), truncated :Bool);
+
+  # Stat one path: does it exist, and what is it. `exists` = false for
+  # a missing path (checking is the point — not an error); `entry`
+  # reports the link itself for symlinks, like lstat.
+  #
+  # Paths resolve like search/glob roots: empty = the repos dir,
+  # otherwise readFile rules. 'observe'-scoped. This and listDir exist
+  # because search/glob are relevance-filtered (gitignore + hidden),
+  # so without them an observe-only holder — the tier the rights split
+  # serves — could not check whether target/debug/foo was built, or
+  # look inside node_modules at all.
+  stat @9 (path :Text) -> (exists :Bool, entry :Entry);
+
+  # List one directory, name-sorted, non-recursive — the plain-readdir
+  # sibling of glob: every child is listed, hidden and gitignored
+  # alike. Errors if missing or not a directory (stat first to
+  # distinguish).
+  #
+  # Enumeration is the point; glob is the relevance-filtered recursive
+  # walk. `maxEntries` 0 = the 1000 default, capped at 10000;
+  # `truncated` reports a cut. Unreadable children are skipped, not
+  # errors. Paths resolve like search/glob roots: empty = the repos
+  # dir. 'observe'-scoped.
+  listDir @10 (path :Text, maxEntries :UInt32)
+      -> (entries :List(Entry), truncated :Bool);
+
+  # One filesystem object, as stat/listDir report it. Field names
+  # match fs.v1's Entry (docs/fs-caps.md) so a holder of both caps
+  # sees one vocabulary.
+  struct Entry {
+    # Name within its directory (listDir) or the queried path's final
+    # segment (stat).
+    name @0 :Text;
+    # "file", "dir", or "symlink" (the link itself, never followed).
+    kind @1 :Text;
+    # 0 for directories.
+    sizeBytes @2 :UInt64;
+    # mtime, unix epoch milliseconds; 0 when unavailable.
+    modifiedMs @3 :UInt64;
+  }
 
   struct SearchRequest {
     # The regex (ripgrep syntax). Required.
@@ -152,6 +193,16 @@ interface WorkspaceV1 {
     # the paging read for more.
     contextBefore @6 :UInt32;
     contextAfter @7 :UInt32;
+    # Walk everything: gitignore/.ignore filters off AND hidden
+    # entries included (.github, dotfiles). `.git` itself stays
+    # pruned. Off = the default relevance-filtered walk.
+    #
+    # rg's -uu, minus the binary override; ask git via exec for repo
+    # state. Not an access switch — readFile already opens any path;
+    # this only widens *enumeration*, which is why an observe-scoped
+    # flag is fine. (remote-host caveat: its grep/find fallbacks never
+    # filtered, so there the flag only steers rg.)
+    includeIgnored @8 :Bool;
   }
 
   struct SearchResponse {
@@ -218,6 +269,27 @@ interface WorkspaceV1 {
 
     # Feed `data` to the process's stdin.
     write  @2 (data :Data) -> ();
+
+    # Close the process's stdin, delivering EOF — the final step after
+    # write(): a command that reads stdin to its end (sort, wc, cat >
+    # file) cannot finish until this is called. Idempotent; errors on a
+    # PTY process (write the Ctrl-D byte 0x04 there instead).
+    #
+    # Killing a read-to-EOF consumer to unblock it discards its work
+    # (sort emits nothing until EOF), which is why this exists. A later
+    # write() errors with "stdin closed". A PTY master genuinely has no
+    # half-close — closing it hangs up the whole terminal — hence the
+    # in-band refusal steering to the terminal-native VEOF byte at the
+    # start of a line. Requires 'control', same as write.
+    #
+    # exec() closes the child's stdin itself right after spawn: its
+    # Process cap is only handed back at completion or timeout, so no
+    # caller could ever have fed it, and an open stdin only makes
+    # stdin-readers hang the full timeout. Batch commands therefore run
+    # with `< /dev/null` semantics, and a write() on the handle exec
+    # returns after a timeout errors with "stdin closed". (Pipe-backed
+    # exec only; a PTY exec keeps its terminal open until exit.)
+    closeStdin @10 () -> ();
 
     # Resize the controlling terminal (PTY launches only; a no-op error on
     # a pipe-backed process).

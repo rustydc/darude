@@ -44,6 +44,9 @@ pub struct SearchSpec {
     /// Context lines around each match (rg -B / -A). 0 = none.
     pub context_before: usize,
     pub context_after: usize,
+    /// Walk everything: ignore files off, hidden entries in (`.git`
+    /// itself always pruned). False = the standard filtered walk.
+    pub include_ignored: bool,
 }
 
 pub struct SearchMatch {
@@ -237,7 +240,7 @@ pub fn run_search(root: &Path, spec: &SearchSpec) -> Result<(Vec<SearchMatch>, b
     let cap = spec.max_results + 1;
     let mut matches: Vec<SearchMatch> = Vec::new();
     let mut truncated = false;
-    for entry in build_walk(root, &spec.glob)? {
+    for entry in build_walk(root, &spec.glob, spec.include_ignored)? {
         // Unreadable entries (races, permissions) are skipped, as rg does.
         let Ok(entry) = entry else { continue };
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
@@ -319,11 +322,17 @@ pub fn run_search_output(
 }
 
 /// List files under `root` matching a gitignore-style glob, sorted,
-/// capped at `max`. Returns (paths, truncated).
-pub fn run_glob(root: &Path, pattern: &str, max: usize) -> Result<(Vec<String>, bool), String> {
+/// capped at `max`. Returns (paths, truncated). `include_ignored`
+/// widens the walk as build_walk documents.
+pub fn run_glob(
+    root: &Path,
+    pattern: &str,
+    max: usize,
+    include_ignored: bool,
+) -> Result<(Vec<String>, bool), String> {
     let mut paths: Vec<String> = Vec::new();
     let mut overflowed = false;
-    for entry in build_walk(root, pattern)? {
+    for entry in build_walk(root, pattern, include_ignored)? {
         let Ok(entry) = entry else { continue };
         if !entry.file_type().map(|t| t.is_file()).unwrap_or(false) {
             continue;
@@ -341,12 +350,26 @@ pub fn run_glob(root: &Path, pattern: &str, max: usize) -> Result<(Vec<String>, 
     Ok((paths, truncated))
 }
 
-/// A gitignore-respecting walk of `root`, optionally narrowed by a
-/// gitignore-style glob override (ripgrep's `-g`): "*.rs" matches at
-/// any depth, "src/**" a subtree. Standard filters apply — hidden
-/// entries (including .git) skipped, .gitignore/.ignore honored.
-fn build_walk(root: &Path, glob: &str) -> Result<ignore::Walk, String> {
+/// A walk of `root`, optionally narrowed by a gitignore-style glob
+/// override (ripgrep's `-g`): "*.rs" matches at any depth, "src/**" a
+/// subtree. By default the standard filters apply — hidden entries
+/// skipped, .gitignore/.ignore honored. `include_ignored` turns all of
+/// that off (rg's `-uu`): ignored trees (target/, node_modules/) and
+/// hidden entries (.github, dotfiles) walk too. `.git` itself is
+/// pruned either way — object-store internals aren't workspace
+/// content, and the default walk's hidden filter never reached it, so
+/// the flag shouldn't surface it as a side effect.
+fn build_walk(root: &Path, glob: &str, include_ignored: bool) -> Result<ignore::Walk, String> {
     let mut b = ignore::WalkBuilder::new(root);
+    if include_ignored {
+        b.hidden(false)
+            .ignore(false)
+            .git_ignore(false)
+            .git_global(false)
+            .git_exclude(false)
+            .parents(false)
+            .filter_entry(|e| e.depth() == 0 || e.file_name() != ".git");
+    }
     if !glob.is_empty() {
         let mut ov = ignore::overrides::OverrideBuilder::new(root);
         ov.add(glob).map_err(|e| format!("bad glob `{glob}`: {e}"))?;
@@ -496,16 +519,56 @@ mod tests {
     #[test]
     fn glob_lists_sorted_capped_and_ignores() {
         let root = fixture("glob");
-        let (paths, truncated) = run_glob(&root, "**/*.rs", GLOB_DEFAULT_MAX).unwrap();
+        let (paths, truncated) = run_glob(&root, "**/*.rs", GLOB_DEFAULT_MAX, false).unwrap();
         assert!(!truncated);
         // Sorted, relative, gitignored target/ absent.
         assert_eq!(paths, vec!["src/lib.rs".to_string(), "src/main.rs".to_string()]);
 
-        let (paths, truncated) = run_glob(&root, "**/*.rs", 1).unwrap();
+        let (paths, truncated) = run_glob(&root, "**/*.rs", 1, false).unwrap();
         assert_eq!(paths, vec!["src/lib.rs".to_string()], "cap keeps the sorted head");
         assert!(truncated);
 
-        assert!(run_glob(&root, "src/{", 10).is_err(), "bad glob errors in-band");
+        assert!(run_glob(&root, "src/{", 10, false).is_err(), "bad glob errors in-band");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn include_ignored_widens_to_hidden_and_ignored_but_not_git() {
+        let root = fixture("unfiltered");
+        // A hidden tree (.github-style) and a file inside .git: the
+        // flag must surface the former and keep pruning the latter.
+        fs::create_dir_all(root.join(".ci")).unwrap();
+        fs::write(root.join(".ci/lint.rs"), "fn needle() {}\n").unwrap();
+        fs::write(root.join(".git/config.rs"), "fn needle() {}\n").unwrap();
+
+        // Default walk: neither ignored target/ nor hidden .ci/.
+        let (paths, _) = run_glob(&root, "**/*.rs", GLOB_DEFAULT_MAX, false).unwrap();
+        assert_eq!(paths, vec!["src/lib.rs".to_string(), "src/main.rs".to_string()]);
+
+        // Widened: both appear; .git stays pruned.
+        let (paths, _) = run_glob(&root, "**/*.rs", GLOB_DEFAULT_MAX, true).unwrap();
+        assert_eq!(
+            paths,
+            vec![
+                ".ci/lint.rs".to_string(),
+                "src/lib.rs".to_string(),
+                "src/main.rs".to_string(),
+                "target/gen.rs".to_string(),
+            ]
+        );
+
+        // Search widens identically (the walk is shared).
+        let spec = SearchSpec {
+            pattern: "needle".into(),
+            max_results: SEARCH_DEFAULT_MAX,
+            include_ignored: true,
+            ..Default::default()
+        };
+        let (matches, _) = run_search(&root, &spec).unwrap();
+        let paths: Vec<&str> = matches.iter().map(|m| m.path.as_str()).collect();
+        assert!(paths.contains(&"target/gen.rs"), "{paths:?}");
+        assert!(paths.contains(&".ci/lint.rs"), "{paths:?}");
+        assert!(!paths.iter().any(|p| p.starts_with(".git/")), "{paths:?}");
         let _ = fs::remove_dir_all(&root);
     }
 

@@ -179,9 +179,10 @@ back a new capability with its own id that you can use on later turns.
 - Binary payloads (images, PDFs, files) are named by `blob://N` ids: a tool \
 result or message attachment that carries one states its id. Pass that id \
 string wherever a tool parameter takes a blob — never try to reproduce the \
-bytes yourself. If you have blob_view/blob_forget tools: blob_view shows you \
-a blob you can't currently see (or reads slices of a text file), and \
-blob_forget drops one you're done with to save context.
+bytes yourself. If you have blob_view/blob_create/blob_forget tools: blob_view \
+shows you a blob you can't currently see (or reads slices of a text file), \
+blob_create turns text you have written into a blob so you can pass it to a \
+tool, and blob_forget drops one you're done with to save context.
 - If you have a code-execution tool, it runs a short script in a sandbox and \
 lets you forward other capabilities in so the script can call them. Use it to \
 compose several capability calls into one step; for a single simple action, \
@@ -483,6 +484,8 @@ pub struct AgentOutput {
 enum Builtin {
     /// Look at a registered blob (attach image/PDF, return text).
     BlobView,
+    /// Mint a text blob from content the model composed.
+    BlobCreate,
     /// Drop a blob from context replay.
     BlobForget,
     /// Lazy mode: lower a pending capability's methods into the tool
@@ -519,9 +522,10 @@ struct AgentState {
     registry: HashMap<String, (String, MethodInfo)>,
     /// "cap://N" -> the live cap + its interface id.
     cap_registry: HashMap<String, CapEntry>,
-    /// "blob://N" -> a binary payload the model has seen (a tool-result
-    /// blob or a user attachment), resolvable back into a Blob-typed
-    /// tool param. Bytes stay here; the model only handles the id.
+    /// "blob://N" -> a payload the model can name: one it has seen (a
+    /// tool-result blob or a user attachment) or one it authored via
+    /// `blob_create`. Resolvable back into a Blob-typed tool param;
+    /// bytes stay here, the model only handles the id.
     blob_registry: HashMap<String, Part>,
     next_blob_id: u32,
     /// Where each blob's bytes sit in the conversation, so blob_forget
@@ -706,6 +710,7 @@ pub async fn run_agent(
     // all (any tool could return one; seeds may already exist).
     if !st.deferred.is_empty() || !st.blob_registry.is_empty() {
         add_builtin(&mut st, Builtin::BlobView);
+        add_builtin(&mut st, Builtin::BlobCreate);
         add_builtin(&mut st, Builtin::BlobForget);
     }
 
@@ -1309,6 +1314,34 @@ fn add_builtin(st: &mut AgentState, kind: Builtin) {
                 "required": ["ref"],
             }),
         ),
+        Builtin::BlobCreate => (
+            "blob_create",
+            "Turn text you have written into a blob:// payload you can pass to any tool \
+             that takes a blob — writing a file into a workspace, handing a document to \
+             a subagent, feeding input to a sandbox. The content is your `text` exactly, \
+             stored as UTF-8. Text only: to build binary (an archive, an image), run a \
+             script in a code-execution tool and return the bytes from there rather than \
+             trying to write them out yourself.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "text": {
+                        "type": "string",
+                        "description": "The payload's exact content, stored as UTF-8",
+                    },
+                    "mimeType": {
+                        "type": "string",
+                        "description": "Content type, e.g. text/plain (the default), \
+                                        application/json, text/csv. Must be a text type.",
+                    },
+                    "fileName": {
+                        "type": "string",
+                        "description": "Advisory name for the payload, e.g. config.json",
+                    },
+                },
+                "required": ["text"],
+            }),
+        ),
         Builtin::BlobForget => (
             "blob_forget",
             "Drop a blob:// payload you no longer need from your context: its bytes \
@@ -1352,6 +1385,7 @@ fn add_builtin(st: &mut AgentState, kind: Builtin) {
 fn run_builtin(st: &mut AgentState, kind: Builtin, args: &Value) -> (Value, Vec<(String, Part)>) {
     match kind {
         Builtin::BlobView => builtin_blob_view(st, args),
+        Builtin::BlobCreate => (builtin_blob_create(st, args), Vec::new()),
         Builtin::BlobForget => (builtin_blob_forget(st, args), Vec::new()),
         Builtin::Expand => (builtin_expand(st, args), Vec::new()),
     }
@@ -1439,6 +1473,56 @@ fn floor_char_boundary(s: &str, mut i: usize) -> usize {
         i -= 1;
     }
     i
+}
+
+/// Mint a blob from text the model composed — the inbound half of the
+/// blob contract, mirroring `blob_view`'s outbound one.
+///
+/// Text in, UTF-8 bytes out, deliberately with no `encoding` escape
+/// hatch: the whole design rests on the model never transcribing bytes
+/// (a hallucinated character in the middle of a long base64 string
+/// corrupts silently), so binary authorship stays with the sandboxes,
+/// which can return real bytes through `returnBlobs`.
+///
+/// Registered ref-only, like a caller seed: the content is already in
+/// the model's context as its own tool call, so there is nothing to
+/// inline and nothing for `blob_forget` to blank.
+fn builtin_blob_create(st: &mut AgentState, args: &Value) -> Value {
+    // Empty `text` is a real payload — writeFile(path, it) is how you
+    // make a .gitkeep or truncate a file — and stays one all the way
+    // out: params resolve from the registry straight into the capnp
+    // struct, so the provider-side blank filter (which exists for
+    // forgotten conversation blobs) never sees it. A missing `text` is
+    // a malformed call, which is a different thing.
+    let Some(text) = args.get("text").and_then(Value::as_str) else {
+        return json!({ "error": "blob_create needs `text` (the payload's content)" });
+    };
+    let requested = args.get("mimeType").and_then(Value::as_str).unwrap_or("").trim();
+    let mime = if requested.is_empty() { "text/plain" } else { requested };
+    let normalized = mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase();
+    if !Part::is_texty(&normalized) {
+        return json!({ "error": format!(
+            "blob_create writes text, so {mime} isn't a type it can produce. Use a text \
+             type (text/plain, application/json, …), or build binary in a \
+             code-execution tool and return the bytes from there."
+        ) });
+    }
+    let file_name = args.get("fileName").and_then(Value::as_str).unwrap_or("").to_string();
+    let id = register_blob(
+        st,
+        Part::Blob {
+            mime_type: mime.to_string(),
+            file_name: file_name.clone(),
+            data: text.as_bytes().to_vec(),
+        },
+    );
+    json!({
+        "blobRef": id,
+        "mimeType": mime,
+        "fileName": file_name,
+        "totalBytes": text.len(),
+        "note": format!("Pass \"{id}\" wherever a tool parameter takes a blob."),
+    })
 }
 
 fn builtin_blob_forget(st: &mut AgentState, args: &Value) -> Value {
@@ -1544,8 +1628,9 @@ fn blobify_schema(v: Value) -> Value {
             if m.get("x-blob").and_then(Value::as_bool) == Some(true) {
                 return json!({
                     "type": "string",
-                    "description": "A blob:// id naming a binary payload (image/PDF) from \
-                                    a prior tool result or message attachment",
+                    "description": "A blob:// id naming a payload: one from a prior tool \
+                                    result or message attachment, or one you made from \
+                                    your own text with blob_create",
                 });
             }
             for (_, val) in m.iter_mut() {
@@ -2301,6 +2386,70 @@ mod tests {
         assert!(fields.iter().any(|(k, v)| k == "data" && v == &IValue::Data(vec![7, 8])));
         // An unknown ref drops the field rather than sending garbage.
         assert!(json_to_field_value(&json!("blob://999"), blob_type, &st).is_none());
+
+        // An empty payload resolves like any other: it reaches the
+        // grain as a real (empty) Blob — writeFile of it makes an empty
+        // file — rather than being mistaken for an absent argument.
+        let empty = register_blob(
+            &mut st,
+            Part::Blob {
+                mime_type: "text/plain".into(),
+                file_name: ".gitkeep".into(),
+                data: vec![],
+            },
+        );
+        let v = json_to_field_value(&json!(empty), blob_type, &st).expect("resolved");
+        let IValue::Struct(fields) = v else { panic!("expected struct") };
+        assert!(fields.iter().any(|(k, v)| k == "data" && v == &IValue::Data(vec![])));
+    }
+
+    #[test]
+    fn blob_create_mints_a_text_payload_the_model_can_forward() {
+        let mut st = AgentState::new();
+        let out = builtin_blob_create(
+            &mut st,
+            &json!({ "text": "a,b\n1,2\n", "mimeType": "text/csv", "fileName": "t.csv" }),
+        );
+        let id = out["blobRef"].as_str().expect("minted");
+        assert_eq!(id, "blob://1");
+        assert_eq!(out["totalBytes"], 8);
+        assert!(matches!(
+            st.blob_registry.get(id),
+            Some(Part::Blob { mime_type, file_name, data })
+                if mime_type == "text/csv" && file_name == "t.csv" && data == b"a,b\n1,2\n"
+        ));
+        // Ref-only: nothing was inlined into the conversation, so there
+        // is no location for blob_forget to blank.
+        assert!(!st.blob_locations.contains_key(id));
+        // Round-trips through blob_view like any other text blob.
+        let (viewed, attached) = builtin_blob_view(&mut st, &json!({ "ref": id }));
+        assert_eq!(viewed["text"], "a,b\n1,2\n");
+        assert!(attached.is_empty());
+
+        // mimeType defaults to text/plain.
+        let out = builtin_blob_create(&mut st, &json!({ "text": "hi" }));
+        assert_eq!(out["mimeType"], "text/plain");
+        assert_eq!(out["blobRef"], "blob://2");
+
+        // Binary types are refused in-band, pointing at the sandbox —
+        // the model must never transcribe bytes itself.
+        let out = builtin_blob_create(&mut st, &json!({ "text": "x", "mimeType": "image/png" }));
+        assert!(out["error"].as_str().unwrap().contains("code-execution"), "{out}");
+        // A missing `text` is malformed; an EMPTY one is a real payload
+        // (writeFile of it makes an empty file), and survives as one —
+        // param resolution reads the registry directly, so the
+        // provider-side blank filter never applies.
+        assert!(builtin_blob_create(&mut st, &json!({}))["error"].is_string());
+        let empty = builtin_blob_create(&mut st, &json!({ "text": "", "fileName": ".gitkeep" }));
+        let id = empty["blobRef"].as_str().expect("minted");
+        assert_eq!(empty["totalBytes"], 0);
+        assert!(matches!(
+            st.blob_registry.get(id),
+            Some(Part::Blob { data, .. }) if data.is_empty()
+        ));
+        // Only the refusals skipped an id: text/csv, hi, then .gitkeep.
+        assert_eq!(id, "blob://3");
+        assert_eq!(st.next_blob_id, 4);
     }
 
     /// Walk nested struct fields (lists step into their element type)

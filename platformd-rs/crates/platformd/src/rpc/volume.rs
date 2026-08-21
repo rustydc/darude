@@ -289,6 +289,9 @@ impl fs_v1::Server for VolumeFsImpl {
             fixed_string: req.get_fixed_string(),
             context_before: (req.get_context_before() as usize).min(search::SEARCH_CONTEXT_MAX),
             context_after: (req.get_context_after() as usize).min(search::SEARCH_CONTEXT_MAX),
+            // fs.v1 has no includeIgnored flag (yet): a volume tree is
+            // app state, not a git checkout, so the filtered walk stays.
+            include_ignored: false,
         };
         Promise::from_future(async move {
             let (matches, truncated) =
@@ -331,7 +334,7 @@ impl fs_v1::Server for VolumeFsImpl {
         };
         Promise::from_future(async move {
             let (paths, truncated) =
-                tokio::task::spawn_blocking(move || search::run_glob(&root, &pattern, max))
+                tokio::task::spawn_blocking(move || search::run_glob(&root, &pattern, max, false))
                     .await
                     .map_err(|e| Error::failed(format!("glob: {e}")))?
                     .map_err(|e| Error::failed(format!("glob: {e}")))?;

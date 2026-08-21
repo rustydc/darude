@@ -1,7 +1,8 @@
 # Blobs: binary payloads through the membrane
 
 **Status: built and tested — the shared `Blob` type, parts-based chat messages,
-blob-refs with the loop-internal `blob_view`/`blob_forget`/`expand` tools,
+blob-refs with the loop-internal
+`blob_view`/`blob_create`/`blob_forget`/`expand` tools,
 replay-by-reference (chat attachments and the provider loop), tool-result blob
 delivery to the chat and console UIs, both provider adapters (Anthropic
 Messages, OpenAI Responses) including PDF sibling rendering and vendor replay,
@@ -85,10 +86,11 @@ bytes yourself.*
 The lifecycle, in one place (all in crates/agent-core/src/lib.rs):
 
 - **Mint** — every payload the loop encounters gets registered: user-turn
-  attachments, tool-result blobs pulled out by `try_extract_blob`, and
-  caller-seeded blobs. Registration is what makes an id passable; whether the
-  *bytes* also reach the model is a separate, size- and type-dependent
-  decision (see the policy table).
+  attachments, tool-result blobs pulled out by `try_extract_blob`,
+  caller-seeded blobs, and text the model itself wrote via `blob_create`.
+  Registration is what makes an id passable; whether the *bytes* also reach
+  the model is a separate, size- and type-dependent decision (see the policy
+  table).
 - **Resolve** — `json_to_field_value` recurses through a call's arguments
   against the method's capnp schema. A string sitting where the schema wants a
   `Blob` struct is looked up in the registry and synthesized into
@@ -114,7 +116,7 @@ same as it is for caps.
 
 ## Loop-internal tools
 
-Three tools are handled by the loop itself rather than dispatched through a
+Four tools are handled by the loop itself rather than dispatched through a
 cap (`Builtin` in agent-core). They share the tool list with lowered cap
 methods but never produce audit rows — they touch nothing outside the
 request's own state. Turns that only call builtins don't consume `max_steps`
@@ -128,6 +130,33 @@ request's own state. Turns that only call builtins don't consume `max_steps`
   Images and PDFs are *attached* to the tool result so the model actually
   sees them (≤ 4 MiB, else an error advising a smaller fetch). Other types
   error but remind the model the ref is still forwardable.
+- **`blob_create(text, mimeType?, fileName?)`** — the inbound half of the
+  contract, and the *only* way the model authors a payload. `text` is stored
+  verbatim as UTF-8 under a fresh id (mime defaults to `text/plain`), so a
+  model can compose a config file and `writeFile` it, hand a brief to a
+  subagent, or feed a script into code-exec — none of which was expressible
+  when every blob param could only name a payload that already existed.
+  Registered ref-only, like a caller seed: the content is already in context
+  as the model's own tool call, so there is nothing to inline and no location
+  to track.
+
+  The one refusal is **non-text mime**, which points at code-exec instead:
+  the design's whole premise is that models don't carry bytes, and a
+  base64/hex `encoding` param would be a standing invitation to transcribe
+  them — a hallucinated character mid-string corrupts silently, with no error
+  anywhere. Binary authorship stays with the sandboxes, which return real
+  bytes through `returnBlobs`.
+
+  Empty `text` is *not* refused: it is a real payload, and `writeFile` of it
+  is how a `.gitkeep` gets made or a file gets truncated. It survives as one,
+  too — the blank-payload rules elsewhere don't reach it. `blob_is_blank`
+  (provider-side) filters forgotten blobs out of *conversation replay*, and a
+  `blob_create`d blob is ref-only, so it is never in the conversation to be
+  filtered; param resolution reads the registry straight into the capnp
+  struct, with no emptiness test on the way. What is genuinely asymmetric is
+  the *return* leg: `try_extract_blob` reads empty `data` as an unset field,
+  so an empty file read back arrives as `null` rather than as an empty blob.
+  That predates this tool and applies to any empty file however it was made.
 - **`blob_forget(ref)`** — the context-budget release valve, semantics above.
 - **`expand(handle)`** — lazy tool loading. When the granted caps lower to
   more than `DEFAULT_LAZY_TOOL_THRESHOLD` (24) tools, methods are parked in
@@ -138,8 +167,8 @@ request's own state. Turns that only call builtins don't consume `max_steps`
   shipped with this work because attachments motivated it: every pasted image
   adds registry pressure, and big grant sets flood every model call.
 
-`blob_view` and `blob_forget` are added whenever the request involves any
-blobs or tools; `expand` only in lazy mode.
+`blob_view`, `blob_create` and `blob_forget` are added whenever the request
+involves any blobs or tools; `expand` only in lazy mode.
 
 ## What the model sees, when
 
@@ -158,12 +187,16 @@ let it pull? — is decided per payload:
 | Tool-result blob, other mime | Ref-only: "not viewable here; forwardable" |
 | Empty-data Blob field (e.g. text web-fetch response) | `null` — an unset optional, not a payload |
 | Caller seed (`AgentRequest.blobs`) | Registered only; the caller states the id in message text |
+| Model-authored (`blob_create`) | Registered only; the text is already in context as the call's own arguments |
 
 Constants (agent-core): `TEXT_INLINE_BYTES` = `TEXT_VIEW_DEFAULT_LIMIT` =
 32 KiB, `MAX_TOOL_BLOB_BYTES` = 4 MiB, `DEFAULT_LAZY_TOOL_THRESHOLD` = 24.
 Elsewhere: basic-chat caps uploads at 8 MiB × 8 attachments; workspace
-`readFile` caps at 16 MiB; mime is normalized (`split(';')`, lowercased)
-before any dispatch.
+`readFile` caps at 16 MiB; web-fetch caps a binary response at
+`MAX_TOOL_BLOB_BYTES` exactly, so it declines only what the loop would
+refuse to show anyway (its separate 1 MiB `maxBytes` ceiling bounds *text*
+bodies, which compete for context in a way a ref does not); mime is
+normalized (`split(';')`, lowercased) before any dispatch.
 
 ## Provider rendering
 
@@ -260,6 +293,14 @@ The model isn't the only consumer — the user should see what the agent saw.
   byte-exact spool at any time, including mid-run — pull-style progress
   without a sink cap.
 
+  The input side is symmetric: `launch` + `Process.write` +
+  `Process.closeStdin` is a real pipe into a command (`sort`, `cat >
+  file`) — the close delivers the EOF a read-to-EOF consumer needs
+  before it can finish. exec() closes its child's stdin at spawn
+  (`< /dev/null` semantics): its Process cap only comes back at
+  completion or timeout, so nothing could ever have fed it, and an
+  open stdin only made stdin-readers hang the full timeout.
+
 Both are pure schema+grain work; the agent plumbing (param lowering, result
 extraction, UI delivery) engaged automatically.
 
@@ -284,6 +325,11 @@ For anyone touching a provider adapter or adding a Blob surface:
    the caller's concern (content-addressing in basic-chat).
 6. **Degrade in-band.** Unknown mime, oversized, unparseable: the model gets
    a JSON note it can act on, never a capnp error that kills the loop.
+7. **Models author text; sandboxes author bytes.** No surface should ever
+   accept an encoded byte string (base64, hex) *from the model* — that is
+   what `blob_create`'s text-only contract and code-exec's `returnBlobs`
+   divide between them. The inverse of invariant 2: bytes don't enter
+   model-visible text, and model-written text doesn't pretend to be bytes.
 
 ## Future work
 

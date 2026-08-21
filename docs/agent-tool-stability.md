@@ -21,7 +21,7 @@ describes how the agent stack keeps that prefix byte-stable.
 2. **Tool definitions are append-only; availability is positional.**
    agent-core splits the old flat tool array in two:
    - `tools` (inline): just the loop builtins (`blob_view`,
-     `blob_forget`, `expand`). Small and stable.
+     `blob_create`, `blob_forget`, `expand`). Small and stable.
    - `deferred`: every cap-derived def, declared once in registration
      order and only ever appended to.
    Which deferred tools are *active* is expressed by

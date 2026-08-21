@@ -45,7 +45,12 @@ interface WebFetchV1 {
     #
     # (See blob.capnp.) Binary responses aren't truncated — one that
     # exceeds the size cap errors in-band instead (a cut image is
-    # garbage).
+    # garbage). That cap is the agent loop's own blob ceiling (4 MiB),
+    # not the text `maxBytes` one: below it the loop can show the
+    # payload to the model, above it the loop refuses regardless, so
+    # the grain declines exactly what was never viewable anyway.
+    # `maxBytes` doesn't apply here — it bounds context, and a blob
+    # costs context only if the model views it.
     blob        @5 :Blob;
   }
 }

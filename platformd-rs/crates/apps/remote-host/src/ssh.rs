@@ -131,6 +131,10 @@ struct LiveProc {
     pty: bool,
     /// The channel write half — stdin, signal, resize.
     write: AsyncMutex<russh::ChannelWriteHalf<client::Msg>>,
+    /// Set once close_stdin has sent the channel EOF, making the close
+    /// idempotent — russh would happily send CHANNEL_EOF twice, but
+    /// what a second one does is the server's guess, so don't.
+    stdin_eof: std::sync::atomic::AtomicBool,
     buffered: Arc<Mutex<Buffered>>,
     spool_path: PathBuf,
     exit_rx: watch::Receiver<Option<Exit>>,
@@ -378,6 +382,7 @@ impl RemoteManager {
             started_at: now_epoch(),
             pty: spec.pty,
             write: AsyncMutex::new(write_half),
+            stdin_eof: std::sync::atomic::AtomicBool::new(false),
             buffered,
             spool_path,
             exit_rx,
@@ -580,6 +585,32 @@ impl RemoteManager {
         }
     }
 
+    /// Close a live process's stdin: send the SSH channel EOF, which the
+    /// remote sshd turns into a stdin close — the read-to-EOF consumer
+    /// (sort, wc, cat > file) finishes instead of hanging. Idempotent
+    /// via `stdin_eof`. PTY sessions refuse, like the local grain: a
+    /// terminal's EOF is the VEOF byte, not a channel event. Detached
+    /// processes launch with stdin on /dev/null, so theirs was closed
+    /// by construction — Ok, nothing to do.
+    pub async fn close_stdin(&self, id: &str) -> Result<()> {
+        match self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))? {
+            Proc::Live(h) => {
+                if h.pty {
+                    return Err(anyhow!(
+                        "a PTY has no stdin close; send EOF by writing the VEOF byte \
+                         0x04 (Ctrl-D) at the start of a line"
+                    ));
+                }
+                if h.stdin_eof.swap(true, Ordering::SeqCst) {
+                    return Ok(());
+                }
+                let w = h.write.lock().await;
+                w.eof().await.map_err(|e| anyhow!("stdin eof: {e}"))
+            }
+            Proc::Detached(_) => Ok(()),
+        }
+    }
+
     /// Signal a process. Live: the SSH signal message (support varies by
     /// server). Detached: an exact `kill(2)` on the host, to the whole
     /// process group.
@@ -719,6 +750,25 @@ impl RemoteManager {
         let meta = sftp.metadata(norm(path)).await.map_err(|e| anyhow!("stat {path}: {e}"))?;
         let name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("").to_string();
         Ok(RemoteEntry::from_meta(name, &meta))
+    }
+
+    /// stat, with "missing" as an answer instead of an error — the
+    /// workspace.v1 stat contract (existence checks are the point).
+    /// Any other failure (no SFTP, permission, transport) still errors.
+    pub async fn stat_opt(&self, path: &str) -> Result<Option<RemoteEntry>> {
+        let sftp = self.open_sftp_any().await?;
+        match sftp.metadata(norm(path)).await {
+            Ok(meta) => {
+                let name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("").to_string();
+                Ok(Some(RemoteEntry::from_meta(name, &meta)))
+            }
+            Err(russh_sftp::client::error::Error::Status(s))
+                if s.status_code == russh_sftp::protocol::StatusCode::NoSuchFile =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(anyhow!("stat {path}: {e}")),
+        }
     }
 
     pub async fn mkdir(&self, path: &str) -> Result<()> {
