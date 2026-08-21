@@ -235,7 +235,7 @@ impl llm_chat_v1::Server for FakeLlm {
     fn chat(
         &mut self,
         params: llm_chat_v1::ChatParams,
-        mut results: llm_chat_v1::ChatResults,
+        results: llm_chat_v1::ChatResults,
     ) -> Promise<(), capnp::Error> {
         let req = pry!(pry!(params.get()).get_req());
         // Last user message; if there isn't one, fall back to empty.

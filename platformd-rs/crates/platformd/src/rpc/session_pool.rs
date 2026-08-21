@@ -574,17 +574,20 @@ mod tests {
             let bob = PrincipalKey { username: "bob".into(), display_name: String::new() };
             pool.get_or_open("g1", &bob, &[], &starter).await.expect("bob opens");
 
-            let seen = seen.borrow();
-            assert_eq!(seen.len(), 3, "platform channel + two user sessions: {seen:?}");
-            let (is_platform, user, rights) = &seen[0];
-            assert!(is_platform);
-            assert!(user.is_empty(), "platform channel is principal-less");
-            assert_eq!(rights, &vec!["owner".to_string()], "platform rights delivered");
-            for (is_platform, _, _) in &seen[1..] {
-                assert!(!is_platform);
+            // Scoped so the RefCell borrow ends before the next await.
+            {
+                let seen = seen.borrow();
+                assert_eq!(seen.len(), 3, "platform channel + two user sessions: {seen:?}");
+                let (is_platform, user, rights) = &seen[0];
+                assert!(is_platform);
+                assert!(user.is_empty(), "platform channel is principal-less");
+                assert_eq!(rights, &vec!["owner".to_string()], "platform rights delivered");
+                for (is_platform, _, _) in &seen[1..] {
+                    assert!(!is_platform);
+                }
+                assert_eq!(seen[1].1, "alice");
+                assert_eq!(seen[2].1, "bob");
             }
-            assert_eq!(seen[1].1, "alice");
-            assert_eq!(seen[2].1, "bob");
 
             // An unregistered grain is an ERROR — the v1 dial is gone.
             let err = match pool.get_or_open("ghost", &alice, &[], &starter).await {

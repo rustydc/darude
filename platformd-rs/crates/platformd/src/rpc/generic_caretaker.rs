@@ -652,9 +652,8 @@ impl GenericCaretakerHook {
         } else {
             desc.interface.clone()
         };
-        let (iface_id, bytes) = darude_wire::schema_for_interface(&iface_name)
-            .map(|(id, b)| (id, b))
-            .unwrap_or((0, &[]));
+        let (iface_id, bytes) =
+            darude_wire::schema_for_interface(&iface_name).unwrap_or((0, &[]));
         let label = if !desc.offer_label.is_empty() {
             desc.offer_label.clone()
         } else if !desc.logical.is_empty() {
@@ -843,7 +842,7 @@ impl GenericCaretakerHook {
                 // None = pass as-is (return-home / same-holder / foreign
                 // branded hook).
                 if has_ct {
-                    if let Some(delegated) = self.delegate_branded(&hook, origin)? {
+                    if let Some(delegated) = self.delegate_branded(hook.as_ref(), origin)? {
                         builder.set_capability(field, delegated)?;
                     }
                     return Ok(());
@@ -867,7 +866,7 @@ impl GenericCaretakerHook {
                     let replacement = if has_ct {
                         // Branded: a third-party hand-off mints a
                         // delegation row; None = pass as-is.
-                        match self.delegate_branded(&hook, origin)? {
+                        match self.delegate_branded(hook.as_ref(), origin)? {
                             Some(d) => d,
                             None => return Ok(()),
                         }
@@ -964,7 +963,7 @@ impl GenericCaretakerHook {
                     // Already inside the membrane: never double-wrap, but
                     // a third-party hand-off mints a delegation row.
                     if has_ct {
-                        if let Some(delegated) = self.delegate_branded(&hook, origin)? {
+                        if let Some(delegated) = self.delegate_branded(hook.as_ref(), origin)? {
                             list.set_capability(i, delegated)?;
                         }
                         continue;
@@ -1174,7 +1173,7 @@ impl GenericCaretakerHook {
     /// tests pin).
     fn delegate_branded(
         &self,
-        hook: &Box<dyn ClientHook>,
+        hook: &dyn ClientHook,
         origin: CapOrigin,
     ) -> Result<Option<Box<dyn ClientHook>>, Error> {
         let Some(passed) = hook

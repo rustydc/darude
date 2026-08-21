@@ -275,6 +275,7 @@ impl PrincipalInfo {
 ///     pass runs the factory under;
 ///   - USER SESSIONS (`is_platform == false`), per (principal,
 ///     rights): an attribution + rights view.
+///
 /// Both see the same `requires`: the registered slot snapshot, cloned
 /// per session (`requires_from`). Grains that stash bindings in
 /// instance state (`if let Some(x) = requires.take(..)`) work

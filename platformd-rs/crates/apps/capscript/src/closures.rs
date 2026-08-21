@@ -47,7 +47,10 @@ pub struct ClosureSite {
     pub outer: String,
     /// The inner function's signature (sig.name == the inner name).
     pub sig: FnSig,
-    /// Captured enclosing-scope names, in source order.
+    /// Captured enclosing-scope names, in source order. The serve path
+    /// reads them pre-rendered via the capture kwargs; kept as analysis
+    /// output the tests pin directly.
+    #[allow(dead_code)]
     pub captures: Vec<String>,
     /// The inner def's source, dedented to column 0 — appended at
     /// module level by the closure serve path.

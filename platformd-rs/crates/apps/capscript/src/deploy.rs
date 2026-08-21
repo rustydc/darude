@@ -19,7 +19,7 @@
 
 use crate::synth::{self, FnSig, PyTy, Synthesized};
 use crate::SelfCell;
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, Result};
 use serde::{Deserialize, Serialize};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -539,7 +539,9 @@ fn serve_closure_call(
             }
         }
         let mut globals = Vec::new();
-        if let Some(sc) = self_cell.borrow().clone() {
+        // Plain `let` so the RefCell borrow ends before the awaits below.
+        let sc = self_cell.borrow().clone();
+        if let Some(sc) = sc {
             for (info, hook, iface_id, schema) in crate::stash_entries(&sc).await {
                 match set.add_with_schema(Some(&info.label), iface_id, hook, &schema) {
                     Ok(name) => globals.push(name),
@@ -679,7 +681,7 @@ async fn save_closure(
 }
 
 fn from_hex(s: &str) -> Option<Vec<u8>> {
-    if s.len() % 2 != 0 {
+    if !s.len().is_multiple_of(2) {
         return None;
     }
     (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).ok()).collect()
@@ -1026,7 +1028,9 @@ async fn run_function(
     let script = format!("{}{call}", analysis.transformed);
 
     let mut globals = Vec::new();
-    if let Some(sc) = self_cell.borrow().clone() {
+    // Plain `let` so the RefCell borrow ends before the awaits below.
+    let sc = self_cell.borrow().clone();
+    if let Some(sc) = sc {
         for (info, hook, iface_id, schema) in crate::stash_entries(&sc).await {
             match set.add_with_schema(Some(&info.label), iface_id, hook, &schema) {
                 Ok(name) => globals.push(name),

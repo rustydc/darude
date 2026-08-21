@@ -592,8 +592,7 @@ fn socks_udp(mut control: TcpStream, uds_path: &str) -> std::io::Result<()> {
     let (udp_out, mut unix_w, c1) = (udp.try_clone()?, unix.try_clone()?, client.clone());
     thread::spawn(move || {
         let mut buf = [0u8; 65536];
-        loop {
-            let Ok((n, src)) = udp_out.recv_from(&mut buf) else { break };
+        while let Ok((n, src)) = udp_out.recv_from(&mut buf) {
             *c1.lock().unwrap() = Some(src);
             let Some((dest, payload)) = parse_socks_udp(&buf[..n]) else { continue };
             if write_frame_sync(&mut unix_w, &dest, payload).is_err() {

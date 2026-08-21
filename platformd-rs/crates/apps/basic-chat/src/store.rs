@@ -641,6 +641,8 @@ impl Store {
     }
 
     /// Drop a reminder (on Watch.stop / forget). Idempotent.
+    /// Not wired to any caller yet — kept for the stop/forget path.
+    #[allow(dead_code)]
     pub fn delete_reminder(&self, memo_id: &str) -> rusqlite::Result<()> {
         self.conn
             .borrow()

@@ -908,9 +908,12 @@ impl AppCtx {
             .collect();
         // Embodied: the same walk sync uses per poke rides
         // Principal.held(); Self is the un-embodied fallback.
+        // Cloned out via a plain `let` so the RefCell borrow ends
+        // before the awaits below.
+        let self_cap = self.self_cap.borrow().clone();
         let fresh = if let Some(pc) = self.principal_client() {
             Self::lower_principal_tools(&pc, &kept).await
-        } else if let Some(sc) = self.self_cap.borrow().clone() {
+        } else if let Some(sc) = self_cap {
             Self::lower_self_tools(&sc, &kept).await
         } else {
             return;
