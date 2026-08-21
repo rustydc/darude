@@ -490,6 +490,7 @@ impl workspace_v1::Server for WorkspaceV1Impl {
             fixed_string: req.get_fixed_string(),
             context_before: (req.get_context_before() as usize).min(search::SEARCH_CONTEXT_MAX),
             context_after: (req.get_context_after() as usize).min(search::SEARCH_CONTEXT_MAX),
+            include_ignored: req.get_include_ignored(),
         };
         Promise::from_future(async move {
             // spawn_blocking: a big tree must not stall the grain's
@@ -535,9 +536,11 @@ impl workspace_v1::Server for WorkspaceV1Impl {
             0 => search::GLOB_DEFAULT_MAX,
             m => (m as usize).min(search::GLOB_MAX_MAX),
         };
+        let include_ignored = p.get_include_ignored();
         Promise::from_future(async move {
-            let (paths, truncated) =
-                tokio::task::spawn_blocking(move || search::run_glob(&root, &pattern, max))
+            let (paths, truncated) = tokio::task::spawn_blocking(move || {
+                search::run_glob(&root, &pattern, max, include_ignored)
+            })
                     .await
                     .map_err(|e| Error::failed(format!("glob: {e}")))?
                     .map_err(|e| Error::failed(format!("glob: {e}")))?;
@@ -550,6 +553,77 @@ impl workspace_v1::Server for WorkspaceV1Impl {
             Ok(())
         })
     }
+
+    fn stat(
+        &mut self,
+        params: workspace_v1::StatParams,
+        mut results: workspace_v1::StatResults,
+    ) -> Promise<(), Error> {
+        // 'observe'-scoped, like readFile.
+        let rel = pry!(pry!(pry!(params.get()).get_path()).to_str()).to_string();
+        let path = match resolve_root(self.mgr.default_dir(), &rel) {
+            Ok(p) => p,
+            Err(e) => return Promise::err(Error::failed(e)),
+        };
+        let mut r = results.get();
+        match darude_fs::tree::stat_entry(&path) {
+            Ok(e) => {
+                r.set_exists(true);
+                fill_entry(r.init_entry(), &e);
+                Promise::ok(())
+            }
+            // Missing is the answer, not an error — existence checks
+            // are stat's main job.
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                r.set_exists(false);
+                Promise::ok(())
+            }
+            Err(err) => Promise::err(Error::failed(format!("stat {rel}: {err}"))),
+        }
+    }
+
+    fn list_dir(
+        &mut self,
+        params: workspace_v1::ListDirParams,
+        mut results: workspace_v1::ListDirResults,
+    ) -> Promise<(), Error> {
+        // 'observe'-scoped, like readFile. A plain readdir: hidden and
+        // gitignored children are listed — enumeration is the point.
+        let p = pry!(params.get());
+        let rel = pry!(pry!(p.get_path()).to_str()).to_string();
+        let path = match resolve_root(self.mgr.default_dir(), &rel) {
+            Ok(p) => p,
+            Err(e) => return Promise::err(Error::failed(e)),
+        };
+        let max = match p.get_max_entries() {
+            0 => LIST_DIR_DEFAULT_MAX,
+            m => (m as usize).min(LIST_DIR_MAX_MAX),
+        };
+        let mut entries = match darude_fs::tree::list_dir(&path) {
+            Ok(e) => e,
+            Err(err) => return Promise::err(Error::failed(format!("listDir {rel}: {err}"))),
+        };
+        let truncated = entries.len() > max;
+        entries.truncate(max);
+        let mut r = results.get();
+        r.set_truncated(truncated);
+        let mut list = r.init_entries(entries.len() as u32);
+        for (i, e) in entries.iter().enumerate() {
+            fill_entry(list.reborrow().get(i as u32), e);
+        }
+        Promise::ok(())
+    }
+}
+
+/// listDir bounds: `maxEntries` 0 = the default, capped at the max.
+const LIST_DIR_DEFAULT_MAX: usize = 1000;
+const LIST_DIR_MAX_MAX: usize = 10_000;
+
+fn fill_entry(mut b: workspace_v1::entry::Builder, e: &darude_fs::tree::Entry) {
+    b.set_name(&e.name);
+    b.set_kind(e.kind);
+    b.set_size_bytes(e.size_bytes);
+    b.set_modified_ms(e.modified_ms);
 }
 
 /// Resolve the optional search/glob root: empty means the repos dir,
@@ -764,6 +838,8 @@ impl workspace_v1::process::Server for ProcessImpl {
             fixed_string: p.get_fixed_string(),
             context_before: (p.get_context_before() as usize).min(search::SEARCH_CONTEXT_MAX),
             context_after: (p.get_context_after() as usize).min(search::SEARCH_CONTEXT_MAX),
+            // One spool file, no walk — nothing to filter.
+            include_ignored: false,
         };
         let spool = match self.mgr.spool(&self.id) {
             Ok(s) => s,
@@ -1215,6 +1291,68 @@ mod tests {
 
     // readLines over the capnp surface: line-native paging that hands
     // back the byte seam, observe-scoped, and in-band errors.
+    #[tokio::test]
+    async fn stat_and_list_dir_serve_observe_holders() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = std::env::temp_dir().join(format!("ws-stat-rpc-{}", std::process::id()));
+                let _ = std::fs::remove_dir_all(&dir);
+                std::fs::create_dir_all(dir.join("target")).unwrap();
+                std::fs::write(dir.join("a.txt"), "hello").unwrap();
+                std::fs::write(dir.join(".env"), "SECRET=1").unwrap();
+                let mgr = ProcessManager::new(dir.clone());
+                // Observe-only: enumeration is read-tier authority —
+                // the whole reason these methods exist is that glob's
+                // relevance filters left this tier unable to see
+                // ignored or hidden paths at all.
+                let ws: workspace_v1::Client = capnp_rpc::new_client(WorkspaceV1Impl::new(
+                    mgr,
+                    "obs".into(),
+                    false,
+                    test_watches("stat-rpc"),
+                ));
+
+                let mut req = ws.stat_request();
+                req.get().set_path("a.txt");
+                let reply = req.send().promise.await.unwrap();
+                let r = reply.get().unwrap();
+                assert!(r.get_exists());
+                let e = r.get_entry().unwrap();
+                assert_eq!(e.get_kind().unwrap(), "file");
+                assert_eq!(e.get_size_bytes(), 5);
+                assert!(e.get_modified_ms() > 0);
+
+                // Missing is an answer, not an error.
+                let mut req = ws.stat_request();
+                req.get().set_path("nope/missing.txt");
+                let reply = req.send().promise.await.unwrap();
+                assert!(!reply.get().unwrap().get_exists());
+
+                // listDir is a plain readdir: hidden and build dirs
+                // show, name-sorted.
+                let mut req = ws.list_dir_request();
+                req.get().set_path("");
+                let reply = req.send().promise.await.unwrap();
+                let r = reply.get().unwrap();
+                assert!(!r.get_truncated());
+                let entries = r.get_entries().unwrap();
+                let names: Vec<String> = (0..entries.len())
+                    .map(|i| entries.get(i).get_name().unwrap().to_str().unwrap().to_string())
+                    .collect();
+                assert_eq!(names, vec![".env", "a.txt", "target"]);
+                assert_eq!(entries.get(2).get_kind().unwrap(), "dir");
+
+                // A file is not a directory: in-band error, stat first
+                // to distinguish.
+                let mut req = ws.list_dir_request();
+                req.get().set_path("a.txt");
+                assert!(req.send().promise.await.is_err());
+
+                let _ = std::fs::remove_dir_all(&dir);
+            })
+            .await;
+    }
+
     #[tokio::test]
     async fn read_lines_serves_observe_holders() {
         tokio::task::LocalSet::new()

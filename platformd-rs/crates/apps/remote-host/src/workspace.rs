@@ -405,9 +405,11 @@ impl workspace_v1::Server for WorkspaceV1Impl {
         };
         let case_insensitive = req.get_case_insensitive();
         let fixed = req.get_fixed_string();
+        let include_ignored = req.get_include_ignored();
         let mgr = self.mgr.clone();
         Promise::from_future(async move {
-            let cmd = build_search_cmd(&pattern, &root, &glob, max, case_insensitive, fixed);
+            let cmd =
+                build_search_cmd(&pattern, &root, &glob, max, case_insensitive, fixed, include_ignored);
             let out = mgr.run_capture_bytes(&cmd).await.map_err(|e| Error::failed(e.to_string()))?;
             let (matches, truncated) = parse_grep_output(&out, max);
             let mut resp = results.get().init_resp();
@@ -459,6 +461,73 @@ impl workspace_v1::Server for WorkspaceV1Impl {
             Ok(())
         })
     }
+
+    fn stat(
+        &mut self,
+        params: workspace_v1::StatParams,
+        mut results: workspace_v1::StatResults,
+    ) -> Promise<(), Error> {
+        // 'observe'-scoped, like readFile. SFTP metadata; missing is
+        // the exists=false answer, not an error.
+        let path = pry!(pry!(pry!(params.get()).get_path()).to_str()).to_string();
+        let mgr = self.mgr.clone();
+        Promise::from_future(async move {
+            let entry =
+                mgr.stat_opt(&path).await.map_err(|e| Error::failed(format!("stat {path}: {e}")))?;
+            let mut r = results.get();
+            match entry {
+                Some(e) => {
+                    r.set_exists(true);
+                    fill_ws_entry(r.init_entry(), &e);
+                }
+                None => r.set_exists(false),
+            }
+            Ok(())
+        })
+    }
+
+    fn list_dir(
+        &mut self,
+        params: workspace_v1::ListDirParams,
+        mut results: workspace_v1::ListDirResults,
+    ) -> Promise<(), Error> {
+        // 'observe'-scoped. SFTP readdir — a plain listing, hidden and
+        // gitignored children alike, sorted like the local grain's.
+        let p = pry!(params.get());
+        let path = pry!(pry!(p.get_path()).to_str()).to_string();
+        let max = match p.get_max_entries() {
+            0 => LIST_DIR_DEFAULT_MAX,
+            m => (m as usize).min(LIST_DIR_MAX_MAX),
+        };
+        let mgr = self.mgr.clone();
+        Promise::from_future(async move {
+            let mut entries = mgr
+                .list_dir(&path)
+                .await
+                .map_err(|e| Error::failed(format!("listDir {path}: {e}")))?;
+            entries.sort_by(|a, b| a.name.cmp(&b.name));
+            let truncated = entries.len() > max;
+            entries.truncate(max);
+            let mut r = results.get();
+            r.set_truncated(truncated);
+            let mut list = r.init_entries(entries.len() as u32);
+            for (i, e) in entries.iter().enumerate() {
+                fill_ws_entry(list.reborrow().get(i as u32), e);
+            }
+            Ok(())
+        })
+    }
+}
+
+/// listDir bounds, mirroring the local grain's.
+const LIST_DIR_DEFAULT_MAX: usize = 1000;
+const LIST_DIR_MAX_MAX: usize = 10_000;
+
+fn fill_ws_entry(mut b: workspace_v1::entry::Builder, e: &crate::ssh::RemoteEntry) {
+    b.set_name(e.name.as_str());
+    b.set_kind(e.kind);
+    b.set_size_bytes(e.size);
+    b.set_modified_ms(e.mtime_ms);
 }
 
 /// A single launched remote process handle.
@@ -810,6 +879,9 @@ struct GrepMatch {
 /// Build the remote search command: `rg` when present (gitignore-aware,
 /// fast), else a portable `grep -rn`. Both emit `path:line:text`, so one
 /// parser handles either. The pattern/root/glob are shell-quoted.
+/// `include_ignored` maps to rg's `--no-ignore --hidden` (with .git
+/// pruned to match the local walk); grep never filtered by gitignore in
+/// the first place, so there the flag changes nothing.
 fn build_search_cmd(
     pattern: &str,
     root: &str,
@@ -817,14 +889,16 @@ fn build_search_cmd(
     max: usize,
     case_insensitive: bool,
     fixed: bool,
+    include_ignored: bool,
 ) -> String {
     let root = if root.is_empty() { "." } else { root };
     let q = crate::ssh::shell_quote_pub(pattern);
     let qroot = crate::ssh::shell_quote_pub(root);
     let rg_flags = format!(
-        "--line-number --no-heading --color never {}{}{}--max-count {}",
+        "--line-number --no-heading --color never {}{}{}{}--max-count {}",
         if case_insensitive { "-i " } else { "" },
         if fixed { "-F " } else { "" },
+        if include_ignored { "--no-ignore --hidden -g '!.git' " } else { "" },
         if glob.is_empty() { String::new() } else { format!("-g {} ", crate::ssh::shell_quote_pub(glob)) },
         max,
     );
@@ -1169,13 +1243,19 @@ mod tests {
 
     #[test]
     fn build_search_cmd_prefers_rg_then_grep() {
-        let cmd = build_search_cmd("TODO", "src", "*.rs", 50, true, false);
+        let cmd = build_search_cmd("TODO", "src", "*.rs", 50, true, false, false);
         assert!(cmd.contains("command -v rg"), "{cmd}");
         assert!(cmd.contains("rg "), "{cmd}");
         assert!(cmd.contains("grep "), "{cmd}");
         assert!(cmd.contains("-i "), "case-insensitive flag: {cmd}");
         assert!(cmd.contains("'TODO'"), "quoted pattern: {cmd}");
         assert!(cmd.contains("head -n 50"), "byte bound: {cmd}");
+        assert!(!cmd.contains("--no-ignore"), "filtered by default: {cmd}");
+
+        // includeIgnored widens rg like the local walk: ignore rules
+        // off, hidden in, .git still pruned.
+        let cmd = build_search_cmd("TODO", "src", "", 50, false, false, true);
+        assert!(cmd.contains("--no-ignore --hidden -g '!.git'"), "{cmd}");
     }
 
     #[test]

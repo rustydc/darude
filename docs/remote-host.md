@@ -139,7 +139,8 @@ The method mapping, with the honest caveats:
 | `closeStdin` | channel EOF (live non-PTY; idempotent). Detached: no-op Ok — stdin was `/dev/null` from launch. PTY: in-band refusal, send the VEOF byte via `write` instead |
 | `signal` | live: SSH signal message; **detached: an exact `kill(2)`** on the host process group |
 | `readFile` / `readLines` / `writeFile` | SFTP, with an exec (`tail`/`cat`/`tee`) fallback for appliance sshds |
-| `search` / `glob` | remote `rg` when present, degrade to `grep -rn` / `find` |
+| `stat` / `listDir` | SFTP metadata/readdir (no exec fallback yet, like fs.v1's); stat's missing-path answer is `exists = false` |
+| `search` / `glob` | remote `rg` when present, degrade to `grep -rn` / `find`. `includeIgnored` steers rg (`--no-ignore --hidden`, `.git` pruned); the grep/find fallbacks never filtered in the first place |
 | `searchOutput` | in-grain regex scan over the paged output (local spool or host logfile), real byte offsets + context |
 | `list` / `open` / `output` | grain-tracked launches only (what it launched, not remote `ps`) — detached procs re-adopted after a grain restart |
 | `watch` | the durable-Trigger flow (`darude_runtime::watch`), fires on observed exit, `lost = "true"` if a re-adopted proc is gone |

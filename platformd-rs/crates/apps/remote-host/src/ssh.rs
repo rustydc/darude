@@ -752,6 +752,25 @@ impl RemoteManager {
         Ok(RemoteEntry::from_meta(name, &meta))
     }
 
+    /// stat, with "missing" as an answer instead of an error — the
+    /// workspace.v1 stat contract (existence checks are the point).
+    /// Any other failure (no SFTP, permission, transport) still errors.
+    pub async fn stat_opt(&self, path: &str) -> Result<Option<RemoteEntry>> {
+        let sftp = self.open_sftp_any().await?;
+        match sftp.metadata(norm(path)).await {
+            Ok(meta) => {
+                let name = path.rsplit('/').find(|s| !s.is_empty()).unwrap_or("").to_string();
+                Ok(Some(RemoteEntry::from_meta(name, &meta)))
+            }
+            Err(russh_sftp::client::error::Error::Status(s))
+                if s.status_code == russh_sftp::protocol::StatusCode::NoSuchFile =>
+            {
+                Ok(None)
+            }
+            Err(e) => Err(anyhow!("stat {path}: {e}")),
+        }
+    }
+
     pub async fn mkdir(&self, path: &str) -> Result<()> {
         let sftp = self.open_sftp_any().await?;
         // Create parents, idempotent (mirrors sftp_write's parent walk).
