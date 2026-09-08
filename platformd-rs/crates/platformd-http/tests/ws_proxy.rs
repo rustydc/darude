@@ -17,9 +17,9 @@
 
 use axum::http::{HeaderValue, Request, StatusCode};
 use darude_broker::{Broker, Db};
+use darude_platformd_http::http::build_router;
 use darude_platformd_lib::auth::create_session;
 use darude_platformd_lib::handoff;
-use darude_platformd_http::http::build_router;
 use darude_platformd_lib::owners;
 use darude_platformd_lib::snapshot::{SnapshotEntry, SupervisorSnapshot};
 use darude_platformd_lib::state::{AppState, AppStateInner};
@@ -104,7 +104,7 @@ async fn websocket_upgrade_round_trips_through_grain_proxy() {
         public_scheme: "http".into(),
         trust_proxy: false,
         supervisor_tx: None,
-            events: Default::default(),
+        events: Default::default(),
     });
 
     // 3. Pre-bake the grain cookie so the test doesn't need to do
@@ -133,15 +133,14 @@ async fn websocket_upgrade_round_trips_through_grain_proxy() {
     // darude_grain to authenticate.
     req.headers_mut().insert(
         "cookie",
-        HeaderValue::from_str(&format!("{}={}", handoff::GRAIN_COOKIE_NAME, grain_cookie))
-            .unwrap(),
+        HeaderValue::from_str(&format!("{}={}", handoff::GRAIN_COOKIE_NAME, grain_cookie)).unwrap(),
     );
     // tungstenite needs a Host that matches the URL (the upgrade
     // succeeds because our router routes on Host).
-    req.headers_mut()
-        .insert("host", HeaderValue::from_str(&format!(
-            "{route_host}.localhost:{}", addr.port()
-        )).unwrap());
+    req.headers_mut().insert(
+        "host",
+        HeaderValue::from_str(&format!("{route_host}.localhost:{}", addr.port())).unwrap(),
+    );
     // tokio-tungstenite::connect_async accepts a string OR a request;
     // we use the request form so the cookie tags along.
     let stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
@@ -191,10 +190,7 @@ async fn spawn_echo_ws_upstream(socket_path: PathBuf) -> tokio::task::JoinHandle
             tokio::spawn(async move {
                 let io = TokioIo::new(stream);
                 let svc = service_fn(echo_ws_handler);
-                let _ = http1::Builder::new()
-                    .serve_connection(io, svc)
-                    .with_upgrades()
-                    .await;
+                let _ = http1::Builder::new().serve_connection(io, svc).with_upgrades().await;
             });
         }
     })
@@ -203,8 +199,8 @@ async fn spawn_echo_ws_upstream(socket_path: PathBuf) -> tokio::task::JoinHandle
 async fn echo_ws_handler(
     req: Request<hyper::body::Incoming>,
 ) -> Result<axum::http::Response<axum::body::Body>, std::convert::Infallible> {
-    use sha1::{Digest, Sha1};
     use base64::Engine;
+    use sha1::{Digest, Sha1};
     let key = req
         .headers()
         .get("sec-websocket-key")

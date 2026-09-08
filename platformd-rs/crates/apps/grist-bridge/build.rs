@@ -8,9 +8,7 @@ fn main() {
     println!("cargo:rerun-if-changed=grist-v1.capnp");
     capnpc::CompilerCommand::new()
         .file("grist-v1.capnp")
-        .raw_code_generator_request_path(
-            std::path::Path::new(&out_dir).join("grist-v1.schema.bin"),
-        )
+        .raw_code_generator_request_path(std::path::Path::new(&out_dir).join("grist-v1.schema.bin"))
         .run()
         .expect("capnpc grist-v1.capnp");
     // Rewrite the CGR's sourceInfo with docs extracted from the schema

@@ -12,10 +12,10 @@ use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
-use darude_wire::self_v1_capnp::self_;
 use darude_wire::cap_echo_v1_capnp::cap_echo;
 use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
 use darude_wire::powerbox_request_capnp::powerbox_request;
+use darude_wire::self_v1_capnp::self_;
 use darude_wire::shelf_capnp::shelf;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -35,7 +35,6 @@ struct CapEcho {
     /// errors rather than lying with 0.
     self_cap: Option<self_::Client>,
 }
-
 
 impl cap_echo::Server for CapEcho {
     fn echo(
@@ -204,9 +203,7 @@ impl cap_echo::Server for CapEcho {
         // the accept-push counter used to report, now derived from
         // the durable state instead of delivery events.
         let Some(sc) = self.self_cap.clone() else {
-            return Promise::err(capnp::Error::failed(
-                "receivedCount: no self.v1 bound".into(),
-            ));
+            return Promise::err(capnp::Error::failed("receivedCount: no self.v1 bound".into()));
         };
         Promise::from_future(async move {
             let resp = sc.held_request().send().promise.await?;
@@ -224,9 +221,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         // Platform-cap bindings arrive once, on the platform channel;
@@ -251,16 +246,11 @@ fn main() -> Result<()> {
                         *self_cell.borrow_mut() = Some(sc);
                     }
                     let shelf: Option<shelf::Client> = shelf_cell.borrow().clone();
-                    let powerbox: Option<powerbox_request::Client> =
-                        powerbox_cell.borrow().clone();
+                    let powerbox: Option<powerbox_request::Client> = powerbox_cell.borrow().clone();
                     let self_cap: Option<self_::Client> = self_cell.borrow().clone();
-                    let cap: cap_echo::Client = capnp_rpc::new_client(CapEcho {
-                        shelf,
-                        powerbox,
-                        self_cap,
-                    });
-                    Ok(SessionProvides::new()
-                        .add("cap_echo.v1", cap.into_client_hook()))
+                    let cap: cap_echo::Client =
+                        capnp_rpc::new_client(CapEcho { shelf, powerbox, self_cap });
+                    Ok(SessionProvides::new().add("cap_echo.v1", cap.into_client_hook()))
                 })
             });
         tracing::info!("cap-echo: ready");

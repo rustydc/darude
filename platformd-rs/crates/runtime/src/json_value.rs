@@ -45,9 +45,7 @@ pub fn value_to_json(v: &Value) -> Json {
         Value::Bool(b) => Json::Bool(*b),
         Value::Int(i) => Json::Number((*i).into()),
         Value::UInt(u) => Json::Number((*u).into()),
-        Value::Float(f) => serde_json::Number::from_f64(*f)
-            .map(Json::Number)
-            .unwrap_or(Json::Null),
+        Value::Float(f) => serde_json::Number::from_f64(*f).map(Json::Number).unwrap_or(Json::Null),
         Value::Text(s) => Json::String(s.clone()),
         Value::Enum(s) => Json::String(s.clone()),
         Value::Data(d) => {
@@ -147,7 +145,9 @@ fn json_to_typed(
         Float32 | Float64 => {
             Value::Float(node.as_f64().ok_or_else(|| mismatch(ctx, "number", node))?)
         }
-        Text => Value::Text(node.as_str().ok_or_else(|| mismatch(ctx, "string", node))?.to_string()),
+        Text => {
+            Value::Text(node.as_str().ok_or_else(|| mismatch(ctx, "string", node))?.to_string())
+        }
         Data => {
             use base64::Engine;
             let s = node.as_str().ok_or_else(|| mismatch(ctx, "base64 string", node))?;
@@ -274,10 +274,7 @@ mod tests {
         // dynamic_call uses) to prove the coerced Value actually fits
         // the capnp struct without erroring.
         let mut msg = capnp::message::Builder::new_default();
-        let mut b = msg
-            .init_root::<capnp::any_pointer::Builder>()
-            .init_dynamic(schema)
-            .unwrap();
+        let mut b = msg.init_root::<capnp::any_pointer::Builder>().init_dynamic(schema).unwrap();
         value_to_struct(&mut b, &v).expect("coerced Value fits the param struct");
         // (Reading dynamic structs back is covered by introspect's
         // dynamic_dispatch test; here we only assert the marshal path.)

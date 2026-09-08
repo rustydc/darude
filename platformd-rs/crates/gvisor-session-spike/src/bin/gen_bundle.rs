@@ -19,10 +19,7 @@ fn main() {
         rootfs: PathBuf::from(&a[1]),
         root_readonly: true,
         command: vec!["/darude/bin/llm-fake".into()],
-        env: vec![(
-            "DARUDE_SESSION_SOCKET".into(),
-            "/darude/run/session.sock".into(),
-        )],
+        env: vec![("DARUDE_SESSION_SOCKET".into(), "/darude/run/session.sock".into())],
         binds: vec![OciBind {
             source: PathBuf::from(&a[2]),
             destination: "/darude/run".into(),

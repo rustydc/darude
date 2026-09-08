@@ -282,11 +282,8 @@ impl Filesystem for BridgeFs {
         let child = join(&parent_path, name);
         // A just-created, not-yet-flushed child resolves from its open
         // buffer (it isn't on the provider until release flushes it).
-        let buffered_len = self
-            .handles
-            .values()
-            .find(|h| h.path == child && h.loaded)
-            .map(|h| h.buf.len() as u64);
+        let buffered_len =
+            self.handles.values().find(|h| h.path == child && h.loaded).map(|h| h.buf.len() as u64);
         if let Some(size) = buffered_len {
             let ino = self.ino_for(&child);
             let a = AttrData { size, is_dir: false, mtime_ms: now_ms() };
@@ -335,7 +332,14 @@ impl Filesystem for BridgeFs {
         }
     }
 
-    fn readdir(&mut self, _req: &Request, ino: u64, _fh: u64, offset: i64, mut reply: ReplyDirectory) {
+    fn readdir(
+        &mut self,
+        _req: &Request,
+        ino: u64,
+        _fh: u64,
+        offset: i64,
+        mut reply: ReplyDirectory,
+    ) {
         let Some(path) = self.path_of(ino) else { return reply.error(libc::ENOENT) };
         let entries = match self.list_call(path.clone()) {
             Ok(e) => e,
@@ -378,10 +382,7 @@ impl Filesystem for BridgeFs {
         let trunc = flags & libc::O_TRUNC != 0;
         let fh = self.next_fh;
         self.next_fh += 1;
-        self.handles.insert(
-            fh,
-            WriteHandle { path, buf: Vec::new(), loaded: trunc, dirty: trunc },
-        );
+        self.handles.insert(fh, WriteHandle { path, buf: Vec::new(), loaded: trunc, dirty: trunc });
         reply.opened(fh, 0);
     }
 
@@ -403,8 +404,7 @@ impl Filesystem for BridgeFs {
         self.next_fh += 1;
         // A fresh file: empty, loaded, dirty (so close writes it even if
         // nothing was written — `touch` semantics).
-        self.handles
-            .insert(fh, WriteHandle { path, buf: Vec::new(), loaded: true, dirty: true });
+        self.handles.insert(fh, WriteHandle { path, buf: Vec::new(), loaded: true, dirty: true });
         let a = AttrData { size: 0, is_dir: false, mtime_ms: now_ms() };
         reply.created(&TTL, &mkattr(ino, &a), 0, fh, 0);
     }
@@ -501,7 +501,8 @@ impl Filesystem for BridgeFs {
                 if let Some(h) = self.handles.get_mut(&fh) {
                     h.buf.resize(new_size as usize, 0);
                     h.dirty = true;
-                    let a = AttrData { size: h.buf.len() as u64, is_dir: false, mtime_ms: now_ms() };
+                    let a =
+                        AttrData { size: h.buf.len() as u64, is_dir: false, mtime_ms: now_ms() };
                     return reply.attr(&TTL, &mkattr(ino, &a));
                 }
             }
@@ -708,10 +709,12 @@ pub fn mount(client: fs_v1::Client, mountpoint: PathBuf, writable: bool) -> Resu
                         p.set_limit(size);
                     }
                     let out = match req.send().promise.await {
-                        Ok(r) => match r.get().and_then(|r| r.get_blob()).and_then(|b| b.get_data()) {
-                            Ok(data) => Ok(data.to_vec()),
-                            Err(_) => Err(libc::EIO),
-                        },
+                        Ok(r) => {
+                            match r.get().and_then(|r| r.get_blob()).and_then(|b| b.get_data()) {
+                                Ok(data) => Ok(data.to_vec()),
+                                Err(_) => Err(libc::EIO),
+                            }
+                        }
                         Err(_) => Err(libc::EIO),
                     };
                     let _ = reply.send(out);

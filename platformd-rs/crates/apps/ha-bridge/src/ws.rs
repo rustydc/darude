@@ -123,11 +123,12 @@ fn parse_base(base: &str) -> Result<(bool, String, u16), capnp::Error> {
     let (host, port) = match hostport.rsplit_once(':') {
         // An IPv6 literal's colons are inside brackets; a bare colon
         // split only counts when the tail is all digits.
-        Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) && !p.is_empty() => {
-            (h.to_string(), p.parse::<u16>().map_err(|e| {
+        Some((h, p)) if p.bytes().all(|b| b.is_ascii_digit()) && !p.is_empty() => (
+            h.to_string(),
+            p.parse::<u16>().map_err(|e| {
                 capnp::Error::failed(format!("homeassistant.v1: bad port in base URL: {e}"))
-            })?)
-        }
+            })?,
+        ),
         _ => (hostport.to_string(), if tls { 443 } else { 80 }),
     };
     if host.is_empty() {
@@ -142,9 +143,11 @@ fn parse_base(base: &str) -> Result<(bool, String, u16), capnp::Error> {
 /// it names the fix.
 async fn connect_via_proxy(proxy: &str, host: &str, port: u16) -> Result<TcpStream, String> {
     let mut s = TcpStream::connect(proxy).await.map_err(|e| format!("proxy {proxy}: {e}"))?;
-    s.write_all(format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes())
-        .await
-        .map_err(|e| format!("proxy CONNECT write: {e}"))?;
+    s.write_all(
+        format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes(),
+    )
+    .await
+    .map_err(|e| format!("proxy CONNECT write: {e}"))?;
     // Read the response header byte-wise up to the blank line — a few
     // hundred bytes — so no tunnel bytes are ever over-read. (The
     // upstream speaks second in both TLS and WS handshakes, but being
@@ -161,12 +164,8 @@ async fn connect_via_proxy(proxy: &str, host: &str, port: u16) -> Result<TcpStre
             Err(e) => return Err(format!("proxy CONNECT read: {e}")),
         }
     }
-    let status_line = std::str::from_utf8(&header)
-        .unwrap_or("")
-        .lines()
-        .next()
-        .unwrap_or("")
-        .to_string();
+    let status_line =
+        std::str::from_utf8(&header).unwrap_or("").lines().next().unwrap_or("").to_string();
     // "HTTP/1.1 200 Connection established"
     let ok = status_line.split_whitespace().nth(1).map(|c| c.starts_with('2')).unwrap_or(false);
     if !ok {
@@ -213,9 +212,7 @@ impl WsClient {
         for _attempt in 0..2 {
             let (tx, rx) = oneshot::channel();
             if self.cmd_tx.send(Cmd { payload: payload.clone(), reply: tx }).is_err() {
-                return Err(capnp::Error::failed(
-                    "homeassistant.v1: websocket driver gone".into(),
-                ));
+                return Err(capnp::Error::failed("homeassistant.v1: websocket driver gone".into()));
             }
             match tokio::time::timeout(COMMAND_TIMEOUT, rx).await {
                 Err(_) => {
@@ -245,10 +242,7 @@ impl WsClient {
     /// Register a durable subscription to an HA event type. Sugar for
     /// `subscribe_raw` with a subscribe_events payload.
     pub fn subscribe_events(&self, event_type: &str, handler: Rc<dyn Fn(&Value)>) -> u64 {
-        self.subscribe_raw(
-            json!({ "type": "subscribe_events", "event_type": event_type }),
-            handler,
-        )
+        self.subscribe_raw(json!({ "type": "subscribe_events", "event_type": event_type }), handler)
     }
 
     /// Register a durable subscription from any subscribing command
@@ -444,12 +438,8 @@ impl WsClient {
         }
 
         // Subscribe everything currently desired.
-        let desired: Vec<(u64, Value)> = self
-            .subs
-            .borrow()
-            .iter()
-            .map(|(k, s)| (*k, s.payload.clone()))
-            .collect();
+        let desired: Vec<(u64, Value)> =
+            self.subs.borrow().iter().map(|(k, s)| (*k, s.payload.clone())).collect();
         for (key, payload) in desired {
             let id = next_id;
             next_id += 1;
@@ -745,9 +735,7 @@ mod tests {
             while let Some(Ok(Message::Text(t))) = ws.next().await {
                 let v: Value = serde_json::from_str(t.as_ref()).unwrap();
                 match v.get("type").and_then(Value::as_str) {
-                    Some("auth") => {
-                        ws.send(Message::text(r#"{"type":"auth_ok"}"#)).await.unwrap()
-                    }
+                    Some("auth") => ws.send(Message::text(r#"{"type":"auth_ok"}"#)).await.unwrap(),
                     Some(_) => {
                         ws.send(Message::text(
                             r#"{"id":999,"type":"event","event":{"noise":true}}"#,
@@ -1013,8 +1001,14 @@ mod tests {
 
     #[test]
     fn parse_base_splits_scheme_host_port() {
-        assert_eq!(parse_base("http://192.168.1.10:8123").unwrap(), (false, "192.168.1.10".into(), 8123));
-        assert_eq!(parse_base("https://x.ui.nabu.casa").unwrap(), (true, "x.ui.nabu.casa".into(), 443));
+        assert_eq!(
+            parse_base("http://192.168.1.10:8123").unwrap(),
+            (false, "192.168.1.10".into(), 8123)
+        );
+        assert_eq!(
+            parse_base("https://x.ui.nabu.casa").unwrap(),
+            (true, "x.ui.nabu.casa".into(), 443)
+        );
         assert_eq!(parse_base("http://ha.lan").unwrap(), (false, "ha.lan".into(), 80));
         assert!(parse_base("http://").is_err());
     }

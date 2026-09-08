@@ -63,9 +63,7 @@ async fn handle_conn(mut conn: UnixStream, server: SharedServer) -> anyhow::Resu
     let srv = server.read().await.clone();
     let Some(srv) = srv else {
         let _ = conn
-            .write_all(
-                b"HTTP/1.1 503 Tailnet Not Connected\r\nContent-Length: 0\r\n\r\n",
-            )
+            .write_all(b"HTTP/1.1 503 Tailnet Not Connected\r\nContent-Length: 0\r\n\r\n")
             .await;
         return Ok(());
     };

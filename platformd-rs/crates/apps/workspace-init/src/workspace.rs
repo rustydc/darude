@@ -99,8 +99,8 @@ pub async fn serve_local(
     watches: Watches,
 ) -> Result<()> {
     let _ = std::fs::remove_file(path);
-    let listener = tokio::net::UnixListener::bind(path)
-        .with_context(|| format!("bind {}", path.display()))?;
+    let listener =
+        tokio::net::UnixListener::bind(path).with_context(|| format!("bind {}", path.display()))?;
     tracing::info!(socket = %path.display(), "workspace.v1: local socket ready");
     loop {
         let (stream, _) = listener.accept().await?;
@@ -273,7 +273,9 @@ impl workspace_v1::Server for WorkspaceV1Impl {
                 if let Some(mut s) = mgr.subscribe(&id) {
                     let _ = tokio::time::timeout(std::time::Duration::from_secs(2), async {
                         loop {
-                            if let Err(RecvError::Closed) = s.tail.recv().await { break }
+                            if let Err(RecvError::Closed) = s.tail.recv().await {
+                                break;
+                            }
                         }
                     })
                     .await;
@@ -541,9 +543,9 @@ impl workspace_v1::Server for WorkspaceV1Impl {
             let (paths, truncated) = tokio::task::spawn_blocking(move || {
                 search::run_glob(&root, &pattern, max, include_ignored)
             })
-                    .await
-                    .map_err(|e| Error::failed(format!("glob: {e}")))?
-                    .map_err(|e| Error::failed(format!("glob: {e}")))?;
+            .await
+            .map_err(|e| Error::failed(format!("glob: {e}")))?
+            .map_err(|e| Error::failed(format!("glob: {e}")))?;
             let mut r = results.get();
             r.set_truncated(truncated);
             let mut list = r.init_paths(paths.len() as u32);
@@ -1023,7 +1025,6 @@ mod tests {
         assert_eq!(resolve_rel(base, "~").unwrap(), Path::new(&home).to_path_buf());
     }
 
-
     // exec runs to completion and returns the exit status plus the FULL
     // output as a text blob — stderr included, nothing truncated — and
     // the exited process handle still serves output() pages.
@@ -1156,8 +1157,7 @@ mod tests {
     async fn write_then_read_file_roundtrips() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let dir =
-                    std::env::temp_dir().join(format!("ws-files-{}", std::process::id()));
+                let dir = std::env::temp_dir().join(format!("ws-files-{}", std::process::id()));
                 let _ = std::fs::create_dir_all(&dir);
                 let mgr = ProcessManager::new(dir.clone());
                 let ws: workspace_v1::Client = capnp_rpc::new_client(WorkspaceV1Impl::new(
@@ -1288,7 +1288,6 @@ mod tests {
             .await;
     }
 
-
     // readLines over the capnp surface: line-native paging that hands
     // back the byte seam, observe-scoped, and in-band errors.
     #[tokio::test]
@@ -1357,8 +1356,7 @@ mod tests {
     async fn read_lines_serves_observe_holders() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let dir =
-                    std::env::temp_dir().join(format!("ws-lines-rpc-{}", std::process::id()));
+                let dir = std::env::temp_dir().join(format!("ws-lines-rpc-{}", std::process::id()));
                 let _ = std::fs::create_dir_all(&dir);
                 std::fs::write(dir.join("app.log"), "one\ntwo\nthree\n").unwrap();
                 let mgr = ProcessManager::new(dir.clone());
@@ -1394,10 +1392,7 @@ mod tests {
                     p.set_limit(4);
                 }
                 let reply = rreq.send().promise.await.unwrap();
-                assert_eq!(
-                    reply.get().unwrap().get_blob().unwrap().get_data().unwrap(),
-                    b"two\n"
-                );
+                assert_eq!(reply.get().unwrap().get_blob().unwrap().get_data().unwrap(), b"two\n");
 
                 // Missing files and directories error in-band, like
                 // readFile.
@@ -1419,7 +1414,8 @@ mod tests {
     async fn search_and_glob_serve_observe_holders() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let dir = std::env::temp_dir().join(format!("ws-search-rpc-{}", std::process::id()));
+                let dir =
+                    std::env::temp_dir().join(format!("ws-search-rpc-{}", std::process::id()));
                 let _ = std::fs::remove_dir_all(&dir);
                 std::fs::create_dir_all(dir.join("src")).unwrap();
                 std::fs::write(dir.join("src/lib.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
@@ -1640,10 +1636,7 @@ mod tests {
                     let mut a = r.reborrow().init_argv(1);
                     a.set(0, "true");
                 }
-                assert!(
-                    req.send().promise.await.is_err(),
-                    "observe-only launch must be rejected"
-                );
+                assert!(req.send().promise.await.is_err(), "observe-only launch must be rejected");
                 // But list() (read) still works.
                 assert!(ws.list_request().send().promise.await.is_ok());
             })

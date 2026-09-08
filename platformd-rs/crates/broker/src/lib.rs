@@ -299,20 +299,35 @@ fn normalize_egress_host(host: &str) -> String {
 
 #[derive(Debug, Clone)]
 pub enum BrokerEvent {
-    Mint { capability_id: String, subject_id: String },
-    Sever { capability_id: String, reason: String },
-    Audit { caretaker_id: String, operation: String, status: AuditStatus },
+    Mint {
+        capability_id: String,
+        subject_id: String,
+    },
+    Sever {
+        capability_id: String,
+        reason: String,
+    },
+    Audit {
+        caretaker_id: String,
+        operation: String,
+        status: AuditStatus,
+    },
     /// A scheduled trigger row was just inserted. The schedule sweep
     /// listens for this to wake immediately instead of polling, so a
     /// freshly-scheduled trigger fires on time rather than at the next
     /// poll tick. Carries the new row's `fire_at` so a listener could
     /// prioritize, though the sweep just re-reads the table.
-    ScheduledTriggerAdded { id: String, fire_at: i64 },
+    ScheduledTriggerAdded {
+        id: String,
+        fire_at: i64,
+    },
     /// The egress domain ledger moved in a way UIs care about: a new
     /// domain appeared, went pending, was approved/blocked/unblocked,
     /// or an instance's egress mode changed. (Per-connection count
     /// bumps on existing rows deliberately do NOT fire this.)
-    EgressChanged { instance_id: String },
+    EgressChanged {
+        instance_id: String,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -556,9 +571,7 @@ impl Broker {
     pub fn grant_capability(&self, params: &GrantParams) -> Result<String> {
         if let Some(p) = &params.parent_id {
             if self.inner.read().unwrap().severed.contains(p) {
-                return Err(anyhow::anyhow!(
-                    "grant_capability: parent {p} is severed"
-                ));
+                return Err(anyhow::anyhow!("grant_capability: parent {p} is severed"));
             }
         }
         let id = Uuid::new_v4().to_string();
@@ -770,10 +783,8 @@ impl Broker {
                 |r| {
                     Ok(GrantDesc {
                         interface: r.get::<_, String>(0)?,
-                        rights: serde_json::from_str(
-                            &r.get::<_, String>(1).unwrap_or_default(),
-                        )
-                        .unwrap_or_default(),
+                        rights: serde_json::from_str(&r.get::<_, String>(1).unwrap_or_default())
+                            .unwrap_or_default(),
                         logical: r.get::<_, Option<String>>(2)?.unwrap_or_default(),
                         offer_label: r.get::<_, Option<String>>(3)?.unwrap_or_default(),
                         offerer: r.get::<_, Option<String>>(4)?.unwrap_or_default(),
@@ -866,18 +877,15 @@ impl Broker {
         };
         let subjects: HashMap<String, String> = self.db.with(|c| -> Result<_> {
             let placeholders = vec!["?"; chain.len()].join(",");
-            let sql = format!(
-                "SELECT id, subject_id FROM capabilities WHERE id IN ({placeholders})"
-            );
+            let sql =
+                format!("SELECT id, subject_id FROM capabilities WHERE id IN ({placeholders})");
             let mut stmt = c.prepare(&sql)?;
             let rows = stmt.query_map(rusqlite::params_from_iter(chain.iter()), |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })?;
             Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
         })?;
-        Ok(chain
-            .into_iter()
-            .find(|id| subjects.get(id).is_some_and(|s| s == subject)))
+        Ok(chain.into_iter().find(|id| subjects.get(id).is_some_and(|s| s == subject)))
     }
 
     /// Find or create the DELEGATION row recording that the holder of
@@ -1195,7 +1203,11 @@ impl Broker {
     /// Revoke every live privileged grant for a digest. The package falls
     /// back to gVisor on its next launch. Emits an audit row. Returns the
     /// number of grants revoked.
-    pub fn revoke_privileged_isolation(&self, content_digest: &str, revoked_by: &str) -> Result<usize> {
+    pub fn revoke_privileged_isolation(
+        &self,
+        content_digest: &str,
+        revoked_by: &str,
+    ) -> Result<usize> {
         let now = (self.now)();
         let n = self.db.with(|c| -> Result<usize> {
             let n = c.execute(
@@ -1222,7 +1234,10 @@ impl Broker {
     /// The live (non-revoked) privileged tier granted to a digest, or None
     /// — in which case the package runs under gVisor (the fail-safe default).
     /// `None` digest input (caller had no digest) also yields `None`.
-    pub fn privileged_tier_for_digest(&self, content_digest: Option<&str>) -> Result<Option<String>> {
+    pub fn privileged_tier_for_digest(
+        &self,
+        content_digest: Option<&str>,
+    ) -> Result<Option<String>> {
         let Some(digest) = content_digest else { return Ok(None) };
         self.db.with(|c| {
             c.query_row(
@@ -1314,10 +1329,7 @@ impl Broker {
                 subject_id: instance_id.to_string(),
                 session_id: Some(revoked_by.to_string()),
                 interface: Some("net.egress".to_string()),
-                operation: format!(
-                    "private_egress.revoke {}",
-                    host.unwrap_or("*")
-                ),
+                operation: format!("private_egress.revoke {}", host.unwrap_or("*")),
                 status: AuditStatus::Ok,
                 error: None,
             });
@@ -1361,7 +1373,9 @@ impl Broker {
 
     /// Every live grant, for the admin dashboard:
     /// (id, instance_id, host, reason, granted_by, created_at).
-    pub fn list_private_egress(&self) -> Result<Vec<(String, String, String, String, String, i64)>> {
+    pub fn list_private_egress(
+        &self,
+    ) -> Result<Vec<(String, String, String, String, String, i64)>> {
         self.db.with(|c| {
             let mut stmt = c.prepare(
                 "SELECT id, instance_id, host, reason, granted_by, created_at
@@ -1504,10 +1518,7 @@ impl Broker {
         })?;
         let bound = match parent_id {
             // A non-egress parent (the user root) imposes no host bound.
-            Some(p) => self
-                .effective_egress_scope(&p)?
-                .map(|(s, _)| s)
-                .unwrap_or(EgressScope::Any),
+            Some(p) => self.effective_egress_scope(&p)?.map(|(s, _)| s).unwrap_or(EgressScope::Any),
             None => EgressScope::Any,
         };
         if !scope.is_subset_of(&bound) {
@@ -1575,23 +1586,24 @@ impl Broker {
         // Bounded like the sever walk: nothing in the schema forbids a
         // parent_id cycle, and this runs on the per-connection path.
         for _ in 0..Self::MAX_SEVER_WALK {
-            let hop = self.db.with(|c| -> Result<Option<(Option<String>, Option<String>, bool)>> {
-                Ok(c.query_row(
-                    "SELECT c.parent_id, e.scope_json, e.cap_id IS NOT NULL
+            let hop =
+                self.db.with(|c| -> Result<Option<(Option<String>, Option<String>, bool)>> {
+                    Ok(c.query_row(
+                        "SELECT c.parent_id, e.scope_json, e.cap_id IS NOT NULL
                      FROM capabilities c
                      LEFT JOIN egress_scopes e ON e.cap_id = c.id
                      WHERE c.id = ?1 AND c.revoked_at IS NULL",
-                    params![cur],
-                    |r| {
-                        Ok((
-                            r.get::<_, Option<String>>(0)?,
-                            r.get::<_, Option<String>>(1)?,
-                            r.get::<_, bool>(2)?,
-                        ))
-                    },
-                )
-                .optional()?)
-            })?;
+                        params![cur],
+                        |r| {
+                            Ok((
+                                r.get::<_, Option<String>>(0)?,
+                                r.get::<_, Option<String>>(1)?,
+                                r.get::<_, bool>(2)?,
+                            ))
+                        },
+                    )
+                    .optional()?)
+                })?;
             // A missing or revoked row anywhere on the chain breaks it:
             // fail closed rather than granting on a chain we can't verify.
             let Some((parent_id, scope_json, is_egress)) = hop else {
@@ -1608,7 +1620,10 @@ impl Broker {
                 None => return Ok(Some((scope, reach))),
             }
         }
-        tracing::error!(cap_id, "effective_egress_scope: parent chain too deep (cycle?); failing closed");
+        tracing::error!(
+            cap_id,
+            "effective_egress_scope: parent chain too deep (cycle?); failing closed"
+        );
         Ok(None)
     }
 
@@ -1695,7 +1710,10 @@ impl Broker {
     ///
     /// Newest wins, defensively — with replacement on mint there should
     /// only ever be one.
-    pub fn egress_cap_for(&self, subject_id: &str) -> Result<Option<(String, EgressScope, String)>> {
+    pub fn egress_cap_for(
+        &self,
+        subject_id: &str,
+    ) -> Result<Option<(String, EgressScope, String)>> {
         Ok(self.held_egress_caps(subject_id)?.into_iter().next_back())
     }
 
@@ -1712,11 +1730,8 @@ impl Broker {
         scope: &EgressScope,
         display_tag: Option<&str>,
     ) -> Result<String> {
-        let prior: Vec<String> = self
-            .held_egress_caps(subject_id)?
-            .into_iter()
-            .map(|(id, _, _)| id)
-            .collect();
+        let prior: Vec<String> =
+            self.held_egress_caps(subject_id)?.into_iter().map(|(id, _, _)| id).collect();
         let cap_id = self.attenuate_egress_cap(parent_cap_id, subject_id, scope, display_tag)?;
         for old in prior {
             self.sever(&old, "egress capability replaced")?;
@@ -1893,7 +1908,12 @@ impl Broker {
     /// itself on first contact). Upserts, so a host can be approved
     /// before the grain ever asks; clears any block and the pending
     /// flag. The proxy honors it on the next connection. Audited.
-    pub fn approve_egress_domain(&self, instance_id: &str, host: &str, approved_by: &str) -> Result<()> {
+    pub fn approve_egress_domain(
+        &self,
+        instance_id: &str,
+        host: &str,
+        approved_by: &str,
+    ) -> Result<()> {
         let now = (self.now)();
         let host = normalize_egress_host(host);
         self.db.with(|c| -> Result<()> {
@@ -1948,7 +1968,12 @@ impl Broker {
     /// zero counts). The proxy refuses it on the next connection. Emits
     /// an audit row. `host` may be an exact name, an IP literal, or a
     /// `*.example.com` wildcard (matched like the manifest allowlist).
-    pub fn block_egress_domain(&self, instance_id: &str, host: &str, blocked_by: &str) -> Result<()> {
+    pub fn block_egress_domain(
+        &self,
+        instance_id: &str,
+        host: &str,
+        blocked_by: &str,
+    ) -> Result<()> {
         let now = (self.now)();
         let host = normalize_egress_host(host);
         self.db.with(|c| -> Result<()> {
@@ -2087,7 +2112,12 @@ impl Broker {
     /// Owner/admin blocks one package for one instance. Upserts, so a
     /// package can be blocked before the grain ever tries it (the row
     /// starts with zero counts). The next spawn refuses. Audited.
-    pub fn block_spawn_package(&self, instance_id: &str, package_id: &str, blocked_by: &str) -> Result<()> {
+    pub fn block_spawn_package(
+        &self,
+        instance_id: &str,
+        package_id: &str,
+        blocked_by: &str,
+    ) -> Result<()> {
         let now = (self.now)();
         self.db.with(|c| -> Result<()> {
             c.execute(
@@ -2191,9 +2221,7 @@ impl Broker {
 
     pub fn set_launch_policy(&self, package_id: &str, policy: &str) -> Result<()> {
         if policy != "published" && policy != "restricted" {
-            return Err(anyhow::anyhow!(
-                "launch_policy must be 'published' or 'restricted'"
-            ));
+            return Err(anyhow::anyhow!("launch_policy must be 'published' or 'restricted'"));
         }
         let n = self.db.with(|c| -> Result<usize> {
             Ok(c.execute(
@@ -2242,7 +2270,8 @@ impl Broker {
                  WHERE subject_id = ?1 AND object_id = ?2
                    AND logical = 'launch' AND revoked_at IS NULL",
             )?;
-            let rows = stmt.query_map(params![principal_id, package_id], |r| r.get::<_, String>(0))?;
+            let rows =
+                stmt.query_map(params![principal_id, package_id], |r| r.get::<_, String>(0))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
         Ok(ids.into_iter().find(|id| !self.is_severed(id)))
@@ -2265,10 +2294,7 @@ impl Broker {
     /// here so real-time observers don't wait for the flush. Returns an
     /// error only if a soft-cap inline flush fails.
     pub fn audit(&self, input: &AuditInput) -> Result<()> {
-        let row = PendingAudit {
-            ts: (self.now)(),
-            input: input.clone(),
-        };
+        let row = PendingAudit { ts: (self.now)(), input: input.clone() };
         let over_cap = {
             let mut buf = self.audit_buf.lock().unwrap();
             buf.push(row);
@@ -2487,11 +2513,11 @@ impl Broker {
     /// merge does NOT restore the provider — it reads the SturdyRef row only
     /// (interface, provider, anchor), honouring "restored on get, not list".
     pub fn held_caps(&self, subject_id: &str) -> Result<Vec<CapDetail>> {
-        let mut out: Vec<CapDetail> =
-            self.list_capabilities_for_subject(subject_id)?
-                .iter()
-                .map(CapDetail::from_grant)
-                .collect();
+        let mut out: Vec<CapDetail> = self
+            .list_capabilities_for_subject(subject_id)?
+            .iter()
+            .map(CapDetail::from_grant)
+            .collect();
         // Merge the principal's durable saved caps, live ones only.
         for saved in self.list_saved_caps(subject_id)? {
             let Some(row) = self.restore_sturdy_ref_privileged(&saved.token)? else {
@@ -2578,8 +2604,7 @@ impl Broker {
     ) -> Result<String> {
         use base64::Engine;
         let mut bytes = [0u8; 32];
-        getrandom::getrandom(&mut bytes)
-            .map_err(|e| anyhow::anyhow!("rng failure: {e}"))?;
+        getrandom::getrandom(&mut bytes).map_err(|e| anyhow::anyhow!("rng failure: {e}"))?;
         let token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
         let now = (self.now)();
         self.db.with(|c| -> Result<()> {
@@ -2910,9 +2935,7 @@ impl Broker {
     /// sturdy_ref. None if the token is unknown or has no object_id (a
     /// whole-bootstrap ref, not a sub-object inbox).
     pub fn inbox_for_token(&self, token: &str) -> Result<Option<(String, String)>> {
-        Ok(self.lookup_sturdy_ref(token)?.and_then(|r| {
-            r.object_id.map(|oid| (r.provider_id, oid))
-        }))
+        Ok(self.lookup_sturdy_ref(token)?.and_then(|r| r.object_id.map(|oid| (r.provider_id, oid))))
     }
 
     /// Take + clear the pending payload of EVERY token in the inbox
@@ -2920,11 +2943,7 @@ impl Broker {
     /// `last_delivered_at`. Returns each non-empty pending blob — the caller
     /// (platformd) decodes + concatenates them into one batch. Empty when
     /// nothing is pending across the inbox.
-    pub fn take_inbox_pending(
-        &self,
-        provider_id: &str,
-        object_id: &str,
-    ) -> Result<Vec<Vec<u8>>> {
+    pub fn take_inbox_pending(&self, provider_id: &str, object_id: &str) -> Result<Vec<Vec<u8>>> {
         let now = (self.now)();
         self.db.with(|c| -> Result<Vec<Vec<u8>>> {
             // Gather the inbox's tokens with pending, via the sturdy_ref join.
@@ -3108,8 +3127,7 @@ impl Broker {
                 "SELECT * FROM scheduled_triggers
                  WHERE owner_subject = ?1 ORDER BY fire_at ASC",
             )?;
-            let rows =
-                stmt.query_map(params![owner_subject], ScheduledTriggerRow::from_row)?;
+            let rows = stmt.query_map(params![owner_subject], ScheduledTriggerRow::from_row)?;
             let mut out = Vec::new();
             for r in rows {
                 out.push(r?);
@@ -3168,11 +3186,7 @@ impl Broker {
     /// fire, for severed/dead rows the sweep prunes, and for `cancel`.
     /// When `owner_subject` is Some, the delete is scoped to that owner
     /// (the `cancel` path); None deletes unconditionally (sweep prune).
-    pub fn delete_scheduled_trigger(
-        &self,
-        id: &str,
-        owner_subject: Option<&str>,
-    ) -> Result<()> {
+    pub fn delete_scheduled_trigger(&self, id: &str, owner_subject: Option<&str>) -> Result<()> {
         self.db.with(|c| -> Result<()> {
             match owner_subject {
                 Some(owner) => {
@@ -3395,11 +3409,7 @@ impl Broker {
                  WHERE length(schema) > 0 ORDER BY updated_at DESC",
             )?;
             let rows = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)? as u64,
-                    r.get::<_, Vec<u8>>(2)?,
-                ))
+                Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)? as u64, r.get::<_, Vec<u8>>(2)?))
             })?;
             let mut out = Vec::new();
             for r in rows {
@@ -3450,8 +3460,7 @@ impl Inner {
     fn rehydrate(db: &Db) -> Result<Self> {
         let mut inner = Inner::default();
         db.with(|c| -> Result<()> {
-            let mut stmt =
-                c.prepare("SELECT id, parent_id, revoked_at FROM capabilities")?;
+            let mut stmt = c.prepare("SELECT id, parent_id, revoked_at FROM capabilities")?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -3481,10 +3490,7 @@ impl Inner {
 
 fn chrono_millis() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -3530,7 +3536,14 @@ mod tests {
     fn egress_root(b: &Broker, scope: &EgressScope) -> (String, String) {
         let user_root = grant(b, None);
         let root = b
-            .mint_egress_root("user-1", "user-1", &user_root, scope, "platform", Some("egress-root"))
+            .mint_egress_root(
+                "user-1",
+                "user-1",
+                &user_root,
+                scope,
+                "platform",
+                Some("egress-root"),
+            )
             .unwrap();
         (user_root, root)
     }
@@ -3540,21 +3553,16 @@ mod tests {
         let b = fresh();
         let (_, root) = egress_root(&b, &hostset(&["*.example.com"]));
         // Narrowing is fine.
-        let child = b
-            .attenuate_egress_cap(&root, "grain-a", &hostset(&["api.example.com"]), None)
-            .unwrap();
+        let child =
+            b.attenuate_egress_cap(&root, "grain-a", &hostset(&["api.example.com"]), None).unwrap();
         assert_eq!(
             b.effective_egress_scope(&child).unwrap().unwrap().0,
             hostset(&["api.example.com"])
         );
         // Widening past the parent is refused — that is what makes this
         // attenuation rather than an arbitrary re-grant.
-        assert!(b
-            .attenuate_egress_cap(&root, "grain-b", &hostset(&["evil.com"]), None)
-            .is_err());
-        assert!(b
-            .attenuate_egress_cap(&root, "grain-b", &EgressScope::Any, None)
-            .is_err());
+        assert!(b.attenuate_egress_cap(&root, "grain-b", &hostset(&["evil.com"]), None).is_err());
+        assert!(b.attenuate_egress_cap(&root, "grain-b", &EgressScope::Any, None).is_err());
         // Nor may a child re-widen beyond ITS parent.
         assert!(b
             .attenuate_egress_cap(&child, "grain-c", &hostset(&["other.example.com"]), None)
@@ -3568,9 +3576,8 @@ mod tests {
         let mid = b
             .attenuate_egress_cap(&root, "grain-a", &hostset(&["*.example.com", "other.com"]), None)
             .unwrap();
-        let leaf = b
-            .attenuate_egress_cap(&mid, "grain-b", &hostset(&["api.example.com"]), None)
-            .unwrap();
+        let leaf =
+            b.attenuate_egress_cap(&mid, "grain-b", &hostset(&["api.example.com"]), None).unwrap();
         assert_eq!(
             b.effective_egress_scope(&leaf).unwrap().unwrap().0,
             hostset(&["api.example.com"])
@@ -3598,9 +3605,8 @@ mod tests {
     fn severing_an_ancestor_kills_the_leaf() {
         let b = fresh();
         let (user_root, root) = egress_root(&b, &EgressScope::Any);
-        let leaf = b
-            .attenuate_egress_cap(&root, "grain-a", &hostset(&["api.example.com"]), None)
-            .unwrap();
+        let leaf =
+            b.attenuate_egress_cap(&root, "grain-a", &hostset(&["api.example.com"]), None).unwrap();
         assert!(b.effective_egress_scope(&leaf).unwrap().is_some());
         // Severing the USER root — suspending the account — takes the
         // whole egress subtree with it, for free, via the existing walk.
@@ -3629,9 +3635,7 @@ mod tests {
         assert_eq!(b.egress_authority("grain-x").unwrap(), None);
 
         let (_, root) = egress_root(&b, &EgressScope::Any);
-        let cap = b
-            .attenuate_egress_cap(&root, "grain-x", &hostset(&["a.com"]), None)
-            .unwrap();
+        let cap = b.attenuate_egress_cap(&root, "grain-x", &hostset(&["a.com"]), None).unwrap();
         assert_eq!(b.egress_authority("grain-x").unwrap(), Some(hostset(&["a.com"])));
 
         // Severing returns it to exactly the no-authority state, rather
@@ -3644,9 +3648,8 @@ mod tests {
     fn set_scope_is_bounded_by_the_parent_not_by_history() {
         let b = fresh();
         let (_, root) = egress_root(&b, &hostset(&["*.example.com", "other.com"]));
-        let cap = b
-            .attenuate_egress_cap(&root, "grain-a", &hostset(&["api.example.com"]), None)
-            .unwrap();
+        let cap =
+            b.attenuate_egress_cap(&root, "grain-a", &hostset(&["api.example.com"]), None).unwrap();
         // Narrowing: fine.
         b.set_egress_scope(&cap, &hostset(&[])).unwrap();
         assert_eq!(b.egress_authority("grain-a").unwrap(), Some(hostset(&[])));
@@ -3671,21 +3674,19 @@ mod tests {
         // inherited by everything derived from it.
         let owner_cap = grant(&b, None);
         let root = b
-            .mint_egress_root("user-1", "tailnet-grain", &owner_cap, &EgressScope::Any,
-                              "transport:tailnet-grain", Some("egress-root"))
+            .mint_egress_root(
+                "user-1",
+                "tailnet-grain",
+                &owner_cap,
+                &EgressScope::Any,
+                "transport:tailnet-grain",
+                Some("egress-root"),
+            )
             .unwrap();
-        let cap = b
-            .attenuate_egress_cap(&root, "grain-a", &hostset(&["home-nas"]), None)
-            .unwrap();
-        assert_eq!(
-            b.effective_egress_scope(&cap).unwrap().unwrap().1,
-            "transport:tailnet-grain"
-        );
+        let cap = b.attenuate_egress_cap(&root, "grain-a", &hostset(&["home-nas"]), None).unwrap();
+        assert_eq!(b.effective_egress_scope(&cap).unwrap().unwrap().1, "transport:tailnet-grain");
         // The supervisor wakes exactly the transports a grain's caps name.
-        assert_eq!(
-            b.egress_transports_for("grain-a").unwrap(),
-            vec!["tailnet-grain".to_string()]
-        );
+        assert_eq!(b.egress_transports_for("grain-a").unwrap(), vec!["tailnet-grain".to_string()]);
         // The reach travels with the admitting cap, so a host admitted by
         // this cap leaves on that network.
         assert_eq!(
@@ -3706,14 +3707,10 @@ mod tests {
         // capability is severed, so nothing accumulates.
         let b = fresh();
         let (_, root) = egress_root(&b, &EgressScope::Any);
-        let first = b
-            .replace_egress_cap(&root, "grain-a", &hostset(&["a.com"]), None)
-            .unwrap();
+        let first = b.replace_egress_cap(&root, "grain-a", &hostset(&["a.com"]), None).unwrap();
         assert_eq!(b.egress_authority("grain-a").unwrap(), Some(hostset(&["a.com"])));
 
-        let second = b
-            .replace_egress_cap(&root, "grain-a", &hostset(&["b.com"]), None)
-            .unwrap();
+        let second = b.replace_egress_cap(&root, "grain-a", &hostset(&["b.com"]), None).unwrap();
         assert_eq!(b.egress_authority("grain-a").unwrap(), Some(hostset(&["b.com"])));
         assert_eq!(b.held_egress_caps("grain-a").unwrap().len(), 1);
         // The replaced capability is severed, not merely shadowed — so
@@ -3734,10 +3731,7 @@ mod tests {
         let b = fresh();
         let (_, plat) = egress_root(&b, &EgressScope::Any);
         b.replace_egress_cap(&plat, "grain-a", &EgressScope::Any, None).unwrap();
-        assert_eq!(
-            b.egress_admits_host("grain-a", "example.com").unwrap().unwrap().1,
-            "platform"
-        );
+        assert_eq!(b.egress_admits_host("grain-a", "example.com").unwrap().unwrap().1, "platform");
 
         let owner_cap = grant(&b, None);
         let tnet = b
@@ -3745,10 +3739,7 @@ mod tests {
             .unwrap();
         b.replace_egress_cap(&tnet, "grain-a", &hostset(&["home-nas"]), None).unwrap();
 
-        assert_eq!(
-            b.egress_admits_host("grain-a", "home-nas").unwrap().unwrap().1,
-            "transport:tn"
-        );
+        assert_eq!(b.egress_admits_host("grain-a", "home-nas").unwrap().unwrap().1, "transport:tn");
         // The public internet is no longer reachable — one network.
         assert!(b.egress_admits_host("grain-a", "example.com").unwrap().is_none());
         assert_eq!(b.egress_transports_for("grain-a").unwrap(), vec!["tn".to_string()]);
@@ -3792,9 +3783,7 @@ mod tests {
         // a platform cap. Transport trees are separate trees.
         let b = fresh();
         let (_, root) = egress_root(&b, &EgressScope::Any);
-        let child = b
-            .attenuate_egress_cap(&root, "grain-a", &hostset(&["a.com"]), None)
-            .unwrap();
+        let child = b.attenuate_egress_cap(&root, "grain-a", &hostset(&["a.com"]), None).unwrap();
         assert_eq!(b.effective_egress_scope(&child).unwrap().unwrap().1, "platform");
     }
 
@@ -3958,14 +3947,12 @@ mod tests {
         let b = Broker::new(db.clone()).unwrap();
         let id = grant(&b, None);
         db.with(|c| {
-            c.execute("ALTER TABLE capabilities RENAME TO capabilities_hidden", [])
-                .unwrap()
+            c.execute("ALTER TABLE capabilities RENAME TO capabilities_hidden", []).unwrap()
         });
         assert!(b.sever(&id, "test").is_err());
         assert!(!b.is_severed(&id), "failed sever must not mutate memory");
         db.with(|c| {
-            c.execute("ALTER TABLE capabilities_hidden RENAME TO capabilities", [])
-                .unwrap()
+            c.execute("ALTER TABLE capabilities_hidden RENAME TO capabilities", []).unwrap()
         });
         b.sever(&id, "test").unwrap();
         assert!(b.is_severed(&id));
@@ -4028,11 +4015,8 @@ mod tests {
         let a = grant(&b1, None);
         let c = grant(&b1, Some(&a));
         db.with(|conn| {
-            conn.execute(
-                "UPDATE capabilities SET parent_id = ?1 WHERE id = ?2",
-                params![c, a],
-            )
-            .unwrap()
+            conn.execute("UPDATE capabilities SET parent_id = ?1 WHERE id = ?2", params![c, a])
+                .unwrap()
         });
         let b2 = Broker::new(db).unwrap();
         assert!(b2.is_severed(&a), "unresolvable chain must fail closed");
@@ -4051,9 +4035,9 @@ mod tests {
                 parent_id: None,
                 logical: None,
                 display_tag: None,
-            offerer_username: None,
-            offer_label: None,
-            offer_interface: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
             })
             .unwrap();
         let child = b1
@@ -4064,9 +4048,9 @@ mod tests {
                 parent_id: Some(parent.clone()),
                 logical: None,
                 display_tag: None,
-            offerer_username: None,
-            offer_label: None,
-            offer_interface: None,
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
             })
             .unwrap();
         b1.sever(&parent, "test").unwrap();
@@ -4082,12 +4066,8 @@ mod tests {
     fn tagged_child_dedupes() {
         let b = fresh();
         let parent = grant(&b, None);
-        let c1 = b
-            .find_or_create_tagged_child(&parent, "agent", "s", "o")
-            .unwrap();
-        let c2 = b
-            .find_or_create_tagged_child(&parent, "agent", "s", "o")
-            .unwrap();
+        let c1 = b.find_or_create_tagged_child(&parent, "agent", "s", "o").unwrap();
+        let c2 = b.find_or_create_tagged_child(&parent, "agent", "s", "o").unwrap();
         assert_eq!(c1, c2);
     }
 
@@ -4099,13 +4079,9 @@ mod tests {
         // and let the caretaker's sever check refuse.
         let b = fresh();
         let parent = grant(&b, None);
-        let c1 = b
-            .find_or_create_tagged_child(&parent, "agent", "s", "o")
-            .unwrap();
+        let c1 = b.find_or_create_tagged_child(&parent, "agent", "s", "o").unwrap();
         b.sever(&c1, "test").unwrap();
-        let c2 = b
-            .find_or_create_tagged_child(&parent, "agent", "s", "o")
-            .unwrap();
+        let c2 = b.find_or_create_tagged_child(&parent, "agent", "s", "o").unwrap();
         assert_eq!(c1, c2);
     }
 
@@ -4113,9 +4089,8 @@ mod tests {
     fn sturdy_ref_mint_and_restore_roundtrip() {
         let b = fresh();
         let parent = grant(&b, None);
-        let token = b
-            .mint_sturdy_ref("prov", "llm.chat.v1", None, "owner-grain", Some(&parent))
-            .unwrap();
+        let token =
+            b.mint_sturdy_ref("prov", "llm.chat.v1", None, "owner-grain", Some(&parent)).unwrap();
         // The owner can restore.
         let row = b
             .restore_sturdy_ref(&token, "owner-grain")
@@ -4130,9 +4105,7 @@ mod tests {
     #[test]
     fn sturdy_ref_rejects_non_owner() {
         let b = fresh();
-        let token = b
-            .mint_sturdy_ref("prov", "llm.chat.v1", None, "alice", None)
-            .unwrap();
+        let token = b.mint_sturdy_ref("prov", "llm.chat.v1", None, "alice", None).unwrap();
         let r = b.restore_sturdy_ref(&token, "mallory").unwrap();
         assert!(r.is_none(), "restore should reject non-owner");
     }
@@ -4141,9 +4114,7 @@ mod tests {
     fn sturdy_ref_rejects_when_parent_severed() {
         let b = fresh();
         let parent = grant(&b, None);
-        let token = b
-            .mint_sturdy_ref("prov", "llm.chat.v1", None, "owner", Some(&parent))
-            .unwrap();
+        let token = b.mint_sturdy_ref("prov", "llm.chat.v1", None, "owner", Some(&parent)).unwrap();
         b.sever(&parent, "test").unwrap();
         let r = b.restore_sturdy_ref(&token, "owner").unwrap();
         assert!(r.is_none(), "restore should refuse after sever");
@@ -4160,9 +4131,8 @@ mod tests {
     fn forget_deletes_for_owner_and_is_idempotent() {
         let b = fresh();
         let parent = grant(&b, None);
-        let token = b
-            .mint_sturdy_ref("prov", "trigger.v1", Some("blob"), "owner", Some(&parent))
-            .unwrap();
+        let token =
+            b.mint_sturdy_ref("prov", "trigger.v1", Some("blob"), "owner", Some(&parent)).unwrap();
         // A non-owner can't forget it.
         assert!(!b.forget_sturdy_ref(&token, "mallory").unwrap());
         assert!(b.restore_sturdy_ref(&token, "owner").unwrap().is_some());
@@ -4292,9 +4262,8 @@ mod tests {
         b.record_saved_cap("grain-a", &a_token, "debounce", Some(500), "").unwrap();
 
         // Delegate to B via the method.
-        let (b_grant, b_token) = b
-            .delegate_held("grain-a", &a_token, "grain-b", &["read".into()])
-            .unwrap();
+        let (b_grant, b_token) =
+            b.delegate_held("grain-a", &a_token, "grain-b", &["read".into()]).unwrap();
 
         // Recipient re-vend pickup, same sub-object, inherited policy.
         let bs = b.list_saved_caps("grain-b").unwrap();
@@ -4308,9 +4277,7 @@ mod tests {
 
         // Independently severable: severing B's grant revokes only B.
         // (Sever a fresh delegation to check this without disturbing the rest.)
-        let (b2_grant, b2_token) = b
-            .delegate_held("grain-a", &a_token, "grain-b2", &[])
-            .unwrap();
+        let (b2_grant, b2_token) = b.delegate_held("grain-a", &a_token, "grain-b2", &[]).unwrap();
         b.sever(&b2_grant, "test").unwrap();
         assert!(b.restore_sturdy_ref(&b2_token, "grain-b2").unwrap().is_none());
         assert!(
@@ -4325,9 +4292,8 @@ mod tests {
 
         // Authorization: a grain that doesn't hold the token can't delegate it.
         let c_cap = mk("grain-c", None);
-        let c_token = b
-            .mint_sturdy_ref("provider", "bar.v1", Some("o"), "grain-c", Some(&c_cap))
-            .unwrap();
+        let c_token =
+            b.mint_sturdy_ref("provider", "bar.v1", Some("o"), "grain-c", Some(&c_cap)).unwrap();
         b.record_saved_cap("grain-c", &c_token, "immediate", None, "").unwrap();
         assert!(
             b.delegate_held("grain-b", &c_token, "grain-x", &[]).is_err(),
@@ -4477,9 +4443,8 @@ mod tests {
                 offer_interface: None,
             })
             .unwrap();
-        let live_tok = b
-            .mint_sturdy_ref("provider", "trigger.v1", Some("o1"), "me", Some(&anchor))
-            .unwrap();
+        let live_tok =
+            b.mint_sturdy_ref("provider", "trigger.v1", Some("o1"), "me", Some(&anchor)).unwrap();
         b.record_saved_cap("me", &live_tok, "immediate", None, "").unwrap();
         let dead_anchor = b
             .grant_capability(&GrantParams {
@@ -4534,13 +4499,11 @@ mod tests {
             })
             .unwrap();
         // A named saved cap and an unnamed one.
-        let named = b
-            .mint_sturdy_ref("provider", "forgejo.v1", Some("o1"), "me", Some(&anchor))
-            .unwrap();
+        let named =
+            b.mint_sturdy_ref("provider", "forgejo.v1", Some("o1"), "me", Some(&anchor)).unwrap();
         b.record_saved_cap("me", &named, "immediate", None, "acme/backend · write").unwrap();
-        let unnamed = b
-            .mint_sturdy_ref("provider", "trigger.v1", Some("o2"), "me", Some(&anchor))
-            .unwrap();
+        let unnamed =
+            b.mint_sturdy_ref("provider", "trigger.v1", Some("o2"), "me", Some(&anchor)).unwrap();
         b.record_saved_cap("me", &unnamed, "immediate", None, "").unwrap();
 
         let held = b.held_caps("me").unwrap();
@@ -4636,17 +4599,11 @@ mod tests {
         b.record_saved_cap("source", "tokA", "immediate", None, "").unwrap();
         let caps = b.list_saved_caps("source").unwrap();
         assert_eq!(caps.len(), 2);
-        assert_eq!(
-            caps.iter().find(|c| c.token == "tokA").unwrap().policy_kind,
-            "immediate"
-        );
+        assert_eq!(caps.iter().find(|c| c.token == "tokA").unwrap().policy_kind, "immediate");
 
         // Pending coalesces — latest payload wins.
         assert!(b.set_saved_cap_pending("source", "tokA", b"cur1").unwrap().is_some());
-        let row = b
-            .set_saved_cap_pending("source", "tokA", b"cur2")
-            .unwrap()
-            .unwrap();
+        let row = b.set_saved_cap_pending("source", "tokA", b"cur2").unwrap().unwrap();
         assert_eq!(row.pending_payload.as_deref(), Some(&b"cur2"[..]));
         // ...firing an unregistered (holder, token) is a no-op.
         assert!(b.set_saved_cap_pending("source", "nope", b"x").unwrap().is_none());
@@ -4673,7 +4630,8 @@ mod tests {
         // Two piggyback tokens targeting grain "sink", one targeting "other".
         let t1 = b.mint_sturdy_ref("sink", "trigger.v1", Some("a"), "sink", Some(&parent)).unwrap();
         let t2 = b.mint_sturdy_ref("sink", "trigger.v1", Some("b"), "sink", Some(&parent)).unwrap();
-        let t3 = b.mint_sturdy_ref("other", "trigger.v1", Some("c"), "other", Some(&parent)).unwrap();
+        let t3 =
+            b.mint_sturdy_ref("other", "trigger.v1", Some("c"), "other", Some(&parent)).unwrap();
         b.record_saved_cap("src1", &t1, "piggyback", None, "").unwrap();
         b.record_saved_cap("src2", &t2, "piggyback", None, "").unwrap();
         b.record_saved_cap("src3", &t3, "piggyback", None, "").unwrap();
@@ -4692,10 +4650,7 @@ mod tests {
         let t4 = b.mint_sturdy_ref("sink", "trigger.v1", Some("d"), "sink", Some(&parent)).unwrap();
         b.record_saved_cap("src4", &t4, "debounce", Some(1000), "").unwrap();
         b.set_saved_cap_pending("src4", &t4, b"z").unwrap();
-        assert_eq!(
-            b.pending_piggyback_for_target("sink").unwrap(),
-            vec![("src1".to_string(), t1)]
-        );
+        assert_eq!(b.pending_piggyback_for_target("sink").unwrap(), vec![("src1".to_string(), t1)]);
     }
 
     #[test]
@@ -4785,9 +4740,8 @@ mod tests {
     fn privileged_restore_skips_owner_check_but_honors_sever() {
         let b = fresh();
         let parent = grant(&b, None);
-        let token = b
-            .mint_sturdy_ref("prov", "trigger.v1", Some("blob"), "alice", Some(&parent))
-            .unwrap();
+        let token =
+            b.mint_sturdy_ref("prov", "trigger.v1", Some("blob"), "alice", Some(&parent)).unwrap();
         // The platform fire path restores without being the owner.
         let row = b
             .restore_sturdy_ref_privileged(&token)
@@ -4811,11 +4765,9 @@ mod tests {
     #[test]
     fn scheduled_trigger_due_and_next() {
         let b = fresh();
-        let early = b
-            .schedule_trigger("tok-a", Some(b"p"), None, 100, None, "alice", None)
-            .unwrap();
-        b.schedule_trigger("tok-b", None, Some("chat"), 300, Some(60), "alice", None)
-            .unwrap();
+        let early =
+            b.schedule_trigger("tok-a", Some(b"p"), None, 100, None, "alice", None).unwrap();
+        b.schedule_trigger("tok-b", None, Some("chat"), 300, Some(60), "alice", None).unwrap();
         // next is the earliest fire_at.
         assert_eq!(b.next_scheduled_trigger_at().unwrap(), Some(100));
         // Only the early one is due at t=200.
@@ -4830,9 +4782,7 @@ mod tests {
     #[test]
     fn scheduled_trigger_rearm_and_delete() {
         let b = fresh();
-        let id = b
-            .schedule_trigger("tok", None, None, 100, Some(50), "alice", None)
-            .unwrap();
+        let id = b.schedule_trigger("tok", None, None, 100, Some(50), "alice", None).unwrap();
         b.rearm_scheduled_trigger(&id, 150).unwrap();
         assert_eq!(b.next_scheduled_trigger_at().unwrap(), Some(150));
         let row = &b.due_scheduled_triggers(200).unwrap()[0];
@@ -4850,8 +4800,7 @@ mod tests {
         let b = fresh();
         b.schedule_trigger("tok", Some(b"p"), Some("appendBlip"), 100, None, "alice", None)
             .unwrap();
-        b.schedule_trigger("tok2", None, None, 200, None, "bob", None)
-            .unwrap();
+        b.schedule_trigger("tok2", None, None, 200, None, "bob", None).unwrap();
         let mine = b.list_scheduled_triggers_for_owner("alice").unwrap();
         assert_eq!(mine.len(), 1);
         assert_eq!(mine[0].method.as_deref(), Some("appendBlip"));
@@ -4891,10 +4840,7 @@ mod tests {
         assert!(!b.list_interface_claims().unwrap().iter().any(|r| r.0 == "restorable.v1"));
 
         // id → name resolution for membrane attribution.
-        assert_eq!(
-            b.claim_name_for_interface_id(big_id).unwrap().as_deref(),
-            Some("wave.v1")
-        );
+        assert_eq!(b.claim_name_for_interface_id(big_id).unwrap().as_deref(), Some("wave.v1"));
         assert_eq!(b.claim_name_for_interface_id(555).unwrap(), None);
 
         // Retract ends the fact; idempotent.
@@ -5067,9 +5013,7 @@ mod tests {
         b.audit(&mk(AuditStatus::Ok)).unwrap();
         b.flush_audit().unwrap();
         let statuses: Vec<String> = b.db().with(|c| {
-            let mut s = c
-                .prepare("SELECT status FROM audit_events ORDER BY status")
-                .unwrap();
+            let mut s = c.prepare("SELECT status FROM audit_events ORDER BY status").unwrap();
             s.query_map([], |r| r.get::<_, String>(0))
                 .unwrap()
                 .collect::<rusqlite::Result<_>>()
@@ -5092,9 +5036,8 @@ mod tests {
         })
         .unwrap();
         b.flush_audit().unwrap();
-        let ts: i64 = b
-            .db()
-            .with(|c| c.query_row("SELECT ts FROM audit_events", [], |r| r.get(0)).unwrap());
+        let ts: i64 =
+            b.db().with(|c| c.query_row("SELECT ts FROM audit_events", [], |r| r.get(0)).unwrap());
         assert_eq!(b.prune_audit_older_than(ts).unwrap(), 0, "cutoff is exclusive");
         assert_eq!(b.prune_audit_older_than(ts + 1).unwrap(), 1);
         let count: i64 = b
@@ -5201,8 +5144,7 @@ mod tests {
     #[test]
     fn privileged_grant_then_query() {
         let b = fresh();
-        b.grant_privileged_isolation("sha256:abc", "bwrap", "first-party perf", "admin1")
-            .unwrap();
+        b.grant_privileged_isolation("sha256:abc", "bwrap", "first-party perf", "admin1").unwrap();
         assert_eq!(
             b.privileged_tier_for_digest(Some("sha256:abc")).unwrap().as_deref(),
             Some("bwrap")
@@ -5273,20 +5215,16 @@ mod tests {
 
         let rows = b.list_egress_domains().unwrap();
         assert_eq!(rows.len(), 3);
-        let openai = rows
-            .iter()
-            .find(|r| r.instance_id == "inst-1" && r.host == "api.openai.com")
-            .unwrap();
+        let openai =
+            rows.iter().find(|r| r.instance_id == "inst-1" && r.host == "api.openai.com").unwrap();
         assert_eq!(openai.ok_count, 2);
         assert_eq!(openai.denied_count, 0);
         assert!(openai.blocked_at.is_none());
         // Auto mode's allowed contact stamped its own approval…
         assert_eq!(openai.approved_by.as_deref(), Some("auto"));
         assert!(openai.approved_at.is_some());
-        let evil = rows
-            .iter()
-            .find(|r| r.instance_id == "inst-1" && r.host == "evil.example")
-            .unwrap();
+        let evil =
+            rows.iter().find(|r| r.instance_id == "inst-1" && r.host == "evil.example").unwrap();
         assert_eq!(evil.ok_count, 0);
         assert_eq!(evil.denied_count, 1);
         // …while a policy-denied host is neither approved nor pending
@@ -5298,8 +5236,12 @@ mod tests {
     #[test]
     fn egress_domain_block_unblock() {
         let b = fresh();
-        b.record_egress_contact("inst-1", "tracker.example", EgressContact::Allowed { via: "auto" })
-            .unwrap();
+        b.record_egress_contact(
+            "inst-1",
+            "tracker.example",
+            EgressContact::Allowed { via: "auto" },
+        )
+        .unwrap();
         assert!(blocked_hosts(&b, "inst-1").is_empty());
 
         // Block a contacted host; history survives, the proxy sees it.
@@ -5361,24 +5303,16 @@ mod tests {
         assert!(b.list_pending_egress().unwrap().is_empty());
         let states = b.egress_states_for_instance("inst-1").unwrap();
         assert!(states.iter().any(|s| s.host == "api.example" && s.approved && !s.blocked));
-        let row = b
-            .list_egress_domains()
-            .unwrap()
-            .into_iter()
-            .find(|r| r.host == "api.example")
-            .unwrap();
+        let row =
+            b.list_egress_domains().unwrap().into_iter().find(|r| r.host == "api.example").unwrap();
         assert_eq!(row.approved_by.as_deref(), Some("owner1"));
         assert!(row.pending_at.is_none());
 
         // A later Allowed contact must not overwrite the human approval.
         b.record_egress_contact("inst-1", "api.example", EgressContact::Allowed { via: "auto" })
             .unwrap();
-        let row = b
-            .list_egress_domains()
-            .unwrap()
-            .into_iter()
-            .find(|r| r.host == "api.example")
-            .unwrap();
+        let row =
+            b.list_egress_domains().unwrap().into_iter().find(|r| r.host == "api.example").unwrap();
         assert_eq!(row.approved_by.as_deref(), Some("owner1"));
 
         // Deny path: blocking a pending host answers the prompt.
@@ -5399,8 +5333,7 @@ mod tests {
     #[test]
     fn privileged_revoke_falls_back_to_gvisor() {
         let b = fresh();
-        b.grant_privileged_isolation("sha256:abc", "compose", "needs podman", "admin1")
-            .unwrap();
+        b.grant_privileged_isolation("sha256:abc", "compose", "needs podman", "admin1").unwrap();
         assert_eq!(
             b.privileged_tier_for_digest(Some("sha256:abc")).unwrap().as_deref(),
             Some("compose")
@@ -5416,36 +5349,31 @@ mod tests {
     #[test]
     fn content_digest_round_trips() {
         let b = fresh();
-        b.db
-            .with(|c| -> Result<()> {
-                c.execute(
-                    "INSERT INTO app_packages
+        b.db.with(|c| -> Result<()> {
+            c.execute(
+                "INSERT INTO app_packages
                        (id, source_url, source_ref, resolved_commit, manifest_json, created_at)
                      VALUES ('pkg1','u','r','c','{}',0)",
-                    [],
-                )?;
-                Ok(())
-            })
-            .unwrap();
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
         assert_eq!(b.content_digest_for_package("pkg1").unwrap(), None);
         b.set_package_content_digest("pkg1", "sha256:abc").unwrap();
-        assert_eq!(
-            b.content_digest_for_package("pkg1").unwrap().as_deref(),
-            Some("sha256:abc")
-        );
+        assert_eq!(b.content_digest_for_package("pkg1").unwrap().as_deref(), Some("sha256:abc"));
     }
 
     fn seed_pkg(b: &Broker, id: &str) {
-        b.db
-            .with(|c| {
-                c.execute(
-                    "INSERT INTO app_packages
+        b.db.with(|c| {
+            c.execute(
+                "INSERT INTO app_packages
                        (id, source_url, source_ref, resolved_commit, manifest_json, created_at)
                      VALUES (?1,'u','r','c','{}',0)",
-                    params![id],
-                )
-            })
-            .unwrap();
+                params![id],
+            )
+        })
+        .unwrap();
     }
 
     #[test]

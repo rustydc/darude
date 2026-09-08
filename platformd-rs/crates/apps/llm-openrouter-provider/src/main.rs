@@ -26,8 +26,8 @@ use agent_core::ModelClient;
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::llm_chat_v1;
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use serde_json::{json, Value};
 
 pub(crate) const DEFAULT_MODEL: &str = "openai/gpt-4o-mini";
@@ -84,7 +84,9 @@ impl llm_chat_v1::Server for OpenRouterProvider {
                 .await
                 .map_err(|e| capnp::Error::failed(e.to_string()))?;
             let mut resp = results.get().init_resp();
-            resp.set_text(j.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or(""));
+            resp.set_text(
+                j.pointer("/choices/0/message/content").and_then(Value::as_str).unwrap_or(""),
+            );
             resp.set_model(j.get("model").and_then(Value::as_str).unwrap_or(&model));
             resp.set_input_tokens(
                 j.pointer("/usage/prompt_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
@@ -279,7 +281,11 @@ fn main() -> Result<()> {
         // Default model: the state-dir file, else the env override.
         let initial_model = {
             let m = read_state(MODEL_FILE);
-            if m.is_empty() { std::env::var("OPENROUTER_MODEL").unwrap_or_default() } else { m }
+            if m.is_empty() {
+                std::env::var("OPENROUTER_MODEL").unwrap_or_default()
+            } else {
+                m
+            }
         };
         let api_key: Shared = Rc::new(RefCell::new(initial));
         let model: Shared = Rc::new(RefCell::new(initial_model));

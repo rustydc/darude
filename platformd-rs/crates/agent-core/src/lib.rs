@@ -40,11 +40,11 @@ use std::collections::{HashMap, HashSet};
 
 use anyhow::Result;
 use base64::prelude::*;
+use capnp::capability::FromClientHook;
 use capnp::introspect::{Type, TypeVariant};
 use capnp::private::capability::ClientHook;
 use capnp::schema::StructSchema;
 use capnp::traits::HasTypeId;
-use capnp::capability::FromClientHook;
 use darude_runtime::accept_cap;
 use darude_runtime::introspect::{self, CapRef, MethodInfo, SchemaCache, Value as IValue};
 use darude_runtime::llm_chat_v1;
@@ -85,8 +85,7 @@ pub mod http_retry {
     /// The numeric (delay-seconds) form of Retry-After. The HTTP-date
     /// form is rare from these APIs; fall back to our own backoff.
     fn retry_after(res: &reqwest::Response) -> Option<Duration> {
-        let secs =
-            res.headers().get("retry-after")?.to_str().ok()?.trim().parse::<u64>().ok()?;
+        let secs = res.headers().get("retry-after")?.to_str().ok()?.trim().parse::<u64>().ok()?;
         Some(Duration::from_secs(secs))
     }
 
@@ -153,8 +152,7 @@ const OPAQUE_CAP_TYPE_ID: u64 = <opaque_cap::Reader<'static> as HasTypeId>::TYPE
 /// it up in `blob_registry` and synthesize the struct — so binary
 /// payloads flow tool-to-tool by reference, never through the model's
 /// own output.
-const BLOB_TYPE_ID: u64 =
-    <darude_runtime::blob::Reader<'static> as HasTypeId>::TYPE_ID;
+const BLOB_TYPE_ID: u64 = <darude_runtime::blob::Reader<'static> as HasTypeId>::TYPE_ID;
 
 /// Base operating manual prepended to every agent loop. Teaches the
 /// model the capability model it runs under — that its tools are real
@@ -329,7 +327,11 @@ pub enum Turn {
     /// thumbnail a tool returned) extracted from the result so the
     /// model can *see* them; `content` is the JSON the model reads,
     /// with each extracted payload replaced by a note.
-    Tool { call_id: String, content: String, blobs: Vec<Part> },
+    Tool {
+        call_id: String,
+        content: String,
+        blobs: Vec<Part>,
+    },
     /// Tool definitions entering the model's context at THIS point in
     /// the conversation: the initial grant block, an `expand` call, or
     /// a capability that surfaced in a tool result. `text` is the
@@ -341,7 +343,10 @@ pub enum Turn {
     /// it the cached prompt prefix — never changes retroactively;
     /// vendors without it fold the defs into their flat tool array and
     /// the text into the system prompt.
-    ToolsAdded { text: String, tools: Vec<ToolDef> },
+    ToolsAdded {
+        text: String,
+        tools: Vec<ToolDef>,
+    },
 }
 
 impl Turn {
@@ -1065,8 +1070,7 @@ async fn run_loop(
         }
 
         // Pure-introspection turns don't consume an action step.
-        let all_builtin =
-            turn.tool_calls.iter().all(|c| st.builtins.contains_key(&c.name));
+        let all_builtin = turn.tool_calls.iter().all(|c| st.builtins.contains_key(&c.name));
         if !all_builtin {
             step += 1;
         }
@@ -1081,10 +1085,8 @@ async fn run_loop(
             Turn::Assistant { text, .. } if !text.is_empty() => Some(text.clone()),
             _ => None,
         });
-        let note = format!(
-            "[hit the step limit ({}) before finishing — reply to continue]",
-            st.max_steps
-        );
+        let note =
+            format!("[hit the step limit ({}) before finishing — reply to continue]", st.max_steps);
         st.final_text = match last_text {
             Some(t) => format!("{t}\n\n{note}"),
             None => note,
@@ -1246,9 +1248,7 @@ fn register_cap_entry(
     // else the interface name; collisions qualified by interface. Works
     // without a loaded schema too (typed-cap returns) — the interface
     // label degrades to "cap".
-    let handle = st
-        .handles
-        .assign((!label.is_empty()).then_some(label), &st.cache, interface_id);
+    let handle = st.handles.assign((!label.is_empty()).then_some(label), &st.cache, interface_id);
     let cap_id = format!("{CAP_REF_PREFIX}{handle}");
 
     let mut additions: Vec<(String, MethodInfo, ToolDef)> = Vec::new();
@@ -1288,7 +1288,8 @@ fn register_cap(
     label: &str,
     schema_bytes: Vec<u8>,
 ) -> String {
-    let (cap_id, _handle, additions) = register_cap_entry(st, hook, interface_id, label, schema_bytes);
+    let (cap_id, _handle, additions) =
+        register_cap_entry(st, hook, interface_id, label, schema_bytes);
     commit_tools(st, &cap_id, additions);
     cap_id
 }
@@ -1673,7 +1674,8 @@ fn special_description(prefix: &str, method_name: &str, param: StructSchema) -> 
     let _ = method_name;
     let (has_script, has_tools, has_task, has_blobs, has_conversation) = inspect_params(param);
     if has_task && has_tools {
-        return Some("Spawn a subagent: a fresh, isolated agent instance that runs one \
+        return Some(
+            "Spawn a subagent: a fresh, isolated agent instance that runs one \
             task to completion and returns its final answer.\n\
             \n\
             `task` is the subagent's full instruction — it does NOT see this \
@@ -1690,7 +1692,8 @@ fn special_description(prefix: &str, method_name: &str, param: StructSchema) -> 
             subagent when the work is ongoing; omit `keep` for one-shot \
             delegation. `blobs` hands it binary payloads (blob:// ids you \
             hold) as attachments on the task."
-            .to_string());
+                .to_string(),
+        );
     }
     if has_task && has_conversation {
         return Some(format!(
@@ -2122,7 +2125,11 @@ pub fn read_message(m: llm_chat_v1::message::Reader) -> capnp::Result<ChatMessag
 }
 
 /// Write one wire `Message` from role + parts.
-pub fn write_message(mut b: llm_chat_v1::message::Builder, role: llm_chat_v1::Role, parts: &[Part]) {
+pub fn write_message(
+    mut b: llm_chat_v1::message::Builder,
+    role: llm_chat_v1::Role,
+    parts: &[Part],
+) {
     b.set_role(role);
     let mut list = b.init_parts(parts.len() as u32);
     for (i, p) in parts.iter().enumerate() {
@@ -2342,9 +2349,7 @@ mod tests {
         assert!(ph.as_str().unwrap().contains("blob://1"), "{ph}");
         assert_eq!(blobs.len(), 1);
         assert_eq!(blobs[0].0, "blob://1");
-        assert!(
-            matches!(&blobs[0].1, Part::Blob { mime_type, .. } if mime_type == "image/jpeg")
-        );
+        assert!(matches!(&blobs[0].1, Part::Blob { mime_type, .. } if mime_type == "image/jpeg"));
         assert!(matches!(
             st.blob_registry.get("blob://1"),
             Some(Part::Blob { data, .. }) if data == &vec![1, 2, 3]
@@ -2371,10 +2376,8 @@ mod tests {
         assert!(st.blob_registry.contains_key("blob://2"));
 
         // Anything not exactly Blob-shaped passes through untouched.
-        let other = vec![
-            ("data".to_string(), IValue::Data(vec![1])),
-            ("x".to_string(), IValue::Int(1)),
-        ];
+        let other =
+            vec![("data".to_string(), IValue::Data(vec![1])), ("x".to_string(), IValue::Int(1))];
         assert!(try_extract_blob(&other, &mut st, &mut blobs).is_none());
     }
 
@@ -2519,8 +2522,7 @@ mod tests {
             darude_wire::compiled_schema_for_interface("llm.chat.v1").expect("compiled");
         cache.load(cbytes).unwrap();
         let chat = cache.interface(cid).unwrap();
-        let def =
-            lower_method("llm", chat.method("chat").unwrap(), &cache).unwrap().unwrap();
+        let def = lower_method("llm", chat.method("chat").unwrap(), &cache).unwrap().unwrap();
         assert!(def.description.contains("capnp method"), "fallback: {}", def.description);
     }
 

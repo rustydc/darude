@@ -64,11 +64,9 @@ pub fn install_app(db: &Db, workspace_root: &Path, app_dir: &Path) -> Result<Ins
 /// artifacts (e.g. a grain's sealed `template/` directory) at create_instance.
 pub fn app_dir_for_package(db: &Db, package_id: &str) -> Result<PathBuf> {
     let source_url: String = db.with(|c| {
-        c.query_row(
-            "SELECT source_url FROM app_packages WHERE id = ?1",
-            params![package_id],
-            |r| r.get(0),
-        )
+        c.query_row("SELECT source_url FROM app_packages WHERE id = ?1", params![package_id], |r| {
+            r.get(0)
+        })
     })?;
     source_url
         .strip_prefix("file://")
@@ -202,10 +200,9 @@ pub async fn create_instance(
             .await
         };
         let failed = match clone_res {
-            Ok(inner) => inner.err().map(|e| e.context(format!(
-                "clone state template {}",
-                tmpl_dir.display()
-            ))),
+            Ok(inner) => inner
+                .err()
+                .map(|e| e.context(format!("clone state template {}", tmpl_dir.display()))),
             Err(join) => Some(anyhow!("clone state template task: {join}")),
         };
         if let Some(e) = failed {
@@ -219,11 +216,7 @@ pub async fn create_instance(
     let route_host = if grain_has_http(grain) {
         let mut suffix = [0u8; 4];
         rand::thread_rng().fill_bytes(&mut suffix);
-        Some(format!(
-            "{}-{}",
-            slugify_app_id(&pkg.manifest.id),
-            hex::encode(suffix)
-        ))
+        Some(format!("{}-{}", slugify_app_id(&pkg.manifest.id), hex::encode(suffix)))
     } else {
         None
     };
@@ -279,14 +272,8 @@ pub async fn create_instance(
 pub fn rename_instance(db: &Db, instance_id: &str, name: &str) -> Result<()> {
     db.with(|c| -> Result<()> {
         let tx = c.unchecked_transaction()?;
-        tx.execute(
-            "UPDATE app_instances SET name = ?1 WHERE id = ?2",
-            params![name, instance_id],
-        )?;
-        tx.execute(
-            "UPDATE objects SET name = ?1 WHERE id = ?2",
-            params![name, instance_id],
-        )?;
+        tx.execute("UPDATE app_instances SET name = ?1 WHERE id = ?2", params![name, instance_id])?;
+        tx.execute("UPDATE objects SET name = ?1 WHERE id = ?2", params![name, instance_id])?;
         tx.commit()?;
         Ok(())
     })
@@ -319,10 +306,7 @@ pub async fn launch_auto_start_grains(
         let inst = create_instance(db, pkg, data_dir, Some(&display), &grain.id, None).await?;
         let owner_roles = crate::manifest::grain_owner_roles(grain);
         let _ = crate::owners::set_owner(broker, &inst.instance_id, owner_id, &owner_roles);
-        launched.push(LaunchedGrain {
-            grain_id: grain.id.clone(),
-            instance: inst,
-        });
+        launched.push(LaunchedGrain { grain_id: grain.id.clone(), instance: inst });
     }
 
     // Platform caps for the launched grain.
@@ -625,10 +609,7 @@ fn slugify_app_id(id: &str) -> String {
 
 fn wall_clock_millis() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]
@@ -664,10 +645,7 @@ mod tests {
         let broker = darude_broker::Broker::new(db.clone()).unwrap();
         let data_dir = tmp.join("data");
         std::fs::create_dir_all(&data_dir).unwrap();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let mk = |id: &str, yaml: &str| {
             let dir = tmp.join(id);
             std::fs::create_dir_all(&dir).unwrap();

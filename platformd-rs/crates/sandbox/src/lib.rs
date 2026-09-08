@@ -142,13 +142,21 @@ fn seccomp_profile() -> serde_json::Value {
     // its logs rather than as an unexplained death.
     const DENIED: &[&str] = &[
         // Load or unload kernel code.
-        "init_module", "finit_module", "delete_module", "create_module", "query_module",
+        "init_module",
+        "finit_module",
+        "delete_module",
+        "create_module",
+        "query_module",
         // Replace the running kernel.
-        "kexec_load", "kexec_file_load",
+        "kexec_load",
+        "kexec_file_load",
         // Kernel-side programmable tracing/filtering.
-        "bpf", "perf_event_open",
+        "bpf",
+        "perf_event_open",
         // Kernel keyring — a shared namespace across containers.
-        "add_key", "request_key", "keyctl",
+        "add_key",
+        "request_key",
+        "keyctl",
         // Open a file from a raw handle, bypassing path resolution: the
         // "shocker" escape when combined with a leaked host fd.
         "open_by_handle_at",
@@ -156,16 +164,34 @@ fn seccomp_profile() -> serde_json::Value {
         "setns",
         // Reshape the mount table (also gated by CAP_SYS_ADMIN; denied
         // here so a granted capability doesn't silently re-open it).
-        "mount", "umount2", "pivot_root", "move_mount", "open_tree",
-        "fsopen", "fsconfig", "fsmount", "fspick",
+        "mount",
+        "umount2",
+        "pivot_root",
+        "move_mount",
+        "open_tree",
+        "fsopen",
+        "fsconfig",
+        "fsmount",
+        "fspick",
         // Host-wide state a container has no business touching.
-        "reboot", "swapon", "swapoff",
-        "settimeofday", "clock_settime", "clock_adjtime", "adjtimex",
+        "reboot",
+        "swapon",
+        "swapoff",
+        "settimeofday",
+        "clock_settime",
+        "clock_adjtime",
+        "adjtimex",
         // A common exploit primitive (userspace page-fault handling used
         // to widen use-after-free races).
         "userfaultfd",
         // Obsolete or legacy interfaces with poor hardening histories.
-        "nfsservctl", "uselib", "ustat", "sysfs", "_sysctl", "vm86", "vm86old",
+        "nfsservctl",
+        "uselib",
+        "ustat",
+        "sysfs",
+        "_sysctl",
+        "vm86",
+        "vm86old",
     ];
     json!({
         "defaultAction": "SCMP_ACT_ALLOW",
@@ -190,11 +216,7 @@ fn seccomp_profile() -> serde_json::Value {
 pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
     use serde_json::json;
 
-    let env: Vec<String> = spec
-        .env
-        .iter()
-        .map(|(k, v)| format!("{k}={v}"))
-        .collect();
+    let env: Vec<String> = spec.env.iter().map(|(k, v)| format!("{k}={v}")).collect();
 
     // /proc,/dev,/sys as runsc's default template, then the grain's binds.
     let mut mounts = vec![
@@ -241,11 +263,7 @@ pub fn build_oci_config(spec: &OciGrainSpec) -> serde_json::Value {
     // only acts within it. `inheritable` stays empty regardless — a cap here is
     // for THIS process, not anything it execs across a uid change.
     let empty_caps = json!([]);
-    let granted_caps = if spec.caps.is_empty() {
-        empty_caps.clone()
-    } else {
-        json!(spec.caps)
-    };
+    let granted_caps = if spec.caps.is_empty() { empty_caps.clone() } else { json!(spec.caps) };
 
     let mut resources = serde_json::Map::new();
     if let Some(m) = spec.limits.memory_bytes {
@@ -458,8 +476,16 @@ mod tests {
             command: vec!["/darude/bin/llm-fake".into()],
             env: vec![("DARUDE_PLATFORM_SOCKET".into(), "/darude/run/platform.sock".into())],
             binds: vec![
-                OciBind { source: "/state".into(), destination: "/darude/state".into(), readonly: false },
-                OciBind { source: "/run".into(), destination: "/darude/run".into(), readonly: false },
+                OciBind {
+                    source: "/state".into(),
+                    destination: "/darude/state".into(),
+                    readonly: false,
+                },
+                OciBind {
+                    source: "/run".into(),
+                    destination: "/darude/run".into(),
+                    readonly: false,
+                },
             ],
             cwd: "/".into(),
             limits: OciResourceLimits::default(),

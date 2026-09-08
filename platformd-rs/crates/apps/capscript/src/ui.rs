@@ -22,9 +22,7 @@ fn has_write(req: &Request<Incoming>) -> bool {
         .get("x-darude-permissions")
         .and_then(|v| v.to_str().ok())
         .map(|s| {
-            s.split(',')
-                .map(|p| p.trim())
-                .any(|p| p == "owner" || p == "edit" || p == "admin")
+            s.split(',').map(|p| p.trim()).any(|p| p == "owner" || p == "edit" || p == "admin")
         })
         .unwrap_or(false)
 }
@@ -183,7 +181,8 @@ async fn handle(
                     // single method, not as the whole project. All
                     // claims ship the project CGR — it contains every
                     // node.
-                    let key8 = served.iface_name
+                    let key8 = served
+                        .iface_name
                         .strip_prefix("script.")
                         .and_then(|r| r.strip_suffix(".v1"))
                         .unwrap_or("")

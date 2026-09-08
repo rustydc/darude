@@ -296,10 +296,7 @@ fn bring_up_lo() {
 /// Is loopback already IFF_UP? Reads sysfs; anything unreadable or
 /// unparsable counts as "down" so we still try to bring it up.
 fn lo_is_up() -> bool {
-    std::fs::read_to_string("/sys/class/net/lo/flags")
-        .ok()
-        .map(|s| iff_up(&s))
-        .unwrap_or(false)
+    std::fs::read_to_string("/sys/class/net/lo/flags").ok().map(|s| iff_up(&s)).unwrap_or(false)
 }
 
 /// Parse a sysfs interface-flags string ("0x9\n") and test IFF_UP.

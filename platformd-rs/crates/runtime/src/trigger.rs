@@ -115,7 +115,13 @@ pub fn build_trigger_value(mut builder: trigger_value::Builder, value: &Value) -
         }
         Value::Struct(fields) => {
             if let Some(cap) = as_opaque_cap(fields) {
-                build_cap_arm(builder.reborrow(), cap.hook, cap.interface_id, cap.label, cap.schema)?;
+                build_cap_arm(
+                    builder.reborrow(),
+                    cap.hook,
+                    cap.interface_id,
+                    cap.label,
+                    cap.schema,
+                )?;
             } else {
                 let mut obj = builder.reborrow().init_object(fields.len() as u32);
                 for (i, (name, v)) in fields.iter().enumerate() {
@@ -167,12 +173,7 @@ fn as_opaque_cap(fields: &[(String, Value)]) -> Option<OpaqueCapParts<'_>> {
             _ => {}
         }
     }
-    Some(OpaqueCapParts {
-        hook: hook?,
-        interface_id: interface_id?,
-        label,
-        schema: schema?,
-    })
+    Some(OpaqueCapParts { hook: hook?, interface_id: interface_id?, label, schema: schema? })
 }
 
 #[cfg(test)]
@@ -217,10 +218,7 @@ mod tests {
                 "items".to_string(),
                 Value::List(vec![Value::Int(-3), Value::Text("x".into()), Value::Bool(false)]),
             ),
-            (
-                "nested".to_string(),
-                Value::struct_of([("a".to_string(), Value::Bool(true))]),
-            ),
+            ("nested".to_string(), Value::struct_of([("a".to_string(), Value::Bool(true))])),
         ]);
         assert_eq!(round_trip(&v), v);
     }
@@ -235,10 +233,7 @@ mod tests {
         struct Stub;
         impl darude_wire::accept_cap_capnp::accept_cap::Server for Stub {}
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let make_hook = || {

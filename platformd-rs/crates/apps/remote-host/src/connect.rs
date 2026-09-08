@@ -50,9 +50,11 @@ pub async fn dial(proxy: Option<&str>, host: &str, port: u16) -> Result<TcpStrea
 /// CONNECT through the egress proxy, returning the opened tunnel.
 async fn connect_via_proxy(proxy: &str, host: &str, port: u16) -> Result<TcpStream, String> {
     let mut s = TcpStream::connect(proxy).await.map_err(|e| format!("proxy {proxy}: {e}"))?;
-    s.write_all(format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes())
-        .await
-        .map_err(|e| format!("proxy CONNECT write: {e}"))?;
+    s.write_all(
+        format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n").as_bytes(),
+    )
+    .await
+    .map_err(|e| format!("proxy CONNECT write: {e}"))?;
     // Read the response header byte-wise up to the blank line, so no
     // tunnel bytes are ever over-read (the SSH server speaks its banner
     // first, so being exact here matters).

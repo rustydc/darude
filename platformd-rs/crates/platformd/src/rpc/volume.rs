@@ -143,11 +143,8 @@ impl fs_v1::Server for VolumeFsImpl {
             } else {
                 entries.partition_point(|e| e.name.as_str() <= token.as_str())
             };
-            let page: Vec<_> = entries[start.min(entries.len())..]
-                .iter()
-                .take(page_size)
-                .cloned()
-                .collect();
+            let page: Vec<_> =
+                entries[start.min(entries.len())..].iter().take(page_size).cloned().collect();
             let next = if start + page.len() < entries.len() {
                 page.last().map(|e| e.name.clone()).unwrap_or_default()
             } else {
@@ -211,10 +208,8 @@ impl fs_v1::Server for VolumeFsImpl {
                     (limit as usize).min(fileio::MAX_FILE_BLOB_BYTES as usize)
                 };
                 let data = fileio::read_range(&path, offset, want)?;
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_default();
+                let name =
+                    path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 Ok::<_, std::io::Error>((data, total, name))
             })
             .await
@@ -651,12 +646,8 @@ impl fs_v1::Server for VolumeFsImpl {
             })
             .map_err(|e| Error::failed(format!("watch: persist: {e}")))?;
             reg.register(token.clone(), root);
-            let watch_cap: fs_v1::watch::Client = capnp_rpc::new_client(WatchImpl {
-                token,
-                reg,
-                db,
-                notify,
-            });
+            let watch_cap: fs_v1::watch::Client =
+                capnp_rpc::new_client(WatchImpl { token, reg, db, notify });
             results.get().set_watch(watch_cap);
             Ok(())
         })
@@ -854,7 +845,14 @@ mod tests {
                 let mut st = c.stat_request();
                 st.get().set_path("a.txt");
                 assert_eq!(
-                    st.send().promise.await.unwrap().get().unwrap().get_entry().unwrap()
+                    st.send()
+                        .promise
+                        .await
+                        .unwrap()
+                        .get()
+                        .unwrap()
+                        .get_entry()
+                        .unwrap()
                         .get_size_bytes(),
                     1
                 );
@@ -903,8 +901,16 @@ mod tests {
                 let mut rd = sub.read_file_request();
                 rd.get().set_path("in.txt");
                 assert_eq!(
-                    rd.send().promise.await.unwrap().get().unwrap().get_blob().unwrap()
-                        .get_data().unwrap(),
+                    rd.send()
+                        .promise
+                        .await
+                        .unwrap()
+                        .get()
+                        .unwrap()
+                        .get_blob()
+                        .unwrap()
+                        .get_data()
+                        .unwrap(),
                     b"in"
                 );
                 // The subtree cap can't reach the volume root's files.

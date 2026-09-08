@@ -21,8 +21,7 @@ pub mod outline_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/outline_v1_capnp.rs"));
 }
 use outline_v1_capnp::outline_v1;
-const OUTLINE_V1_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/outline-v1.schema.bin"));
+const OUTLINE_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/outline-v1.schema.bin"));
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::watch::{now_millis, Hit, WatchSet};
 use serde::de::DeserializeOwned;
@@ -221,15 +220,8 @@ impl outline_v1::Server for OutlineBridge {
             if !collection_id.is_empty() {
                 body["collectionId"] = collection_id.into();
             }
-            let resp: DataEnvelope<Vec<WireDocument>> = api_post(
-                &inner,
-                &principal,
-                &display,
-                &token,
-                "/api/documents.list",
-                body,
-            )
-            .await?;
+            let resp: DataEnvelope<Vec<WireDocument>> =
+                api_post(&inner, &principal, &display, &token, "/api/documents.list", body).await?;
             let mut out = results.get().init_resp();
             {
                 let mut docs = out.reborrow().init_documents(resp.data.len() as u32);
@@ -428,12 +420,7 @@ impl outline_v1::Server for OutlineBridge {
             Ok::<_, capnp::Error>((since, collection_id, hook))
         })());
         let (_, principal, display, token) = self.read_ctx();
-        let scope = WatchScope {
-            collection_id,
-            principal,
-            display,
-            outline_token: token,
-        };
+        let scope = WatchScope { collection_id, principal, display, outline_token: token };
         let watches = self.watches.clone();
         Promise::from_future(async move {
             // register() saves the captured Trigger -> a durable token (the
@@ -474,12 +461,7 @@ impl outline_v1::watch::Server for WatchImpl {
 
 impl OutlineBridge {
     fn read_ctx(&self) -> (Rc<Inner>, String, String, Rc<RefCell<String>>) {
-        (
-            self.inner.clone(),
-            self.principal.clone(),
-            self.display.clone(),
-            self.token.clone(),
-        )
+        (self.inner.clone(), self.principal.clone(), self.display.clone(), self.token.clone())
     }
 }
 
@@ -665,9 +647,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let inner = Rc::new(Inner::new()?);
@@ -724,9 +704,7 @@ fn main() -> Result<()> {
                     // Re-arm persisted watches: re-derive each saved
                     // token's durable Trigger via Self.restore (the
                     // pushed `restored` re-vend is retired).
-                    if let Some(sc) =
-                        ctx.requires.take::<darude_runtime::self_::Client>("self")
-                    {
+                    if let Some(sc) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
                         watches.rearm_from_self(&sc).await;
                     }
 
@@ -776,9 +754,7 @@ fn main() -> Result<()> {
             })
         };
         tracing::info!("outline-bridge: ready");
-        serve_sessions(factory)
-            .await
-            .map_err(|e| anyhow!("serve_sessions: {e}"))?;
+        serve_sessions(factory).await.map_err(|e| anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())

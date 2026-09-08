@@ -166,10 +166,7 @@ pub fn inject(cgr_bytes: &[u8], rows: &[DocRow]) -> capnp::Result<Vec<u8>> {
 /// into `cgr_bytes` in one step. `sources` should cover every file
 /// whose nodes may appear in the CGR (imports included) so imported
 /// nodes get their docs too.
-pub fn extract_and_inject(
-    cgr_bytes: &[u8],
-    sources: &[(&str, &str)],
-) -> capnp::Result<Vec<u8>> {
+pub fn extract_and_inject(cgr_bytes: &[u8], sources: &[(&str, &str)]) -> capnp::Result<Vec<u8>> {
     let mut rows = Vec::new();
     for (file, src) in sources {
         extract(file, src, &mut rows);
@@ -319,8 +316,7 @@ interface Api {
 
         let injected = extract_and_inject(&out.stdout, &[("t.capnp", SCHEMA)]).unwrap();
 
-        let msg =
-            serialize::read_message(&mut &injected[..], ReaderOptions::new()).unwrap();
+        let msg = serialize::read_message(&mut &injected[..], ReaderOptions::new()).unwrap();
         let cgr: code_generator_request::Reader = msg.get_root().unwrap();
         // Find the Api node id by display_name, then its sourceInfo.
         let nodes = cgr.get_nodes().unwrap();

@@ -22,7 +22,6 @@ struct Probe {
     log_path: PathBuf,
 }
 
-
 fn phase_str(p: exercise::Phase) -> &'static str {
     match p {
         exercise::Phase::Invoked => "invoked",
@@ -46,7 +45,8 @@ impl observer::Server for Probe {
             let phase = ev.get_phase().map(phase_str).unwrap_or("?");
             let caps = ev.get_caps().map(|c| c.len()).unwrap_or(0);
             let params_json = ev.get_params_json().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
-            let results_json = ev.get_results_json().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
+            let results_json =
+                ev.get_results_json().ok().and_then(|t| t.to_str().ok()).unwrap_or("");
             let line = serde_json::json!({
                 "interface": interface,
                 "method": ev.get_method(),
@@ -64,10 +64,8 @@ impl observer::Server for Probe {
         // Append the batch. Best-effort: a probe that can't write its log is
         // a broken test, but must not fault the fire (which is the behavior
         // under test — a faulting observer must not fail the observed call).
-        if let Ok(mut f) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&self.log_path)
+        if let Ok(mut f) =
+            std::fs::OpenOptions::new().create(true).append(true).open(&self.log_path)
         {
             let _ = f.write_all(out.as_bytes());
         } else {
@@ -113,17 +111,16 @@ fn main() -> Result<()> {
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let factory: darude_runtime::sessions::SessionFactory = Rc::new(move |_ctx: SessionContext| {
-            let log_path = log_path.clone();
-            Box::pin(async move {
-                let cap: observer::Client = capnp_rpc::new_client(Probe { log_path });
-                Ok(SessionProvides::new().add("observer.v1", cap.into_client_hook()))
-            })
-        });
+        let factory: darude_runtime::sessions::SessionFactory =
+            Rc::new(move |_ctx: SessionContext| {
+                let log_path = log_path.clone();
+                Box::pin(async move {
+                    let cap: observer::Client = capnp_rpc::new_client(Probe { log_path });
+                    Ok(SessionProvides::new().add("observer.v1", cap.into_client_hook()))
+                })
+            });
         tracing::info!("observer-probe: ready");
-        serve_sessions(factory)
-            .await
-            .map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
+        serve_sessions(factory).await.map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())

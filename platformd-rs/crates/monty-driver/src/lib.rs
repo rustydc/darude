@@ -46,8 +46,8 @@ use darude_runtime::tool_names::HandleAllocator;
 use futures::stream::FuturesUnordered;
 use futures::StreamExt;
 use monty::{
-    DictPairs, ExcType, ExtFunctionResult, MontyException, MontyObject, MontyRun, NoLimitTracker, PrintWriter,
-    RunProgress,
+    DictPairs, ExcType, ExtFunctionResult, MontyException, MontyObject, MontyRun, NoLimitTracker,
+    PrintWriter, RunProgress,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -262,7 +262,11 @@ impl CapSet {
     /// darude_wire static registry). Returns the new handle on
     /// success or None when we don't know how to introspect the
     /// interface — in that case the script gets None for that field.
-    fn try_register_returned_cap(&self, hook: Box<dyn ClientHook>, interface_id: u64) -> Option<u64> {
+    fn try_register_returned_cap(
+        &self,
+        hook: Box<dyn ClientHook>,
+        interface_id: u64,
+    ) -> Option<u64> {
         // Resolve schema bytes.
         let schema_bytes = {
             let by_id = self.schemas_by_id.borrow();
@@ -441,14 +445,21 @@ pub async fn drive_with_hooks(
     let runner = match MontyRun::new(script, "agent.py", names) {
         Ok(r) => r,
         Err(e) => {
-            return Outcome { ok: false, error: format!("compile error: {e}"), ..Default::default() }
+            return Outcome {
+                ok: false,
+                error: format!("compile error: {e}"),
+                ..Default::default()
+            }
         }
     };
     let mut stdout = String::new();
-    let mut progress = match runner.start(objs, NoLimitTracker, PrintWriter::CollectString(&mut stdout)) {
-        Ok(p) => p,
-        Err(e) => return Outcome { ok: false, error: e.to_string(), stdout, ..Default::default() },
-    };
+    let mut progress =
+        match runner.start(objs, NoLimitTracker, PrintWriter::CollectString(&mut stdout)) {
+            Ok(p) => p,
+            Err(e) => {
+                return Outcome { ok: false, error: e.to_string(), stdout, ..Default::default() }
+            }
+        };
 
     // Cap calls the script has kicked off but that haven't resolved yet.
     // Each future yields `(call_id, Result<unwrapped-result, error>)`. They
@@ -500,14 +511,20 @@ pub async fn drive_with_hooks(
                             .unwrap_or_else(|| "cap".into());
                         ExtFunctionResult::Return(cap_dataclass(&name, h))
                     }
-                    Err(e) => {
-                        ExtFunctionResult::Error(MontyException::new(ExcType::RuntimeError, Some(e)))
-                    }
+                    Err(e) => ExtFunctionResult::Error(MontyException::new(
+                        ExcType::RuntimeError,
+                        Some(e),
+                    )),
                 };
                 progress = match call.resume(ext, PrintWriter::CollectString(&mut stdout)) {
                     Ok(p) => p,
                     Err(e) => {
-                        return Outcome { ok: false, error: e.to_string(), stdout, ..Default::default() }
+                        return Outcome {
+                            ok: false,
+                            error: e.to_string(),
+                            stdout,
+                            ..Default::default()
+                        }
                     }
                 };
             }
@@ -519,7 +536,12 @@ pub async fn drive_with_hooks(
                     progress = match call.resume_pending(PrintWriter::CollectString(&mut stdout)) {
                         Ok(p) => p,
                         Err(e) => {
-                            return Outcome { ok: false, error: e.to_string(), stdout, ..Default::default() }
+                            return Outcome {
+                                ok: false,
+                                error: e.to_string(),
+                                stdout,
+                                ..Default::default()
+                            }
                         }
                     };
                     inflight.push(async move { (call_id, prepared.execute().await) });
@@ -529,11 +551,18 @@ pub async fn drive_with_hooks(
                     // method): raise it in the script as a RuntimeError so
                     // `await`/`gather` see an ordinary, catchable exception.
                     let exc = MontyException::new(ExcType::RuntimeError, Some(e));
-                    progress = match call.resume(ExtFunctionResult::Error(exc), PrintWriter::CollectString(&mut stdout))
-                    {
+                    progress = match call.resume(
+                        ExtFunctionResult::Error(exc),
+                        PrintWriter::CollectString(&mut stdout),
+                    ) {
                         Ok(p) => p,
                         Err(e) => {
-                            return Outcome { ok: false, error: e.to_string(), stdout, ..Default::default() }
+                            return Outcome {
+                                ok: false,
+                                error: e.to_string(),
+                                stdout,
+                                ..Default::default()
+                            }
                         }
                     };
                 }
@@ -584,7 +613,14 @@ pub async fn drive_with_hooks(
                 }
                 progress = match state.resume(results, PrintWriter::CollectString(&mut stdout)) {
                     Ok(p) => p,
-                    Err(e) => return Outcome { ok: false, error: e.to_string(), stdout, ..Default::default() },
+                    Err(e) => {
+                        return Outcome {
+                            ok: false,
+                            error: e.to_string(),
+                            stdout,
+                            ..Default::default()
+                        }
+                    }
                 };
             }
             other => {
@@ -752,21 +788,22 @@ fn prepare_call<T: monty::ResourceTracker>(
     // the CapSet.
     let (cap_name, hook, interface_id, method, param_schema, result_schema, inherit_iface) = {
         let caps_vec = caps.caps.borrow();
-        let cap = caps_vec
-            .get(recv as usize)
-            .ok_or_else(|| format!("unknown cap handle {recv}"))?;
+        let cap =
+            caps_vec.get(recv as usize).ok_or_else(|| format!("unknown cap handle {recv}"))?;
         // The cap's own schema first; the universal cap.v1 surface
         // (membrane-implemented on every platform cap) fills the gaps —
         // `lens.save()`, `sheet.attenuate(...)`, `cap.describe()`.
         match cap.iface.method(&call.function_name) {
             Some(m) => {
                 let method = m.clone();
-                let param_schema = caps.cache.struct_schema(method.param_type_id).ok_or_else(
-                    || format!("param schema for `{}` not loaded", call.function_name),
-                )?;
-                let result_schema = caps.cache.struct_schema(method.result_type_id).ok_or_else(
-                    || format!("result schema for `{}` not loaded", call.function_name),
-                )?;
+                let param_schema =
+                    caps.cache.struct_schema(method.param_type_id).ok_or_else(|| {
+                        format!("param schema for `{}` not loaded", call.function_name)
+                    })?;
+                let result_schema =
+                    caps.cache.struct_schema(method.result_type_id).ok_or_else(|| {
+                        format!("result schema for `{}` not loaded", call.function_name)
+                    })?;
                 (
                     cap.name.clone(),
                     cap.hook.add_ref(),
@@ -778,9 +815,8 @@ fn prepare_call<T: monty::ResourceTracker>(
                 )
             }
             None => {
-                let (cap_id, method, param_schema, result_schema) = caps
-                    .universal_method(&call.function_name)
-                    .ok_or_else(|| {
+                let (cap_id, method, param_schema, result_schema) =
+                    caps.universal_method(&call.function_name).ok_or_else(|| {
                         format!("`{}` has no method `{}`", cap.name, call.function_name)
                     })?;
                 let inherit = (call.function_name == "attenuate").then_some(cap.interface_id);
@@ -852,10 +888,7 @@ impl PreparedCall {
         // bytes — the receiver was registered with them).
         if let Some(iface) = self.inherit_iface {
             if let Some(Value::Cap(c)) = out.get("cap") {
-                return Ok(Value::Cap(darude_runtime::introspect::CapRef::new(
-                    c.add_ref(),
-                    iface,
-                )));
+                return Ok(Value::Cap(darude_runtime::introspect::CapRef::new(c.add_ref(), iface)));
             }
         }
         Ok(out)
@@ -982,10 +1015,7 @@ fn monty_to_value_in(o: &MontyObject, caps: Option<&CapSet>) -> Result<Value, St
             let Some(c) = caps_vec.get(*type_id as usize) else {
                 return Err(format!("cannot pass {name} (unknown cap handle)"));
             };
-            Value::Cap(darude_runtime::introspect::CapRef::new(
-                c.hook.add_ref(),
-                c.interface_id,
-            ))
+            Value::Cap(darude_runtime::introspect::CapRef::new(c.hook.add_ref(), c.interface_id))
         }
         other => return Err(format!("cannot pass {other:?} to a cap method")),
     })
@@ -1111,10 +1141,11 @@ mod tests {
             params: web_fetch_v1::FetchParams,
             mut results: web_fetch_v1::FetchResults,
         ) -> Promise<(), capnp::Error> {
-            let url = capnp_rpc::pry!(capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_req()).get_url())
-                .to_str()
-                .unwrap_or("")
-                .to_string();
+            let url =
+                capnp_rpc::pry!(capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_req()).get_url())
+                    .to_str()
+                    .unwrap_or("")
+                    .to_string();
             // A sentinel url lets tests exercise the failure path: the cap
             // returns an error, which the host turns into a script exception.
             if url.contains("boom") {
@@ -1131,10 +1162,7 @@ mod tests {
     }
 
     fn run_script_with_blobs(script: &str, blobs: Vec<NamedBlob>) -> Outcome {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let web: web_fetch_v1::Client = capnp_rpc::new_client(StubWeb);
@@ -1336,10 +1364,7 @@ print("hello from script")
             let triple = vec![
                 (
                     "cap".to_string(),
-                    Value::Cap(darude_runtime::introspect::CapRef::new(
-                        web.into_client_hook(),
-                        0,
-                    )),
+                    Value::Cap(darude_runtime::introspect::CapRef::new(web.into_client_hook(), 0)),
                 ),
                 ("interfaceId".to_string(), Value::UInt(id)),
                 ("schema".to_string(), Value::Data(bytes.to_vec())),

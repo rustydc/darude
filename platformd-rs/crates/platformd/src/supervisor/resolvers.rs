@@ -108,9 +108,7 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                 };
                 let interface = match req {
                     crate::manifest::Requirement::Egress { .. } => continue,
-                    crate::manifest::Requirement::Interface { interface, .. } => {
-                        interface.clone()
-                    }
+                    crate::manifest::Requirement::Interface { interface, .. } => interface.clone(),
                 };
                 // PROVIDER-BACKED bindings are no longer pushed
                 // (docs/self-discovery.md step 5, blocker (b)): the
@@ -135,10 +133,9 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     .filter(|s| !s.is_empty())
                     .unwrap_or_else(|| logical.clone());
                 if interface == "spawn.v1" {
-                    use darude_wire::spawn_capnp::spawn;
                     use capnp::capability::FromClientHook;
-                    let scope =
-                        crate::rpc::spawner::SpawnScope::from_rights_json(&cap.rights_json);
+                    use darude_wire::spawn_capnp::spawn;
+                    let scope = crate::rpc::spawner::SpawnScope::from_rights_json(&cap.rights_json);
                     let spawn_impl = crate::rpc::spawner::SpawnImpl {
                         db: self.sup.broker.db(),
                         broker: self.sup.broker.clone(),
@@ -159,8 +156,8 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     continue;
                 }
                 if interface == "schedule.v1" {
-                    use darude_wire::schedule_v1_capnp::schedule;
                     use capnp::capability::FromClientHook;
+                    use darude_wire::schedule_v1_capnp::schedule;
                     let client: schedule::Client =
                         capnp_rpc::new_client(crate::rpc::schedule::ScheduleImpl {
                             broker: self.sup.broker.clone(),
@@ -175,8 +172,8 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     continue;
                 }
                 if interface == "delegate.v1" {
-                    use darude_wire::delegate_v1_capnp::delegate;
                     use capnp::capability::FromClientHook;
+                    use darude_wire::delegate_v1_capnp::delegate;
                     let client: delegate::Client =
                         capnp_rpc::new_client(crate::rpc::delegate::DelegateImpl {
                             broker: self.sup.broker.clone(),
@@ -198,8 +195,8 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     continue;
                 }
                 if interface == "self.v1" {
-                    use darude_wire::self_v1_capnp::self_;
                     use capnp::capability::FromClientHook;
+                    use darude_wire::self_v1_capnp::self_;
                     let client: self_::Client =
                         capnp_rpc::new_client(crate::rpc::self_cap::SelfImpl {
                             db: self.sup.broker.db(),
@@ -228,8 +225,8 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     continue;
                 }
                 if interface == "saver.v1" {
-                    use darude_wire::saver_capnp::saver;
                     use capnp::capability::FromClientHook;
+                    use darude_wire::saver_capnp::saver;
                     let client: saver::Client =
                         capnp_rpc::new_client(crate::rpc::schedule::SaverImpl {
                             broker: self.sup.broker.clone(),
@@ -244,8 +241,8 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     continue;
                 }
                 if interface == "deliver.v1" {
-                    use darude_wire::schedule_v1_capnp::deliver;
                     use capnp::capability::FromClientHook;
+                    use darude_wire::schedule_v1_capnp::deliver;
                     let client: deliver::Client =
                         capnp_rpc::new_client(crate::rpc::triggers::DeliverImpl {
                             db: self.sup.broker.db(),
@@ -262,8 +259,8 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     continue;
                 }
                 if interface == "powerbox_request.v1" {
-                    use darude_wire::powerbox_request_capnp::powerbox_request;
                     use capnp::capability::FromClientHook;
+                    use darude_wire::powerbox_request_capnp::powerbox_request;
                     let client: powerbox_request::Client =
                         capnp_rpc::new_client(crate::rpc::powerbox::PowerboxRequestImpl {
                             db: self.sup.broker.db(),
@@ -280,8 +277,8 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     continue;
                 }
                 if interface == "user-notify.v1" {
-                    use darude_wire::user_notify_v1_capnp::user_notify_v1;
                     use capnp::capability::FromClientHook;
+                    use darude_wire::user_notify_v1_capnp::user_notify_v1;
                     // A fresh PushCtx per handshake is fine: grain boots
                     // are rare, the VAPID key is one file read, and the
                     // rate limiter is process-global by row id so a
@@ -308,8 +305,8 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     continue;
                 }
                 if interface == "shelf.v1" {
-                    use darude_wire::shelf_capnp::shelf;
                     use capnp::capability::FromClientHook;
+                    use darude_wire::shelf_capnp::shelf;
                     // The grant's object_id names WHOSE shelf this is
                     // (the grain's owner at grant time — see
                     // install::grant_shelf_caps). The grant chains

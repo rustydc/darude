@@ -175,12 +175,8 @@ impl grep_searcher::Sink for Collect {
         self.feed(line, &text);
         if self.out.len() < self.cap {
             // `recent` already holds this line — earlier lines only.
-            let before = self
-                .recent
-                .iter()
-                .filter(|&&(l, _)| l < line)
-                .map(|(_, t)| t.clone())
-                .collect();
+            let before =
+                self.recent.iter().filter(|&&(l, _)| l < line).map(|(_, t)| t.clone()).collect();
             self.out.push(Collected {
                 line,
                 byte_offset: mat.absolute_byte_offset(),
@@ -211,11 +207,8 @@ impl grep_searcher::Sink for Collect {
 
 fn build_matcher(spec: &SearchSpec) -> Result<grep_regex::RegexMatcher, String> {
     use grep_regex::RegexMatcherBuilder;
-    let pattern = if spec.fixed_string {
-        escape_literal(&spec.pattern)
-    } else {
-        spec.pattern.clone()
-    };
+    let pattern =
+        if spec.fixed_string { escape_literal(&spec.pattern) } else { spec.pattern.clone() };
     RegexMatcherBuilder::new()
         .case_insensitive(spec.case_insensitive)
         .build(&pattern)
@@ -249,8 +242,7 @@ pub fn run_search(root: &Path, spec: &SearchSpec) -> Result<(Vec<SearchMatch>, b
         let path = entry.path();
         let rel = path.strip_prefix(root).unwrap_or(path).to_string_lossy().into_owned();
         // A fresh sink per file: context never leaks across files.
-        let mut sink =
-            Collect::new(cap - matches.len(), spec.context_before, spec.context_after);
+        let mut sink = Collect::new(cap - matches.len(), spec.context_before, spec.context_after);
         let _ = searcher.search_path(&matcher, path, &mut sink);
         truncated |= sink.overflowed;
         for c in sink.out {
@@ -679,8 +671,7 @@ mod tests {
 
     #[test]
     fn output_search_matches_past_nuls_and_bounds_at_len() {
-        let dir = std::env::temp_dir()
-            .join(format!("ws-outsearch-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("ws-outsearch-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         let spool = dir.join("p1.out");
@@ -711,8 +702,7 @@ mod tests {
 
         // len = 0 (nothing spooled / spool never created) is empty, not
         // an error — even for a missing file.
-        let (matches, truncated) =
-            run_search_output(&dir.join("nope.out"), 0, &spec).unwrap();
+        let (matches, truncated) = run_search_output(&dir.join("nope.out"), 0, &spec).unwrap();
         assert!(matches.is_empty() && !truncated);
 
         // Context works over the spool too — including a lossy-decoded
@@ -721,7 +711,11 @@ mod tests {
         let (matches, _) = run_search_output(&spool, len, &ctx).unwrap();
         assert_eq!(matches.len(), 1);
         assert_eq!(matches[0].before.len(), 1);
-        assert!(matches[0].before[0].contains("boot noise"), "lossy NUL line: {:?}", matches[0].before);
+        assert!(
+            matches[0].before[0].contains("boot noise"),
+            "lossy NUL line: {:?}",
+            matches[0].before
+        );
         assert!(matches[0].after.is_empty(), "len bound also bounds context");
 
         // The result cap reports overflow the same way the tree search

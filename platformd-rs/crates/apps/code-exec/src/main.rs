@@ -16,7 +16,9 @@ use capnp::private::capability::ClientHook;
 use capnp_rpc::pry;
 use darude_monty_driver::{drive, CapSet, NamedBlob};
 use darude_runtime::code_exec_v1;
-use darude_runtime::sessions::{serve_grain, GrainProfile, SessionContext, SessionProvides, SlotDecl};
+use darude_runtime::sessions::{
+    serve_grain, GrainProfile, SessionContext, SessionProvides, SlotDecl,
+};
 use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -84,9 +86,7 @@ impl code_exec_v1::Server for CodeExec {
                 schema_len = schema_bytes.len(),
                 "code-exec run: tools[{i}] header"
             );
-            let carrier: darude_runtime::accept_cap::Client = match oc
-                .get_cap()
-                .get_as_capability()
+            let carrier: darude_runtime::accept_cap::Client = match oc.get_cap().get_as_capability()
             {
                 Ok(c) => c,
                 Err(e) => {
@@ -170,9 +170,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         // Each session gets its own CodeExec impl with a freshly
@@ -189,9 +187,7 @@ fn main() -> Result<()> {
                     // step 5): the handshake pushes only the platform-
                     // synth bootstrap; the `web` binding merges in from
                     // Self.held() before the read below.
-                    if let Some(sc) =
-                        ctx.requires.take::<darude_runtime::self_::Client>("self")
-                    {
+                    if let Some(sc) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
                         ctx.requires.pull_from_self(&sc).await;
                     }
                     if let Some(web) = ctx.requires.get::<web_fetch_v1::Client>("web") {
@@ -213,10 +209,8 @@ fn main() -> Result<()> {
                     // Any other tool the script needs (grist, etc.) comes in
                     // per-call via `run(tools)` as an introspectable OpaqueCap —
                     // code-exec stays generic and links no app interface.
-                    let cap: code_exec_v1::Client =
-                        capnp_rpc::new_client(CodeExec { static_caps });
-                    Ok(SessionProvides::new()
-                        .add("code.exec.v1", cap.into_client_hook()))
+                    let cap: code_exec_v1::Client = capnp_rpc::new_client(CodeExec { static_caps });
+                    Ok(SessionProvides::new().add("code.exec.v1", cap.into_client_hook()))
                 })
             });
         tracing::info!("code-exec: ready");

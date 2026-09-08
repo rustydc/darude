@@ -13,9 +13,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 fn main() -> Result<()> {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, run())
 }
@@ -74,12 +72,8 @@ async fn run() -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::current_dir().unwrap());
     let bind_host = std::env::var("DARUDE_BIND_HOST").unwrap_or_else(|_| "127.0.0.1".into());
-    let port: u16 = std::env::var("DARUDE_PORT")
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(7777);
-    let public_scheme =
-        std::env::var("DARUDE_PUBLIC_SCHEME").unwrap_or_else(|_| "http".into());
+    let port: u16 = std::env::var("DARUDE_PORT").ok().and_then(|s| s.parse().ok()).unwrap_or(7777);
+    let public_scheme = std::env::var("DARUDE_PUBLIC_SCHEME").unwrap_or_else(|_| "http".into());
     let public_host =
         std::env::var("DARUDE_SHELL_HOST").unwrap_or_else(|_| format!("localhost:{port}"));
     let trust_proxy = std::env::var("DARUDE_TRUST_PROXY")
@@ -290,10 +284,7 @@ async fn run() -> Result<()> {
                     state::SupervisorCmd::StopInstance(instance_id) => {
                         sup.stop_instance(&instance_id).await;
                     }
-                    state::SupervisorCmd::DeleteInstance {
-                        instance_id,
-                        respond,
-                    } => {
+                    state::SupervisorCmd::DeleteInstance { instance_id, respond } => {
                         let r = sup.delete_instance(&instance_id).map_err(|e| e.to_string());
                         let _ = respond.send(r);
                     }
@@ -314,9 +305,7 @@ async fn run() -> Result<()> {
                         let broker = sup.broker();
                         let sessions = sup.sessions();
                         let starter: std::rc::Rc<dyn rpc::InstanceStarter> =
-                            std::rc::Rc::new(supervisor::SupervisorStarter {
-                                sup: sup.clone(),
-                            });
+                            std::rc::Rc::new(supervisor::SupervisorStarter { sup: sup.clone() });
                         let result = rpc::offer_cap(
                             rpc::OfferParams {
                                 target,
@@ -346,9 +335,7 @@ async fn run() -> Result<()> {
                         let broker = sup.broker();
                         let sessions = sup.sessions();
                         let starter: std::rc::Rc<dyn rpc::InstanceStarter> =
-                            std::rc::Rc::new(supervisor::SupervisorStarter {
-                                sup: sup.clone(),
-                            });
+                            std::rc::Rc::new(supervisor::SupervisorStarter { sup: sup.clone() });
                         tokio::task::spawn_local(async move {
                             if let Err(e) = rpc::offer::slot_target_grant(
                                 &cap_id, &target, &db, &broker, sessions, starter,
@@ -439,10 +426,7 @@ async fn run() -> Result<()> {
                             }
                         });
                     }
-                    state::SupervisorCmd::EnsureRunning {
-                        instance_id,
-                        respond,
-                    } => {
+                    state::SupervisorCmd::EnsureRunning { instance_id, respond } => {
                         // Spawn so a slow wake doesn't block the
                         // command loop — concurrent HTTP requests
                         // can each trigger a wake. ensure_running is
@@ -450,10 +434,8 @@ async fn run() -> Result<()> {
                         // instance coalesce on its readiness Notify.
                         let sup = sup.clone();
                         tokio::task::spawn_local(async move {
-                            let r = sup
-                                .ensure_running(&instance_id)
-                                .await
-                                .map_err(|e| e.to_string());
+                            let r =
+                                sup.ensure_running(&instance_id).await.map_err(|e| e.to_string());
                             let _ = respond.send(r);
                         });
                     }
@@ -465,10 +447,8 @@ async fn run() -> Result<()> {
                             // need to open a session: introspecting a
                             // grain's API doesn't require waking it.
                             let r = (|| {
-                                let m = rpc::offer::read_manifest_for_instance(
-                                    &sup.db(),
-                                    &grain_id,
-                                )?;
+                                let m =
+                                    rpc::offer::read_manifest_for_instance(&sup.db(), &grain_id)?;
                                 let grain = &m.grain;
                                 let provides = grain.exports();
                                 rpc::console::list_methods(&provides)
@@ -574,10 +554,8 @@ async fn build_state_template_cli(args: &[String]) -> Result<()> {
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::current_dir().unwrap());
 
-    let data_dir = std::env::temp_dir().join(format!(
-        "darude-tmplbuild-{}",
-        &uuid::Uuid::new_v4().to_string()[..8]
-    ));
+    let data_dir = std::env::temp_dir()
+        .join(format!("darude-tmplbuild-{}", &uuid::Uuid::new_v4().to_string()[..8]));
     std::fs::create_dir_all(&data_dir)?;
     let db = Db::open(&data_dir)?;
     let broker = Arc::new(Broker::new(db.clone())?);
@@ -609,10 +587,9 @@ async fn build_state_template_cli(args: &[String]) -> Result<()> {
                 return Ok::<usize, anyhow::Error>(built);
             };
             tracing::info!(grain = %grain.id, "build-state-template: building…");
-            let sealed =
-                state_templates::build_for_grain(&supervisor, &pkg.package_id, &grain.id)
-                    .await
-                    .map_err(|e| anyhow::anyhow!("build template for grain `{}`: {e:#}", grain.id))?;
+            let sealed = state_templates::build_for_grain(&supervisor, &pkg.package_id, &grain.id)
+                .await
+                .map_err(|e| anyhow::anyhow!("build template for grain `{}`: {e:#}", grain.id))?;
             let dest = app_dir_abs.join(&tmpl_rel);
             let _ = std::fs::remove_dir_all(&dest);
             state_templates::clone_dir(&sealed, &dest)
@@ -783,4 +760,3 @@ fn maybe_seed_defaults(
     }
     Ok(())
 }
-

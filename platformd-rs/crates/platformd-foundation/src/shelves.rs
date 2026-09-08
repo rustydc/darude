@@ -169,7 +169,12 @@ pub fn delete_shelf(broker: &Broker, db: &Db, shelf: &ShelfRow) -> Result<()> {
 
 /// The user's best live cap on `shelf_id` (owner cap first, same rule
 /// as owners::direct_grant). None ⇒ no access to the shelf at all.
-pub fn shelf_grant(broker: &Broker, db: &Db, user_id: &str, shelf_id: &str) -> Result<Option<ShelfGrant>> {
+pub fn shelf_grant(
+    broker: &Broker,
+    db: &Db,
+    user_id: &str,
+    shelf_id: &str,
+) -> Result<Option<ShelfGrant>> {
     let caps: Vec<(String, String, Option<String>)> =
         db.with(|c| -> Result<Vec<(String, String, Option<String>)>> {
             let mut stmt = c.prepare(
@@ -182,14 +187,13 @@ pub fn shelf_grant(broker: &Broker, db: &Db, user_id: &str, shelf_id: &str) -> R
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
-    Ok(caps
-        .into_iter()
-        .find(|(id, _, _)| !broker.is_severed(id))
-        .map(|(cap_id, rights_json, logical)| ShelfGrant {
+    Ok(caps.into_iter().find(|(id, _, _)| !broker.is_severed(id)).map(
+        |(cap_id, rights_json, logical)| ShelfGrant {
             cap_id,
             rights: parse_rights(&rights_json),
             is_owner: logical.as_deref() == Some("owner"),
-        }))
+        },
+    ))
 }
 
 /// Share the shelf with `target`. Anyone with a live grant can pass it
@@ -362,13 +366,22 @@ pub fn add_item_with_authority(
 
 /// A GRAIN's live grant on a shelf (the shelves.v1 share): its best
 /// surviving cap row, same shape as the user-side `shelf_grant`.
-pub fn grain_shelf_grant(broker: &Broker, db: &Db, instance_id: &str, shelf_id: &str) -> Result<Option<ShelfGrant>> {
+pub fn grain_shelf_grant(
+    broker: &Broker,
+    db: &Db,
+    instance_id: &str,
+    shelf_id: &str,
+) -> Result<Option<ShelfGrant>> {
     shelf_grant(broker, db, instance_id, shelf_id)
 }
 
 /// Live non-owner caps on the shelf, for the owner's share list.
 /// Returns (cap_id, subject user id, rights, granter handle).
-pub fn list_shares(broker: &Broker, db: &Db, shelf_id: &str) -> Result<Vec<(String, String, Vec<String>, Option<String>)>> {
+pub fn list_shares(
+    broker: &Broker,
+    db: &Db,
+    shelf_id: &str,
+) -> Result<Vec<(String, String, Vec<String>, Option<String>)>> {
     let rows: Vec<(String, String, String, Option<String>, Option<String>)> =
         db.with(|c| -> Result<_> {
             let mut stmt = c.prepare(
@@ -390,8 +403,12 @@ pub fn list_shares(broker: &Broker, db: &Db, shelf_id: &str) -> Result<Vec<(Stri
         })?;
     Ok(rows
         .into_iter()
-        .filter(|(id, _, _, logical, _)| logical.as_deref() != Some("owner") && !broker.is_severed(id))
-        .map(|(id, subject, rights_json, _, offerer)| (id, subject, parse_rights(&rights_json), offerer))
+        .filter(|(id, _, _, logical, _)| {
+            logical.as_deref() != Some("owner") && !broker.is_severed(id)
+        })
+        .map(|(id, subject, rights_json, _, offerer)| {
+            (id, subject, parse_rights(&rights_json), offerer)
+        })
         .collect())
 }
 
@@ -419,9 +436,8 @@ pub fn add_item(
     }
     let access = crate::owners::check_app_access_full(broker, db, &adder.id, instance_id)?
         .ok_or_else(|| anyhow!("no access to grain"))?;
-    let authority_cap = access
-        .cap_id
-        .ok_or_else(|| anyhow!("no capability row to anchor the item on"))?;
+    let authority_cap =
+        access.cap_id.ok_or_else(|| anyhow!("no capability row to anchor the item on"))?;
     let held: Vec<String> = parse_rights(&access.rights_json);
     let conveyed: Vec<String> = match rights {
         Some(req) => held.iter().filter(|r| req.contains(r)).cloned().collect(),
@@ -569,11 +585,8 @@ pub fn item_is_live(broker: &Broker, db: &Db, item: &ShelfItemRow) -> bool {
     if broker.is_severed(&item.authority_cap) {
         return false;
     }
-    let revoked: Option<i64> = broker
-        .get_capability(&item.authority_cap)
-        .ok()
-        .flatten()
-        .and_then(|c| c.revoked_at);
+    let revoked: Option<i64> =
+        broker.get_capability(&item.authority_cap).ok().flatten().and_then(|c| c.revoked_at);
     if revoked.is_some() {
         return false;
     }

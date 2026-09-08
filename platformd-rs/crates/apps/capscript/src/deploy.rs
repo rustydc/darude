@@ -158,10 +158,7 @@ fn hex(b: &[u8]) -> String {
 /// through FNV. Uniqueness matters (registry names), not secrecy.
 fn getrandom_fallback(out: &mut [u8]) {
     let mut h: u64 = 0xcbf29ce484222325;
-    for b in crate::now_millis()
-        .to_le_bytes()
-        .iter()
-        .chain(std::process::id().to_le_bytes().iter())
+    for b in crate::now_millis().to_le_bytes().iter().chain(std::process::id().to_le_bytes().iter())
     {
         h ^= *b as u64;
         h = h.wrapping_mul(0x100000001b3);
@@ -265,8 +262,14 @@ impl capnp::capability::Server for ScriptServer {
                 false,
             );
         };
-        let promise =
-            serve_function_call(served, sig, self.state_dir.clone(), self.self_cell.clone(), params, results);
+        let promise = serve_function_call(
+            served,
+            sig,
+            self.state_dir.clone(),
+            self.self_cell.clone(),
+            params,
+            results,
+        );
         DispatchCallResult::new(promise, false)
     }
 }
@@ -329,8 +332,14 @@ impl capnp::capability::Server for FunctionServer {
         let Some(Some(sig)) = served.by_ordinal.get(ord).cloned() else {
             return fail(capnp::Error::failed("function not in serving state".into()));
         };
-        let promise =
-            serve_function_call(served, sig, self.state_dir.clone(), self.self_cell.clone(), params, results);
+        let promise = serve_function_call(
+            served,
+            sig,
+            self.state_dir.clone(),
+            self.self_cell.clone(),
+            params,
+            results,
+        );
         capnp::capability::DispatchCallResult::new(promise, false)
     }
 }
@@ -350,8 +359,7 @@ fn get_function(
 ) -> capnp::capability::Promise<(), capnp::Error> {
     use darude_runtime::introspect::{CapRef, Value};
     capnp::capability::Promise::from_future(async move {
-        let (param_schema, result_schema) =
-            method_schemas(&served, synth::GET_FUNCTION)?;
+        let (param_schema, result_schema) = method_schemas(&served, synth::GET_FUNCTION)?;
         let name = {
             let p = params.get()?;
             let dyn_reader = p.get_dynamic(param_schema)?;
@@ -391,11 +399,7 @@ fn get_function(
 /// schema bytes needed to re-inject it into a later run's CapSet.
 pub enum EnvEntry {
     Data(darude_runtime::introspect::Value),
-    Cap {
-        iface_id: u64,
-        schema: Vec<u8>,
-        hook: Box<dyn capnp::private::capability::ClientHook>,
-    },
+    Cap { iface_id: u64, schema: Vec<u8>, hook: Box<dyn capnp::private::capability::ClientHook> },
 }
 
 /// A vended closure cap (capability() — docs/capscript.md, scripted
@@ -491,8 +495,8 @@ fn serve_closure_call(
     mut results: capnp::capability::Results<capnp::any_pointer::Owned>,
 ) -> capnp::capability::Promise<(), capnp::Error> {
     capnp::capability::Promise::from_future(async move {
-        let (iface_id, bytes) =
-            synth::synthesize_closure(&key, &site).map_err(|e| capnp::Error::failed(e.to_string()))?;
+        let (iface_id, bytes) = synth::synthesize_closure(&key, &site)
+            .map_err(|e| capnp::Error::failed(e.to_string()))?;
         let cache = darude_runtime::introspect::SchemaCache::new();
         cache.load(&bytes).map_err(|e| capnp::Error::failed(e.to_string()))?;
         let iface = cache.interface(iface_id).map_err(|e| capnp::Error::failed(e.to_string()))?;
@@ -569,10 +573,7 @@ fn serve_closure_call(
             )));
         }
         let value = coerce_result(site.sig.ret, out.result_value, &out.result);
-        let outv = darude_runtime::introspect::Value::struct_of([(
-            "result".to_string(),
-            value,
-        )]);
+        let outv = darude_runtime::introspect::Value::struct_of([("result".to_string(), value)]);
         let mut builder = results.get().init_dynamic(result_schema)?;
         darude_runtime::introspect::value_to_struct(&mut builder, &outv)
             .map_err(|e| capnp::Error::failed(e.to_string()))?;
@@ -630,11 +631,7 @@ fn answer_key(
 /// captures are saved through their OWN cap.v1 save (the membrane
 /// answers with a durable platform token); a capture that refuses to
 /// save fails the whole save — no silently half-durable closures.
-async fn save_closure(
-    state_dir: &Path,
-    path: &str,
-    env: &[(String, EnvEntry)],
-) -> Result<String> {
+async fn save_closure(state_dir: &Path, path: &str, env: &[(String, EnvEntry)]) -> Result<String> {
     let mut env_json = Vec::new();
     for (name, e) in env {
         match e {
@@ -646,9 +643,12 @@ async fn save_closure(
                 use capnp::capability::FromClientHook;
                 let client: darude_wire::cap_v1_capnp::cap::Client =
                     FromClientHook::new(hook.add_ref());
-                let resp = client.save_request().send().promise.await.map_err(|e| {
-                    anyhow!("closure capture `{name}` won't persist: {e}")
-                })?;
+                let resp = client
+                    .save_request()
+                    .send()
+                    .promise
+                    .await
+                    .map_err(|e| anyhow!("closure capture `{name}` won't persist: {e}"))?;
                 let token = String::from_utf8_lossy(resp.get()?.get_token()?).to_string();
                 if token.is_empty() {
                     return Err(anyhow!(
@@ -727,8 +727,7 @@ impl darude_wire::restorable_capnp::restorable::Server for Restorer {
     ) -> capnp::capability::Promise<(), capnp::Error> {
         use capnp::capability::Promise;
         use capnp_rpc::pry;
-        let oid =
-            String::from_utf8_lossy(pry!(pry!(params.get()).get_object_id())).to_string();
+        let oid = String::from_utf8_lossy(pry!(pry!(params.get()).get_object_id())).to_string();
         if let Some(name) = oid.strip_prefix("fn:") {
             let hook: Box<dyn capnp::private::capability::ClientHook> =
                 Box::new(capnp_rpc::local::Client::new(FunctionServer {
@@ -771,18 +770,15 @@ async fn restore_closure(
     self_cell: &SelfCell,
     id: &str,
 ) -> Result<ClosureServer> {
-    let raw = std::fs::read_to_string(
-        state_dir.join(CLOSURES_DIR).join(format!("{id}.json")),
-    )
-    .map_err(|_| anyhow!("closure {id}: no persisted description"))?;
+    let raw = std::fs::read_to_string(state_dir.join(CLOSURES_DIR).join(format!("{id}.json")))
+        .map_err(|_| anyhow!("closure {id}: no persisted description"))?;
     let doc: serde_json::Value = serde_json::from_str(&raw)?;
     let path = doc["path"].as_str().unwrap_or_default().to_string();
     let mut env: Vec<(String, EnvEntry)> = Vec::new();
     for e in doc["env"].as_array().cloned().unwrap_or_default() {
         let name = e["name"].as_str().unwrap_or_default().to_string();
         if let Some(cap) = e.get("cap") {
-            let iface_id: u64 =
-                cap["ifaceId"].as_str().unwrap_or("0").parse().unwrap_or(0);
+            let iface_id: u64 = cap["ifaceId"].as_str().unwrap_or("0").parse().unwrap_or(0);
             let schema = from_hex(cap["schema"].as_str().unwrap_or("")).unwrap_or_default();
             let token = cap["token"].as_str().unwrap_or_default();
             let sc = self_cell
@@ -807,10 +803,7 @@ async fn restore_closure(
                 .get_cap()
                 .get_as_capability::<darude_runtime::self_::Client>()
                 .map_err(|e| anyhow!("capture `{name}`: {e}"))?;
-            env.push((
-                name,
-                EnvEntry::Cap { iface_id, schema, hook: carrier.into_client_hook() },
-            ));
+            env.push((name, EnvEntry::Cap { iface_id, schema, hook: carrier.into_client_hook() }));
         } else {
             env.push((name, EnvEntry::Data(json_to_value_lossy(&e["data"]))));
         }
@@ -857,8 +850,7 @@ pub fn capability_host(
                 other => env.push((name, EnvEntry::Data(other))),
             }
         }
-        let (iface_id, bytes) =
-            synth::synthesize_closure(&key, site).map_err(|e| e.to_string())?;
+        let (iface_id, bytes) = synth::synthesize_closure(&key, site).map_err(|e| e.to_string())?;
         let server = ClosureServer {
             state_dir: state_dir.clone(),
             self_cell: self_cell.clone(),
@@ -885,9 +877,8 @@ fn method_schemas(
         .cache
         .interface(served.synth.interface_id)
         .map_err(|e| capnp::Error::failed(e.to_string()))?;
-    let m = iface
-        .method(method)
-        .ok_or_else(|| capnp::Error::failed("method not in schema".into()))?;
+    let m =
+        iface.method(method).ok_or_else(|| capnp::Error::failed("method not in schema".into()))?;
     let param_schema = served
         .cache
         .struct_schema(m.param_type_id)
@@ -1161,21 +1152,11 @@ mod tests {
                 ("name".to_string(), Value::Text("world".into())),
                 ("count".to_string(), Value::Int(3)),
             ]);
-            let out = introspect::dynamic_call(
-                &*hook,
-                iface_id,
-                m,
-                param_schema,
-                result_schema,
-                &args,
-            )
-            .await
-            .expect("dispatch");
-            assert_eq!(
-                out.get("result").and_then(|v| v.as_str()),
-                Some("hi world x3"),
-                "{out:?}"
-            );
+            let out =
+                introspect::dynamic_call(&*hook, iface_id, m, param_schema, result_schema, &args)
+                    .await
+                    .expect("dispatch");
+            assert_eq!(out.get("result").and_then(|v| v.as_str()), Some("hi world x3"), "{out:?}");
             // The serving run landed in the log, tagged.
             let runs = crate::read_runs(&state, 5);
             assert!(runs[0].result.contains("[greet]"), "{}", runs[0].result);
@@ -1212,8 +1193,13 @@ mod tests {
                 let hook: Box<dyn capnp::private::capability::ClientHook> =
                     Box::new(capnp_rpc::local::Client::new(server));
                 let set = darude_monty_driver::CapSet::new();
-                set.add_with_schema(Some("lib"), served.synth.interface_id, hook, &served.synth.cgr)
-                    .unwrap();
+                set.add_with_schema(
+                    Some("lib"),
+                    served.synth.interface_id,
+                    hook,
+                    &served.synth.cgr,
+                )
+                .unwrap();
                 Rc::new(set)
             };
             let out = darude_monty_driver::drive(
@@ -1336,8 +1322,8 @@ mod tests {
             let p: darude_wire::restorable_capnp::recreatable::Client =
                 FromClientHook::new(parts.hook.add_ref());
             let resp = p.key_request().send().promise.await.expect("key");
-            let key = String::from_utf8_lossy(
-                resp.get().unwrap().get_object_id().unwrap()).to_string();
+            let key =
+                String::from_utf8_lossy(resp.get().unwrap().get_object_id().unwrap()).to_string();
             assert!(key.starts_with("closure:"), "{key}");
             let id = key.strip_prefix("closure:").unwrap();
             assert!(state.join(CLOSURES_DIR).join(format!("{id}.json")).exists());

@@ -173,12 +173,9 @@ impl workspace_v1::Server for WorkspaceV1Impl {
             // Interactive (pty) launches stay on a live channel; batch
             // (non-pty) launches go detached (setsid + host logfile) so
             // they survive disconnects and grain hibernation.
-            let id = if spec.pty {
-                mgr.launch(spec).await
-            } else {
-                mgr.launch_detached(spec).await
-            }
-            .map_err(|e| Error::failed(e.to_string()))?;
+            let id =
+                if spec.pty { mgr.launch(spec).await } else { mgr.launch_detached(spec).await }
+                    .map_err(|e| Error::failed(e.to_string()))?;
             let client: workspace_v1::process::Client =
                 capnp_rpc::new_client(ProcessImpl { mgr, id, allow_control, watches });
             results.get().set_process(client);
@@ -311,9 +308,12 @@ impl workspace_v1::Server for WorkspaceV1Impl {
         let limit = p.get_limit();
         let mgr = self.mgr.clone();
         Promise::from_future(async move {
-            let want = if limit == 0 { 0 } else { (limit as usize).min(MAX_FILE_BLOB_BYTES as usize) };
-            let (data, total) =
-                mgr.read_file(&path, offset, want).await.map_err(|e| Error::failed(format!("readFile {path}: {e}")))?;
+            let want =
+                if limit == 0 { 0 } else { (limit as usize).min(MAX_FILE_BLOB_BYTES as usize) };
+            let (data, total) = mgr
+                .read_file(&path, offset, want)
+                .await
+                .map_err(|e| Error::failed(format!("readFile {path}: {e}")))?;
             if limit == 0 && total > MAX_FILE_BLOB_BYTES {
                 return Err(Error::failed(format!(
                     "readFile {path}: {total} bytes exceeds the {MAX_FILE_BLOB_BYTES}-byte \
@@ -408,9 +408,17 @@ impl workspace_v1::Server for WorkspaceV1Impl {
         let include_ignored = req.get_include_ignored();
         let mgr = self.mgr.clone();
         Promise::from_future(async move {
-            let cmd =
-                build_search_cmd(&pattern, &root, &glob, max, case_insensitive, fixed, include_ignored);
-            let out = mgr.run_capture_bytes(&cmd).await.map_err(|e| Error::failed(e.to_string()))?;
+            let cmd = build_search_cmd(
+                &pattern,
+                &root,
+                &glob,
+                max,
+                case_insensitive,
+                fixed,
+                include_ignored,
+            );
+            let out =
+                mgr.run_capture_bytes(&cmd).await.map_err(|e| Error::failed(e.to_string()))?;
             let (matches, truncated) = parse_grep_output(&out, max);
             let mut resp = results.get().init_resp();
             resp.set_truncated(truncated);
@@ -444,7 +452,8 @@ impl workspace_v1::Server for WorkspaceV1Impl {
         let mgr = self.mgr.clone();
         Promise::from_future(async move {
             let cmd = build_glob_cmd(&pattern, &root, max);
-            let out = mgr.run_capture_bytes(&cmd).await.map_err(|e| Error::failed(e.to_string()))?;
+            let out =
+                mgr.run_capture_bytes(&cmd).await.map_err(|e| Error::failed(e.to_string()))?;
             let mut paths: Vec<String> = String::from_utf8_lossy(&out)
                 .lines()
                 .map(|l| l.trim().to_string())
@@ -472,8 +481,10 @@ impl workspace_v1::Server for WorkspaceV1Impl {
         let path = pry!(pry!(pry!(params.get()).get_path()).to_str()).to_string();
         let mgr = self.mgr.clone();
         Promise::from_future(async move {
-            let entry =
-                mgr.stat_opt(&path).await.map_err(|e| Error::failed(format!("stat {path}: {e}")))?;
+            let entry = mgr
+                .stat_opt(&path)
+                .await
+                .map_err(|e| Error::failed(format!("stat {path}: {e}")))?;
             let mut r = results.get();
             match entry {
                 Some(e) => {
@@ -602,7 +613,10 @@ impl workspace_v1::process::Server for ProcessImpl {
         let mgr = self.mgr.clone();
         let id = self.id.clone();
         Promise::from_future(async move {
-            let slice = mgr.read_output(&id, offset, limit).await.map_err(|e| Error::failed(e.to_string()))?;
+            let slice = mgr
+                .read_output(&id, offset, limit)
+                .await
+                .map_err(|e| Error::failed(e.to_string()))?;
             let mut r = results.get();
             r.set_data(&slice.data);
             r.set_total_bytes(slice.total);
@@ -726,8 +740,8 @@ impl workspace_v1::process::Server for ProcessImpl {
                 .await
                 .map_err(|e| Error::failed(e.to_string()))?;
             let scanned_all = slice.data.len() as u64 >= slice.total;
-            let (matches, hit_cap) =
-                scan_output(&slice.data, &spec).map_err(|e| Error::failed(format!("searchOutput: {e}")))?;
+            let (matches, hit_cap) = scan_output(&slice.data, &spec)
+                .map_err(|e| Error::failed(format!("searchOutput: {e}")))?;
             let mut r = results.get();
             r.set_truncated(hit_cap);
             r.set_total_bytes(slice.total);
@@ -899,7 +913,11 @@ fn build_search_cmd(
         if case_insensitive { "-i " } else { "" },
         if fixed { "-F " } else { "" },
         if include_ignored { "--no-ignore --hidden -g '!.git' " } else { "" },
-        if glob.is_empty() { String::new() } else { format!("-g {} ", crate::ssh::shell_quote_pub(glob)) },
+        if glob.is_empty() {
+            String::new()
+        } else {
+            format!("-g {} ", crate::ssh::shell_quote_pub(glob))
+        },
         max,
     );
     let grep_flags = format!(
@@ -1223,8 +1241,14 @@ mod tests {
         let out = b"src/main.rs:42:    let x = 1;\nREADME.md:3:# Title\ngarbage-no-colons\n";
         let (matches, truncated) = parse_grep_output(out, 10);
         assert_eq!(matches.len(), 2);
-        assert_eq!(matches[0], GrepMatch { path: "src/main.rs".into(), line: 42, text: "    let x = 1;".into() });
-        assert_eq!(matches[1], GrepMatch { path: "README.md".into(), line: 3, text: "# Title".into() });
+        assert_eq!(
+            matches[0],
+            GrepMatch { path: "src/main.rs".into(), line: 42, text: "    let x = 1;".into() }
+        );
+        assert_eq!(
+            matches[1],
+            GrepMatch { path: "README.md".into(), line: 3, text: "# Title".into() }
+        );
         assert!(!truncated);
         // A text field with a colon (a URL) survives — only first two
         // colons split.

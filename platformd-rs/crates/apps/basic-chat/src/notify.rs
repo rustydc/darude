@@ -140,11 +140,7 @@ impl restorable::Server for Restorer {
         mut results: restorable::RestoreResults,
     ) -> Promise<(), Error> {
         let memo_id = String::from_utf8_lossy(pry!(pry!(params.get()).get_object_id())).to_string();
-        let st = SelfTrigger {
-            memo_id,
-            store: self.store.clone(),
-            fire: self.fire.clone(),
-        };
+        let st = SelfTrigger { memo_id, store: self.store.clone(), fire: self.fire.clone() };
         // Two faces on one cap (stage 4, no extends): trigger.v1 for
         // fires, Recreatable for the membrane's crossing probe.
         let t: trigger::Client = darude_runtime::multiface::client_with_recreatable(
@@ -192,11 +188,7 @@ impl self_notify::Server for SelfNotifyImpl {
         if let Err(e) = self.store.insert_reminder(&row) {
             return Promise::err(Error::failed(format!("notifyMe: store: {e}")));
         }
-        let st = SelfTrigger {
-            memo_id,
-            store: self.store.clone(),
-            fire: self.fire.clone(),
-        };
+        let st = SelfTrigger { memo_id, store: self.store.clone(), fire: self.fire.clone() };
         // Two faces on one cap (stage 4, no extends): trigger.v1 for
         // fires, Recreatable for the membrane's crossing probe.
         let t: trigger::Client = darude_runtime::multiface::client_with_recreatable(
@@ -315,11 +307,8 @@ mod tests {
                     created_at: 0,
                 })
                 .unwrap();
-            let t: trigger::Client = capnp_rpc::new_client(SelfTrigger {
-                memo_id: "m-batch".into(),
-                store,
-                fire,
-            });
+            let t: trigger::Client =
+                capnp_rpc::new_client(SelfTrigger { memo_id: "m-batch".into(), store, fire });
             let mut treq = t.trigger_request();
             let mut ps = treq.get().init_payloads(3);
             ps.reborrow().get(0).set_text("a");
@@ -352,10 +341,8 @@ mod tests {
                     created_at: 0,
                 })
                 .unwrap();
-            let restorer: restorable::Client = capnp_rpc::new_client(Restorer {
-                store: store.clone(),
-                fire,
-            });
+            let restorer: restorable::Client =
+                capnp_rpc::new_client(Restorer { store: store.clone(), fire });
             let mut req = restorer.restore_request();
             req.get().set_object_id(b"m-1");
             let resp = req.send().promise.await.unwrap();

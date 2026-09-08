@@ -145,9 +145,7 @@ impl SessionEntry {
         tokio::task::spawn_local(async move {
             let _ = promise.promise.await;
         });
-        self.cache
-            .borrow_mut()
-            .insert(interface.to_string(), hook.add_ref());
+        self.cache.borrow_mut().insert(interface.to_string(), hook.add_ref());
         Some(hook)
     }
 
@@ -241,9 +239,7 @@ impl SessionPool {
         self.v2_generation.set(generation);
         self.evict_grain(grain_id);
         self.platform_channels.borrow_mut().remove(grain_id);
-        self.v2_grains
-            .borrow_mut()
-            .insert(grain_id.to_string(), (generation, hook));
+        self.v2_grains.borrow_mut().insert(grain_id.to_string(), (generation, hook));
         generation
     }
 
@@ -334,14 +330,10 @@ impl SessionPool {
         let grain_hook = self.v2_grain(grain_id).ok_or_else(|| {
             anyhow!("grain {grain_id} has no v2 registration (the v1 session ABI is retired)")
         })?;
-        let entry = open_session_v2(grain_hook, grain_id, principal, rights, false)
-            .await
-            .with_context(|| {
-                format!(
-                    "open v2 session for grain {grain_id} as `{}`",
-                    principal.username
-                )
-            })?;
+        let entry =
+            open_session_v2(grain_hook, grain_id, principal, rights, false).await.with_context(
+                || format!("open v2 session for grain {grain_id} as `{}`", principal.username),
+            )?;
         let entry = Rc::new(entry);
         self.entries.borrow_mut().insert(key, entry.clone());
         Ok(entry)
@@ -397,19 +389,12 @@ impl SessionPool {
             .v2_grain(grain_id)
             .ok_or_else(|| anyhow!("grain {grain_id}: registration vanished"))?;
         let rights = (self.platform_rights.borrow().clone())(grain_id);
-        let entry = open_session_v2(
-            grain_hook,
-            grain_id,
-            &PrincipalKey::anonymous(),
-            &rights,
-            true,
-        )
-        .await
-        .with_context(|| format!("open v2 platform session for grain {grain_id}"))?;
+        let entry =
+            open_session_v2(grain_hook, grain_id, &PrincipalKey::anonymous(), &rights, true)
+                .await
+                .with_context(|| format!("open v2 platform session for grain {grain_id}"))?;
         let entry = Rc::new(entry);
-        self.platform_channels
-            .borrow_mut()
-            .insert(grain_id.to_string(), entry.clone());
+        self.platform_channels.borrow_mut().insert(grain_id.to_string(), entry.clone());
         Ok(entry)
     }
 
@@ -468,9 +453,8 @@ impl SessionPool {
         let now = std::time::Instant::now();
         let mut entries = self.entries.borrow_mut();
         let before = entries.len();
-        entries.retain(|k, e| {
-            now.duration_since(e.last_used.get()) < max_idle || keep(&k.grain_id)
-        });
+        entries
+            .retain(|k, e| now.duration_since(e.last_used.get()) < max_idle || keep(&k.grain_id));
         before - entries.len()
     }
 }
@@ -502,11 +486,7 @@ async fn open_session_v2(
         }
         p.set_is_platform(is_platform);
     }
-    let resp = req
-        .send()
-        .promise
-        .await
-        .map_err(|e| anyhow!("initSession for {grain_id}: {e}"))?;
+    let resp = req.send().promise.await.map_err(|e| anyhow!("initSession for {grain_id}: {e}"))?;
     let session = resp.get()?.get_session()?;
     tracing::info!(grain = %grain_id, principal = %principal.username, is_platform,
         "v2 session opened");
@@ -559,10 +539,7 @@ mod tests {
                 }),
             );
             let starter: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
-            let alice = PrincipalKey {
-                username: "alice".into(),
-                display_name: "Alice".into(),
-            };
+            let alice = PrincipalKey { username: "alice".into(), display_name: "Alice".into() };
             let entry = pool
                 .get_or_open("g1", &alice, &["edit".into()], &starter)
                 .await

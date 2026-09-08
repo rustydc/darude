@@ -32,11 +32,7 @@ pub async fn list_models(client: &reqwest::Client, api_key: &str) -> Result<Vec<
     if !res.status().is_success() {
         let status = res.status();
         let text = res.text().await.unwrap_or_default();
-        return Err(anyhow!(
-            "openai {}: {}",
-            status,
-            text.chars().take(500).collect::<String>()
-        ));
+        return Err(anyhow!("openai {}: {}", status, text.chars().take(500).collect::<String>()));
     }
     let j: Value = res.json().await.map_err(|e| anyhow!("openai parse: {e}"))?;
     Ok(j.get("data")
@@ -53,8 +49,7 @@ pub async fn list_models(client: &reqwest::Client, api_key: &str) -> Result<Vec<
 /// non-2xx status with the status + a prefix of the body.
 pub async fn post(client: &reqwest::Client, api_key: &str, body: &Value) -> Result<Value> {
     let res =
-        send_with_retry("openai", || client.post(ENDPOINT).bearer_auth(api_key).json(body))
-            .await?;
+        send_with_retry("openai", || client.post(ENDPOINT).bearer_auth(api_key).json(body)).await?;
     let j: Value = res.json().await.map_err(|e| anyhow!("openai parse: {e}"))?;
     finished_response(j)
 }
@@ -72,8 +67,7 @@ pub async fn post_stream(
     // Retries cover request establishment only; once the stream has
     // begun, an error mid-stream propagates (no partial replay).
     let res =
-        send_with_retry("openai", || client.post(ENDPOINT).bearer_auth(api_key).json(body))
-            .await?;
+        send_with_retry("openai", || client.post(ENDPOINT).bearer_auth(api_key).json(body)).await?;
 
     let mut final_response: Option<Value> = None;
 
@@ -155,10 +149,8 @@ fn stream_error_detail(event: &Value) -> String {
 fn finished_response(j: Value) -> Result<Value> {
     match j.get("status").and_then(Value::as_str) {
         Some("failed") => {
-            let msg = j
-                .pointer("/error/message")
-                .and_then(Value::as_str)
-                .unwrap_or("no error detail");
+            let msg =
+                j.pointer("/error/message").and_then(Value::as_str).unwrap_or("no error detail");
             Err(anyhow!("openai response failed: {msg}"))
         }
         Some("incomplete") => {

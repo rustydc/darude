@@ -82,10 +82,7 @@ pub struct CreateShareLinkOpts {
     pub parent_cap_id: Option<String>,
 }
 
-pub fn create_share_link(
-    broker: &Broker,
-    opts: &CreateShareLinkOpts,
-) -> Result<(String, String)> {
+pub fn create_share_link(broker: &Broker, opts: &CreateShareLinkOpts) -> Result<(String, String)> {
     let now = wall_clock_millis();
     let mut buf = [0u8; 24];
     rand::thread_rng().fill_bytes(&mut buf);
@@ -152,10 +149,7 @@ pub fn status_for_token(row: Option<&ShareTokenRow>) -> TokenStatus {
 }
 
 pub enum RedeemOutcome {
-    Ok {
-        instance_id: String,
-        capability_id: String,
-    },
+    Ok { instance_id: String, capability_id: String },
     Refused(TokenStatus),
 }
 
@@ -211,18 +205,12 @@ pub fn redeem_share_token(broker: &Broker, token: &str, user_id: &str) -> Result
             offer_interface: None,
         })?;
         broker.db().with(|c| -> Result<()> {
-            c.execute(
-                "UPDATE share_tokens SET uses = uses + 1 WHERE token = ?1",
-                params![token],
-            )?;
+            c.execute("UPDATE share_tokens SET uses = uses + 1 WHERE token = ?1", params![token])?;
             Ok(())
         })?;
         id
     };
-    Ok(RedeemOutcome::Ok {
-        instance_id: parent_cap.object_id,
-        capability_id,
-    })
+    Ok(RedeemOutcome::Ok { instance_id: parent_cap.object_id, capability_id })
 }
 
 pub fn revoke_share_link(broker: &Broker, token: &str, by: &str) -> Result<bool> {
@@ -231,10 +219,7 @@ pub fn revoke_share_link(broker: &Broker, token: &str, by: &str) -> Result<bool>
     };
     let now = wall_clock_millis();
     broker.db().with(|c| -> Result<()> {
-        c.execute(
-            "UPDATE share_tokens SET revoked_at = ?1 WHERE token = ?2",
-            params![now, token],
-        )?;
+        c.execute("UPDATE share_tokens SET revoked_at = ?1 WHERE token = ?2", params![now, token])?;
         Ok(())
     })?;
     broker.sever(&row.capability_id, &format!("share-link revoked by {by}"))?;
@@ -250,38 +235,36 @@ pub struct ShareLinkSummary {
     pub rights_json: String,
 }
 
-pub fn list_share_links_by_creator(broker: &Broker, user_id: &str) -> Result<Vec<ShareLinkSummary>> {
-    let rows = broker.db().with(|c| -> Result<Vec<(ShareTokenRow, String, Option<String>, String)>> {
-        let mut stmt = c.prepare(
-            "SELECT t.*, c.object_id, c.display_tag, c.rights_json
+pub fn list_share_links_by_creator(
+    broker: &Broker,
+    user_id: &str,
+) -> Result<Vec<ShareLinkSummary>> {
+    let rows =
+        broker.db().with(|c| -> Result<Vec<(ShareTokenRow, String, Option<String>, String)>> {
+            let mut stmt = c.prepare(
+                "SELECT t.*, c.object_id, c.display_tag, c.rights_json
              FROM share_tokens t JOIN capabilities c ON c.id = t.capability_id
              WHERE t.created_by = ?1 ORDER BY t.created_at DESC",
-        )?;
-        let rows = stmt.query_map(params![user_id], |r| {
-            Ok((
-                ShareTokenRow::from_row(r)?,
-                r.get::<_, String>("object_id")?,
-                r.get::<_, Option<String>>("display_tag")?,
-                r.get::<_, String>("rights_json")?,
-            ))
+            )?;
+            let rows = stmt.query_map(params![user_id], |r| {
+                Ok((
+                    ShareTokenRow::from_row(r)?,
+                    r.get::<_, String>("object_id")?,
+                    r.get::<_, Option<String>>("display_tag")?,
+                    r.get::<_, String>("rights_json")?,
+                ))
+            })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row?);
+            }
+            Ok(out)
         })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
-        }
-        Ok(out)
-    })?;
     Ok(rows
         .into_iter()
         .map(|(row, instance_id, display_tag, rights_json)| {
             let status = status_for_token(Some(&row));
-            ShareLinkSummary {
-                row,
-                status,
-                instance_id,
-                display_tag,
-                rights_json,
-            }
+            ShareLinkSummary { row, status, instance_id, display_tag, rights_json }
         })
         .collect())
 }

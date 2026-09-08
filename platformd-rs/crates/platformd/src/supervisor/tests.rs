@@ -108,11 +108,16 @@ fn image_spec_egress_binds_and_rewrites_bridge() {
     assert!(bridge.readonly);
     assert_eq!(
         bridge.source,
-        PathBuf::from("/ws/platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge")
+        PathBuf::from(
+            "/ws/platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge"
+        )
     );
     assert_eq!(spec.command[0], "/darude/bin/darude-egress-bridge");
     // The inner image command survives untouched.
-    assert_eq!(&spec.command[spec.command.len() - 2..], &["opencode".to_string(), "serve".to_string()]);
+    assert_eq!(
+        &spec.command[spec.command.len() - 2..],
+        &["opencode".to_string(), "serve".to_string()]
+    );
     // No host /etc bind: the image carries its own CA trust store.
     assert!(bind_to(&spec, "/etc/ssl").is_none());
 }
@@ -345,8 +350,13 @@ fn fake_cgroupfs(root_ctrls: Option<&str>, rel: &str, sub_ctrls: Option<&str>) -
 
 #[test]
 fn cgroup2_enforceable_accepts_delegated_subtree() {
-    let root = fake_cgroupfs(Some("cpuset cpu memory pids"), "/user.slice/platformd.scope", Some("memory pids cpu"));
-    let got = cgroup2_enforceable(&root, "0::/user.slice/platformd.scope\n1:name=systemd:/legacy\n");
+    let root = fake_cgroupfs(
+        Some("cpuset cpu memory pids"),
+        "/user.slice/platformd.scope",
+        Some("memory pids cpu"),
+    );
+    let got =
+        cgroup2_enforceable(&root, "0::/user.slice/platformd.scope\n1:name=systemd:/legacy\n");
     // Returns our subtree path; the supervisor nests grain-<id> under it.
     assert_eq!(got.as_deref(), Some("/user.slice/platformd.scope"));
     let _ = std::fs::remove_dir_all(&root);
@@ -417,9 +427,8 @@ fn dummy_state(
     hibernate: Option<HibernatePolicy>,
 ) -> Rc<InstanceState> {
     let now = std::time::Instant::now();
-    let last_seen = now
-        .checked_sub(std::time::Duration::from_secs(last_seen_secs_ago))
-        .unwrap_or(now);
+    let last_seen =
+        now.checked_sub(std::time::Duration::from_secs(last_seen_secs_ago)).unwrap_or(now);
     Rc::new(InstanceState {
         row: AppInstanceRow {
             id: id.into(),
@@ -485,10 +494,7 @@ fn fresh_supervisor() -> Rc<Supervisor> {
 /// so we don't kill anything we care about.
 #[test]
 fn hibernation_sweep_only_signals_eligible_instances() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let sup = fresh_supervisor();
@@ -496,10 +502,7 @@ fn hibernation_sweep_only_signals_eligible_instances() {
         // 1. Eligible: Ready, idle 120s, policy idle_secs=60,
         //    alive pid (we fork a "sleep" so SIGTERM has a real
         //    target and doesn't trigger a stray-kill warning).
-        let mut sleeper = tokio::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut sleeper = tokio::process::Command::new("sleep").arg("30").spawn().unwrap();
         let pid = sleeper.id();
         sup.state.borrow_mut().insert(
             "should-hibernate".into(),
@@ -528,13 +531,7 @@ fn hibernation_sweep_only_signals_eligible_instances() {
         //    applies, and 120s idle is well inside it.
         sup.state.borrow_mut().insert(
             "no-policy".into(),
-            dummy_state(
-                "no-policy",
-                InstanceStatus::Ready,
-                120,
-                Some(99999),
-                None,
-            ),
+            dummy_state("no-policy", InstanceStatus::Ready, 120, Some(99999), None),
         );
 
         // 4. Ineligible: idle + policy but not Ready.
@@ -553,8 +550,7 @@ fn hibernation_sweep_only_signals_eligible_instances() {
         // hibernation_sweep_loop directly (it loops); inline its
         // body once.
         let now = std::time::Instant::now();
-        let snapshot: Vec<Rc<InstanceState>> =
-            sup.state.borrow().values().cloned().collect();
+        let snapshot: Vec<Rc<InstanceState>> = sup.state.borrow().values().cloned().collect();
         for s in snapshot {
             let idle_limit = sup.hibernate_idle_secs(&s.grain);
             if idle_limit == 0 {
@@ -581,14 +577,8 @@ fn hibernation_sweep_only_signals_eligible_instances() {
             *sup.state.borrow()["should-hibernate"].status.borrow(),
             InstanceStatus::Stopping
         ));
-        assert!(matches!(
-            *sup.state.borrow()["recent"].status.borrow(),
-            InstanceStatus::Ready
-        ));
-        assert!(matches!(
-            *sup.state.borrow()["no-policy"].status.borrow(),
-            InstanceStatus::Ready
-        ));
+        assert!(matches!(*sup.state.borrow()["recent"].status.borrow(), InstanceStatus::Ready));
+        assert!(matches!(*sup.state.borrow()["no-policy"].status.borrow(), InstanceStatus::Ready));
         assert!(matches!(
             *sup.state.borrow()["stopping"].status.borrow(),
             InstanceStatus::Stopping
@@ -605,10 +595,7 @@ fn hibernation_sweep_only_signals_eligible_instances() {
 /// active_calls > 0 and skips.
 #[test]
 fn hibernation_sweep_skips_busy_instances() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let sup = fresh_supervisor();
@@ -637,13 +624,10 @@ fn hibernation_sweep_skips_busy_instances() {
         // We don't actually SIGTERM (pid 99999 is bogus) — we
         // only want to observe the status transition.
         let now = std::time::Instant::now();
-        let snapshot: Vec<Rc<InstanceState>> =
-            sup.state.borrow().values().cloned().collect();
+        let snapshot: Vec<Rc<InstanceState>> = sup.state.borrow().values().cloned().collect();
         for s in snapshot {
             let idle_limit = sup.hibernate_idle_secs(&s.grain);
-            if idle_limit == 0
-                || !matches!(*s.status.borrow(), InstanceStatus::Ready)
-            {
+            if idle_limit == 0 || !matches!(*s.status.borrow(), InstanceStatus::Ready) {
                 continue;
             }
             let idle = now.duration_since(*s.last_seen_at.borrow());
@@ -660,14 +644,8 @@ fn hibernation_sweep_skips_busy_instances() {
         }
 
         // Busy instance kept Ready; free one transitioned.
-        assert!(matches!(
-            *sup.state.borrow()["busy"].status.borrow(),
-            InstanceStatus::Ready
-        ));
-        assert!(matches!(
-            *sup.state.borrow()["free"].status.borrow(),
-            InstanceStatus::Stopping
-        ));
+        assert!(matches!(*sup.state.borrow()["busy"].status.borrow(), InstanceStatus::Ready));
+        assert!(matches!(*sup.state.borrow()["free"].status.borrow(), InstanceStatus::Stopping));
     });
 }
 
@@ -678,10 +656,7 @@ fn hibernation_sweep_skips_busy_instances() {
 /// hour.)
 #[test]
 fn hibernation_default_applies_without_policy() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let sup = fresh_supervisor();
@@ -707,13 +682,10 @@ fn hibernation_default_applies_without_policy() {
         // Inline one sweep iteration (same body as the loop),
         // stopping short of the actual SIGTERM (pid is bogus).
         let now = std::time::Instant::now();
-        let snapshot: Vec<Rc<InstanceState>> =
-            sup.state.borrow().values().cloned().collect();
+        let snapshot: Vec<Rc<InstanceState>> = sup.state.borrow().values().cloned().collect();
         for s in snapshot {
             let idle_limit = sup.hibernate_idle_secs(&s.grain);
-            if idle_limit == 0
-                || !matches!(*s.status.borrow(), InstanceStatus::Ready)
-            {
+            if idle_limit == 0 || !matches!(*s.status.borrow(), InstanceStatus::Ready) {
                 continue;
             }
             let idle = now.duration_since(*s.last_seen_at.borrow());
@@ -733,10 +705,7 @@ fn hibernation_default_applies_without_policy() {
             *sup.state.borrow()["defaulted"].status.borrow(),
             InstanceStatus::Stopping
         ));
-        assert!(matches!(
-            *sup.state.borrow()["opted-out"].status.borrow(),
-            InstanceStatus::Ready
-        ));
+        assert!(matches!(*sup.state.borrow()["opted-out"].status.borrow(), InstanceStatus::Ready));
     });
 }
 
@@ -747,10 +716,7 @@ fn hibernation_default_applies_without_policy() {
 #[test]
 fn call_guard_increments_and_bumps_on_drop() {
     use crate::rpc::InstanceStarter;
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let sup = fresh_supervisor();
@@ -783,10 +749,7 @@ fn call_guard_increments_and_bumps_on_drop() {
 /// escalation it would survive the sweep indefinitely.
 #[test]
 fn hibernation_sweep_sigkills_after_grace() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let sup = fresh_supervisor();
@@ -897,10 +860,7 @@ fn hibernation_sweep_sigkills_after_grace() {
 /// THEN proceeds to start cleanly.
 #[test]
 fn ensure_running_during_stopping_waits_for_stopped() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let sup = fresh_supervisor();
@@ -949,13 +909,10 @@ fn ensure_running_during_stopping_waits_for_stopped() {
         // Now the task should advance past the Stopping wait
         // and attempt the (test-doomed) start. Either way it
         // completes promptly rather than hanging.
-        tokio::time::timeout(
-            std::time::Duration::from_secs(2),
-            ensure_task,
-        )
-        .await
-        .expect("ensure_running should make progress once Stopped")
-        .unwrap();
+        tokio::time::timeout(std::time::Duration::from_secs(2), ensure_task)
+            .await
+            .expect("ensure_running should make progress once Stopped")
+            .unwrap();
     });
 }
 
@@ -964,10 +921,7 @@ fn ensure_running_during_stopping_waits_for_stopped() {
 /// fast path (already-Ready).
 #[test]
 fn ensure_running_bumps_last_seen_on_fast_path() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let sup = fresh_supervisor();
@@ -984,10 +938,7 @@ fn ensure_running_bumps_last_seen_on_fast_path() {
         let before = *sup.state.borrow()["live"].last_seen_at.borrow();
         sup.ensure_running("live").await.unwrap();
         let after = *sup.state.borrow()["live"].last_seen_at.borrow();
-        assert!(
-            after > before,
-            "ensure_running should bump last_seen_at on fast path"
-        );
+        assert!(after > before, "ensure_running should bump last_seen_at on fast path");
     });
 }
 
@@ -998,10 +949,7 @@ fn ensure_running_bumps_last_seen_on_fast_path() {
 /// happy-path fire is covered by the deliver/restore_for_fire layer.
 #[test]
 fn schedule_sweep_prunes_dead_and_keeps_future() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let sup = fresh_supervisor();
@@ -1011,9 +959,7 @@ fn schedule_sweep_prunes_dead_and_keeps_future() {
         assert!(sup.broker.next_scheduled_trigger_at().unwrap().is_none());
 
         // A due one-shot whose token resolves to no grain → pruned.
-        sup.broker
-            .schedule_trigger("dead-token", None, None, 1, None, "owner", None)
-            .unwrap();
+        sup.broker.schedule_trigger("dead-token", None, None, 1, None, "owner", None).unwrap();
         // A far-future row → untouched by this sweep.
         let future = now_millis() + 60_000;
         sup.broker
@@ -1033,17 +979,13 @@ fn schedule_sweep_prunes_dead_and_keeps_future() {
 /// and fails start_instance fast, and both resume once released.
 #[test]
 fn maintenance_hold_parks_wakes_until_released() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let sup = fresh_supervisor();
-        sup.state.borrow_mut().insert(
-            "held".into(),
-            dummy_state("held", InstanceStatus::Stopped, 0, None, None),
-        );
+        sup.state
+            .borrow_mut()
+            .insert("held".into(), dummy_state("held", InstanceStatus::Stopped, 0, None, None));
 
         // Already Stopped: quiesce resolves without a stop cycle.
         let info = sup.begin_maintenance("held").await.unwrap();
@@ -1088,28 +1030,20 @@ fn maintenance_hold_parks_wakes_until_released() {
 /// caller restarts it after the pack.
 #[test]
 fn begin_maintenance_stops_running_grain_first() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let sup = fresh_supervisor();
         // A real (fork'd) SIGTERM target, as in the sweep test.
-        let mut sleeper = tokio::process::Command::new("sleep")
-            .arg("30")
-            .spawn()
-            .unwrap();
+        let mut sleeper = tokio::process::Command::new("sleep").arg("30").spawn().unwrap();
         let pid = sleeper.id();
-        sup.state.borrow_mut().insert(
-            "live".into(),
-            dummy_state("live", InstanceStatus::Ready, 0, pid, None),
-        );
+        sup.state
+            .borrow_mut()
+            .insert("live".into(), dummy_state("live", InstanceStatus::Ready, 0, pid, None));
 
         let sup_clone = sup.clone();
-        let quiesce = tokio::task::spawn_local(async move {
-            sup_clone.begin_maintenance("live").await
-        });
+        let quiesce =
+            tokio::task::spawn_local(async move { sup_clone.begin_maintenance("live").await });
         for _ in 0..5 {
             tokio::task::yield_now().await;
         }
@@ -1167,11 +1101,9 @@ fn seed_instance(db: &Db, id: &str, parent: Option<&str>) {
 
 fn is_deleted(db: &Db, id: &str) -> bool {
     db.with(|c| {
-        c.query_row(
-            "SELECT deleted_at FROM app_instances WHERE id = ?1",
-            params![id],
-            |r| r.get::<_, Option<i64>>(0),
-        )
+        c.query_row("SELECT deleted_at FROM app_instances WHERE id = ?1", params![id], |r| {
+            r.get::<_, Option<i64>>(0)
+        })
         .unwrap()
         .is_some()
     })

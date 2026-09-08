@@ -94,10 +94,14 @@ pub fn seed_from_init(state_dir: &Path) {
     let Ok(cfg) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
         return;
     };
-    if let Some(key) = cfg.get("key").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(key) =
+        cfg.get("key").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+    {
         let _ = persist(state_dir, key);
     }
-    if let Some(model) = cfg.get("model").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty()) {
+    if let Some(model) =
+        cfg.get("model").and_then(|v| v.as_str()).map(str::trim).filter(|s| !s.is_empty())
+    {
         let _ = persist_model(state_dir, model);
     }
 }
@@ -115,9 +119,7 @@ fn has_write(req: &Request<Incoming>) -> bool {
         .get("x-darude-permissions")
         .and_then(|v| v.to_str().ok())
         .map(|s| {
-            s.split(',')
-                .map(|p| p.trim())
-                .any(|p| p == "owner" || p == "edit" || p == "admin")
+            s.split(',').map(|p| p.trim()).any(|p| p == "owner" || p == "edit" || p == "admin")
         })
         .unwrap_or(false)
 }

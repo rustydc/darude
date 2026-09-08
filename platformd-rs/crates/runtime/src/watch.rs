@@ -66,11 +66,7 @@ pub struct WatchSet<S> {
 
 impl<S> Clone for WatchSet<S> {
     fn clone(&self) -> Self {
-        Self {
-            kind: self.kind,
-            run_dir: self.run_dir.clone(),
-            entries: self.entries.clone(),
-        }
+        Self { kind: self.kind, run_dir: self.run_dir.clone(), entries: self.entries.clone() }
     }
 }
 
@@ -114,11 +110,7 @@ impl<S: Serialize + DeserializeOwned + Clone + 'static> WatchSet<S> {
                 WatchEntry { scope: row.scope, cursor: row.cursor, fire: None },
             );
         }
-        let set = Self {
-            kind,
-            run_dir: Rc::new(run_dir),
-            entries: Rc::new(RefCell::new(entries)),
-        };
+        let set = Self { kind, run_dir: Rc::new(run_dir), entries: Rc::new(RefCell::new(entries)) };
         tracing::info!(kind, watches = set.len(), "watch: loaded");
         set
     }
@@ -159,10 +151,9 @@ impl<S: Serialize + DeserializeOwned + Clone + 'static> WatchSet<S> {
         // (policy + restore-based delivery). The next handshake swaps in
         // the re-vended durable wrapper — equivalent, just restated.
         let fire: trigger::Client = FromClientHook::new(notify_me);
-        self.entries.borrow_mut().insert(
-            token.clone(),
-            WatchEntry { scope, cursor, fire: Some(fire) },
-        );
+        self.entries
+            .borrow_mut()
+            .insert(token.clone(), WatchEntry { scope, cursor, fire: Some(fire) });
         self.persist();
         Ok(token)
     }
@@ -260,9 +251,7 @@ impl<S: Serialize + DeserializeOwned + Clone + 'static> WatchSet<S> {
                 .borrow()
                 .iter()
                 .filter_map(|(t, w)| {
-                    w.fire
-                        .clone()
-                        .map(|fire| (t.clone(), w.scope.clone(), w.cursor, fire))
+                    w.fire.clone().map(|fire| (t.clone(), w.scope.clone(), w.cursor, fire))
                 })
                 .collect();
             for (token, scope, cursor, fire) in jobs {
@@ -396,11 +385,7 @@ mod tests {
         let set: WatchSet<Scope> = WatchSet::load("t.changed", dir.clone());
         set.entries.borrow_mut().insert(
             "tok-1".into(),
-            WatchEntry {
-                scope: Scope { filter: "a".into() },
-                cursor: 42,
-                fire: None,
-            },
+            WatchEntry { scope: Scope { filter: "a".into() }, cursor: 42, fire: None },
         );
         set.persist();
         let re: WatchSet<Scope> = WatchSet::load("t.changed", dir);
@@ -427,9 +412,6 @@ mod tests {
             get("kind"),
             Some(crate::introspect::Value::Text(s)) if s == "memos.changed"
         ));
-        assert!(matches!(
-            get("nextCursor"),
-            Some(crate::introspect::Value::Int(9999))
-        ));
+        assert!(matches!(get("nextCursor"), Some(crate::introspect::Value::Int(9999))));
     }
 }

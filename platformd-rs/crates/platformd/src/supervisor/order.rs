@@ -23,15 +23,9 @@ pub fn topological_order(db: &Db, instances: &[AppInstanceRow]) -> Result<Vec<Ap
         // removed that row entirely (egress is sandbox config now,
         // not a broker grant), so a plain subject→object scan is
         // all the topo sort needs.
-        let mut stmt = c.prepare(
-            "SELECT subject_id, object_id FROM capabilities WHERE parent_id IS NULL",
-        )?;
-        let rows = stmt.query_map([], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-            ))
-        })?;
+        let mut stmt =
+            c.prepare("SELECT subject_id, object_id FROM capabilities WHERE parent_id IS NULL")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         let mut out = Vec::new();
         for r in rows {
             out.push(r?);

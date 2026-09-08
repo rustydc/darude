@@ -209,9 +209,7 @@ impl SessionRequires {
                             .collect()
                     })
                     .unwrap_or_default();
-                if let Some(missing) =
-                    declared.iter().find(|r| !granted.iter().any(|g| &g == r))
-                {
+                if let Some(missing) = declared.iter().find(|r| !granted.iter().any(|g| &g == r)) {
                     tracing::warn!(
                         slot = %name, %missing,
                         "pull_from_self: binding lacks a declared right; skipping"
@@ -226,9 +224,8 @@ impl SessionRequires {
                     .unwrap_or(&name)
                     .to_string();
                 // The phantom type is irrelevant — the hook is the cap.
-                let Ok(carrier) = b
-                    .get_cap()
-                    .get_as_capability::<darude_wire::self_v1_capnp::self_::Client>()
+                let Ok(carrier) =
+                    b.get_cap().get_as_capability::<darude_wire::self_v1_capnp::self_::Client>()
                 else {
                     continue;
                 };
@@ -306,9 +303,8 @@ pub struct SessionContext {
 /// Rights filtering is the factory's job — the grain knows which
 /// interfaces honor which rights. The platform passes the grant's
 /// rights verbatim; the factory decides what to include.
-pub type SessionFactory = Rc<
-    dyn Fn(SessionContext) -> Pin<Box<dyn Future<Output = Result<SessionProvides>>>> + 'static,
->;
+pub type SessionFactory =
+    Rc<dyn Fn(SessionContext) -> Pin<Box<dyn Future<Output = Result<SessionProvides>>>> + 'static>;
 
 /// `serve_grain` with an empty profile — the entry point for grains
 /// with no runtime slot declarations. Dials `DARUDE_PLATFORM_SOCKET`
@@ -364,8 +360,7 @@ pub struct GrainProfile {
     /// Principal — Some only when the manifest declares
     /// `embodied: true` (docs/grain-abi-v2.md, "Principal"): identity
     /// arrives at birth, not through wiring. None for everyone else.
-    pub on_registered:
-        Option<Rc<dyn Fn(Option<darude_wire::grain_v2_capnp::principal::Client>)>>,
+    pub on_registered: Option<Rc<dyn Fn(Option<darude_wire::grain_v2_capnp::principal::Client>)>>,
     /// Called on each slotBound/slotRevoked diff (see SlotEvent).
     pub on_slots_changed: Option<Rc<dyn Fn(SlotEvent)>>,
 }
@@ -514,11 +509,7 @@ pub async fn serve_grain_v2(
     // null field. Delivered through the profile callback so the
     // grain's own state can capture it.
     if let Some(cb) = &profile.on_registered {
-        let principal = if r.has_principal() {
-            r.get_principal().ok()
-        } else {
-            None
-        };
+        let principal = if r.has_principal() { r.get_principal().ok() } else { None };
         cb(principal);
     }
 
@@ -609,12 +600,8 @@ impl darude_wire::grain_v2_capnp::grain::Server for GrainV2Impl {
             // The registration snapshot must be stored before any
             // factory run — see RegGate.
             gate.wait().await;
-            let ctx = SessionContext {
-                principal,
-                rights,
-                requires: requires_from(&slots),
-                is_platform,
-            };
+            let ctx =
+                SessionContext { principal, rights, requires: requires_from(&slots), is_platform };
             let provides = (factory)(ctx)
                 .await
                 .map_err(|e| capnp::Error::failed(format!("session factory: {e}")))?;
@@ -733,9 +720,7 @@ impl darude_wire::grain_v2_capnp::session::Server for SessionV2Impl {
 }
 
 /// Read a `List(Text)` rights field into owned strings.
-fn read_rights(
-    rights_reader: capnp::text_list::Reader<'_>,
-) -> capnp::Result<Vec<String>> {
+fn read_rights(rights_reader: capnp::text_list::Reader<'_>) -> capnp::Result<Vec<String>> {
     let mut rights = Vec::with_capacity(rights_reader.len() as usize);
     for i in 0..rights_reader.len() {
         rights.push(rights_reader.get(i)?.to_str()?.to_string());
@@ -760,14 +745,8 @@ mod tests {
     #[test]
     fn take_all_returns_every_labeled_binding() {
         let mut r = SessionRequires::default();
-        r.inner
-            .entry("providers".to_string())
-            .or_default()
-            .push(("openai".to_string(), hook()));
-        r.inner
-            .entry("providers".to_string())
-            .or_default()
-            .push(("anthropic".to_string(), hook()));
+        r.inner.entry("providers".to_string()).or_default().push(("openai".to_string(), hook()));
+        r.inner.entry("providers".to_string()).or_default().push(("anthropic".to_string(), hook()));
         let all = r.take_all::<accept_cap::Client>("providers");
         assert_eq!(
             all.iter().map(|(l, _)| l.as_str()).collect::<Vec<_>>(),
@@ -781,10 +760,7 @@ mod tests {
     #[test]
     fn take_keeps_singular_semantics() {
         let mut r = SessionRequires::default();
-        r.inner
-            .entry("llm".to_string())
-            .or_default()
-            .push(("llm".to_string(), hook()));
+        r.inner.entry("llm".to_string()).or_default().push(("llm".to_string(), hook()));
         assert!(r.take::<accept_cap::Client>("llm").is_some());
         assert!(r.take::<accept_cap::Client>("llm").is_none());
         assert!(r.take::<accept_cap::Client>("absent").is_none());
@@ -854,14 +830,10 @@ mod tests {
 
     #[test]
     fn pull_from_self_wires_slots_and_replaces_stale_entries() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
-            let sc: darude_wire::self_v1_capnp::self_::Client =
-                capnp_rpc::new_client(StubSelf);
+            let sc: darude_wire::self_v1_capnp::self_::Client = capnp_rpc::new_client(StubSelf);
             let mut r = SessionRequires::default();
             // Stale pushed entries: llm (to be replaced), empty (to be
             // removed — the slot is now unbound), weak (to be removed —

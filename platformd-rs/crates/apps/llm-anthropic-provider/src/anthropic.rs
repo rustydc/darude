@@ -29,7 +29,11 @@ pub async fn list_models(client: &reqwest::Client, api_key: &str) -> Result<Vec<
     if !res.status().is_success() {
         let status = res.status();
         let text = res.text().await.unwrap_or_default();
-        return Err(anyhow!("anthropic {}: {}", status, text.chars().take(500).collect::<String>()));
+        return Err(anyhow!(
+            "anthropic {}: {}",
+            status,
+            text.chars().take(500).collect::<String>()
+        ));
     }
     let j: Value = res.json().await.map_err(|e| anyhow!("anthropic parse: {e}"))?;
     Ok(j.get("data")
@@ -53,10 +57,8 @@ fn request(
     body: &Value,
     beta: Option<&str>,
 ) -> reqwest::RequestBuilder {
-    let mut req = client
-        .post(ENDPOINT)
-        .header("x-api-key", api_key)
-        .header("anthropic-version", VERSION);
+    let mut req =
+        client.post(ENDPOINT).header("x-api-key", api_key).header("anthropic-version", VERSION);
     if let Some(beta) = beta {
         req = req.header("anthropic-beta", beta);
     }
@@ -133,8 +135,11 @@ pub async fn post_stream(
                     let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                     ensure(&mut blocks, idx);
                     let cb = ev.get("content_block");
-                    blocks[idx].kind =
-                        cb.and_then(|c| c.get("type")).and_then(Value::as_str).unwrap_or("text").to_string();
+                    blocks[idx].kind = cb
+                        .and_then(|c| c.get("type"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("text")
+                        .to_string();
                     if let Some(id) = cb.and_then(|c| c.get("id")).and_then(Value::as_str) {
                         blocks[idx].id = id.to_string();
                     }

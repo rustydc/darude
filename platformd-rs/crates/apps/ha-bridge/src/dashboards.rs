@@ -78,11 +78,7 @@ pub fn find_view(views: &[Value], view: &str) -> Result<usize, String> {
 /// `create` makes a missing cards array (for inserts); a lookup on a
 /// sections view with section -1 is refused with a pointer at the
 /// sections, so an agent's next call can be right.
-fn cards_slot(
-    view: &mut Value,
-    section: i32,
-    create: bool,
-) -> Result<&mut Vec<Value>, String> {
+fn cards_slot(view: &mut Value, section: i32, create: bool) -> Result<&mut Vec<Value>, String> {
     if section < 0 {
         let has_sections = view.get("sections").and_then(Value::as_array).is_some();
         if view.get("cards").is_none() {
@@ -395,7 +391,9 @@ pub fn snapshot_stem(url_path: &str) -> Result<String, String> {
     if url_path.is_empty() {
         return Ok("_default".into());
     }
-    if url_path.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
+    if url_path
+        .bytes()
+        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-' || b == b'_')
     {
         Ok(url_path.to_string())
     } else {
@@ -590,8 +588,8 @@ impl DashStore {
         expected_hash: &str,
         force: bool,
     ) -> Result<String, capnp::Error> {
-        let config: Value = serde_json::from_str(config_json)
-            .map_err(|e| efail("configJson", e.to_string()))?;
+        let config: Value =
+            serde_json::from_str(config_json).map_err(|e| efail("configJson", e.to_string()))?;
         let live = self.guard(url_path, expected_hash).await?;
         if live.is_none() && !force {
             return Err(capnp::Error::failed(format!(
@@ -699,8 +697,7 @@ mod tests {
         let at = add_card(&mut cfg, "home", -1, json!({"type": "markdown"}), 0).unwrap();
         assert_eq!(at, 0);
         assert_eq!(count_cards(&cfg), 5);
-        update_card(&mut cfg, "home", -1, 0, json!({"type": "markdown", "content": "hi"}))
-            .unwrap();
+        update_card(&mut cfg, "home", -1, 0, json!({"type": "markdown", "content": "hi"})).unwrap();
         assert_eq!(cfg["views"][0]["cards"][0]["content"], "hi");
         remove_card(&mut cfg, "home", -1, 0).unwrap();
         assert_eq!(count_cards(&cfg), 4);
@@ -755,22 +752,16 @@ mod tests {
         assert!(validate_config(&classic(), None, false).is_ok());
         assert!(validate_config(&sectioned(), None, false).is_ok());
         // Strategy-only config (a UI strategy dashboard) is valid.
-        assert!(validate_config(
-            &json!({"strategy": {"type": "original-states"}}),
-            None,
-            false
-        )
-        .is_ok());
+        assert!(
+            validate_config(&json!({"strategy": {"type": "original-states"}}), None, false).is_ok()
+        );
         assert!(validate_config(&json!([]), None, false).is_err());
         assert!(validate_config(&json!({}), None, false).is_err());
         assert!(validate_config(&json!({"views": "x"}), None, false).is_err());
         assert!(validate_config(&json!({"views": ["x"]}), None, false).is_err());
-        let err = validate_config(
-            &json!({"views": [{"cards": [{"entity": "light.x"}]}]}),
-            None,
-            false,
-        )
-        .unwrap_err();
+        let err =
+            validate_config(&json!({"views": [{"cards": [{"entity": "light.x"}]}]}), None, false)
+                .unwrap_err();
         assert!(err.contains("views[0].cards[0]"), "{err}");
     }
 
@@ -802,10 +793,7 @@ mod tests {
         assert_eq!(views[0]["path"], "home");
         assert_eq!(views[0]["cardCount"], 2);
         assert_eq!(views[0]["cardTypes"], json!(["light", "entities"]));
-        assert_eq!(
-            views[0]["entities"],
-            json!(["light.kitchen", "sensor.temp", "sensor.hum"])
-        );
+        assert_eq!(views[0]["entities"], json!(["light.kitchen", "sensor.temp", "sensor.hum"]));
         // No card bodies anywhere in the summary.
         assert!(!s.to_string().contains("Humidity"));
 

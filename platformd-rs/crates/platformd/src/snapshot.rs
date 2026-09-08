@@ -95,12 +95,7 @@ impl SupervisorSnapshot {
     /// Find the instance whose `route_host` matches; used by the
     /// subdomain HTTP dispatcher.
     pub fn lookup_route_host(&self, host: &str) -> Option<SnapshotEntry> {
-        self.inner
-            .read()
-            .unwrap()
-            .values()
-            .find(|e| e.route_host.as_deref() == Some(host))
-            .cloned()
+        self.inner.read().unwrap().values().find(|e| e.route_host.as_deref() == Some(host)).cloned()
     }
 }
 

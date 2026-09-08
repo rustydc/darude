@@ -186,8 +186,9 @@ fn method_struct_schema(
         // CGR, falling back to the caretaker interface's (whose closure
         // includes superinterfaces + nested return types).
         if cache.loader().get_node(interface_id).is_none() {
-            let bytes = darude_wire::schema_for_interface_id(interface_id)
-                .or_else(|| darude_wire::schema_for_interface(caretaker_interface).map(|(_, b)| b))?;
+            let bytes = darude_wire::schema_for_interface_id(interface_id).or_else(|| {
+                darude_wire::schema_for_interface(caretaker_interface).map(|(_, b)| b)
+            })?;
             cache.load(bytes).ok()?;
         }
         let info = cache.interface(interface_id).ok()?;
@@ -233,9 +234,8 @@ fn field_interface_id(field: Field) -> Option<u64> {
 fn policy_to_db(
     p: darude_wire::persistent_capnp::wakeup_policy::Reader<'_>,
 ) -> Result<(&'static str, Option<i64>), Error> {
-    let kind = p
-        .get_kind()
-        .map_err(|_| Error::failed("save: unknown wakeup policy kind".into()))?;
+    let kind =
+        p.get_kind().map_err(|_| Error::failed("save: unknown wakeup policy kind".into()))?;
     Ok(kind_to_db(kind, p.get_interval_ms()))
 }
 
@@ -333,9 +333,7 @@ pub struct GenericCaretaker {
 
 impl GenericCaretaker {
     pub fn into_client_hook(self) -> Box<dyn ClientHook> {
-        Box::new(GenericCaretakerHook {
-            inner: Rc::new(self),
-        })
+        Box::new(GenericCaretakerHook { inner: Rc::new(self) })
     }
 }
 
@@ -395,11 +393,7 @@ impl GenericCaretakerHook {
             subject: self.inner.subject_id.clone(),
             interface: self.inner.interface.clone(),
             method: method_id,
-            phase: if ok {
-                exercise::Phase::Ok
-            } else {
-                exercise::Phase::Failed
-            },
+            phase: if ok { exercise::Phase::Ok } else { exercise::Phase::Failed },
             error,
             started_ms,
             ended_ms,
@@ -496,19 +490,11 @@ impl GenericCaretakerHook {
                 Err(e) => return Promise::err(e),
             }
         };
-        match self
-            .inner
-            .broker
-            .forget_sturdy_ref(&token, &self.inner.subject_id)
-        {
+        match self.inner.broker.forget_sturdy_ref(&token, &self.inner.subject_id) {
             Ok(_) => {
                 // Also drop the holder<->token registry row (idempotent), so
                 // a forgotten cap isn't re-vended at the next handshake.
-                if let Err(e) = self
-                    .inner
-                    .broker
-                    .delete_saved_cap(&self.inner.subject_id, &token)
-                {
+                if let Err(e) = self.inner.broker.delete_saved_cap(&self.inner.subject_id, &token) {
                     return Promise::err(Error::failed(format!("forget: delete_saved_cap: {e}")));
                 }
                 Promise::ok(())
@@ -556,23 +542,18 @@ impl GenericCaretakerHook {
                     // objectId).
                     let key = r.get_object_id()?.to_vec();
                     let policy = r.get_policy()?;
-                    let kind = policy.get_kind().map_err(|_| {
-                        Error::failed("captured save: unknown policy kind".into())
-                    })?;
+                    let kind = policy
+                        .get_kind()
+                        .map_err(|_| Error::failed("captured save: unknown policy kind".into()))?;
                     // The provider's suggested display name for this
                     // sub-object (advisory; empty if it offered none).
-                    let name = r
-                        .get_name()
-                        .ok()
-                        .and_then(|t| t.to_str().ok())
-                        .unwrap_or("")
-                        .to_string();
+                    let name =
+                        r.get_name().ok().and_then(|t| t.to_str().ok()).unwrap_or("").to_string();
                     (key, kind, policy.get_interval_ms(), name)
                 }
             };
             let (kind, interval) = kind_to_db(kind_enum, interval_ms);
-            let object_id_b64 =
-                base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&key_bytes);
+            let object_id_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(&key_bytes);
             // Who HOSTS the captured cap (the grain restore dials, and the
             // token's owner) is the vat the raw hook actually points into,
             // tracked across nested crossings; who HOLDS it (the saved_caps
@@ -638,9 +619,7 @@ impl GenericCaretakerHook {
         use darude_wire::cap_v1_capnp::cap::{describe_results, Source};
         let desc = match self.inner.broker.grant_desc(&self.inner.capability_id) {
             Ok(Some(d)) => d,
-            Ok(None) => {
-                return Promise::err(Error::failed("describe: grant row not found".into()))
-            }
+            Ok(None) => return Promise::err(Error::failed("describe: grant row not found".into())),
             Err(e) => return Promise::err(Error::failed(format!("describe: {e}"))),
         };
         // The caretaker's own interface is the authority for a live
@@ -652,8 +631,7 @@ impl GenericCaretakerHook {
         } else {
             desc.interface.clone()
         };
-        let (iface_id, bytes) =
-            darude_wire::schema_for_interface(&iface_name).unwrap_or((0, &[]));
+        let (iface_id, bytes) = darude_wire::schema_for_interface(&iface_name).unwrap_or((0, &[]));
         let label = if !desc.offer_label.is_empty() {
             desc.offer_label.clone()
         } else if !desc.logical.is_empty() {
@@ -1019,11 +997,7 @@ impl GenericCaretakerHook {
         let interface = (cap_interface_id != 0)
             .then(|| {
                 darude_wire::interface_name_for_id(cap_interface_id).or_else(|| {
-                    self.inner
-                        .broker
-                        .claim_name_for_interface_id(cap_interface_id)
-                        .ok()
-                        .flatten()
+                    self.inner.broker.claim_name_for_interface_id(cap_interface_id).ok().flatten()
                 })
             })
             .flatten()
@@ -1044,12 +1018,8 @@ impl GenericCaretakerHook {
         // params cap is the mirror image. Computed before the mint so the
         // row can record the cap's true HOST.
         let (upstream_vat, caller_vat) = match origin {
-            CapOrigin::Provider => {
-                (self.inner.upstream_vat.clone(), self.inner.caller_vat.clone())
-            }
-            CapOrigin::Caller => {
-                (self.inner.caller_vat.clone(), self.inner.upstream_vat.clone())
-            }
+            CapOrigin::Provider => (self.inner.upstream_vat.clone(), self.inner.caller_vat.clone()),
+            CapOrigin::Caller => (self.inner.caller_vat.clone(), self.inner.upstream_vat.clone()),
         };
         let child_id = self
             .inner
@@ -1107,18 +1077,10 @@ impl GenericCaretakerHook {
                     .ok()
                     .map(|p| (p.get_kind().unwrap_or(Kind::Immediate), p.get_interval_ms()))
                     .unwrap_or((Kind::Immediate, 0));
-                let name = reader
-                    .get_name()
-                    .ok()
-                    .and_then(|t| t.to_str().ok())
-                    .unwrap_or("")
-                    .to_string();
-                *cell.borrow_mut() = Some(EagerSave {
-                    key: tok.to_vec(),
-                    policy_kind,
-                    interval_ms,
-                    name,
-                });
+                let name =
+                    reader.get_name().ok().and_then(|t| t.to_str().ok()).unwrap_or("").to_string();
+                *cell.borrow_mut() =
+                    Some(EagerSave { key: tok.to_vec(), policy_kind, interval_ms, name });
                 if let Err(e) = broker.set_restore_key(&row, tok) {
                     tracing::warn!(error = %e, "eager restore key: record failed");
                 }
@@ -1142,10 +1104,7 @@ impl GenericCaretakerHook {
         // Store a ref under the raw cap's identity. This both serves the
         // next crossing of the same cap and keeps `raw` (captured inside
         // the child) alive, so its `get_ptr` key can't be recycled.
-        self.inner
-            .wrap_cache
-            .borrow_mut()
-            .insert(key, child_hook.add_ref());
+        self.inner.wrap_cache.borrow_mut().insert(key, child_hook.add_ref());
         Ok(child_hook)
     }
 
@@ -1176,9 +1135,8 @@ impl GenericCaretakerHook {
         hook: &dyn ClientHook,
         origin: CapOrigin,
     ) -> Result<Option<Box<dyn ClientHook>>, Error> {
-        let Some(passed) = hook
-            .darude_as_any()
-            .and_then(|a| a.downcast_ref::<GenericCaretakerHook>())
+        let Some(passed) =
+            hook.darude_as_any().and_then(|a| a.downcast_ref::<GenericCaretakerHook>())
         else {
             return Ok(None);
         };
@@ -1189,7 +1147,8 @@ impl GenericCaretakerHook {
             CapOrigin::Provider => self.inner.caller_vat.clone(),
         };
         if destination == passed.inner.upstream_vat // returning home
-            || destination == passed.inner.caller_vat // already the holder
+            || destination == passed.inner.caller_vat
+        // already the holder
         {
             return Ok(None);
         }
@@ -1279,10 +1238,7 @@ impl GenericCaretakerHook {
             caller_vat: destination,
         };
         let child_hook = child.into_client_hook();
-        self.inner
-            .delegation_cache
-            .borrow_mut()
-            .insert(key, child_hook.add_ref());
+        self.inner.delegation_cache.borrow_mut().insert(key, child_hook.add_ref());
         Ok(Some(child_hook))
     }
 
@@ -1401,9 +1357,9 @@ impl ClientHook for GenericCaretakerHook {
                 }
                 3 => self.handle_forget(params),
                 4 => self.handle_drop(),
-                _ => Promise::err(Error::unimplemented(format!(
-                    "cap.v1 has no method {method_id}"
-                ))),
+                _ => {
+                    Promise::err(Error::unimplemented(format!("cap.v1 has no method {method_id}")))
+                }
             };
         }
 
@@ -1422,23 +1378,17 @@ impl ClientHook for GenericCaretakerHook {
             // subagent run) looks idle to the hibernation sweep and gets
             // killed mid-await. A non-instance subject (a user session)
             // yields a no-op guard.
-            let _subject_busy = me
-                .inner
-                .provider
-                .starter
-                .note_call_start(&me.inner.subject_id);
+            let _subject_busy = me.inner.provider.starter.note_call_start(&me.inner.subject_id);
             // The membrane only mediates interfaces it can introspect:
             // without the schema we can't tell whether a message carries
             // caps, so we refuse rather than risk forwarding one raw.
             // resolve() opened the session, whose handshake registered
             // the grain's schema, so this resolves for any real grain.
             let iface = me.inner.interface.as_str();
-            let param_schema =
-                method_struct_schema(iface, interface_id, method_id, Side::Params)
-                    .ok_or_else(|| non_introspectable(iface, interface_id, method_id))?;
-            let result_schema =
-                method_struct_schema(iface, interface_id, method_id, Side::Results)
-                    .ok_or_else(|| non_introspectable(iface, interface_id, method_id))?;
+            let param_schema = method_struct_schema(iface, interface_id, method_id, Side::Params)
+                .ok_or_else(|| non_introspectable(iface, interface_id, method_id))?;
+            let result_schema = method_struct_schema(iface, interface_id, method_id, Side::Results)
+                .ok_or_else(|| non_introspectable(iface, interface_id, method_id))?;
 
             // We can't forward `results` straight through and still
             // inspect it afterwards (the box is consumed by the call),
@@ -1479,10 +1429,7 @@ impl ClientHook for GenericCaretakerHook {
             // of the params, taken from the caller's inbound message. Caps are
             // rendered as "«cap»" placeholders, so this is inert.
             let params_json = if capture {
-                params
-                    .get()
-                    .map(|r| capture_json(r, param_schema))
-                    .unwrap_or_default()
+                params.get().map(|r| capture_json(r, param_schema)).unwrap_or_default()
             } else {
                 String::new()
             };
@@ -1552,11 +1499,7 @@ impl ClientHook for GenericCaretakerHook {
             }
             let ended_ms = now_millis();
             let ok = send_result.is_ok();
-            let err_text = send_result
-                .as_ref()
-                .err()
-                .map(|e| e.to_string())
-                .unwrap_or_default();
+            let err_text = send_result.as_ref().err().map(|e| e.to_string()).unwrap_or_default();
             if ok {
                 me.audit(method_id, AuditStatus::Ok, None);
             } else {
@@ -1580,7 +1523,14 @@ impl ClientHook for GenericCaretakerHook {
             // for both outcomes; `wrapped` is the count of caps that crossed,
             // surfaced only as inert placeholders.
             me.spawn_observer_fire(
-                obs, method_id, ok, err_text, started_ms, ended_ms, wrapped, params_json,
+                obs,
+                method_id,
+                ok,
+                err_text,
+                started_ms,
+                ended_ms,
+                wrapped,
+                params_json,
                 results_json,
             );
             let response = match send_result {
@@ -1703,11 +1653,9 @@ fn value_to_redacted_json(v: &darude_runtime::introspect::Value) -> serde_json::
         V::Data(d) => J::String(format!("«data:{} bytes»", d.len())),
         V::Enum(e) => J::String(e.clone()),
         V::List(xs) => J::Array(xs.iter().map(value_to_redacted_json).collect()),
-        V::Struct(fs) => J::Object(
-            fs.iter()
-                .map(|(k, v)| (k.clone(), value_to_redacted_json(v)))
-                .collect(),
-        ),
+        V::Struct(fs) => {
+            J::Object(fs.iter().map(|(k, v)| (k.clone(), value_to_redacted_json(v))).collect())
+        }
         V::Cap(_) => J::String("«cap»".to_string()),
     }
 }
@@ -1797,17 +1745,17 @@ async fn fire_observer(
     starter: Rc<dyn InstanceStarter>,
 ) {
     let db = broker.db();
-    let hook = match super::triggers::restore_for_fire(&token, &db, &broker, sessions, starter).await
-    {
-        Ok(Some(h)) => h,
-        // Dead token (unknown/severed/forgotten) or restore failure: drop
-        // the fire. Observation is best-effort by construction.
-        Ok(None) => return,
-        Err(e) => {
-            tracing::warn!("observer fire: restore failed: {e}");
-            return;
-        }
-    };
+    let hook =
+        match super::triggers::restore_for_fire(&token, &db, &broker, sessions, starter).await {
+            Ok(Some(h)) => h,
+            // Dead token (unknown/severed/forgotten) or restore failure: drop
+            // the fire. Observation is best-effort by construction.
+            Ok(None) => return,
+            Err(e) => {
+                tracing::warn!("observer fire: restore failed: {e}");
+                return;
+            }
+        };
     let client: observer::Client = FromClientHook::new(hook);
     let mut req = client.fire_request();
     let events = req.get().init_events(1);
@@ -1834,7 +1782,8 @@ async fn gate_observer(
     starter: Rc<dyn InstanceStarter>,
 ) -> Result<(), String> {
     let db = broker.db();
-    let hook = match super::triggers::restore_for_fire(token, &db, broker, sessions, starter).await {
+    let hook = match super::triggers::restore_for_fire(token, &db, broker, sessions, starter).await
+    {
         Ok(Some(h)) => h,
         Ok(None) => return Err("observer gate unavailable".into()),
         Err(e) => return Err(format!("observer gate unreachable: {e}")),
@@ -1869,8 +1818,8 @@ mod tests {
     use capnp::capability::FromClientHook;
     use darude_broker::Db;
     use darude_wire::cap_echo_v1_capnp::cap_echo;
-    use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
     use darude_wire::cap_v1_capnp::cap as cap_v1;
+    use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
     use darude_wire::restorable_capnp::recreatable;
 
     /// Adversarial: an Exercise carries no live capability, ever. The fire
@@ -2040,14 +1989,12 @@ mod tests {
         // Both bootstraps in this test are llm.chat.v1-shaped (the provider
         // grain, and the caretaker that wraps it), so import as that type and
         // peel off the hook.
-        let imported: llm_chat_v1::Client =
-            client_rpc.bootstrap(rpc_twoparty_capnp::Side::Server);
+        let imported: llm_chat_v1::Client = client_rpc.bootstrap(rpc_twoparty_capnp::Side::Server);
         tokio::task::spawn_local(client_rpc);
         imported.client.hook
     }
 
-    static LEAK_COUNT: core::sync::atomic::AtomicUsize =
-        core::sync::atomic::AtomicUsize::new(0);
+    static LEAK_COUNT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
     fn install_leak_counter() {
         capnp_rpc::set_membrane_auditor(|_| {
             LEAK_COUNT.fetch_add(1, core::sync::atomic::Ordering::SeqCst);
@@ -2063,18 +2010,14 @@ mod tests {
     fn cross_connection_agent_stream_tools_and_sink_no_leak() {
         use core::sync::atomic::Ordering;
         install_leak_counter();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
             let root = root_cap(&broker);
             let provider_srv: llm_chat_v1::Client = capnp_rpc::new_client(StreamToolCaller);
             let provider_import = connect_vat(provider_srv.into_client_hook());
-            let caretaker =
-                caretaker_over(&broker, &root, "llm.chat.v1", provider_import);
+            let caretaker = caretaker_over(&broker, &root, "llm.chat.v1", provider_import);
             let chat_import = connect_vat(caretaker);
             let agent: llm_chat_v1::Client = FromClientHook::new(chat_import);
 
@@ -2090,9 +2033,7 @@ mod tests {
                 for i in 0..4 {
                     let t: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
                     let mut oc = tools.reborrow().get(i);
-                    oc.set_interface_id(
-                        <llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
-                    );
+                    oc.set_interface_id(<llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID);
                     oc.reborrow().init_cap().set_as_capability(t.into_client_hook());
                 }
             }
@@ -2115,10 +2056,7 @@ mod tests {
     // membrane tripwire substitutes a broken cap and agent() fails.
     #[test]
     fn cross_connection_agent_tool_does_not_leak() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -2130,8 +2068,7 @@ mod tests {
 
             // Caretaker over the remote provider, exported across a 2nd
             // real connection to the "chat" caller.
-            let caretaker =
-                caretaker_over(&broker, &root, "llm.chat.v1", provider_import);
+            let caretaker = caretaker_over(&broker, &root, "llm.chat.v1", provider_import);
             let chat_import = connect_vat(caretaker);
             let agent: llm_chat_v1::Client = FromClientHook::new(chat_import);
 
@@ -2141,9 +2078,7 @@ mod tests {
             {
                 let mut tools = req.get().init_req().init_tools(4);
                 let mut oc = tools.reborrow().get(0);
-                oc.set_interface_id(
-                    <llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
-                );
+                oc.set_interface_id(<llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID);
                 oc.reborrow().init_cap().set_as_capability(raw_tool.into_client_hook());
             }
             let resp = req.send().promise.await;
@@ -2165,10 +2100,7 @@ mod tests {
     #[test]
     fn cross_connection_looped_back_caretaker_param() {
         register_cap_echo();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -2302,10 +2234,7 @@ mod tests {
     fn chat_enforcer_provider_chain_does_not_leak() {
         use capnp_rpc::{rpc_twoparty_capnp, twoparty, RpcSystem};
         use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -2315,19 +2244,16 @@ mod tests {
             // Provider grain -> platformd import -> provider caretaker.
             let provider_srv: llm_chat_v1::Client = capnp_rpc::new_client(ToolCaller);
             let provider_import = connect_vat(provider_srv.into_client_hook());
-            let c_provider =
-                caretaker_over(&broker, &root_prov, "llm.chat.v1", provider_import);
-            let c_provider_client: llm_chat_v1::Client =
-                FromClientHook::new(c_provider);
+            let c_provider = caretaker_over(&broker, &root_prov, "llm.chat.v1", provider_import);
+            let c_provider_client: llm_chat_v1::Client = FromClientHook::new(c_provider);
 
             // Enforcer grain on a bidirectional connection: platformd serves
             // c_provider to it (its `from: provider` requires); it serves its
             // forwarding llm.chat.v1 back to platformd.
             let upstream_slot: Rc<RefCell<Option<llm_chat_v1::Client>>> =
                 Rc::new(RefCell::new(None));
-            let enforcer_srv: llm_chat_v1::Client = capnp_rpc::new_client(ForwardingEnforcer {
-                upstream: upstream_slot.clone(),
-            });
+            let enforcer_srv: llm_chat_v1::Client =
+                capnp_rpc::new_client(ForwardingEnforcer { upstream: upstream_slot.clone() });
             let (pf_io, enf_io) = tokio::io::duplex(1 << 16);
             // platformd side: serves c_provider, imports the enforcer.
             let (pr, pw) = tokio::io::split(pf_io);
@@ -2378,9 +2304,7 @@ mod tests {
             {
                 let mut tools = req.get().init_req().init_tools(4);
                 let mut oc = tools.reborrow().get(0);
-                oc.set_interface_id(
-                    <llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
-                );
+                oc.set_interface_id(<llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID);
                 oc.reborrow().init_cap().set_as_capability(raw_tool.into_client_hook());
             }
             let resp = req.send().promise.await.expect("chain agent() must not fail");
@@ -2402,10 +2326,7 @@ mod tests {
     fn chat_enforcer_provider_stream_chain_does_not_leak() {
         use capnp_rpc::{rpc_twoparty_capnp, twoparty, RpcSystem};
         use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -2414,15 +2335,13 @@ mod tests {
 
             let provider_srv: llm_chat_v1::Client = capnp_rpc::new_client(StreamToolCaller);
             let provider_import = connect_vat(provider_srv.into_client_hook());
-            let c_provider =
-                caretaker_over(&broker, &root_prov, "llm.chat.v1", provider_import);
+            let c_provider = caretaker_over(&broker, &root_prov, "llm.chat.v1", provider_import);
             let c_provider_client: llm_chat_v1::Client = FromClientHook::new(c_provider);
 
             let upstream_slot: Rc<RefCell<Option<llm_chat_v1::Client>>> =
                 Rc::new(RefCell::new(None));
-            let enforcer_srv: llm_chat_v1::Client = capnp_rpc::new_client(ForwardingEnforcer {
-                upstream: upstream_slot.clone(),
-            });
+            let enforcer_srv: llm_chat_v1::Client =
+                capnp_rpc::new_client(ForwardingEnforcer { upstream: upstream_slot.clone() });
             let (pf_io, enf_io) = tokio::io::duplex(1 << 16);
             let (pr, pw) = tokio::io::split(pf_io);
             let pf_net = twoparty::VatNetwork::new(
@@ -2473,9 +2392,7 @@ mod tests {
                 let mut rb = req.get().init_req();
                 let mut tools = rb.reborrow().init_tools(4);
                 let mut oc = tools.reborrow().get(0);
-                oc.set_interface_id(
-                    <llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
-                );
+                oc.set_interface_id(<llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID);
                 oc.reborrow().init_cap().set_as_capability(raw_tool.into_client_hook());
             }
             req.get().set_sink(raw_sink);
@@ -2498,10 +2415,7 @@ mod tests {
     // provider's append() fails.
     #[test]
     fn cross_connection_agent_stream_sink_does_not_leak() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -2509,8 +2423,7 @@ mod tests {
 
             let provider_srv: llm_chat_v1::Client = capnp_rpc::new_client(SinkCaller);
             let provider_import = connect_vat(provider_srv.into_client_hook());
-            let caretaker =
-                caretaker_over(&broker, &root, "llm.chat.v1", provider_import);
+            let caretaker = caretaker_over(&broker, &root, "llm.chat.v1", provider_import);
             let chat_import = connect_vat(caretaker);
             let agent: llm_chat_v1::Client = FromClientHook::new(chat_import);
 
@@ -2582,10 +2495,7 @@ mod tests {
     // sitting next to the tools list.
     #[test]
     fn agent_stream_sink_param_is_wrapped() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -2636,10 +2546,7 @@ mod tests {
     fn opaque_cap_tool_param_is_wrapped() {
         // llm.chat.v1 is platform-seeded, so its CGR (incl. OpaqueCap) is
         // introspectable without an explicit register.
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -2658,9 +2565,7 @@ mod tests {
             {
                 let mut tools = req.get().init_req().init_tools(4);
                 let mut oc = tools.reborrow().get(0);
-                oc.set_interface_id(
-                    <llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
-                );
+                oc.set_interface_id(<llm_chat_v1::Client as capnp::traits::HasTypeId>::TYPE_ID);
                 oc.reborrow().init_cap().set_as_capability(raw_tool.into_client_hook());
             }
             req.send().promise.await.unwrap();
@@ -2716,8 +2621,7 @@ mod tests {
             params: cap_echo::PassthruParams,
             mut results: cap_echo::PassthruResults,
         ) -> Promise<(), Error> {
-            let llm: llm_chat_v1::Client =
-                capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_llm());
+            let llm: llm_chat_v1::Client = capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_llm());
             results.get().set_llm(llm);
             Promise::ok(())
         }
@@ -2818,10 +2722,7 @@ mod tests {
     #[test]
     fn branded_cap_handed_to_third_grain_mints_delegation_row() {
         register_cap_echo();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -2890,10 +2791,7 @@ mod tests {
                 .expect("delegation row minted under the passed cap's row");
             assert_eq!(del.subject_id, "code-exec", "subject = where the cap landed");
             assert_eq!(del.display_tag.as_deref(), Some("membrane-pass"));
-            assert_eq!(
-                del.rights_json, r#"["write"]"#,
-                "rights copy verbatim from the passed row"
-            );
+            assert_eq!(del.rights_json, r#"["write"]"#, "rights copy verbatim from the passed row");
             assert!(
                 child_of(&broker, &exec_row).is_none(),
                 "the crossing channel gains no child — the delegation chains under the sharer"
@@ -2943,10 +2841,7 @@ mod tests {
     #[test]
     fn cap_returning_to_its_granter_unwraps_to_the_ancestor_row() {
         register_cap_echo();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -3001,15 +2896,8 @@ mod tests {
             let raw_tool2: llm_chat_v1::Client = FromClientHook::new(tool_ct.add_ref());
             let mut p = exec.passthru_request();
             p.get().set_llm(raw_tool2);
-            let returned: llm_chat_v1::Client = p
-                .send()
-                .promise
-                .await
-                .unwrap()
-                .get()
-                .unwrap()
-                .get_llm()
-                .unwrap();
+            let returned: llm_chat_v1::Client =
+                p.send().promise.await.unwrap().get().unwrap().get_llm().unwrap();
 
             let del = child_of(&broker, &tool_row).expect("outbound delegation row");
             assert_eq!(del.subject_id, "code-exec");
@@ -3035,10 +2923,7 @@ mod tests {
             broker.sever(&del.id, "test").unwrap();
             let mut req2 = returned.chat_request();
             req2.get().init_req().set_model("");
-            req2.send()
-                .promise
-                .await
-                .expect("granter's own cap survives the intermediary's sever");
+            req2.send().promise.await.expect("granter's own cap survives the intermediary's sever");
         });
     }
 
@@ -3077,10 +2962,7 @@ mod tests {
     #[test]
     fn crossing_a_persistent_cap_eagerly_records_its_restore_key() {
         register_cap_echo();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -3153,9 +3035,7 @@ mod tests {
         ) -> Promise<(), Error> {
             let key = capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_object_id()).to_vec();
             if key != b"rebuild:tool" {
-                return Promise::err(Error::failed(format!(
-                    "unknown recreate key: {key:?}"
-                )));
+                return Promise::err(Error::failed(format!("unknown recreate key: {key:?}")));
             }
             let revived: llm_chat_v1::Client = capnp_rpc::new_client(RevivedLlm);
             results.get().init_cap().set_as_capability(revived.into_client_hook());
@@ -3173,18 +3053,15 @@ mod tests {
     // "captured caps die with the provider session" limitation.
     #[test]
     fn keyed_captured_cap_survives_dead_session_via_restore_retry() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
             let root = root_cap(&broker);
 
             // The host grain: a registered v2 grain serving restorable.v1.
-            let data_dir = std::env::temp_dir()
-                .join(format!("darude-retry-{}", uuid::Uuid::new_v4()));
+            let data_dir =
+                std::env::temp_dir().join(format!("darude-retry-{}", uuid::Uuid::new_v4()));
             let pool = Rc::new(SessionPool::new(data_dir));
             crate::rpc::test_grain::register(
                 &pool,
@@ -3234,11 +3111,8 @@ mod tests {
 
             let mut req = llm.chat_request();
             req.get().init_req().set_model("");
-            let resp = req
-                .send()
-                .promise
-                .await
-                .expect("keyed captured cap must survive its dead session");
+            let resp =
+                req.send().promise.await.expect("keyed captured cap must survive its dead session");
             assert_eq!(
                 resp.get().unwrap().get_resp().unwrap().get_text().unwrap().to_str().unwrap(),
                 "revived-reply"
@@ -3409,10 +3283,7 @@ mod tests {
     #[test]
     fn returned_cap_is_wrapped_and_transitively_severable() {
         register_cap_echo();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -3432,8 +3303,8 @@ mod tests {
             let returned: llm_chat_v1::Client = resp.get().unwrap().get_llm().unwrap();
 
             // The returned cap minted a child broker row under `root`.
-            let child = child_of(&broker, &root)
-                .expect("returned cap should mint a child broker row");
+            let child =
+                child_of(&broker, &root).expect("returned cap should mint a child broker row");
 
             // Invoking the returned cap works AND audits under the child.
             let mut creq = returned.chat_request();
@@ -3464,10 +3335,7 @@ mod tests {
     #[test]
     fn returned_cap_list_elements_are_each_wrapped() {
         register_cap_echo();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -3535,10 +3403,7 @@ mod tests {
     #[test]
     fn same_cap_crossing_twice_is_deduped() {
         register_cap_echo();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -3601,10 +3466,7 @@ mod tests {
     // conditional in call().
     #[test]
     fn direct_caretaker_still_saves_in_broker() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -3652,10 +3514,7 @@ mod tests {
 
     #[test]
     fn direct_caretaker_forget_deletes_the_token() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -3747,10 +3606,7 @@ mod tests {
             }
         }
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             use base64::Engine;
@@ -3826,7 +3682,7 @@ mod tests {
         // A provider that saves the cap it RECEIVES (a Source's register())
         // and returns the token as its text result.
         struct SavingEcho;
-            impl cap_echo::Server for SavingEcho {
+        impl cap_echo::Server for SavingEcho {
             fn echo(
                 &mut self,
                 params: cap_echo::EchoParams,
@@ -3846,10 +3702,7 @@ mod tests {
             }
         }
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -3938,14 +3791,19 @@ mod tests {
         // saves the returned callback, returns the token as resp.text —
         // the agent loop's exact shape.
         struct NotifySaver;
-            impl llm_chat_v1::Server for NotifySaver {
+        impl llm_chat_v1::Server for NotifySaver {
             fn agent(
                 &mut self,
                 params: llm_chat_v1::AgentParams,
                 mut results: llm_chat_v1::AgentResults,
             ) -> Promise<(), Error> {
                 let sn: self_notify::Client = capnp_rpc::pry!((|| {
-                    params.get()?.get_req()?.get_tools()?.get(0).get_cap()
+                    params
+                        .get()?
+                        .get_req()?
+                        .get_tools()?
+                        .get(0)
+                        .get_cap()
                         .get_as_capability::<self_notify::Client>()
                 })());
                 Promise::from_future(async move {
@@ -3962,10 +3820,7 @@ mod tests {
             }
         }
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -3991,13 +3846,22 @@ mod tests {
             }
             let resp = req.send().promise.await.expect("nested agent() must succeed");
             let token = resp
-                .get().unwrap().get_resp().unwrap().get_text().unwrap()
-                .to_str().unwrap().to_string();
+                .get()
+                .unwrap()
+                .get_resp()
+                .unwrap()
+                .get_text()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .to_string();
 
             // Host = the ORIGINAL CALLER ("alice"), two crossings deep.
             let row = broker.restore_sturdy_ref_privileged(&token).unwrap().unwrap();
-            assert_eq!(row.provider_id, "alice",
-                "restore must dial the vat that hosts the callback");
+            assert_eq!(
+                row.provider_id, "alice",
+                "restore must dial the vat that hosts the callback"
+            );
             // Holder = the provider's vat (it received + saved the cap).
             let saved = broker.list_saved_caps("grain").unwrap();
             assert_eq!(saved.len(), 1);
@@ -4045,10 +3909,7 @@ mod tests {
             }
         }
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -4071,9 +3932,8 @@ mod tests {
             // save(): captured path — platform mints the token AND flips.
             let pcap: cap_v1::Client = FromClientHook::new(hook.add_ref());
             let resp = pcap.save_request().send().promise.await.unwrap();
-            let token = std::str::from_utf8(resp.get().unwrap().get_token().unwrap())
-                .unwrap()
-                .to_string();
+            let token =
+                std::str::from_utf8(resp.get().unwrap().get_token().unwrap()).unwrap().to_string();
 
             // Fire AFTER save: must route durably. Debounce -> a deferred
             // drain is scheduled; the live hook must not see the fire.
@@ -4091,9 +3951,8 @@ mod tests {
 
             // save() again on the flipped wrapper: idempotent, same token.
             let resp2 = pcap.save_request().send().promise.await.unwrap();
-            let token2 = std::str::from_utf8(resp2.get().unwrap().get_token().unwrap())
-                .unwrap()
-                .to_string();
+            let token2 =
+                std::str::from_utf8(resp2.get().unwrap().get_token().unwrap()).unwrap().to_string();
             assert_eq!(token2, token, "re-save on a flipped wrapper returns the same token");
         });
     }
@@ -4105,10 +3964,7 @@ mod tests {
     #[test]
     fn inbound_cap_param_is_wrapped() {
         register_cap_echo();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
@@ -4137,8 +3993,8 @@ mod tests {
 
             // The inbound llm cap was wrapped: a child row under `root`,
             // and the provider's chat() through it audited under it.
-            let child = child_of(&broker, &root)
-                .expect("inbound cap should mint a child broker row");
+            let child =
+                child_of(&broker, &root).expect("inbound cap should mint a child broker row");
             assert!(
                 audit_count(&broker, &child.id, "llm.chat.v1") >= 1,
                 "provider's call through the passed-in cap must audit under the child"
@@ -4152,10 +4008,7 @@ mod tests {
     #[test]
     fn already_wrapped_inbound_cap_is_not_double_wrapped() {
         register_cap_echo();
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());

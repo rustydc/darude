@@ -31,8 +31,10 @@ use agent_core::ModelInfo;
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::sessions::{serve_grain, GrainProfile, SessionContext, SessionProvides, SlotDecl};
 use darude_runtime::llm_chat_v1;
+use darude_runtime::sessions::{
+    serve_grain, GrainProfile, SessionContext, SessionProvides, SlotDecl,
+};
 
 /// Aggregated catalog + routing table, built once from the upstreams'
 /// listModels and shared grain-wide (model ids and provider labels are
@@ -63,13 +65,9 @@ impl Router {
             .get(model)
             .cloned()
             .unwrap_or_else(|| self.default_label.clone());
-        self.upstreams
-            .get(&label)
-            .or_else(|| self.upstreams.get(&self.default_label))
-            .cloned()
+        self.upstreams.get(&label).or_else(|| self.upstreams.get(&self.default_label)).cloned()
     }
 }
-
 
 impl llm_chat_v1::Server for Router {
     fn list_models(
@@ -225,86 +223,85 @@ fn main() -> Result<()> {
         // user sessions build their Router view from this cache.
         let cached: Rc<RefCell<HashMap<String, llm_chat_v1::Client>>> =
             Rc::new(RefCell::new(HashMap::new()));
-        let factory: darude_runtime::sessions::SessionFactory = Rc::new(move |ctx: SessionContext| {
-            let catalog = catalog.clone();
-            let built_for = built_for.clone();
-            let cached = cached.clone();
-            Box::pin(async move {
-                let mut requires = ctx.requires;
-                // Initial bindings are a PULL (docs/self-discovery.md
-                // step 5): take the platform's `self` handle out FIRST
-                // (it must not be mistaken for a provider below), then
-                // merge the `providers` slot bindings in from
-                // Self.held().
-                if let Some(sc) = requires.take::<darude_runtime::self_::Client>("self") {
-                    requires.pull_from_self(&sc).await;
-                }
-                // Every cap bound under any logical name is a provider,
-                // keyed by its binding label. (The manifest declares one
-                // `providers:` slot; reading every logical keeps a
-                // package that wires distinct singular names working.)
-                // Each platform handshake's set is COMPLETE — replace
-                // the cache, never merge.
-                let logicals: Vec<String> =
-                    requires.logical_names().map(|s| s.to_string()).collect();
-                if !logicals.is_empty() {
-                    let mut fresh: HashMap<String, llm_chat_v1::Client> = HashMap::new();
-                    for logical in &logicals {
-                        for (label, client) in requires.take_all::<llm_chat_v1::Client>(logical) {
-                            // Label collisions (two offers labeled the same)
-                            // get a numeric suffix rather than shadowing.
-                            let mut key = label.clone();
-                            let mut n = 2;
-                            while fresh.contains_key(&key) {
-                                key = format!("{label}-{n}");
-                                n += 1;
-                            }
-                            fresh.insert(key, client);
-                        }
+        let factory: darude_runtime::sessions::SessionFactory =
+            Rc::new(move |ctx: SessionContext| {
+                let catalog = catalog.clone();
+                let built_for = built_for.clone();
+                let cached = cached.clone();
+                Box::pin(async move {
+                    let mut requires = ctx.requires;
+                    // Initial bindings are a PULL (docs/self-discovery.md
+                    // step 5): take the platform's `self` handle out FIRST
+                    // (it must not be mistaken for a provider below), then
+                    // merge the `providers` slot bindings in from
+                    // Self.held().
+                    if let Some(sc) = requires.take::<darude_runtime::self_::Client>("self") {
+                        requires.pull_from_self(&sc).await;
                     }
-                    *cached.borrow_mut() = fresh;
-                }
-                let upstreams: HashMap<String, llm_chat_v1::Client> = cached.borrow().clone();
-                let mut ordered: Vec<String> = upstreams.keys().cloned().collect();
-                ordered.sort(); // deterministic default
-                // ZERO upstreams is a legitimate launch state: with
-                // install-time wiring gone, every provider arrives at
-                // runtime through the powerbox (`providers` slot). Vend
-                // a working session anyway — the catalog is empty and
-                // each chat call fails with a clear "no provider" until
-                // the first offer lands, which re-handshakes this grain
-                // with the new binding set.
-                if upstreams.is_empty() {
-                    tracing::info!("router: no upstreams bound yet — serving an empty catalog");
-                }
+                    // Every cap bound under any logical name is a provider,
+                    // keyed by its binding label. (The manifest declares one
+                    // `providers:` slot; reading every logical keeps a
+                    // package that wires distinct singular names working.)
+                    // Each platform handshake's set is COMPLETE — replace
+                    // the cache, never merge.
+                    let logicals: Vec<String> =
+                        requires.logical_names().map(|s| s.to_string()).collect();
+                    if !logicals.is_empty() {
+                        let mut fresh: HashMap<String, llm_chat_v1::Client> = HashMap::new();
+                        for logical in &logicals {
+                            for (label, client) in requires.take_all::<llm_chat_v1::Client>(logical)
+                            {
+                                // Label collisions (two offers labeled the same)
+                                // get a numeric suffix rather than shadowing.
+                                let mut key = label.clone();
+                                let mut n = 2;
+                                while fresh.contains_key(&key) {
+                                    key = format!("{label}-{n}");
+                                    n += 1;
+                                }
+                                fresh.insert(key, client);
+                            }
+                        }
+                        *cached.borrow_mut() = fresh;
+                    }
+                    let upstreams: HashMap<String, llm_chat_v1::Client> = cached.borrow().clone();
+                    let mut ordered: Vec<String> = upstreams.keys().cloned().collect();
+                    ordered.sort(); // deterministic default
+                                    // ZERO upstreams is a legitimate launch state: with
+                                    // install-time wiring gone, every provider arrives at
+                                    // runtime through the powerbox (`providers` slot). Vend
+                                    // a working session anyway — the catalog is empty and
+                                    // each chat call fails with a clear "no provider" until
+                                    // the first offer lands, which re-handshakes this grain
+                                    // with the new binding set.
+                    if upstreams.is_empty() {
+                        tracing::info!("router: no upstreams bound yet — serving an empty catalog");
+                    }
 
-                // (Re)build the shared catalog when the binding set
-                // changed since the last build.
-                if built_for.borrow().as_deref() != Some(&ordered[..]) {
-                    let cat = build_catalog(&upstreams, &ordered).await;
-                    tracing::info!(
-                        "router: catalog has {} models across {} providers",
-                        cat.models.len(),
-                        ordered.len()
-                    );
-                    *catalog.borrow_mut() = cat;
-                    *built_for.borrow_mut() = Some(ordered.clone());
-                }
+                    // (Re)build the shared catalog when the binding set
+                    // changed since the last build.
+                    if built_for.borrow().as_deref() != Some(&ordered[..]) {
+                        let cat = build_catalog(&upstreams, &ordered).await;
+                        tracing::info!(
+                            "router: catalog has {} models across {} providers",
+                            cat.models.len(),
+                            ordered.len()
+                        );
+                        *catalog.borrow_mut() = cat;
+                        *built_for.borrow_mut() = Some(ordered.clone());
+                    }
 
-                let default_label = std::env::var("DARUDE_ROUTER_DEFAULT")
-                    .ok()
-                    .filter(|d| upstreams.contains_key(d))
-                    .or_else(|| ordered.first().cloned())
-                    .unwrap_or_default();
+                    let default_label = std::env::var("DARUDE_ROUTER_DEFAULT")
+                        .ok()
+                        .filter(|d| upstreams.contains_key(d))
+                        .or_else(|| ordered.first().cloned())
+                        .unwrap_or_default();
 
-                let cap: llm_chat_v1::Client = capnp_rpc::new_client(Router {
-                    upstreams,
-                    default_label,
-                    catalog,
-                });
-                Ok(SessionProvides::new().add("llm.chat.v1", cap.into_client_hook()))
-            })
-        });
+                    let cap: llm_chat_v1::Client =
+                        capnp_rpc::new_client(Router { upstreams, default_label, catalog });
+                    Ok(SessionProvides::new().add("llm.chat.v1", cap.into_client_hook()))
+                })
+            });
 
         tracing::info!("router: ready");
         serve_grain(

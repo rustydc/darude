@@ -106,10 +106,9 @@ impl SpawnScope {
         for r in rights {
             match r.strip_prefix("spawn:") {
                 Some("*") => out.star = true,
-                Some(pkg) if !pkg.is_empty()
-                    && !out.packages.iter().any(|p| p == pkg) => {
-                        out.packages.push(pkg.to_string());
-                    }
+                Some(pkg) if !pkg.is_empty() && !out.packages.iter().any(|p| p == pkg) => {
+                    out.packages.push(pkg.to_string());
+                }
                 _ => {}
             }
         }
@@ -142,12 +141,8 @@ impl SpawnScope {
     /// on. Delegation only narrows.
     pub fn intersect(&self, other: &SpawnScope) -> SpawnScope {
         let star = self.star && other.star;
-        let mut packages: Vec<String> = self
-            .packages
-            .iter()
-            .filter(|p| other.admits(p))
-            .cloned()
-            .collect();
+        let mut packages: Vec<String> =
+            self.packages.iter().filter(|p| other.admits(p)).cloned().collect();
         if self.star {
             for p in &other.packages {
                 if !packages.iter().any(|q| q == p) {
@@ -222,17 +217,18 @@ pub fn resolve_subtree_owner(
     let mut cur = instance_id.to_string();
     let mut hops = std::collections::HashSet::new();
     while hops.insert(cur.clone()) {
-        let caps: Vec<(String, String)> = db.with(|c| -> anyhow::Result<Vec<(String, String)>> {
-            let mut stmt = c.prepare(
-                "SELECT id, subject_id FROM capabilities
+        let caps: Vec<(String, String)> =
+            db.with(|c| -> anyhow::Result<Vec<(String, String)>> {
+                let mut stmt = c.prepare(
+                    "SELECT id, subject_id FROM capabilities
                  WHERE object_id = ?1 AND logical = 'owner' AND revoked_at IS NULL
                  ORDER BY created_at DESC",
-            )?;
-            let rows = stmt.query_map(rusqlite::params![cur], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                )?;
+                let rows = stmt.query_map(rusqlite::params![cur], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                })?;
+                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
             })?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })?;
         for (cap_id, subject) in caps {
             // Transitive severs live only in the broker's in-memory
             // chain — revoked_at alone is not the truth.
@@ -269,11 +265,7 @@ pub fn spawn_authorized(
     // package ROW id (the sibling-only default entry) or the
     // manifest-stable APP id (what a manifest-declared `spawn:<id>`
     // names — row ids are per-install uuids a manifest can't know).
-    if scope
-        .packages
-        .iter()
-        .any(|p| p == package_id || (!app_id.is_empty() && p == app_id))
-    {
+    if scope.packages.iter().any(|p| p == package_id || (!app_id.is_empty() && p == app_id)) {
         return Ok(());
     }
     if scope.star {
@@ -311,9 +303,8 @@ pub fn resolve_package_ref(
         return Ok((package_ref.to_string(), m));
     }
     let rows: Vec<(String, String)> = db.with(|c| -> anyhow::Result<Vec<(String, String)>> {
-        let mut stmt = c.prepare(
-            "SELECT id, manifest_json FROM app_packages ORDER BY created_at DESC",
-        )?;
+        let mut stmt =
+            c.prepare("SELECT id, manifest_json FROM app_packages ORDER BY created_at DESC")?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
@@ -376,12 +367,10 @@ fn env_limit(name: &str, default: i64) -> i64 {
 pub fn enforce_spawn_limits(db: &Db, spawner_id: &str) -> anyhow::Result<()> {
     let tree: Vec<(String, Option<String>)> =
         db.with(|c| -> anyhow::Result<Vec<(String, Option<String>)>> {
-            let mut stmt = c.prepare(
-                "SELECT id, parent_id FROM app_instances WHERE deleted_at IS NULL",
-            )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-            })?;
+            let mut stmt =
+                c.prepare("SELECT id, parent_id FROM app_instances WHERE deleted_at IS NULL")?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
     let parent_of: std::collections::HashMap<&str, Option<&str>> =
@@ -411,8 +400,7 @@ pub fn enforce_spawn_limits(db: &Db, spawner_id: &str) -> anyhow::Result<()> {
 
     // Live size of the whole tree this spawner belongs to.
     let max_subtree = env_limit("DARUDE_SPAWN_MAX_SUBTREE", 64);
-    let mut children: std::collections::HashMap<&str, Vec<&str>> =
-        std::collections::HashMap::new();
+    let mut children: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
     for (id, p) in &tree {
         if let Some(p) = p.as_deref() {
             children.entry(p).or_default().push(id.as_str());
@@ -491,7 +479,6 @@ pub(crate) fn caretaker_row_id(hook: &dyn ClientHook) -> Option<String> {
     }
     None
 }
-
 
 /// Validate one spawn-time grant against the broker and the child
 /// grain's manifest, then mint the child's broker row. Returns the
@@ -581,7 +568,9 @@ pub fn mint_spawn_grant(
         // A manifest that still declares the slot (mounts, legacy)
         // keeps the strict pre-boot checks.
         let interface = match child_grain.requires.get(&g.slot) {
-            Some(crate::manifest::Requirement::Interface { interface, rights: req_rights, .. }) => {
+            Some(crate::manifest::Requirement::Interface {
+                interface, rights: req_rights, ..
+            }) => {
                 if crate::rpc::is_platform_synth(interface) {
                     anyhow::bail!(
                         "slot {:?} is platform-synthesized ({interface}); it cannot be \
@@ -800,12 +789,11 @@ impl spawn::Server for SpawnImpl {
                 .flatten();
             if let Some(owner) = owner {
                 let all: Vec<String> = self.db.with(|c| {
-                    let mut stmt = match c
-                        .prepare("SELECT id FROM app_packages ORDER BY created_at ASC")
-                    {
-                        Ok(s) => s,
-                        Err(_) => return Vec::new(),
-                    };
+                    let mut stmt =
+                        match c.prepare("SELECT id FROM app_packages ORDER BY created_at ASC") {
+                            Ok(s) => s,
+                            Err(_) => return Vec::new(),
+                        };
                     stmt.query_map([], |r| r.get::<_, String>(0))
                         .map(|rows| rows.filter_map(|r| r.ok()).collect())
                         .unwrap_or_default()
@@ -814,8 +802,7 @@ impl spawn::Server for SpawnImpl {
                     if ids.iter().any(|p| p == &pkg) {
                         continue;
                     }
-                    let Ok(m) = crate::rpc::offer::read_manifest_for_package(&self.db, &pkg)
-                    else {
+                    let Ok(m) = crate::rpc::offer::read_manifest_for_package(&self.db, &pkg) else {
                         continue;
                     };
                     if m.hidden {
@@ -848,11 +835,7 @@ impl spawn::Server for SpawnImpl {
             .filter_map(|pkg| {
                 let m = crate::rpc::offer::read_manifest_for_package(&self.db, &pkg).ok()?;
                 let g = &m.grain;
-                let grains = g
-                    .api
-                    .clone()
-                    .map(|api| vec![(g.id.clone(), api)])
-                    .unwrap_or_default();
+                let grains = g.api.clone().map(|api| vec![(g.id.clone(), api)]).unwrap_or_default();
                 Some(Row { id: pkg, name: m.name.clone(), version: m.version.clone(), grains })
             })
             .collect();
@@ -912,16 +895,14 @@ async fn do_spawn(
     //    policy), owner blocks (spawner or any ancestor), then the
     //    platform resource limits (depth / subtree / rate).
     let gate = spawn_authorized(&db, &broker, &scope, &spawner_id, &package_id, &app_id)
-        .and_then(|()| {
-            match spawn_block_on_chain(&db, &broker, &spawner_id, &package_id)? {
-                Some(holder) if holder == spawner_id => {
-                    anyhow::bail!("package {package_id} is blocked for this grain (spawn ledger)")
-                }
-                Some(holder) => anyhow::bail!(
-                    "package {package_id} is blocked for ancestor {holder} (spawn ledger)"
-                ),
-                None => Ok(()),
+        .and_then(|()| match spawn_block_on_chain(&db, &broker, &spawner_id, &package_id)? {
+            Some(holder) if holder == spawner_id => {
+                anyhow::bail!("package {package_id} is blocked for this grain (spawn ledger)")
             }
+            Some(holder) => anyhow::bail!(
+                "package {package_id} is blocked for ancestor {holder} (spawn ledger)"
+            ),
+            None => Ok(()),
         })
         .and_then(|()| enforce_spawn_limits(&db, &spawner_id));
     if let Err(e) = gate {
@@ -943,9 +924,7 @@ async fn do_spawn(
         anyhow::bail!("package {package_id} has no grain `{grain_hint}`");
     }
     if grain.api.as_deref() != Some(interface.as_str()) {
-        anyhow::bail!(
-            "package {package_id} does not advertise interface {interface}"
-        );
+        anyhow::bail!("package {package_id} does not advertise interface {interface}");
     }
     let grain_id = grain.id.clone();
 
@@ -1091,14 +1070,9 @@ async fn do_spawn(
     //    so the first method through the cap doesn't pay the
     //    handshake cost. Provisioning is platform work — the child's
     //    PLATFORM CHANNEL, not a session wearing the spawner's name.
-    let entry = sessions
-        .get_or_open_platform(&inst.instance_id, &starter)
-        .await
-        .with_context(|| {
-            format!(
-                "spawned instance {} did not bring up its session listener",
-                inst.instance_id
-            )
+    let entry =
+        sessions.get_or_open_platform(&inst.instance_id, &starter).await.with_context(|| {
+            format!("spawned instance {} did not bring up its session listener", inst.instance_id)
         })?;
     if entry.get(&interface).is_none() {
         return Err(anyhow::anyhow!(
@@ -1171,10 +1145,7 @@ async fn do_spawn(
         interface.clone(),
         starter.clone(),
         sessions.clone(),
-        PrincipalKey {
-            username: spawner_id.clone(),
-            display_name: String::new(),
-        },
+        PrincipalKey { username: spawner_id.clone(), display_name: String::new() },
         Vec::new(),
     );
     let hook = mint_caretaker(&broker, &cap_row, &interface, &spawner_id, &session_id, lp)
@@ -1232,7 +1203,11 @@ mod tests {
             let pkg = crate::install::install_app(&db, &tmp, &dir).unwrap();
             let launched = rt
                 .block_on(crate::install::launch_auto_start_grains(
-                    &db, &broker, &pkg, &data_dir, "owner-user",
+                    &db,
+                    &broker,
+                    &pkg,
+                    &data_dir,
+                    "owner-user",
                 ))
                 .unwrap();
             let inst = launched[0].instance.instance_id.clone();
@@ -1337,22 +1312,16 @@ mod tests {
         &m.grain
     }
 
-    fn row(db: &Db, id: &str) -> (String, String, Option<String>, Option<String>, String, Option<String>) {
+    fn row(
+        db: &Db,
+        id: &str,
+    ) -> (String, String, Option<String>, Option<String>, String, Option<String>) {
         db.with(|c| {
             c.query_row(
                 "SELECT subject_id, object_id, parent_id, logical, rights_json, display_tag
                  FROM capabilities WHERE id = ?1",
                 rusqlite::params![id],
-                |r| {
-                    Ok((
-                        r.get(0)?,
-                        r.get(1)?,
-                        r.get(2)?,
-                        r.get(3)?,
-                        r.get(4)?,
-                        r.get(5)?,
-                    ))
-                },
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
             )
             .unwrap()
         })
@@ -1380,7 +1349,11 @@ mod tests {
         let (subject, object, parent, logical, rights, tag) = row(&f.db, &child_cap);
         assert_eq!(subject, f.child_inst, "child holds the new cap");
         assert_eq!(object, f.enforcer_inst, "points at the same provider as the parent's");
-        assert_eq!(parent.as_deref(), Some(f.chat_llm_cap.as_str()), "chained under the spawner's own cap");
+        assert_eq!(
+            parent.as_deref(),
+            Some(f.chat_llm_cap.as_str()),
+            "chained under the spawner's own cap"
+        );
         assert_eq!(logical.as_deref(), Some("llm"), "fills the child's llm slot");
         assert_eq!(tag.as_deref(), Some("spawn-grant"));
         let rights: Vec<String> = serde_json::from_str(&rights).unwrap();
@@ -1644,7 +1617,8 @@ mod tests {
 
     #[test]
     fn spawn_scope_parses_and_encodes() {
-        let s = SpawnScope::from_rights_json(r#"["spawn:*","spawn:pkg-a","complete","spawn:pkg-a"]"#);
+        let s =
+            SpawnScope::from_rights_json(r#"["spawn:*","spawn:pkg-a","complete","spawn:pkg-a"]"#);
         assert!(s.star);
         assert_eq!(s.packages, vec!["pkg-a"], "deduped, non-spawn entries ignored");
         assert_eq!(s.to_rights(), vec!["spawn:*", "spawn:pkg-a"]);
@@ -1730,8 +1704,7 @@ mod tests {
         assert!(err.to_string().contains("launch policy"), "{err}");
 
         // A launch grant (an admin shared the app) re-admits it.
-        let root =
-            crate::users::ensure_user_root_cap(&f.db, "owner-user").unwrap();
+        let root = crate::users::ensure_user_root_cap(&f.db, "owner-user").unwrap();
         f.broker.grant_launch("owner-user", &f.package_id, &root).unwrap();
         spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id, "").unwrap();
 
@@ -1758,15 +1731,9 @@ mod tests {
         let by_app = SpawnScope { star: false, packages: vec!["llm-enforcer".into()] };
         spawn_authorized(&f.db, &f.broker, &by_app, &f.child_inst, &f.package_id, "llm-enforcer")
             .unwrap();
-        let err = spawn_authorized(
-            &f.db,
-            &f.broker,
-            &by_app,
-            &f.child_inst,
-            &f.package_id,
-            "other-app",
-        )
-        .unwrap_err();
+        let err =
+            spawn_authorized(&f.db, &f.broker, &by_app, &f.child_inst, &f.package_id, "other-app")
+                .unwrap_err();
         assert!(err.to_string().contains("not authorized"), "{err}");
     }
 
@@ -1776,8 +1743,8 @@ mod tests {
         // No users row seeded: the ownership caps point at a user id
         // the users table doesn't know — fail closed.
         let star = SpawnScope { star: true, packages: vec![] };
-        let err =
-            spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id, "").unwrap_err();
+        let err = spawn_authorized(&f.db, &f.broker, &star, &f.child_inst, &f.package_id, "")
+            .unwrap_err();
         assert!(err.to_string().contains("no live owning user"), "{err}");
     }
 
@@ -1895,8 +1862,7 @@ mod tests {
         assert!(err.to_string().contains("subtree limit"), "{err}");
         // Deleting some makes room again — the count is live.
         db.with(|c| {
-            c.execute("UPDATE app_instances SET deleted_at = 1 WHERE id LIKE 'k5%'", [])
-                .unwrap();
+            c.execute("UPDATE app_instances SET deleted_at = 1 WHERE id LIKE 'k5%'", []).unwrap();
         });
         enforce_spawn_limits(&db, "k0").unwrap();
     }
@@ -1904,10 +1870,9 @@ mod tests {
     #[test]
     fn rate_limit_counts_recent_children_only() {
         let db = limits_db();
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+                as i64;
         seed_inst(&db, "root", None, 0);
         // 10 children born just now: at the default 10/min cap.
         for i in 0..10 {

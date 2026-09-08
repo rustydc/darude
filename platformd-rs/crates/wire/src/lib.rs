@@ -124,8 +124,7 @@ pub const ACCEPT_CAP_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/accept-cap.schema.bin"));
 pub const AGENT_NOTES_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/agent-notes-v1.schema.bin"));
-pub const CAP_V1_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/cap-v1.schema.bin"));
+pub const CAP_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cap-v1.schema.bin"));
 pub const CAP_ECHO_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/cap-echo-v1.schema.bin"));
 pub const CHANGE_LISTENER_SCHEMA: &[u8] =
@@ -138,12 +137,10 @@ pub const LLM_CHAT_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/llm-chat-v1.schema.bin"));
 pub const INTROSPECTABLE_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/introspectable.schema.bin"));
-pub const SAVER_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/saver.schema.bin"));
+pub const SAVER_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/saver.schema.bin"));
 pub const SCHEDULE_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/schedule-v1.schema.bin"));
-pub const SHELF_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/shelf.schema.bin"));
+pub const SHELF_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shelf.schema.bin"));
 pub const POWERBOX_REQUEST_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/powerbox-request.schema.bin"));
 pub const USER_NOTIFY_V1_SCHEMA: &[u8] =
@@ -154,10 +151,8 @@ pub const PERSISTENT_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/persistent.schema.bin"));
 pub const RESTORABLE_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/restorable.schema.bin"));
-pub const SPAWN_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/spawn.schema.bin"));
-pub const SUBAGENT_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/subagent.schema.bin"));
+pub const SPAWN_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/spawn.schema.bin"));
+pub const SUBAGENT_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/subagent.schema.bin"));
 pub const TEXT_WRITER_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/text-writer.schema.bin"));
 pub const BYTE_WRITER_SCHEMA: &[u8] =
@@ -166,16 +161,14 @@ pub const TRIGGER_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/trigger-v1.schema.bin"));
 pub const SELF_NOTIFY_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/self-notify-v1.schema.bin"));
-pub const SELF_V1_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/self-v1.schema.bin"));
+pub const SELF_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/self-v1.schema.bin"));
 pub const WEB_FETCH_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web-fetch-v1.schema.bin"));
 pub const WEB_SEARCH_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/web-search-v1.schema.bin"));
 pub const WORKSPACE_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/workspace-v1.schema.bin"));
-pub const FS_V1_SCHEMA: &[u8] =
-    include_bytes!(concat!(env!("OUT_DIR"), "/fs-v1.schema.bin"));
+pub const FS_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/fs-v1.schema.bin"));
 
 // -- Schema registry --------------------------------------------------
 //
@@ -218,10 +211,18 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
             };
         }
         compiled!("accept_cap.v1", accept_cap_capnp::accept_cap::Client, ACCEPT_CAP_SCHEMA);
-        compiled!("agent_notes.v1", agent_notes_v1_capnp::agent_notes::Client, AGENT_NOTES_V1_SCHEMA);
+        compiled!(
+            "agent_notes.v1",
+            agent_notes_v1_capnp::agent_notes::Client,
+            AGENT_NOTES_V1_SCHEMA
+        );
         compiled!("cap.v1", cap_v1_capnp::cap::Client, CAP_V1_SCHEMA);
         compiled!("cap_echo.v1", cap_echo_v1_capnp::cap_echo::Client, CAP_ECHO_V1_SCHEMA);
-        compiled!("change_listener.v1", change_listener_capnp::change_listener::Client, CHANGE_LISTENER_SCHEMA);
+        compiled!(
+            "change_listener.v1",
+            change_listener_capnp::change_listener::Client,
+            CHANGE_LISTENER_SCHEMA
+        );
         compiled!("delegate.v1", delegate_v1_capnp::delegate::Client, DELEGATE_V1_SCHEMA);
         compiled!("llm.chat.v1", llm_chat_v1_capnp::llm_chat_v1::Client, LLM_CHAT_V1_SCHEMA);
         compiled!("saver.v1", saver_capnp::saver::Client, SAVER_SCHEMA);
@@ -231,10 +232,18 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("byte_writer.v1", byte_writer_capnp::byte_writer::Client, BYTE_WRITER_SCHEMA);
         compiled!("trigger.v1", trigger_v1_capnp::trigger::Client, TRIGGER_V1_SCHEMA);
         compiled!("observer.v1", observer_v1_capnp::observer::Client, OBSERVER_V1_SCHEMA);
-        compiled!("self_notify.v1", self_notify_v1_capnp::self_notify::Client, SELF_NOTIFY_V1_SCHEMA);
+        compiled!(
+            "self_notify.v1",
+            self_notify_v1_capnp::self_notify::Client,
+            SELF_NOTIFY_V1_SCHEMA
+        );
         compiled!("self.v1", self_v1_capnp::self_::Client, SELF_V1_SCHEMA);
         compiled!("web.fetch.v1", web_fetch_v1_capnp::web_fetch_v1::Client, WEB_FETCH_V1_SCHEMA);
-        compiled!("web.search.v1", web_search_v1_capnp::web_search_v1::Client, WEB_SEARCH_V1_SCHEMA);
+        compiled!(
+            "web.search.v1",
+            web_search_v1_capnp::web_search_v1::Client,
+            WEB_SEARCH_V1_SCHEMA
+        );
         compiled!("code.exec.v1", code_exec_v1_capnp::code_exec_v1::Client, CODE_EXEC_V1_SCHEMA);
         compiled!("workspace.v1", workspace_v1_capnp::workspace_v1::Client, WORKSPACE_V1_SCHEMA);
         compiled!("subagent.v1", subagent_capnp::subagent_v1::Client, SUBAGENT_SCHEMA);
@@ -251,8 +260,16 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         // authority, NOT platform-synth, so a grain-share flows into
         // Self.held()'s stash and lowers as an agent tool.
         compiled!("fs.v1", fs_v1_capnp::fs_v1::Client, FS_V1_SCHEMA);
-        compiled!("powerbox_request.v1", powerbox_request_capnp::powerbox_request::Client, POWERBOX_REQUEST_SCHEMA);
-        compiled!("user-notify.v1", user_notify_v1_capnp::user_notify_v1::Client, USER_NOTIFY_V1_SCHEMA);
+        compiled!(
+            "powerbox_request.v1",
+            powerbox_request_capnp::powerbox_request::Client,
+            POWERBOX_REQUEST_SCHEMA
+        );
+        compiled!(
+            "user-notify.v1",
+            user_notify_v1_capnp::user_notify_v1::Client,
+            USER_NOTIFY_V1_SCHEMA
+        );
         m
     })
 }
@@ -469,10 +486,7 @@ mod tests {
         // to its type id + non-empty CGR so the agent can lower it.
         let (type_id, schema) = schema_for_interface("web.fetch.v1").expect("registered");
         use capnp::traits::HasTypeId;
-        assert_eq!(
-            type_id,
-            <web_fetch_v1_capnp::web_fetch_v1::Client as HasTypeId>::TYPE_ID
-        );
+        assert_eq!(type_id, <web_fetch_v1_capnp::web_fetch_v1::Client as HasTypeId>::TYPE_ID);
         assert!(!schema.is_empty(), "CGR bytes must ship in the OpaqueCap");
         // Unknown interfaces stay None.
         assert!(schema_for_interface("nope.v1").is_none());

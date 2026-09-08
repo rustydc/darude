@@ -28,7 +28,11 @@ pub async fn list_models(client: &reqwest::Client, api_key: &str) -> Result<Vec<
     if !res.status().is_success() {
         let status = res.status();
         let text = res.text().await.unwrap_or_default();
-        return Err(anyhow!("openrouter {}: {}", status, text.chars().take(500).collect::<String>()));
+        return Err(anyhow!(
+            "openrouter {}: {}",
+            status,
+            text.chars().take(500).collect::<String>()
+        ));
     }
     let j: Value = res.json().await.map_err(|e| anyhow!("openrouter parse: {e}"))?;
     Ok(j.get("data")

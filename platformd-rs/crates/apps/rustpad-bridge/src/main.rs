@@ -113,10 +113,7 @@ struct CursorData {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum ClientMsg {
-    Edit {
-        revision: usize,
-        operation: OperationSeq,
-    },
+    Edit { revision: usize, operation: OperationSeq },
     SetLanguage(String),
     ClientInfo(UserInfo),
     CursorData(CursorData),
@@ -125,19 +122,10 @@ enum ClientMsg {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 enum ServerMsg {
     Identity(u64),
-    History {
-        start: usize,
-        operations: Vec<UserOperation>,
-    },
+    History { start: usize, operations: Vec<UserOperation> },
     Language(String),
-    UserInfo {
-        id: u64,
-        info: Option<UserInfo>,
-    },
-    UserCursor {
-        id: u64,
-        data: CursorData,
-    },
+    UserInfo { id: u64, info: Option<UserInfo> },
+    UserCursor { id: u64, data: CursorData },
 }
 
 // =============================================================
@@ -253,7 +241,9 @@ impl PadSession {
         let (ws, _) =
             tokio::time::timeout(WS_CONNECT_TIMEOUT, tokio_tungstenite::connect_async(&url))
                 .await
-                .map_err(|_| anyhow!("rustpad-server connect timeout after {WS_CONNECT_TIMEOUT:?}"))?
+                .map_err(|_| {
+                    anyhow!("rustpad-server connect timeout after {WS_CONNECT_TIMEOUT:?}")
+                })?
                 .with_context(|| format!("connect ws {url}"))?;
         let (tx, rx) = ws.split();
 
@@ -324,7 +314,9 @@ impl PadSession {
                 Ok(Some(Ok(_))) => continue, // ping/pong/etc
                 Ok(Some(Err(e))) => return Err(anyhow!("ws read: {e}")),
                 Ok(None) => bail!("ws closed before Identity"),
-                Err(_) => bail!("rustpad-server did not send Identity within {WS_CONNECT_TIMEOUT:?}"),
+                Err(_) => {
+                    bail!("rustpad-server did not send Identity within {WS_CONNECT_TIMEOUT:?}")
+                }
             };
             let Ok(msg) = serde_json::from_str::<ServerMsg>(text_as_str(&frame)) else { continue };
             match msg {
@@ -647,28 +639,21 @@ fn apply_history(
     // happen in practice (server replays from current), but bail
     // gracefully.
     if start > state.doc.revision {
-        bail!(
-            "history gap: start={start} but our revision={}",
-            state.doc.revision
-        );
+        bail!("history gap: start={start} but our revision={}", state.doc.revision);
     }
     // ops at index >= state.doc.revision are new to us.
     let skip = state.doc.revision.saturating_sub(start);
     for entry in operations.iter().skip(skip) {
         let op = &entry.operation;
-        let new_text = op
-            .apply(state.text_snapshot())
-            .map_err(|e| anyhow!("apply op to mirror: {e}"))?;
+        let new_text =
+            op.apply(state.text_snapshot()).map_err(|e| anyhow!("apply op to mirror: {e}"))?;
         // Transform our cursor + selection if this is someone else's op.
         let is_ours = my_id.map(|m| m == entry.id).unwrap_or(false);
         if !is_ours {
             let cur = state.cursor;
             state.cursor = transform_position(op, cur, true);
             let (a, b) = state.selection;
-            state.selection = (
-                transform_position(op, a, false),
-                transform_position(op, b, true),
-            );
+            state.selection = (transform_position(op, a, false), transform_position(op, b, true));
         }
         state.doc.text = new_text;
         state.doc.revision += 1;
@@ -851,10 +836,7 @@ fn byte_to_char(text: &str, byte_offset: usize) -> u32 {
 }
 
 fn char_to_byte(text: &str, char_offset: u32) -> usize {
-    text.char_indices()
-        .nth(char_offset as usize)
-        .map(|(b, _)| b)
-        .unwrap_or(text.len())
+    text.char_indices().nth(char_offset as usize).map(|(b, _)| b).unwrap_or(text.len())
 }
 
 #[derive(Debug, Clone)]
@@ -1214,9 +1196,7 @@ impl rustpad_v1::Server for RustpadCap {
         };
         let found = {
             let s = self.session.inner.state.borrow();
-            find_all(&s.doc.text, &s.doc.line_starts, &re, from_byte, 1)
-                .into_iter()
-                .next()
+            find_all(&s.doc.text, &s.doc.line_starts, &re, from_byte, 1).into_iter().next()
         };
         let session = self.session.clone();
         let _ = cursor;
@@ -1224,7 +1204,8 @@ impl rustpad_v1::Server for RustpadCap {
             match found {
                 Some(m) => {
                     // Select the match: cursor at match end, selection over match.
-                    let _ = session.set_selection(m.offset as u64, (m.offset + m.length) as u64).await;
+                    let _ =
+                        session.set_selection(m.offset as u64, (m.offset + m.length) as u64).await;
                     let mut r = results.get();
                     r.set_found(true);
                     let mut mb = r.init_match();
@@ -1356,9 +1337,8 @@ impl rustpad_v1::Server for RustpadCap {
         // the first poll fires only on a real change — not on "the pad
         // has text". The cap's mirror is in lockstep with the server, so
         // hashing it matches what the poller reads over /api/text.
-        let scope = WatchScope {
-            text_hash: text_hash(&self.session.inner.state.borrow().doc.text),
-        };
+        let scope =
+            WatchScope { text_hash: text_hash(&self.session.inner.state.borrow().doc.text) };
         let watches = self.watches.clone();
         Promise::from_future(async move {
             // register() saves the captured Trigger -> a durable token (the
@@ -1471,7 +1451,12 @@ async fn run_listen(
         }
         let cur = session.inner.state.borrow().doc.revision;
         if cur > last_revision {
-            let description = format!("revision {} → {} ({} chars)", last_revision, cur, session.inner.state.borrow().doc.char_len());
+            let description = format!(
+                "revision {} → {} ({} chars)",
+                last_revision,
+                cur,
+                session.inner.state.borrow().doc.char_len()
+            );
             last_revision = cur;
             let mut req = listener.changed_request();
             req.get().set_description(&description);
@@ -1543,9 +1528,7 @@ fn main() -> Result<()> {
                     // Re-arm persisted watches: re-derive each saved
                     // token's durable Trigger via Self.restore (the
                     // pushed `restored` re-vend is retired).
-                    if let Some(sc) =
-                        ctx.requires.take::<darude_runtime::self_::Client>("self")
-                    {
+                    if let Some(sc) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
                         watches.rearm_from_self(&sc).await;
                     }
 
@@ -1555,13 +1538,12 @@ fn main() -> Result<()> {
                         .map_err(|e| anyhow!("open session: {e}"))?;
                     let cap = RustpadCap::new(session, watches.clone(), can_write);
                     let client: rustpad_v1::Client = capnp_rpc::new_client(cap);
-                    Ok(SessionProvides::new()
-                        .add_with_schema(
-                            "rustpad.v1",
-                            client.into_client_hook(),
-                            <rustpad_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
-                            RUSTPAD_V1_SCHEMA.to_vec(),
-                        ))
+                    Ok(SessionProvides::new().add_with_schema(
+                        "rustpad.v1",
+                        client.into_client_hook(),
+                        <rustpad_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                        RUSTPAD_V1_SCHEMA.to_vec(),
+                    ))
                 })
             })
         };
@@ -1599,4 +1581,3 @@ mod tests {
         assert_ne!(text_hash("héllo"), text_hash("hello"));
     }
 }
-

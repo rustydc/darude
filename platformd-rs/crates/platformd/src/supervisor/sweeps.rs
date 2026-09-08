@@ -40,9 +40,8 @@ impl Supervisor {
         // vended INTO a session (e.g. a detached subagent's `done`
         // Trigger param) die with it, so we don't cut them out from
         // under a grain mid-task.
-        let dropped = self
-            .sessions
-            .evict_idle_user_sessions_unless(Self::USER_SESSION_MAX_IDLE, |gid| {
+        let dropped =
+            self.sessions.evict_idle_user_sessions_unless(Self::USER_SESSION_MAX_IDLE, |gid| {
                 self.state.borrow().get(gid).is_some_and(|s| {
                     *s.active_calls.borrow() > 0
                         || now.duration_since(*s.last_seen_at.borrow())
@@ -55,12 +54,7 @@ impl Supervisor {
         // Snapshot states up front to avoid holding the borrow
         // across the kill syscall (and to dodge mutation during
         // iteration).
-        let snapshot: Vec<Rc<InstanceState>> = self
-            .state
-            .borrow()
-            .values()
-            .cloned()
-            .collect();
+        let snapshot: Vec<Rc<InstanceState>> = self.state.borrow().values().cloned().collect();
         for s in snapshot {
             // Escalation path: Stopping + deadline expired + still
             // alive → SIGKILL. Done first so a wedged SIGTERM gets
@@ -96,8 +90,7 @@ impl Supervisor {
                         s.log.marker("SIGKILL (SIGTERM ignored past grace)");
                         // Bump the deadline so we don't spam SIGKILL
                         // every tick if the kernel takes a moment.
-                        *s.kill_deadline.borrow_mut() =
-                            Some(now + Duration::from_secs(5));
+                        *s.kill_deadline.borrow_mut() = Some(now + Duration::from_secs(5));
                     }
                 }
                 continue;
@@ -204,8 +197,7 @@ impl Supervisor {
             // COALESCED pending, not the row's stale payload — route it
             // through drain_durable. Everything else is an ordinary
             // scheduled call.
-            let fired = if row.method.as_deref()
-                == Some(crate::rpc::triggers::DURABLE_DRAIN_METHOD)
+            let fired = if row.method.as_deref() == Some(crate::rpc::triggers::DURABLE_DRAIN_METHOD)
             {
                 crate::rpc::triggers::drain_durable(
                     &row.owner_subject,
@@ -275,10 +267,7 @@ fn decode_trigger_payload(bytes: Option<&[u8]>) -> darude_runtime::introspect::V
     let Some(bytes) = bytes else {
         return darude_runtime::introspect::Value::Null;
     };
-    let reader = match capnp::serialize::read_message(
-        bytes,
-        capnp::message::ReaderOptions::new(),
-    ) {
+    let reader = match capnp::serialize::read_message(bytes, capnp::message::ReaderOptions::new()) {
         Ok(r) => r,
         Err(e) => {
             tracing::warn!("schedule: payload decode (read_message): {e}");

@@ -246,11 +246,8 @@ impl ProcessManager {
 
     /// Spawn a process and register its handle. Returns the new id.
     pub fn launch(&self, spec: LaunchSpec) -> Result<String> {
-        let argv: Vec<String> = if spec.argv.is_empty() {
-            vec![self.default_shell.clone()]
-        } else {
-            spec.argv.clone()
-        };
+        let argv: Vec<String> =
+            if spec.argv.is_empty() { vec![self.default_shell.clone()] } else { spec.argv.clone() };
         let cwd = spec
             .cwd
             .clone()
@@ -267,7 +264,10 @@ impl ProcessManager {
         let spool = match std::fs::File::create(&spool_path) {
             Ok(f) => Some(f),
             Err(e) => {
-                tracing::warn!("spool {}: {e}; output pull disabled for {id}", spool_path.display());
+                tracing::warn!(
+                    "spool {}: {e}; output pull disabled for {id}",
+                    spool_path.display()
+                );
                 None
             }
         };
@@ -399,7 +399,9 @@ impl ProcessManager {
     pub async fn write(&self, id: &str, data: &[u8]) -> Result<()> {
         let h = self.get(id).ok_or_else(|| anyhow!("no such process: {id}"))?;
         match &h.stdin {
-            Stdin::Pty(master) => write_fd(master, data).await.map_err(|e| anyhow!("write pty: {e}")),
+            Stdin::Pty(master) => {
+                write_fd(master, data).await.map_err(|e| anyhow!("write pty: {e}"))
+            }
             Stdin::Pipe(pipe) => {
                 let mut g = pipe.lock().await;
                 match g.as_mut() {
@@ -588,7 +590,11 @@ where
 
 /// Drain a PTY master fd into the shared buffer + tail. A read returning
 /// EIO means the child closed the slave (it exited) — treat as EOF.
-fn spawn_pty_reader(master: Arc<AsyncFd<OwnedFd>>, tx: broadcast::Sender<Bytes>, buffered: Arc<Mutex<Buffered>>) {
+fn spawn_pty_reader(
+    master: Arc<AsyncFd<OwnedFd>>,
+    tx: broadcast::Sender<Bytes>,
+    buffered: Arc<Mutex<Buffered>>,
+) {
     tokio::spawn(async move {
         let mut buf = [0u8; 8192];
         loop {
@@ -769,9 +775,7 @@ mod tests {
     #[tokio::test]
     async fn attach_replays_then_tails_output() {
         let mgr = ProcessManager::new(std::env::temp_dir());
-        let id = mgr
-            .launch(spec(&["sh", "-c", "echo first; sleep 0.3; echo second"]))
-            .unwrap();
+        let id = mgr.launch(spec(&["sh", "-c", "echo first; sleep 0.3; echo second"])).unwrap();
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         let mut stream = mgr.subscribe(&id).unwrap();
         let backlog = String::from_utf8_lossy(&stream.backlog);

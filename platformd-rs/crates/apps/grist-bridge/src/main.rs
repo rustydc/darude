@@ -47,9 +47,9 @@ pub mod grist_v1_capnp {
 use grist_v1_capnp::grist_v1;
 const GRIST_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/grist-v1.schema.bin"));
 use darude_runtime::introspect::{self, InterfaceInfo, SchemaCache, Value};
-use darude_runtime::tool_names::{interface_label, HandleAllocator};
 use darude_runtime::json_value::{json_to_value, value_to_json};
 use darude_runtime::sessions::{SessionContext, SessionProvides};
+use darude_runtime::tool_names::{interface_label, HandleAllocator};
 use darude_runtime::watch::{Hit, WatchSet};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value as Json};
@@ -107,12 +107,7 @@ struct StashedTool {
 impl Inner {
     fn new(doc_id: String) -> Result<Self> {
         let http = reqwest::Client::builder().no_proxy().build()?;
-        Ok(Self {
-            http,
-            doc_id,
-            stash: RefCell::new(Vec::new()),
-            registry: RefCell::new(None),
-        })
+        Ok(Self { http, doc_id, stash: RefCell::new(Vec::new()), registry: RefCell::new(None) })
     }
 
     /// Replace the tool stash with a fresh projection of held authority,
@@ -165,13 +160,19 @@ impl Inner {
                 Err(anyhow!("no schema for interface {:#x}", t.interface_id))
             };
             if let Err(e) = loaded {
-                tracing::warn!(iface = format!("{:#x}", t.interface_id), "grist-bridge: load tool schema: {e}");
+                tracing::warn!(
+                    iface = format!("{:#x}", t.interface_id),
+                    "grist-bridge: load tool schema: {e}"
+                );
                 continue;
             }
             let iface = match cache.interface(t.interface_id) {
                 Ok(i) => i,
                 Err(e) => {
-                    tracing::warn!(iface = format!("{:#x}", t.interface_id), "grist-bridge: introspect tool: {e}");
+                    tracing::warn!(
+                        iface = format!("{:#x}", t.interface_id),
+                        "grist-bridge: introspect tool: {e}"
+                    );
                     continue;
                 }
             };
@@ -237,7 +238,6 @@ struct ToolEntry {
     iface: InterfaceInfo,
     hook: Box<dyn ClientHook>,
 }
-
 
 /// PULL-FIRST tool sourcing (docs/self-discovery.md step 5, replacing the
 /// retired `accept_cap.v1` inlet): project the grain's `Self.held()` stash
@@ -357,11 +357,8 @@ impl grist_v1::Server for GristBridge {
                 .map_err(|e| capnp::Error::failed(format!("grist listTables parse: {e}")))?;
             // Filter out Grist's internal tables — they all start
             // with `_grist_` and the agent has no business there.
-            let visible: Vec<&WireTableSummary> = resp
-                .tables
-                .iter()
-                .filter(|t| !t.id.starts_with("_grist_"))
-                .collect();
+            let visible: Vec<&WireTableSummary> =
+                resp.tables.iter().filter(|t| !t.id.starts_with("_grist_")).collect();
             let mut out = results.get().init_tables(visible.len() as u32);
             for (i, t) in visible.iter().enumerate() {
                 out.set(i as u32, t.id.as_str());
@@ -382,10 +379,7 @@ impl grist_v1::Server for GristBridge {
             // Columns + a head row to extract the row count.
             // Grist's REST doesn't expose a dedicated rowCount;
             // we sql-count for it (one query, cheap).
-            let cols_url = format!(
-                "{GRIST_BASE}/api/docs/{}/tables/{table}/columns",
-                inner.doc_id
-            );
+            let cols_url = format!("{GRIST_BASE}/api/docs/{}/tables/{table}/columns", inner.doc_id);
             let cols: WireColumns = inner
                 .http
                 .get(&cols_url)
@@ -453,10 +447,7 @@ impl grist_v1::Server for GristBridge {
         let inner = self.inner.clone();
         let email = self.principal.clone();
         Promise::from_future(async move {
-            let mut url = format!(
-                "{GRIST_BASE}/api/docs/{}/tables/{table}/records",
-                inner.doc_id
-            );
+            let mut url = format!("{GRIST_BASE}/api/docs/{}/tables/{table}/records", inner.doc_id);
             let mut params = Vec::<String>::new();
             if !filter.is_empty() {
                 params.push(format!("filter={}", urlencode(&filter)));
@@ -491,11 +482,7 @@ impl grist_v1::Server for GristBridge {
                 .await
                 .map_err(|e| capnp::Error::failed(format!("grist listRecords parse: {e}")))?;
             let take_start = offset as usize;
-            let visible: Vec<&WireRecord> = resp
-                .records
-                .iter()
-                .skip(take_start)
-                .collect();
+            let visible: Vec<&WireRecord> = resp.records.iter().skip(take_start).collect();
             let mut out = results.get().init_resp().init_records(visible.len() as u32);
             for (i, r) in visible.iter().enumerate() {
                 let mut dest = out.reborrow().get(i as u32);
@@ -519,7 +506,8 @@ impl grist_v1::Server for GristBridge {
         let req = pry!(pry!(params.get()).get_req());
         let table = pry!(pry!(req.get_table()).to_str()).to_string();
         let recs_reader = pry!(req.get_records());
-        let mut new_records: Vec<serde_json::Value> = Vec::with_capacity(recs_reader.len() as usize);
+        let mut new_records: Vec<serde_json::Value> =
+            Vec::with_capacity(recs_reader.len() as usize);
         for i in 0..recs_reader.len() {
             let rec = recs_reader.get(i);
             let fields_reader = pry!(rec.get_fields());
@@ -543,10 +531,7 @@ impl grist_v1::Server for GristBridge {
         let inner = self.inner.clone();
         let email = self.principal.clone();
         Promise::from_future(async move {
-            let url = format!(
-                "{GRIST_BASE}/api/docs/{}/tables/{table}/records",
-                inner.doc_id
-            );
+            let url = format!("{GRIST_BASE}/api/docs/{}/tables/{table}/records", inner.doc_id);
             let body = serde_json::json!({ "records": new_records });
             let resp: WireRecordsResponse = inner
                 .http
@@ -603,10 +588,7 @@ impl grist_v1::Server for GristBridge {
         let inner = self.inner.clone();
         let email = self.principal.clone();
         Promise::from_future(async move {
-            let url = format!(
-                "{GRIST_BASE}/api/docs/{}/tables/{table}/records",
-                inner.doc_id
-            );
+            let url = format!("{GRIST_BASE}/api/docs/{}/tables/{table}/records", inner.doc_id);
             let body = serde_json::json!({ "records": records });
             inner
                 .http
@@ -740,12 +722,7 @@ impl grist_v1::Server for GristBridge {
                 col_info.insert("formula".into(), formula.into());
                 col_info.insert("isFormula".into(), true.into());
             }
-            let action = serde_json::json!([
-                "AddVisibleColumn",
-                table,
-                id,
-                col_info,
-            ]);
+            let action = serde_json::json!(["AddVisibleColumn", table, id, col_info,]);
             let body = serde_json::json!([action]);
             inner
                 .http
@@ -782,9 +759,7 @@ impl grist_v1::Server for GristBridge {
             // the new id (Grist applies the action list left to
             // right within one envelope).
             let final_col = if !new_id.is_empty() {
-                actions.push(serde_json::json!([
-                    "RenameColumn", table, column, new_id
-                ]));
+                actions.push(serde_json::json!(["RenameColumn", table, column, new_id]));
                 new_id.clone()
             } else {
                 column.clone()
@@ -801,9 +776,7 @@ impl grist_v1::Server for GristBridge {
                 col_info.insert("isFormula".into(), (!new_formula.is_empty()).into());
             }
             if !col_info.is_empty() {
-                actions.push(serde_json::json!([
-                    "ModifyColumn", table, final_col, col_info
-                ]));
+                actions.push(serde_json::json!(["ModifyColumn", table, final_col, col_info]));
             }
             if actions.is_empty() {
                 return Ok(());
@@ -869,9 +842,11 @@ impl grist_v1::Server for GristBridge {
             };
             let arr = match args {
                 serde_json::Value::Array(a) => a,
-                _ => return Promise::err(capnp::Error::failed(
-                    format!("applyActions: action {name} argsJson must be a JSON array")
-                )),
+                _ => {
+                    return Promise::err(capnp::Error::failed(format!(
+                        "applyActions: action {name} argsJson must be a JSON array"
+                    )))
+                }
             };
             let mut action: Vec<serde_json::Value> = Vec::with_capacity(arr.len() + 1);
             action.push(name.into());
@@ -1128,11 +1103,7 @@ async fn dispatch_tool(reg: &ToolRegistry, call: &ToolCall) -> Result<Json> {
         .struct_schema(method.result_type_id)
         .ok_or_else(|| anyhow!("result schema for `{}` not loaded", call.method))?;
 
-    let args = if call.args.is_null() {
-        json!({})
-    } else {
-        call.args.clone()
-    };
+    let args = if call.args.is_null() { json!({}) } else { call.args.clone() };
     let arg_value = build_args(param_schema, &args)?;
     let hook = entry.hook.add_ref();
     let result = introspect::dynamic_call(
@@ -1160,9 +1131,7 @@ fn describe_tools(reg: &ToolRegistry) -> Vec<Json> {
                 .iface
                 .methods
                 .iter()
-                .map(|m| {
-                    json!({ "name": m.name, "params": method_param_names(reg, m) })
-                })
+                .map(|m| json!({ "name": m.name, "params": method_param_names(reg, m) }))
                 .collect();
             json!({
                 "handle": entry.handle,
@@ -1312,9 +1281,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let doc_id = std::env::var("DARUDE_GRIST_DOC_ID").map_err(|_| {
@@ -1383,9 +1350,7 @@ fn main() -> Result<()> {
                     // Re-arm persisted watches: re-derive each saved
                     // token's durable Trigger via Self.restore (the
                     // pushed `restored` re-vend is retired).
-                    if let Some(sc) =
-                        ctx.requires.take::<darude_runtime::self_::Client>("self")
-                    {
+                    if let Some(sc) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
                         watches.rearm_from_self(&sc).await;
                         // (Self.watch is graveyard — slotBound/slotRevoked
                         // diffs arrive through the profile's
@@ -1397,19 +1362,15 @@ fn main() -> Result<()> {
                         sync_tools_from_self(&inner, &sc).await;
                     }
 
-                    let bridge = GristBridge {
-                        inner: inner.clone(),
-                        principal,
-                        watches: watches.clone(),
-                    };
+                    let bridge =
+                        GristBridge { inner: inner.clone(), principal, watches: watches.clone() };
                     let grist: grist_v1::Client = capnp_rpc::new_client(bridge);
-                    Ok(SessionProvides::new()
-                        .add_with_schema(
-                            "grist.v1",
-                            grist.into_client_hook(),
-                            <grist_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
-                            GRIST_V1_SCHEMA.to_vec(),
-                        ))
+                    Ok(SessionProvides::new().add_with_schema(
+                        "grist.v1",
+                        grist.into_client_hook(),
+                        <grist_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                        GRIST_V1_SCHEMA.to_vec(),
+                    ))
                 })
             });
 
@@ -1503,10 +1464,7 @@ mod tests {
     }
 
     fn block_on<F: std::future::Future>(fut: F) -> F::Output {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, fut)
     }
@@ -1566,10 +1524,14 @@ mod tests {
             let tools = describe_tools(&reg);
             let web = tools.iter().find(|t| t["handle"] == "scratch").expect("scratch in catalog");
             assert_eq!(web["iface"], "web.fetch.v1");
-            let fetch = web["methods"].as_array().unwrap().iter()
-                .find(|m| m["name"] == "fetch").expect("fetch method");
-            let params: Vec<&str> = fetch["params"].as_array().unwrap().iter()
-                .filter_map(|p| p.as_str()).collect();
+            let fetch = web["methods"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|m| m["name"] == "fetch")
+                .expect("fetch method");
+            let params: Vec<&str> =
+                fetch["params"].as_array().unwrap().iter().filter_map(|p| p.as_str()).collect();
             assert!(params.contains(&"url"), "fetch params should include url; got {params:?}");
         });
     }
@@ -1622,7 +1584,6 @@ mod tests {
         });
     }
 
-
     #[test]
     fn dispatch_marshals_args_and_results() {
         block_on(async {
@@ -1649,11 +1610,7 @@ mod tests {
     fn unknown_tool_is_an_error() {
         block_on(async {
             let reg = registry_with_stub();
-            let call = ToolCall {
-                handle: "nope".into(),
-                method: "x".into(),
-                args: json!({}),
-            };
+            let call = ToolCall { handle: "nope".into(), method: "x".into(), args: json!({}) };
             let err = dispatch_tool(&reg, &call).await.unwrap_err();
             assert!(err.to_string().contains("not available"), "got: {err}");
         });
@@ -1663,11 +1620,7 @@ mod tests {
     fn unknown_method_is_an_error() {
         block_on(async {
             let reg = registry_with_stub();
-            let call = ToolCall {
-                handle: "web".into(),
-                method: "nope".into(),
-                args: json!({}),
-            };
+            let call = ToolCall { handle: "web".into(), method: "nope".into(), args: json!({}) };
             let err = dispatch_tool(&reg, &call).await.unwrap_err();
             assert!(err.to_string().contains("no method"), "got: {err}");
         });
@@ -1676,8 +1629,8 @@ mod tests {
     #[test]
     fn tool_socket_round_trip() {
         block_on(async {
-            let path = std::env::temp_dir()
-                .join(format!("grist-tool-test-{}.sock", std::process::id()));
+            let path =
+                std::env::temp_dir().join(format!("grist-tool-test-{}.sock", std::process::id()));
             let inner = Rc::new(Inner::new("doc".into()).unwrap());
             *inner.registry.borrow_mut() = Some(Rc::new(registry_with_stub()));
 
@@ -1707,10 +1660,7 @@ mod tests {
             let reply: Json = serde_json::from_str(line.trim()).unwrap();
             assert!(reply.get("error").is_none(), "unexpected error: {reply}");
             assert_eq!(reply["result"]["status"].as_u64(), Some(200));
-            assert_eq!(
-                reply["result"]["body"].as_str(),
-                Some("fetched http://x (max=0)")
-            );
+            assert_eq!(reply["result"]["body"].as_str(), Some("fetched http://x (max=0)"));
 
             let _ = std::fs::remove_file(&path);
         });
@@ -1722,8 +1672,7 @@ mod tests {
             // Inner with no tools captured yet → a clear error, not a hang.
             let inner = Rc::new(Inner::new("doc".into()).unwrap());
             let reply =
-                process_tool_line(&inner, r#"{"handle":"web","method":"fetch","args":{}}"#)
-                    .await;
+                process_tool_line(&inner, r#"{"handle":"web","method":"fetch","args":{}}"#).await;
             assert!(
                 reply["error"].as_str().unwrap_or("").contains("no tools available"),
                 "got: {reply}"
@@ -1765,10 +1714,7 @@ mod tests {
         block_on(async {
             let inner = Rc::new(Inner::new("doc".into()).unwrap());
             let reply = process_tool_line(&inner, "not json").await;
-            assert!(
-                reply["error"].as_str().unwrap_or("").contains("malformed"),
-                "got: {reply}"
-            );
+            assert!(reply["error"].as_str().unwrap_or("").contains("malformed"), "got: {reply}");
         });
     }
 }

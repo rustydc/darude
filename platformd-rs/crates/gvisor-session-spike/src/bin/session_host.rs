@@ -19,13 +19,10 @@ use darude_wire::session_capnp::session_bootstrap;
 use tokio_util::compat::{TokioAsyncReadCompatExt, TokioAsyncWriteCompatExt};
 
 fn main() -> Result<()> {
-    let path = std::env::args()
-        .nth(1)
-        .ok_or_else(|| anyhow!("usage: session-host <socket-path>"))?;
+    let path =
+        std::env::args().nth(1).ok_or_else(|| anyhow!("usage: session-host <socket-path>"))?;
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let stream = tokio::net::UnixStream::connect(&path)

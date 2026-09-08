@@ -53,9 +53,7 @@ use std::time::Duration;
 mod config_ui;
 mod github;
 
-use github::{
-    decode_b64, path_enc, q_enc, ref_query, GhClient, WireRepo, CHANGES_LIMIT,
-};
+use github::{decode_b64, path_enc, q_enc, ref_query, GhClient, WireRepo, CHANGES_LIMIT};
 
 /// How often the durable-watch poller revalidates the events feed while
 /// the grain is awake. Remote + rate-limited (5k/hour per token, shared
@@ -110,9 +108,9 @@ fn map_merge_method(method: &str) -> Result<&'static str, capnp::Error> {
              \"merge\", \"squash\", or \"rebase\""
                 .into(),
         )),
-        other => Err(capnp::Error::failed(format!(
-            "github mergePullRequest: unknown method {other:?}"
-        ))),
+        other => {
+            Err(capnp::Error::failed(format!("github mergePullRequest: unknown method {other:?}")))
+        }
     }
 }
 
@@ -143,9 +141,8 @@ impl forgejo_v1::Server for GithubBridge {
         Promise::from_future(async move {
             // The list endpoint carries only the head sha (no message —
             // getBranch fills that in per branch).
-            let branches: Vec<WireBranchShort> = client
-                .get_json(&format!("/branches?per_page={MAX_PAGE}"), "listBranches")
-                .await?;
+            let branches: Vec<WireBranchShort> =
+                client.get_json(&format!("/branches?per_page={MAX_PAGE}"), "listBranches").await?;
             let mut out = results.get().init_branches(branches.len() as u32);
             for (i, b) in branches.iter().enumerate() {
                 let mut d = out.reborrow().get(i as u32);
@@ -166,9 +163,8 @@ impl forgejo_v1::Server for GithubBridge {
         let name = pry!(pry!(pry!(params.get()).get_name()).to_str()).to_string();
         let client = self.client.clone();
         Promise::from_future(async move {
-            let b: WireBranchFull = client
-                .get_json(&format!("/branches/{}", path_enc(&name)), "getBranch")
-                .await?;
+            let b: WireBranchFull =
+                client.get_json(&format!("/branches/{}", path_enc(&name)), "getBranch").await?;
             let mut d = results.get().init_branch();
             d.set_name(&b.name);
             d.set_commit_id(&b.commit.sha);
@@ -209,9 +205,8 @@ impl forgejo_v1::Server for GithubBridge {
             if content.is_empty() && c.size > 0 && !c.sha.is_empty() {
                 // The contents API omits blobs over 1 MiB (encoding
                 // "none"); the blob endpoint serves up to 100 MiB.
-                let b: WireBlob = client
-                    .get_json(&format!("/git/blobs/{}", c.sha), "getFile blob")
-                    .await?;
+                let b: WireBlob =
+                    client.get_json(&format!("/git/blobs/{}", c.sha), "getFile blob").await?;
                 content = decode_b64(&b.content);
             }
             let mut d = results.get().init_file();
@@ -327,9 +322,7 @@ impl forgejo_v1::Server for GithubBridge {
         let client = self.client.clone();
         Promise::from_future(async move {
             if sha.is_empty() {
-                return Err(capnp::Error::failed(
-                    "github deleteFile: sha is required".into(),
-                ));
+                return Err(capnp::Error::failed("github deleteFile: sha is required".into()));
             }
             let mut body = serde_json::Map::new();
             body.insert("message".into(), message.into());
@@ -377,9 +370,8 @@ impl forgejo_v1::Server for GithubBridge {
             if !path.is_empty() {
                 q.push(format!("path={}", q_enc(&path)));
             }
-            let commits: Vec<WireCommit> = client
-                .get_json(&format!("/commits?{}", q.join("&")), "listCommits")
-                .await?;
+            let commits: Vec<WireCommit> =
+                client.get_json(&format!("/commits?{}", q.join("&")), "listCommits").await?;
             let mut out = results.get().init_commits(commits.len() as u32);
             for (i, c) in commits.iter().enumerate() {
                 let mut d = out.reborrow().get(i as u32);
@@ -425,9 +417,8 @@ impl forgejo_v1::Server for GithubBridge {
                 if !labels.is_empty() {
                     q.push(format!("labels={}", q_enc(&labels)));
                 }
-                let all: Vec<WireIssue> = client
-                    .get_json(&format!("/issues?{}", q.join("&")), "listIssues")
-                    .await?;
+                let all: Vec<WireIssue> =
+                    client.get_json(&format!("/issues?{}", q.join("&")), "listIssues").await?;
                 all.into_iter().filter(|i| i.pull_request.is_none()).collect::<Vec<_>>()
             } else {
                 // Full-text queries go through the search API (the list
@@ -468,9 +459,7 @@ impl forgejo_v1::Server for GithubBridge {
         let number = pry!(params.get()).get_number();
         let client = self.client.clone();
         Promise::from_future(async move {
-            let is: WireIssue = client
-                .get_json(&format!("/issues/{number}"), "getIssue")
-                .await?;
+            let is: WireIssue = client.get_json(&format!("/issues/{number}"), "getIssue").await?;
             write_issue(&is, results.get().init_issue());
             Ok(())
         })
@@ -498,9 +487,8 @@ impl forgejo_v1::Server for GithubBridge {
             if !assignees.is_empty() {
                 payload["assignees"] = json!(assignees);
             }
-            let is: WireIssue = client
-                .send_json(Method::POST, "/issues", Some(payload), "createIssue")
-                .await?;
+            let is: WireIssue =
+                client.send_json(Method::POST, "/issues", Some(payload), "createIssue").await?;
             write_issue(&is, results.get().init_issue());
             Ok(())
         })
@@ -586,9 +574,8 @@ impl forgejo_v1::Server for GithubBridge {
             if !state.is_empty() {
                 q.push(format!("state={}", q_enc(&state)));
             }
-            let pulls: Vec<WirePull> = client
-                .get_json(&format!("/pulls?{}", q.join("&")), "listPullRequests")
-                .await?;
+            let pulls: Vec<WirePull> =
+                client.get_json(&format!("/pulls?{}", q.join("&")), "listPullRequests").await?;
             let mut out = results.get().init_pulls(pulls.len() as u32);
             for (i, pr) in pulls.iter().enumerate() {
                 write_pull(pr, out.reborrow().get(i as u32));
@@ -605,9 +592,8 @@ impl forgejo_v1::Server for GithubBridge {
         let number = pry!(params.get()).get_number();
         let client = self.client.clone();
         Promise::from_future(async move {
-            let pr: WirePull = client
-                .get_json(&format!("/pulls/{number}"), "getPullRequest")
-                .await?;
+            let pr: WirePull =
+                client.get_json(&format!("/pulls/{number}"), "getPullRequest").await?;
             write_pull(&pr, results.get().init_pull());
             Ok(())
         })

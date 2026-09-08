@@ -285,7 +285,10 @@ mod tests {
             .unwrap();
         assert!(read_pinned_host_key(&d).is_none());
         pin_host_key(&d, &format!("{host_line} host-a\n")).unwrap();
-        assert_eq!(read_pinned_host_key(&d).as_deref(), Some(format!("{host_line} host-a").as_str()));
+        assert_eq!(
+            read_pinned_host_key(&d).as_deref(),
+            Some(format!("{host_line} host-a").as_str())
+        );
         assert!(pinned_fingerprint(&d).unwrap().starts_with("SHA256:"));
         clear_host_key(&d);
         assert!(read_pinned_host_key(&d).is_none());

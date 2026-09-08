@@ -88,9 +88,7 @@ fn workspace_root() -> PathBuf {
 
 /// Count newline-terminated lines in a state file (0 if absent).
 fn line_count(path: &Path) -> usize {
-    std::fs::read_to_string(path)
-        .map(|s| s.lines().count())
-        .unwrap_or(0)
+    std::fs::read_to_string(path).map(|s| s.lines().count()).unwrap_or(0)
 }
 
 async fn poll_until<F: Fn() -> bool>(timeout: Duration, f: F) -> bool {
@@ -131,10 +129,7 @@ fn durable_gvisor_smoke() {
         }
     }
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let ws = workspace_root();
@@ -179,9 +174,12 @@ fn durable_gvisor_smoke() {
             // pack-app-image (not pack-oci): CARGO_BIN_EXE builds are
             // glibc-dynamic, so the image needs the ldd closure + ELF
             // interpreter, not a FROM-scratch single file.
-            .arg("--bin").arg(format!("{}:/durable-smoke-grain", bin.display()))
-            .arg("--name").arg("darude.local/durable-smoke")
-            .arg("--out").arg(app_dir.join("img.tar"))
+            .arg("--bin")
+            .arg(format!("{}:/durable-smoke-grain", bin.display()))
+            .arg("--name")
+            .arg("darude.local/durable-smoke")
+            .arg("--out")
+            .arg(app_dir.join("img.tar"))
             .output()
             .expect("run pack-app-image.sh");
         assert!(
@@ -208,10 +206,9 @@ fn durable_gvisor_smoke() {
         std::fs::write(app_dir.join("darude.app.yaml"), manifest).unwrap();
 
         let pkg = install::install_app(&db, &ws, &app_dir).expect("install");
-        let inst =
-            install::create_instance(&db, &pkg, &data_dir, Some("smoke"), "main", None)
-                .await
-                .expect("create_instance");
+        let inst = install::create_instance(&db, &pkg, &data_dir, Some("smoke"), "main", None)
+            .await
+            .expect("create_instance");
         let id = inst.instance_id.clone();
         let boot_log = inst.state_dir.join("boot.log");
         let notified = inst.state_dir.join("notified.txt");
@@ -248,9 +245,8 @@ fn durable_gvisor_smoke() {
             })
             .unwrap();
         let obj_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"doc-1");
-        let token = broker
-            .mint_sturdy_ref(&id, "trigger.v1", Some(&obj_b64), &id, Some(&parent))
-            .unwrap();
+        let token =
+            broker.mint_sturdy_ref(&id, "trigger.v1", Some(&obj_b64), &id, Some(&parent)).unwrap();
         broker.record_saved_cap("source", &token, "immediate", None, "").unwrap();
 
         // Force hibernation: idle past idle_secs, then sweep -> SIGTERM.
@@ -258,7 +254,10 @@ fn durable_gvisor_smoke() {
         supervisor.hibernation_sweep_once(Instant::now()).await;
         assert!(
             supervisor
-                .await_status(&id, Duration::from_secs(20), |s| matches!(s, InstanceStatus::Stopped))
+                .await_status(&id, Duration::from_secs(20), |s| matches!(
+                    s,
+                    InstanceStatus::Stopped
+                ))
                 .await,
             "grain never hibernated (status={:?})",
             supervisor.status(&id)
@@ -275,10 +274,9 @@ fn durable_gvisor_smoke() {
             params.init_payloads(1).get(0).set_text("hello-durable");
             capnp::serialize::write_message_to_words(&msg)
         };
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as i64;
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+                as i64;
         let delivered = darude_platformd_lib::rpc::triggers::fire_durable(
             "source",
             &token,

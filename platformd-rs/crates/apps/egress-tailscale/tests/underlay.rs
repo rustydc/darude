@@ -34,9 +34,7 @@ async fn fake_relay(control: TcpListener) {
     ctrl.read_exact(&mut req).await.unwrap();
     assert_eq!(req[1], 0x03, "UDP ASSOCIATE command");
 
-    let udp = UdpSocket::bind::<SocketAddr>("127.0.0.1:0".parse().unwrap())
-        .await
-        .unwrap();
+    let udp = UdpSocket::bind::<SocketAddr>("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let port = udp.local_addr().unwrap().port();
     let mut reply = vec![0x05, 0x00, 0x00, 0x01, 127, 0, 0, 1];
     reply.extend_from_slice(&port.to_be_bytes());
@@ -76,9 +74,7 @@ async fn fake_relay(control: TcpListener) {
 
 #[tokio::test]
 async fn socks5_relay_round_trips_with_true_peer_source() {
-    let listener = TcpListener::bind::<SocketAddr>("127.0.0.1:0".parse().unwrap())
-        .await
-        .unwrap();
+    let listener = TcpListener::bind::<SocketAddr>("127.0.0.1:0".parse().unwrap()).await.unwrap();
     let proxy = format!("socks5h://{}", listener.local_addr().unwrap());
     tokio::spawn(fake_relay(listener));
 

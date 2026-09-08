@@ -1,0 +1,6 @@
+# House style, pinned so `cargo fmt --check` gates CI (lint job). Chosen as
+# the config that disturbed the hand-formatted tree least: 100 columns with
+# every width heuristic at its maximum keeps compact struct literals and
+# call chains on one line where they fit.
+max_width = 100
+use_small_heuristics = "Max"

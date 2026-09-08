@@ -37,9 +37,7 @@ pub fn matches(page: &ParsedPage, tag: &str, wheres: &[(String, String)]) -> boo
     if !tag.is_empty() && !page.tags.contains(tag) {
         return false;
     }
-    wheres
-        .iter()
-        .all(|(k, v)| page.attrs.iter().any(|(ak, av)| ak == k && av == v))
+    wheres.iter().all(|(k, v)| page.attrs.iter().any(|(ak, av)| ak == k && av == v))
 }
 
 /// Split a leading `---\n...\n---` frontmatter block from the body.
@@ -125,10 +123,7 @@ pub fn collect_line_matches(text: &str, re: &regex::Regex, max: usize) -> Vec<Li
             break;
         }
         if re.is_match(line) {
-            out.push(LineMatch {
-                line: (i + 1) as u32,
-                text: truncate_chars(line, LINE_TEXT_CAP),
-            });
+            out.push(LineMatch { line: (i + 1) as u32, text: truncate_chars(line, LINE_TEXT_CAP) });
         }
     }
     out
@@ -149,8 +144,7 @@ fn truncate_chars(s: &str, max: usize) -> String {
 /// counted too — acceptable for query recall.
 fn collect_inline_tags(body: &str, tags: &mut BTreeSet<String>) {
     let bytes = body.as_bytes();
-    let is_tag_char =
-        |b: u8| b.is_ascii_alphanumeric() || b == b'/' || b == b'_' || b == b'-';
+    let is_tag_char = |b: u8| b.is_ascii_alphanumeric() || b == b'/' || b == b'_' || b == b'-';
     let mut i = 0;
     while i < bytes.len() {
         if bytes[i] == b'#'
@@ -178,11 +172,7 @@ mod tests {
     use super::*;
 
     fn attrs_of<'a>(p: &'a ParsedPage, key: &str) -> Vec<&'a str> {
-        p.attrs
-            .iter()
-            .filter(|(k, _)| k == key)
-            .map(|(_, v)| v.as_str())
-            .collect()
+        p.attrs.iter().filter(|(k, _)| k == key).map(|(_, v)| v.as_str()).collect()
     }
 
     #[test]
@@ -232,17 +222,11 @@ mod tests {
 
     #[test]
     fn line_matches_are_one_based_capped_and_truncated() {
-        let re = regex::RegexBuilder::new("postgres")
-            .case_insensitive(true)
-            .build()
-            .unwrap();
+        let re = regex::RegexBuilder::new("postgres").case_insensitive(true).build().unwrap();
         let text = "intro\nPostgres migration\nnothing\npostgres again\npostgres third\n";
         let hits = collect_line_matches(text, &re, 2);
         // 1-based lines, capped at 2 (the third hit is dropped).
-        assert_eq!(
-            hits.iter().map(|m| m.line).collect::<Vec<_>>(),
-            [2, 4]
-        );
+        assert_eq!(hits.iter().map(|m| m.line).collect::<Vec<_>>(), [2, 4]);
         assert_eq!(hits[0].text, "Postgres migration");
         // Giant single-line pages come back truncated, not verbatim —
         // and cut on a char boundary, not mid-UTF-8.

@@ -137,10 +137,8 @@ impl fs_v1::Server for SftpFsImpl {
         let path = pry!(self.resolve(&rel));
         let mgr = self.mgr.clone();
         Promise::from_future(async move {
-            let mut entries = mgr
-                .list_dir(&path)
-                .await
-                .map_err(|e| Error::failed(format!("list {rel}: {e}")))?;
+            let mut entries =
+                mgr.list_dir(&path).await.map_err(|e| Error::failed(format!("list {rel}: {e}")))?;
             // Name-sorted, matching the platform fs.v1 (stable paging even
             // though v1 returns a single page — no next_page_token).
             entries.sort_by(|a, b| a.name.cmp(&b.name));
@@ -337,27 +335,33 @@ impl fs_v1::Server for SftpFsImpl {
     // these; an agent using the capnp face directly gets a clear error
     // until the sshfs provider grows them. ---
 
-    fn search(
-        &mut self,
-        _: fs_v1::SearchParams,
-        _: fs_v1::SearchResults,
-    ) -> Promise<(), Error> {
-        Promise::err(Error::unimplemented("fs.v1 search: not implemented on the sshfs provider".into()))
+    fn search(&mut self, _: fs_v1::SearchParams, _: fs_v1::SearchResults) -> Promise<(), Error> {
+        Promise::err(Error::unimplemented(
+            "fs.v1 search: not implemented on the sshfs provider".into(),
+        ))
     }
     fn glob(&mut self, _: fs_v1::GlobParams, _: fs_v1::GlobResults) -> Promise<(), Error> {
-        Promise::err(Error::unimplemented("fs.v1 glob: not implemented on the sshfs provider".into()))
+        Promise::err(Error::unimplemented(
+            "fs.v1 glob: not implemented on the sshfs provider".into(),
+        ))
     }
     fn hash(&mut self, _: fs_v1::HashParams, _: fs_v1::HashResults) -> Promise<(), Error> {
-        Promise::err(Error::unimplemented("fs.v1 hash: not implemented on the sshfs provider".into()))
+        Promise::err(Error::unimplemented(
+            "fs.v1 hash: not implemented on the sshfs provider".into(),
+        ))
     }
     fn du(&mut self, _: fs_v1::DuParams, _: fs_v1::DuResults) -> Promise<(), Error> {
         Promise::err(Error::unimplemented("fs.v1 du: not implemented on the sshfs provider".into()))
     }
     fn quota(&mut self, _: fs_v1::QuotaParams, _: fs_v1::QuotaResults) -> Promise<(), Error> {
-        Promise::err(Error::unimplemented("fs.v1 quota: not implemented on the sshfs provider".into()))
+        Promise::err(Error::unimplemented(
+            "fs.v1 quota: not implemented on the sshfs provider".into(),
+        ))
     }
     fn copy(&mut self, _: fs_v1::CopyParams, _: fs_v1::CopyResults) -> Promise<(), Error> {
-        Promise::err(Error::unimplemented("fs.v1 copy: not implemented on the sshfs provider".into()))
+        Promise::err(Error::unimplemented(
+            "fs.v1 copy: not implemented on the sshfs provider".into(),
+        ))
     }
     fn changes_since(
         &mut self,
@@ -369,7 +373,9 @@ impl fs_v1::Server for SftpFsImpl {
         ))
     }
     fn watch(&mut self, _: fs_v1::WatchParams, _: fs_v1::WatchResults) -> Promise<(), Error> {
-        Promise::err(Error::unimplemented("fs.v1 watch: not implemented on the sshfs provider".into()))
+        Promise::err(Error::unimplemented(
+            "fs.v1 watch: not implemented on the sshfs provider".into(),
+        ))
     }
 }
 

@@ -151,7 +151,10 @@ async fn route(
     }
     let cap = repos.resolve(&path);
     if cap.is_none() && !repos.is_empty() {
-        return Ok(err_resp(StatusCode::NOT_FOUND, "no such repo; GET /_darude/repos for the list"));
+        return Ok(err_resp(
+            StatusCode::NOT_FOUND,
+            "no such repo; GET /_darude/repos for the list",
+        ));
     }
     // None only when nothing is bound yet → handle() 503s.
     handle(cap, req).await
@@ -216,17 +219,16 @@ where
     };
     let path = parts.uri.path();
     let query = parts.uri.query().unwrap_or("");
-    let protocol = parts
-        .headers
-        .get("Git-Protocol")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+    let protocol =
+        parts.headers.get("Git-Protocol").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
 
     // GET …/info/refs?service=<svc> — ref advertisement.
     if parts.method == Method::GET && path.ends_with("/info/refs") {
         let Some(service) = service_from_query(query) else {
-            return Ok(err_resp(StatusCode::BAD_REQUEST, "git-shim: smart HTTP only (missing ?service=)"));
+            return Ok(err_resp(
+                StatusCode::BAD_REQUEST,
+                "git-shim: smart HTTP only (missing ?service=)",
+            ));
         };
         if !valid_service(&service) {
             return Ok(err_resp(StatusCode::BAD_REQUEST, "git-shim: unsupported service"));
@@ -251,11 +253,8 @@ where
     if parts.method == Method::POST
         && (path.ends_with("/git-upload-pack") || path.ends_with("/git-receive-pack"))
     {
-        let service = if path.ends_with("/git-upload-pack") {
-            "git-upload-pack"
-        } else {
-            "git-receive-pack"
-        };
+        let service =
+            if path.ends_with("/git-upload-pack") { "git-upload-pack" } else { "git-receive-pack" };
         let body = match body.collect().await {
             Ok(b) => b.to_bytes(),
             Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &format!("git-shim body: {e}"))),
@@ -269,7 +268,9 @@ where
         }
         let reply = match rq.send().promise.await {
             Ok(r) => r,
-            Err(e) => return Ok(err_resp(StatusCode::BAD_GATEWAY, &format!("git-shim gitRpc: {e}"))),
+            Err(e) => {
+                return Ok(err_resp(StatusCode::BAD_GATEWAY, &format!("git-shim gitRpc: {e}")))
+            }
         };
         let out = reply.get().and_then(|r| r.get_resp()).and_then(extract);
         return Ok(respond(out, "gitRpc"));
@@ -280,7 +281,11 @@ where
 
 /// Pull (status, contentType, body) out of a GitResponse reader.
 fn extract(resp: forgejo_v1::git_response::Reader<'_>) -> capnp::Result<(u16, String, Vec<u8>)> {
-    Ok((resp.get_status(), resp.get_content_type()?.to_str()?.to_string(), resp.get_body()?.to_vec()))
+    Ok((
+        resp.get_status(),
+        resp.get_content_type()?.to_str()?.to_string(),
+        resp.get_body()?.to_vec(),
+    ))
 }
 
 /// Turn an extracted cap result into a git smart-HTTP response, mapping a
@@ -300,7 +305,10 @@ mod tests {
 
     #[test]
     fn service_parsing() {
-        assert_eq!(service_from_query("service=git-upload-pack").as_deref(), Some("git-upload-pack"));
+        assert_eq!(
+            service_from_query("service=git-upload-pack").as_deref(),
+            Some("git-upload-pack")
+        );
         assert_eq!(
             service_from_query("foo=1&service=git-receive-pack").as_deref(),
             Some("git-receive-pack")

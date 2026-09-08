@@ -103,9 +103,7 @@ fn sign<T: Serialize>(salt: &str, context: &[u8], payload: &T) -> String {
 fn verify<T: for<'de> Deserialize<'de>>(salt: &str, context: &[u8], token: &str) -> Option<T> {
     let (body, sig_b64) = token.split_once('.')?;
     let expected = hmac_sign(salt, context, body.as_bytes());
-    let actual = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(sig_b64)
-        .ok()?;
+    let actual = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(sig_b64).ok()?;
     if actual.len() != expected.len() {
         return None;
     }
@@ -116,9 +114,7 @@ fn verify<T: for<'de> Deserialize<'de>>(salt: &str, context: &[u8], token: &str)
     if diff != 0 {
         return None;
     }
-    let json = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(body)
-        .ok()?;
+    let json = base64::engine::general_purpose::URL_SAFE_NO_PAD.decode(body).ok()?;
     serde_json::from_slice::<T>(&json).ok()
 }
 

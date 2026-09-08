@@ -142,8 +142,6 @@ mod tests {
     fn garbage_result_is_empty_series() {
         let requested = vec!["sensor.x".to_string()];
         assert!(parse_statistics(&json!(null), &requested)[0].points.is_empty());
-        assert!(parse_statistics(&json!({"sensor.x": "nope"}), &requested)[0]
-            .points
-            .is_empty());
+        assert!(parse_statistics(&json!({"sensor.x": "nope"}), &requested)[0].points.is_empty());
     }
 }

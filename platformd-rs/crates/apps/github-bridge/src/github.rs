@@ -69,10 +69,8 @@ pub fn normalize_repo(raw: &str) -> Result<String, String> {
         (Some(o), Some(r), None) if !o.is_empty() && !r.is_empty() => (o, r),
         _ => return Err("repository must be owner/repo (or a github.com URL)".into()),
     };
-    let ok = |p: &str| {
-        p.bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
-    };
+    let ok =
+        |p: &str| p.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'));
     if !ok(owner) || !ok(repo) {
         return Err("owner/repo may only contain letters, digits, '-', '_' and '.'".into());
     }
@@ -248,10 +246,8 @@ impl GhClient {
         if let Some((content_type, bytes)) = body {
             rb = rb.header(reqwest::header::CONTENT_TYPE, content_type).body(bytes);
         }
-        let resp = rb
-            .send()
-            .await
-            .map_err(|e| capnp::Error::failed(format!("github {ctx}: {e}")))?;
+        let resp =
+            rb.send().await.map_err(|e| capnp::Error::failed(format!("github {ctx}: {e}")))?;
         let status = resp.status().as_u16();
         let content_type = resp
             .headers()
@@ -305,8 +301,7 @@ impl GhClient {
             .await
             .map_err(|e| capnp::Error::failed(format!("github changesSince parse: {e}")))?;
         let events = Rc::new(events);
-        *self.events_cache.borrow_mut() =
-            Some(EventsCache { repo, etag, events: events.clone() });
+        *self.events_cache.borrow_mut() = Some(EventsCache { repo, etag, events: events.clone() });
         Ok(events)
     }
 }
@@ -400,12 +395,7 @@ pub fn parse_changes(events: &[GhEvent], since: i64, limit: u32) -> (Vec<ChangeR
         .map(|e| ChangeRow {
             op_type: e.kind.clone(),
             actor: e.actor.login.clone(),
-            ref_name: e
-                .payload
-                .get("ref")
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string(),
+            ref_name: e.payload.get("ref").and_then(Value::as_str).unwrap_or("").to_string(),
             content: compact_content(&e.kind, &e.payload),
             at: parse_rfc3339_millis(&e.created_at),
         })
@@ -477,9 +467,7 @@ fn compact_content(kind: &str, payload: &Value) -> String {
 pub fn decode_b64(s: &str) -> Vec<u8> {
     use base64::Engine;
     let cleaned: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    base64::engine::general_purpose::STANDARD
-        .decode(cleaned.as_bytes())
-        .unwrap_or_default()
+    base64::engine::general_purpose::STANDARD.decode(cleaned.as_bytes()).unwrap_or_default()
 }
 
 /// Parse an RFC3339 timestamp to unix millis. Reads the leading
@@ -573,19 +561,18 @@ mod tests {
     }
 
     fn ev(kind: &str, created: &str, payload: Value) -> GhEvent {
-        GhEvent {
-            kind: kind.into(),
-            created_at: created.into(),
-            payload,
-            ..Default::default()
-        }
+        GhEvent { kind: kind.into(), created_at: created.into(), payload, ..Default::default() }
     }
 
     #[test]
     fn parse_changes_filters_orders_caps_and_cursors() {
         // Feed order is newest-first; parse_changes flips to oldest-first.
         let events = vec![
-            ev("IssuesEvent", "2024-01-01T00:00:30Z", json!({"action": "opened", "issue": {"number": 7, "title": "t"}})),
+            ev(
+                "IssuesEvent",
+                "2024-01-01T00:00:30Z",
+                json!({"action": "opened", "issue": {"number": 7, "title": "t"}}),
+            ),
             ev(
                 "PushEvent",
                 "2024-01-01T00:00:20Z",

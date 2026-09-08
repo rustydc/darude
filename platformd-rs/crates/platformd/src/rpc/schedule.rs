@@ -57,8 +57,7 @@ impl saver::Server for SaverImpl {
         // round-trips through sturdy_refs.object_id (TEXT) and decodes
         // cleanly in restore_for_fire.
         use base64::Engine;
-        let object_id_b64 =
-            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(object_id);
+        let object_id_b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(object_id);
         let token = pry!(self
             .broker
             .mint_sturdy_ref(
@@ -239,10 +238,7 @@ fn value_contains_cap(v: &Value) -> bool {
 /// for durable storage in scheduled_triggers.payload.
 fn serialize_trigger_value(v: &Value) -> anyhow::Result<Vec<u8>> {
     let mut msg = capnp::message::Builder::new_default();
-    darude_runtime::trigger::build_trigger_value(
-        msg.init_root::<trigger_value::Builder>(),
-        v,
-    )?;
+    darude_runtime::trigger::build_trigger_value(msg.init_root::<trigger_value::Builder>(), v)?;
     Ok(capnp::serialize::write_message_to_words(&msg))
 }
 
@@ -273,10 +269,7 @@ mod tests {
     }
 
     fn run<F: std::future::Future>(f: F) -> F::Output {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, f)
     }
@@ -295,9 +288,8 @@ mod tests {
             req.get().set_interface("trigger.v1");
             req.get().set_object_id(b"my-blob");
             let resp = req.send().promise.await.unwrap();
-            let token = std::str::from_utf8(resp.get().unwrap().get_token().unwrap())
-                .unwrap()
-                .to_string();
+            let token =
+                std::str::from_utf8(resp.get().unwrap().get_token().unwrap()).unwrap().to_string();
             // The token restores (privileged) to the holder's interface
             // + blob, and is anchored at the Saver grant.
             let row = b.restore_sturdy_ref_privileged(&token).unwrap().unwrap();
@@ -325,9 +317,8 @@ mod tests {
             req.get().set_token(b"tok");
             req.get().init_payload().set_null(());
             let resp = req.send().promise.await.unwrap();
-            let id = std::str::from_utf8(resp.get().unwrap().get_id().unwrap())
-                .unwrap()
-                .to_string();
+            let id =
+                std::str::from_utf8(resp.get().unwrap().get_id().unwrap()).unwrap().to_string();
             assert!(b.next_scheduled_trigger_at().unwrap().is_some());
 
             // Cancel scoped to the holder removes it.

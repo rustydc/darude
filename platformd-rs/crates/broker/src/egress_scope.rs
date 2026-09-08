@@ -109,9 +109,9 @@ impl EgressScope {
         match (parent, self) {
             (EgressScope::Any, _) => true,
             (EgressScope::Hosts(_), EgressScope::Any) => false,
-            (EgressScope::Hosts(ps), EgressScope::Hosts(cs)) => cs
-                .iter()
-                .all(|c| ps.iter().any(|p| pattern_covers_pattern(p, c))),
+            (EgressScope::Hosts(ps), EgressScope::Hosts(cs)) => {
+                cs.iter().all(|c| ps.iter().any(|p| pattern_covers_pattern(p, c)))
+            }
         }
     }
 

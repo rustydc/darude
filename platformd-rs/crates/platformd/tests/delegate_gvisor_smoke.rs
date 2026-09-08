@@ -75,9 +75,7 @@ fn workspace_root() -> PathBuf {
 }
 
 fn line_count(path: &Path) -> usize {
-    std::fs::read_to_string(path)
-        .map(|s| s.lines().count())
-        .unwrap_or(0)
+    std::fs::read_to_string(path).map(|s| s.lines().count()).unwrap_or(0)
 }
 
 async fn poll_until<F: Fn() -> bool>(timeout: Duration, f: F) -> bool {
@@ -98,18 +96,12 @@ async fn poll_until<F: Fn() -> bool>(timeout: Duration, f: F) -> bool {
 fn poke(text: &str) -> Vec<u8> {
     use darude_wire::trigger_v1_capnp::trigger;
     let mut msg = capnp::message::Builder::new_default();
-    msg.init_root::<trigger::trigger_params::Builder>()
-        .init_payloads(1)
-        .get(0)
-        .set_text(text);
+    msg.init_root::<trigger::trigger_params::Builder>().init_payloads(1).get(0).set_text(text);
     capnp::serialize::write_message_to_words(&msg)
 }
 
 fn now_millis() -> i64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_millis() as i64
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis() as i64
 }
 
 #[test]
@@ -134,10 +126,7 @@ fn delegate_gvisor_smoke() {
         }
     }
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let ws = workspace_root();

@@ -18,8 +18,9 @@ use std::path::{Component, Path, PathBuf};
 pub fn resolve_beneath(root: &Path, rel: &str) -> Result<PathBuf, String> {
     let p = Path::new(rel);
     if p.is_absolute() {
-        return Err("absolute paths are not allowed (paths are relative to this capability's root)"
-            .into());
+        return Err(
+            "absolute paths are not allowed (paths are relative to this capability's root)".into(),
+        );
     }
     let mut clean = PathBuf::new();
     for comp in p.components() {
@@ -31,9 +32,8 @@ pub fn resolve_beneath(root: &Path, rel: &str) -> Result<PathBuf, String> {
         }
     }
     let joined = root.join(&clean);
-    let canon_root = root
-        .canonicalize()
-        .map_err(|e| format!("capability root unavailable: {e}"))?;
+    let canon_root =
+        root.canonicalize().map_err(|e| format!("capability root unavailable: {e}"))?;
     // Canonicalize the deepest existing ancestor of the target (the
     // target itself when it exists — which also resolves a final
     // symlink component) and require it under the canonical root.
@@ -94,10 +94,7 @@ fn entry_from_meta(name: String, meta: &std::fs::Metadata) -> Entry {
 /// Stat one path (the link itself for symlinks, like lstat).
 pub fn stat_entry(path: &Path) -> io::Result<Entry> {
     let meta = std::fs::symlink_metadata(path)?;
-    let name = path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
+    let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     Ok(entry_from_meta(name, &meta))
 }
 
@@ -371,10 +368,9 @@ mod tests {
         assert!(ch.iter().all(|c| c.modified_ms > 0));
 
         // A cursor at "now" → nothing (mtimes are <= now).
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64;
+        let now =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_millis()
+                as u64;
         let (ch2, _) = changes_since(root, now + 1000, 100).unwrap();
         assert!(ch2.is_empty());
 

@@ -15,8 +15,10 @@
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::sessions::{serve_grain, GrainProfile, SessionContext, SessionProvides, SlotDecl};
 use darude_runtime::llm_chat_v1;
+use darude_runtime::sessions::{
+    serve_grain, GrainProfile, SessionContext, SessionProvides, SlotDecl,
+};
 use std::cell::RefCell;
 use std::rc::Rc;
 
@@ -68,9 +70,12 @@ impl Enforcer {
     /// not just the next one. This is what bounds a runaway subagent to
     /// its own allowance: its per-child enforcer rejects the turn that
     /// blows the budget, rather than passing an unbounded result up.
-    fn record_and_cap(ledger: &Rc<RefCell<Ledger>>, budget: u64, this_in: u64, this_out: u64)
-        -> Result<(), capnp::Error>
-    {
+    fn record_and_cap(
+        ledger: &Rc<RefCell<Ledger>>,
+        budget: u64,
+        this_in: u64,
+        this_out: u64,
+    ) -> Result<(), capnp::Error> {
         let mut l = ledger.borrow_mut();
         l.total_calls += 1;
         l.total_input_tokens += this_in;
@@ -213,9 +218,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         // Per-instance budget, in priority order:
@@ -231,9 +234,7 @@ fn main() -> Result<()> {
             .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
             .and_then(|v| v.get("budgetTokens").and_then(|n| n.as_u64()));
         let budget_tokens: u64 = budget_from_init
-            .or_else(|| {
-                std::env::var("DARUDE_BUDGET_TOKENS").ok().and_then(|s| s.parse().ok())
-            })
+            .or_else(|| std::env::var("DARUDE_BUDGET_TOKENS").ok().and_then(|s| s.parse().ok()))
             .unwrap_or(1_000_000);
 
         // Shared ledger so usage stats reflect the grain as a whole;
@@ -258,8 +259,7 @@ fn main() -> Result<()> {
         // The upstream binding is an INSTANCE fact: the platform
         // channel delivers it once per boot; user sessions build
         // their view from this cache (they carry no requires).
-        let upstream_cell: Rc<RefCell<Option<llm_chat_v1::Client>>> =
-            Rc::new(RefCell::new(None));
+        let upstream_cell: Rc<RefCell<Option<llm_chat_v1::Client>>> = Rc::new(RefCell::new(None));
         let factory_ledger = ledger.clone();
         let factory: darude_runtime::sessions::SessionFactory =
             Rc::new(move |ctx: SessionContext| {
@@ -271,25 +271,18 @@ fn main() -> Result<()> {
                     // step 5): the handshake pushes only the platform-
                     // synth bootstrap; the `llm` upstream merges in from
                     // Self.held() before the take below.
-                    if let Some(sc) =
-                        requires.get::<darude_runtime::self_::Client>("self")
-                    {
+                    if let Some(sc) = requires.get::<darude_runtime::self_::Client>("self") {
                         requires.pull_from_self(&sc).await;
                     }
                     if let Some(up) = requires.take::<llm_chat_v1::Client>("llm") {
                         *upstream_cell.borrow_mut() = Some(up);
                     }
-                    let upstream: llm_chat_v1::Client = upstream_cell
-                        .borrow()
-                        .clone()
-                        .ok_or_else(|| anyhow::anyhow!(
-                            "enforcer: 'llm' binding not delivered yet"
-                        ))?;
-                    let cap: llm_chat_v1::Client = capnp_rpc::new_client(Enforcer {
-                        upstream,
-                        ledger,
-                        budget_tokens,
-                    });
+                    let upstream: llm_chat_v1::Client =
+                        upstream_cell.borrow().clone().ok_or_else(|| {
+                            anyhow::anyhow!("enforcer: 'llm' binding not delivered yet")
+                        })?;
+                    let cap: llm_chat_v1::Client =
+                        capnp_rpc::new_client(Enforcer { upstream, ledger, budget_tokens });
                     Ok(SessionProvides::new().add("llm.chat.v1", cap.into_client_hook()))
                 })
             });

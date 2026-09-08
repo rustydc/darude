@@ -334,8 +334,8 @@ note "rust target: x86_64-unknown-linux-musl (static egress bridge)"
 # in the workspace resolves through rust-toolchain.toml, so the
 # component has to live there, not on the default toolchain).
 ( cd "$(dirname "$0")/../platformd-rs" \
-  && rustup component add clippy >/dev/null 2>&1 || true )
-note "rust component: clippy"
+  && rustup component add clippy rustfmt >/dev/null 2>&1 || true )
+note "rust components: clippy, rustfmt (scripts/fmt.sh --check is the CI gate)"
 
 # --- corepack: yarn + pnpm --------------------------------------
 

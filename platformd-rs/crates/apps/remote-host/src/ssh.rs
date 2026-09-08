@@ -169,12 +169,8 @@ impl Proc {
     fn info(&self) -> ProcInfo {
         let exit = *self.exit_rx().borrow();
         let (id, pid, argv, cwd, principal, started_at) = match self {
-            Proc::Live(h) => {
-                (&h.id, -1, &h.argv, &h.cwd, &h.principal, &h.started_at)
-            }
-            Proc::Detached(d) => {
-                (&d.id, d.pid, &d.argv, &d.cwd, &d.principal, &d.started_at)
-            }
+            Proc::Live(h) => (&h.id, -1, &h.argv, &h.cwd, &h.principal, &h.started_at),
+            Proc::Detached(d) => (&d.id, d.pid, &d.argv, &d.cwd, &d.principal, &d.started_at),
         };
         ProcInfo {
             id: id.clone(),
@@ -233,7 +229,9 @@ impl client::Handler for ClientHandler {
             }
             config::HostKeyDecision::Accept => Ok(true),
             config::HostKeyDecision::Reject => {
-                tracing::warn!("remote-host: REFUSING changed host key — re-accept in the config UI");
+                tracing::warn!(
+                    "remote-host: REFUSING changed host key — re-accept in the config UI"
+                );
                 Ok(false)
             }
         }
@@ -549,7 +547,12 @@ impl RemoteManager {
         }
     }
 
-    async fn read_host_log(&self, d: &DetachedProc, offset: u64, limit: usize) -> Result<OutputSlice> {
+    async fn read_host_log(
+        &self,
+        d: &DetachedProc,
+        offset: u64,
+        limit: usize,
+    ) -> Result<OutputSlice> {
         let log = log_expr(&d.id);
         let total: u64 = self
             .run_capture(&format!("wc -c < {log} 2>/dev/null || echo 0"))
@@ -731,10 +734,7 @@ impl RemoteManager {
 
     pub async fn list_dir(&self, path: &str) -> Result<Vec<RemoteEntry>> {
         let sftp = self.open_sftp_any().await?;
-        let rd = sftp
-            .read_dir(norm(path))
-            .await
-            .map_err(|e| anyhow!("readdir {path}: {e}"))?;
+        let rd = sftp.read_dir(norm(path)).await.map_err(|e| anyhow!("readdir {path}: {e}"))?;
         let mut out = Vec::new();
         for ent in rd {
             let name = ent.file_name();
@@ -866,8 +866,10 @@ impl RemoteManager {
     ) -> Result<(Vec<u8>, u64), SftpUnavailable> {
         use tokio::io::{AsyncReadExt, AsyncSeekExt};
         let sftp = self.open_sftp().await?;
-        let meta =
-            sftp.metadata(path).await.map_err(|e| SftpUnavailable::Io(format!("stat {path}: {e}")))?;
+        let meta = sftp
+            .metadata(path)
+            .await
+            .map_err(|e| SftpUnavailable::Io(format!("stat {path}: {e}")))?;
         if meta.is_dir() {
             return Err(SftpUnavailable::Io(format!("{path}: is a directory")));
         }
@@ -905,8 +907,10 @@ impl RemoteManager {
                 let _ = sftp.create_dir(acc.clone()).await;
             }
         }
-        let mut f =
-            sftp.create(path).await.map_err(|e| SftpUnavailable::Io(format!("create {path}: {e}")))?;
+        let mut f = sftp
+            .create(path)
+            .await
+            .map_err(|e| SftpUnavailable::Io(format!("create {path}: {e}")))?;
         f.write_all(data).await.map_err(|e| SftpUnavailable::Io(format!("write {path}: {e}")))?;
         f.shutdown().await.map_err(|e| SftpUnavailable::Io(format!("flush {path}: {e}")))?;
         Ok(())
@@ -914,19 +918,28 @@ impl RemoteManager {
 
     async fn exec_read(&self, path: &str, offset: u64, limit: usize) -> Result<(Vec<u8>, u64)> {
         let q = shell_quote(path);
-        let total: u64 =
-            self.run_capture(&format!("wc -c < {q} 2>/dev/null || echo 0")).await?.trim().parse().unwrap_or(0);
+        let total: u64 = self
+            .run_capture(&format!("wc -c < {q} 2>/dev/null || echo 0"))
+            .await?
+            .trim()
+            .parse()
+            .unwrap_or(0);
         let count = if limit == 0 { total.saturating_sub(offset) } else { limit as u64 };
         let data = self
-            .run_capture_bytes(&format!("tail -c +{} {q} 2>/dev/null | head -c {}", offset + 1, count))
+            .run_capture_bytes(&format!(
+                "tail -c +{} {q} 2>/dev/null | head -c {}",
+                offset + 1,
+                count
+            ))
             .await?;
         Ok((data, total))
     }
 
     async fn exec_write(&self, path: &str, data: &[u8]) -> Result<()> {
         let q = shell_quote(path);
-        let mkparent =
-            parent_dir(path).map(|p| format!("mkdir -p {} && ", shell_quote(&p))).unwrap_or_default();
+        let mkparent = parent_dir(path)
+            .map(|p| format!("mkdir -p {} && ", shell_quote(&p)))
+            .unwrap_or_default();
         let handle = self.connection().await?;
         let ch = handle.channel_open_session().await?;
         let (mut read_half, write_half) = ch.split();
@@ -1087,7 +1100,9 @@ fn build_detached_command(spec: &LaunchSpec, id: &str) -> String {
 
     let mut inner = format!("ulimit -f {DETACHED_CAP_BLOCKS} 2>/dev/null || true; ");
     match spec.cwd.as_deref().filter(|c| !c.is_empty()) {
-        Some(cwd) => inner.push_str(&format!("cd {} 2>/dev/null || cd \"$HOME\"; ", shell_quote(cwd))),
+        Some(cwd) => {
+            inner.push_str(&format!("cd {} 2>/dev/null || cd \"$HOME\"; ", shell_quote(cwd)))
+        }
         None => inner.push_str("cd \"$HOME\"; "),
     }
     for (k, v) in &spec.env {

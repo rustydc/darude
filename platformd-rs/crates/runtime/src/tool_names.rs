@@ -47,11 +47,7 @@ pub fn sanitize_handle(label: &str) -> Option<String> {
         return None;
     }
     let s = trimmed.to_string();
-    Some(if s.chars().next().is_some_and(|c| c.is_ascii_digit()) {
-        format!("t_{s}")
-    } else {
-        s
-    })
+    Some(if s.chars().next().is_some_and(|c| c.is_ascii_digit()) { format!("t_{s}") } else { s })
 }
 
 /// Human-meaningful name for an interface: the darude registry name
@@ -127,7 +123,12 @@ impl HandleAllocator {
     /// by interface; numeric suffix only if that too is taken. Use for
     /// caps discovered after the initial batch (e.g. a script's
     /// `return_cap`) — the first cap on a base keeps the bare name.
-    pub fn assign(&mut self, label: Option<&str>, cache: &SchemaCache, interface_id: u64) -> String {
+    pub fn assign(
+        &mut self,
+        label: Option<&str>,
+        cache: &SchemaCache,
+        interface_id: u64,
+    ) -> String {
         let base = self.base(label, cache, interface_id);
         if !self.taken.contains(&base) {
             return self.claim(base);
@@ -147,10 +148,8 @@ impl HandleAllocator {
     /// allocator seeded so later `assign` calls don't collide.
     pub fn from_batch(items: &[(Option<&str>, u64)], cache: &SchemaCache) -> (Self, Vec<String>) {
         let mut alloc = Self::new();
-        let bases: Vec<String> = items
-            .iter()
-            .map(|(label, id)| alloc.base(*label, cache, *id))
-            .collect();
+        let bases: Vec<String> =
+            items.iter().map(|(label, id)| alloc.base(*label, cache, *id)).collect();
         let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
         for b in &bases {
             *counts.entry(b.as_str()).or_default() += 1;

@@ -21,7 +21,9 @@ use std::convert::Infallible;
 use std::rc::Rc;
 
 use anyhow::{anyhow, Result};
-use darude_runtime::sessions::{serve_grain, GrainProfile, SessionContext, SessionFactory, SessionProvides, SlotDecl};
+use darude_runtime::sessions::{
+    serve_grain, GrainProfile, SessionContext, SessionFactory, SessionProvides, SlotDecl,
+};
 use darude_runtime::workspace_v1;
 use http_body_util::Full;
 use hyper::body::{Bytes, Incoming};
@@ -78,9 +80,7 @@ fn main() -> Result<()> {
                     // FIRST (it must not be mistaken for a workspace
                     // below), then merge the `ws` slot bindings in from
                     // Self.held().
-                    if let Some(sc) =
-                        requires.take::<darude_runtime::self_::Client>("self")
-                    {
+                    if let Some(sc) = requires.take::<darude_runtime::self_::Client>("self") {
                         requires.pull_from_self(&sc).await;
                     }
                     let logicals: Vec<String> =
@@ -145,10 +145,7 @@ async fn serve_http(path: String, registry: Registry) -> Result<()> {
     }
 }
 
-async fn route(
-    reg: Registry,
-    req: Request<Incoming>,
-) -> Result<Response<Full<Bytes>>, Infallible> {
+async fn route(reg: Registry, req: Request<Incoming>) -> Result<Response<Full<Bytes>>, Infallible> {
     match (req.method(), req.uri().path()) {
         (&Method::GET, "/") => Ok(html_resp(DASHBOARD_HTML)),
         (&Method::GET, "/api/processes") => {
@@ -393,7 +390,12 @@ mod tests {
             ]));
 
             let rows = collect(&registry).await;
-            assert_eq!(rows.len(), 3, "rows={rows:?}", rows = rows.iter().map(|r| &r.id).collect::<Vec<_>>());
+            assert_eq!(
+                rows.len(),
+                3,
+                "rows={rows:?}",
+                rows = rows.iter().map(|r| &r.id).collect::<Vec<_>>()
+            );
             assert_eq!(rows.iter().filter(|r| r.workspace == "alpha").count(), 1);
             assert_eq!(rows.iter().filter(|r| r.workspace == "beta").count(), 2);
             assert!(rows.iter().any(|r| r.workspace == "beta" && r.argv == vec!["vim", "x"]));

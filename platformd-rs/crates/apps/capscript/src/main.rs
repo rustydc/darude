@@ -63,8 +63,7 @@ pub fn valid_file_name(name: &str) -> bool {
         return false;
     }
     let stem = &name[..name.len() - 3];
-    !stem.is_empty()
-        && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    !stem.is_empty() && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
 /// Ensure the project dir exists with a starter main.py on first boot.
@@ -298,7 +297,9 @@ pub const TOOLS_SLOT: &str = "tools";
 /// (the platform's registry learns foreign interfaces at their grain's
 /// handshake), so a cap of an interface this binary never linked still
 /// becomes a callable global.
-pub async fn stash_entries(sc: &self_::Client) -> Vec<(StashInfo, Box<dyn capnp::private::capability::ClientHook>, u64, Vec<u8>)> {
+pub async fn stash_entries(
+    sc: &self_::Client,
+) -> Vec<(StashInfo, Box<dyn capnp::private::capability::ClientHook>, u64, Vec<u8>)> {
     let mut out = Vec::new();
     let resp = match sc.held_request().send().promise.await {
         Ok(r) => r,
@@ -383,7 +384,13 @@ pub async fn stash_entries(sc: &self_::Client) -> Vec<(StashInfo, Box<dyn capnp:
         };
         let (methods, doc) = method_docs(iface_id, &schema);
         out.push((
-            StashInfo { label: row.label, interface: row.interface, rights: row.rights, methods, doc },
+            StashInfo {
+                label: row.label,
+                interface: row.interface,
+                rights: row.rights,
+                methods,
+                doc,
+            },
             row.hook,
             iface_id,
             schema,
@@ -498,9 +505,8 @@ fn main() -> Result<()> {
         // are stable, so live sessions' dispatch picks up the new
         // function bodies without a rewire; only the FIRST deploy
         // needs a re-handshake to publish the provide).
-        let served_cell: deploy::ServedCell = Rc::new(RefCell::new(
-            deploy::load_served(&state_dir).ok().flatten().map(Rc::new),
-        ));
+        let served_cell: deploy::ServedCell =
+            Rc::new(RefCell::new(deploy::load_served(&state_dir).ok().flatten().map(Rc::new)));
         let factory_cell = self_cell.clone();
         let factory_served = served_cell.clone();
         let factory_state_dir = state_dir.clone();
@@ -652,11 +658,11 @@ mod tests {
             params: web_fetch_v1::FetchParams,
             mut results: web_fetch_v1::FetchResults,
         ) -> Promise<(), capnp::Error> {
-            let url = capnp_rpc::pry!(capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_req())
-                .get_url())
-            .to_str()
-            .unwrap_or("")
-            .to_string();
+            let url =
+                capnp_rpc::pry!(capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_req()).get_url())
+                    .to_str()
+                    .unwrap_or("")
+                    .to_string();
             let mut resp = results.get().init_resp();
             resp.set_status(200);
             resp.set_body(format!("fetched {url}"));
@@ -700,12 +706,8 @@ mod tests {
         // project calls it, the result and the run record land.
         let state = temp_state();
         init_project(&state).unwrap();
-        write_file(
-            &state,
-            "main.py",
-            "r = await web.fetch(url=\"http://x\")\nr[\"body\"]\n",
-        )
-        .unwrap();
+        write_file(&state, "main.py", "r = await web.fetch(url=\"http://x\")\nr[\"body\"]\n")
+            .unwrap();
         block_on(async {
             let sc: self_::Client = capnp_rpc::new_client(StubSelf);
             let rec = run_project(&sc, &state).await;

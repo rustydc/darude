@@ -24,9 +24,7 @@ pub fn open(cols: u16, rows: u16) -> Result<PtyPair> {
     let (mut m, mut s): (RawFd, RawFd) = (-1, -1);
     let ws = winsize(cols, rows);
     // SAFETY: m/s are valid out-params; a null termp means default termios.
-    let rc = unsafe {
-        libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &ws)
-    };
+    let rc = unsafe { libc::openpty(&mut m, &mut s, std::ptr::null_mut(), std::ptr::null(), &ws) };
     if rc != 0 {
         return Err(anyhow!("openpty: {}", io::Error::last_os_error()));
     }
@@ -127,12 +125,7 @@ impl Drop for RawMode {
 }
 
 fn winsize(cols: u16, rows: u16) -> libc::winsize {
-    libc::winsize {
-        ws_row: rows.max(1),
-        ws_col: cols.max(1),
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    }
+    libc::winsize { ws_row: rows.max(1), ws_col: cols.max(1), ws_xpixel: 0, ws_ypixel: 0 }
 }
 
 fn set_nonblocking(fd: RawFd) -> Result<()> {
