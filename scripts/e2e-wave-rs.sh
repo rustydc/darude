@@ -73,7 +73,10 @@ done
 echo "PASS: foreign TCP app reached ready via the ingress bridge's http.sock"
 
 # The launcher must have taken the image path: no host /usr, its own JVM.
-loggrep() { sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -qE "$1"; }
+# grep reads to EOF (no -q): under pipefail, a -q early exit closes the pipe
+# while sed still holds buffered output, sed dies on EPIPE, and a MATCHED
+# pattern reports failure — a timing flake seen on hosted CI.
+loggrep() { sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -E "$1" >/dev/null; }
 BUNDLE="$DATA_DIR/instances/$WAVE_ID/run/oci-bundle/config.json"
 if [ -f "$BUNDLE" ]; then
   python3 - "$BUNDLE" <<'PYEOF' || { echo "FAIL: wave bundle is not a self-contained image"; exit 1; }

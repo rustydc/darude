@@ -1,6 +1,14 @@
 # Self-discovery and the authority shelf
 
-**Status: design proposal, not yet implemented.** This is the design of
+**Status: implemented through §Migration step 4.** `self.v1` is served
+by the platform (`rpc/self_cap.rs`, `rpc/discovery.rs`): the read half
+(`held`, `get`, slots), `sever` and `observe`, `announce` (which the
+capscript grain's deploy path uses), and the compatibility shim that
+projects it onto the old `requires:` resolver; basic-chat holds it.
+Still open: step 5 (retiring the bespoke push paths — `RebindRequires`,
+`restored`, the offer re-push — now that the pull path exists), and
+the deferred `tag`/`spawn` operations and platform-synthesized caps via
+`get()`. This is the design of
 record for a grain/agent/user's view of *its own authority* — how it
 discovers the caps it holds, organizes them, and administers the subtree it
 rooted. It unifies several things the platform does today in separate,

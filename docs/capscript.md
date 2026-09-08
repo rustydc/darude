@@ -1,6 +1,15 @@
 # CapsScript: scripted delegation and user-authored grains
 
-**Status: design proposal, not yet implemented.** This is the design of
+**Status: implemented** — the `capscript` grain
+(`platformd-rs/crates/apps/capscript`, seeded in the catalog) ships the
+skeleton, deployments with a synthesized served interface, and scripted
+delegation (`capability()` closure factories, durable closures,
+`getFunction` sub-caps); `scripts/e2e-capscript-rs.sh` drives two
+script grains end to end. The *(As built:)* notes below record where
+the implementation departed from the design. Still open is the
+§Deferred list: per-consumer version pinning, a bun/node executor,
+collaborative editing, a script-side powerbox request flow, streaming
+progress, and a real module system. This is the design of
 record for the script grain — persistent, user-editable scripts that
 hold capabilities, serve capabilities, and above all *author
 delegation*. The elevator pitch is "Apps Script for darude," but the
