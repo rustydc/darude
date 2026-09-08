@@ -216,13 +216,14 @@ jobs:
       - name: Pack first-party grain images
         run: bash scripts/pack-first-party.sh
 
-      # Runner-robust scenarios: the core membrane chain (path-routed) and
-      # the gVisor isolation tier (no HTTP routing). The other e2e scripts
-      # (multiuser, tags, share-link[-open], wave) exercise the per-grain
-      # SUBDOMAIN handoff — the shell→grain cookie/redirect dance over
-      # `*.localhost` — which hosted runners don't route cleanly (curl
-      # redirect-loops, exit 47). Those stay in the local `pnpm e2e`; wave
-      # additionally needs OpenJDK 8 + a large fetch.
+      # The core membrane chain (path-routed) and the gVisor isolation
+      # tier (no HTTP routing) first; the per-grain SUBDOMAIN scenarios
+      # (multiuser, tags, share-link[-open]) follow the capscript step
+      # below. Those were once kept out of CI because hosted runners
+      # didn't route `*.localhost` (curl redirect-looped, exit 47); since
+      # then lib-e2e.sh walks the handoff by hand (follow_handoff) and
+      # pins every curl to 127.0.0.1 via a private curlrc, so the resolver
+      # no longer matters. Wave runs in e2e-apps, which has its image.
       - name: e2e — MVP chain (membrane + sever)
         run: bash scripts/e2e-mvp-rs.sh
       # The gVisor tier is the shipped default, so a skip here is a red
@@ -303,6 +304,20 @@ jobs:
       # the first-party images packed above; it was never wired in.
       - name: e2e — capscript (deploy, cross-grain calls, live redeploy)
         run: bash scripts/e2e-capscript-rs.sh
+
+      # The subdomain handoff dance — shell → /_handoff → <slug>.localhost
+      # with the grain cookie — under real sharing semantics: per-user
+      # identity + view-only shares + severs (multiuser), delegation tags
+      # in the audit rows (tags), URL shares redeemed by logged-in users
+      # (share-link) and by anonymous / signup visitors (share-link-open).
+      - name: e2e — multiuser (identity, shares, severs over subdomains)
+        run: bash scripts/e2e-multiuser-rs.sh
+      - name: e2e — delegation tags (audit display tags)
+        run: bash scripts/e2e-tags-rs.sh
+      - name: e2e — share links (logged-in redeem)
+        run: bash scripts/e2e-share-link-rs.sh
+      - name: e2e — open share links (anonymous + signup)
+        run: bash scripts/e2e-share-link-open-rs.sh
 
       # Hand the build to e2e-apps, which adds the third-party images this
       # job doesn't have. Executable bits don't survive an artifact round
@@ -444,11 +459,16 @@ jobs:
         with:
           name: img-workspace
           path: apps/workspace
+      - name: Download wave image
+        uses: actions/download-artifact@v4
+        with:
+          name: img-wave
+          path: apps/wave
       - name: Restore executable bits
         run: |
           chmod +x platformd-rs/target/release/platformd \
             platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge
-          ls -la apps/forgejo/img.tar apps/workspace/img.tar
+          ls -la apps/forgejo/img.tar apps/workspace/img.tar apps/wave/img.tar
 
       # The state-template seal fetch.sh skips in the pack-only grain-images
       # leg (docs/grain-templates.md): boot forgejo once under runsc, run its
@@ -468,6 +488,16 @@ jobs:
         env:
           DARUDE_E2E_REQUIRE_WORKSPACE_AGENT: "1"
         run: bash scripts/e2e-workspace-agent-rs.sh
+
+      # A foreign JVM app as an image grain: install by appDir, readiness
+      # through the ingress bridge, identity headers reaching Wave's auth
+      # filter over the grain subdomain, wave.v1 on the capnp side. The
+      # image (its own JRE 8 inside) comes from grain-images; the require
+      # flag makes a missing image a failure rather than a skip.
+      - name: e2e — Apache Wave (foreign JVM image grain)
+        env:
+          DARUDE_E2E_REQUIRE_WAVE: "1"
+        run: bash scripts/e2e-wave-rs.sh
 
   # Build the all-in-one deploy container (deploy/Dockerfile). Heavy — it
   # compiles the full Rust workspace plus the Java apps inside the image — so
