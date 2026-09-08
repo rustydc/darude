@@ -173,7 +173,10 @@ if [ "$READY" != 1 ]; then
 fi
 echo "PASS: image grain reached ready on the host kernel"
 
-loggrep() { sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -qE "$1"; }
+# grep reads to EOF (no -q): under pipefail, a -q early exit closes the pipe
+# while sed still holds buffered output, sed dies on EPIPE, and a MATCHED
+# pattern reports failure — a timing flake seen on hosted CI.
+loggrep() { sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -E "$1" >/dev/null; }
 loggrep 'runtime=Crun' || { echo "FAIL: not launched under runtime=Crun"; tail -20 "$LOG"; exit 1; }
 loggrep 'crun: launch' || { echo "FAIL: build_crun_command path not taken"; tail -20 "$LOG"; exit 1; }
 echo "PASS: supervisor selected runtime=Crun (host kernel, no gVisor)"
