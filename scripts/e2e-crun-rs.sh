@@ -90,18 +90,14 @@ cat > "$APP_DIR/darude.app.yaml" <<YAML
 id: itest-crun
 name: itest-crun
 version: 0.0.1
-default_grain: app
-grains:
-  - id: app
-    auto_start: true
-    runtime:
-      type: image
-      image: "darude.test/itest-crun@$DIGEST"
-      archive: "img.tar"
-      command: ["/bin/busybox", "httpd", "-f", "-v", "-p", "8080", "-h", "/srv"]
-      port: 8080
-    routes:
-      - { path: /, type: http }
+runtime:
+  type: image
+  image: "darude.test/itest-crun@$DIGEST"
+  archive: "img.tar"
+  command: ["/bin/busybox", "httpd", "-f", "-v", "-p", "8080", "-h", "/srv"]
+  port: 8080
+routes:
+  - { path: /, type: http }
 YAML
 
 # Run platformd as non-root when we're root, so crun goes through its rootless

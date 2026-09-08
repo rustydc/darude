@@ -228,7 +228,7 @@ jobs:
       # slot at runtime, and the tool surface changing to match. Was
       # written but wired into nothing — neither `npm run e2e` nor CI —
       # so its 12 assertions ran only if someone invoked it by hand.
-      - name: e2e — slot rebinding (offer into a requires: slot)
+      - name: "e2e — slot rebinding (offer into a requires: slot)"
         run: bash scripts/e2e-slot-rs.sh
       # Late readiness: a grain whose http.sock binds well after launch.
       # Guards the readiness gate against regressing to "proxy as soon as
