@@ -615,3 +615,9 @@ jobs:
       - name: cargo audit
         working-directory: platformd-rs
         run: cargo audit
+
+      # The vendored forks (platformd-rs/vendor/README.md) as patches
+      # against their pristine crates.io releases: fails when a change
+      # under vendor/ was committed without regenerating vendor/patches.
+      - name: vendor patches current
+        run: bash scripts/vendor-patches.sh --check

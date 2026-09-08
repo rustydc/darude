@@ -1,0 +1,25 @@
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/geiserx_ts_control/src/control_dialer.rs b/geiserx_ts_control/src/control_dialer.rs
+--- a/geiserx_ts_control/src/control_dialer.rs
++++ b/geiserx_ts_control/src/control_dialer.rs
+@@ -80,7 +80,9 @@
+ impl TcpDialer for ControlTcpDialer<'_> {
+     async fn dial(self, host: &str, port: u16) -> tokio::io::Result<TcpStream> {
+         match self {
+-            ControlTcpDialer::UseDns => TcpStream::connect(format!("{host}:{port}")).await,
++            // darude fork: route through the grain's CONNECT proxy when
++            // set (docs/egress-providers.md; ts_http_util::dial).
++            ControlTcpDialer::UseDns => ts_http_util::dial(host, port).await,
+             ControlTcpDialer::Planned {
+                 candidate,
+                 attempted: used,
+@@ -90,7 +92,9 @@
+ 
+                 match candidate.mode {
+                     DialMode::Ip(ip) => {
+-                        TcpStream::connect((ip, port))
++                        // darude fork: proxy the control-supplied IP dial too
++                        // (a direct connect has no route inside the grain).
++                        ts_http_util::dial(&ip.to_string(), port)
+                             .timeout(candidate.timeout)
+                             .await?
+                     }
