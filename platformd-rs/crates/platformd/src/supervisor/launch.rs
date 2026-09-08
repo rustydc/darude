@@ -1665,6 +1665,23 @@ pub(super) fn apply_rootless_userns(cfg: &mut serde_json::Value, uid: u32, gid: 
         serde_json::json!([{ "containerID": 0, "hostID": uid, "size": 1 }]);
     cfg["linux"]["gidMappings"] =
         serde_json::json!([{ "containerID": 0, "hostID": gid, "size": 1 }]);
+    // The base spec's devpts stanza carries `gid=5` (the tty group), the
+    // standard OCI template. Under a 1-wide gid map, gid 5 is unmapped in
+    // the new user namespace and the kernel refuses the option: the grain
+    // dies at launch with "mount `devpts` to `dev/pts`: Invalid argument"
+    // (seen on every hosted CI run). crun's own `spec --rootless` omits
+    // the option for the same reason; so do we. The range-mapped variant
+    // keeps it — there gid 5 lands on a real host sub-gid.
+    if let Some(mounts) = cfg["mounts"].as_array_mut() {
+        for m in mounts.iter_mut() {
+            if m["type"].as_str() != Some("devpts") {
+                continue;
+            }
+            if let Some(opts) = m["options"].as_array_mut() {
+                opts.retain(|o| o.as_str().is_none_or(|s| !s.starts_with("gid=")));
+            }
+        }
+    }
 }
 
 /// Add a **range-mapped** user namespace to an OCI spec for a rootless grain
