@@ -1,6 +1,12 @@
 name: ci
 
-# Primary CI gate for the workspace. Seven jobs (the last advisory-only):
+# Primary CI gate for the workspace. Nine jobs.
+#
+# Caching: every job that compiles Rust uses Swatinem/rust-cache, keyed per
+# job (and per matrix leg). The previous actions/cache setup gave thirteen
+# jobs one shared key; only the first finisher saved, and that was usually
+# a grain-images leg that never compiles the workspace — so e2e restored an
+# empty target/ and paid a cold 18-minute release build on every run.
 #
 #   lint — `cargo clippy -D warnings` over the workspace (policy allows
 #          live in [workspace.lints.clippy]), `scripts/fmt.sh --check`
@@ -16,13 +22,22 @@ name: ci
 #          This is the check to mark "required" for merge.
 #
 #   e2e  — the sandbox end-to-end scenarios that need runsc (the gVisor
-#          isolation tier; the core grain chain runs on it too). Skips the
-#          wave scenario (heavy: OpenJDK 8 + a large fetch). The gVisor
-#          e2e runs with DARUDE_E2E_REQUIRE_GVISOR=1: runsc is installed
-#          here, and a skip would leave the shipped isolation tier
-#          untested while the job stays green, so a skip is a failure.
-#          Also runs scripts/pack-first-party.sh, which is itself an
-#          image build (the first-party grains, `FROM scratch` via pack-oci).
+#          isolation tier; the core grain chain runs on it too) and only
+#          first-party images. The gVisor e2e runs with
+#          DARUDE_E2E_REQUIRE_GVISOR=1: runsc is installed here, and a skip
+#          would leave the shipped isolation tier untested while the job
+#          stays green, so a skip is a failure. Also runs
+#          scripts/pack-first-party.sh, which is itself an image build (the
+#          first-party grains, `FROM scratch` via pack-oci), and uploads
+#          the platformd build + those images as an artifact for e2e-apps.
+#
+#   e2e-apps — the scenarios that need a THIRD-PARTY grain image: the
+#          workspace-agent story (forgejo + workspace). Downloads the
+#          platformd build from e2e and the images from images/grain-images,
+#          seals forgejo's state template under runsc (the step fetch.sh
+#          skips in the pack-only grain-images legs), and runs with the
+#          require flag set — this scenario used to sit in the e2e job,
+#          self-skipping in 0 seconds and reporting green on every run.
 #
 #   images — the two third-party grain images that ship as staged OCI
 #          archives: apps/workspace (devcontainer base + ttyd +
@@ -38,18 +53,26 @@ name: ci
 #
 #   grain-images — the third-party grains that build their image from
 #          UPSTREAM SOURCE (apps/<x>/fetch.sh): forgejo, grist, hedgedoc,
-#          memos, miniflux, nodered, outline, photoprism, rustpad, wave.
-#          (photoprism fetches upstream's prebuilt package rather than
-#          building from source, but still packs an image like the rest.)
-#          One matrix leg per app; each installs
-#          the full toolchain (scripts/setup-ubuntu.sh) and runs fetch.sh,
-#          which clones + patches + builds upstream and packs img.tar.
-#          This is PACK-ONLY:
-#          we deliberately don't build platformd, so each fetch.sh skips
-#          the gVisor state-template seal (it guards on `[ -x platformd ]`
-#          and only warns when absent) — the seal needs runsc, which hosted
-#          runners can't run reliably (see the e2e job). fail-fast: false so
-#          one app's upstream hiccup doesn't mask the others; non-required.
+#          memos, miniflux, nodered, outline, photoprism, rustpad,
+#          silverbullet, wave. (photoprism and silverbullet fetch upstream's
+#          prebuilt release rather than building from source, but still
+#          pack an image like the rest.) One matrix leg per app; each
+#          installs the full toolchain (scripts/setup-ubuntu.sh) and runs
+#          fetch.sh, which clones + patches + builds upstream and packs
+#          img.tar, uploaded as an artifact for e2e-apps. This is
+#          PACK-ONLY: we deliberately don't build platformd, so each
+#          fetch.sh skips the gVisor state-template seal (it guards on
+#          `[ -x platformd ]` and only warns when absent); e2e-apps seals
+#          the one it needs. fail-fast: false so one app's upstream hiccup
+#          doesn't mask the others; non-required.
+#
+#   app-patches — the bridged apps' own validation scripts
+#          (apps/<x>/test.sh): apply the darude patches to a pinned upstream
+#          checkout and build/vet the touched packages (forgejo, miniflux),
+#          exercise the Node-RED settings strategy (nodered), build the
+#          mealie bridge. These are the guards against silent patch drift on
+#          an upstream bump; they existed but were wired to nothing. grist's
+#          equivalent runs in grist-tool-surface.yml. Non-required.
 #
 #   supply-chain — `cargo audit` (RustSec advisories) over Cargo.lock,
 #          including the vendored capnp/capnp-rpc/geiserx_ts_* forks.
@@ -78,15 +101,11 @@ jobs:
       - name: Install capnproto + shellcheck
         run: sudo apt-get update && sudo apt-get install -y capnproto shellcheck
 
-      - name: Cargo cache
-        uses: actions/cache@v4
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            platformd-rs/target
-          key: cargo-clippy-${{ runner.os }}-${{ hashFiles('platformd-rs/Cargo.lock') }}
-          restore-keys: cargo-clippy-${{ runner.os }}-
+          workspaces: platformd-rs
+          cache-on-failure: true
 
       - name: cargo clippy
         working-directory: platformd-rs
@@ -115,15 +134,11 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y capnproto
 
       # rustup honors platformd-rs/rust-toolchain.toml (pins 1.95.0).
-      - name: Cargo cache
-        uses: actions/cache@v4
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            platformd-rs/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('platformd-rs/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          workspaces: platformd-rs
+          cache-on-failure: true
 
       - name: cargo test --workspace
         working-directory: platformd-rs
@@ -175,15 +190,11 @@ jobs:
           sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
           sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
 
-      - name: Cargo cache
-        uses: actions/cache@v4
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            platformd-rs/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('platformd-rs/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          workspaces: platformd-rs
+          cache-on-failure: true
 
       - name: Build release binaries
         working-directory: platformd-rs
@@ -285,14 +296,28 @@ jobs:
       # subtree, and a severed child's transcript stays auditable.
       - name: e2e — spawned-children surfacing (derived access)
         run: bash scripts/e2e-subagent-surface-rs.sh
-      # The agent-coding workspace story (agent principal + forgejo +
-      # workspace + attenuated reviewer delegation). Self-skips here: the
-      # forgejo/workspace image artifacts aren't staged in this job (they
-      # build in the grain-images matrix, which doesn't run platformd).
-      # It runs for real in the local `pnpm e2e` loop on a host that has
-      # run apps/forgejo/fetch.sh + apps/workspace/build.sh.
-      - name: e2e — workspace-agent (self-skips without staged images)
-        run: bash scripts/e2e-workspace-agent-rs.sh
+      # CapsScript: two script grains — one deploys functions into a
+      # synthesized served interface via Self.announce, the other awaits
+      # them across the membrane — plus stash-as-namespace, runtime slot
+      # declaration, per-ordinal audit rows, and live redeploy. Needs only
+      # the first-party images packed above; it was never wired in.
+      - name: e2e — capscript (deploy, cross-grain calls, live redeploy)
+        run: bash scripts/e2e-capscript-rs.sh
+
+      # Hand the build to e2e-apps, which adds the third-party images this
+      # job doesn't have. Executable bits don't survive an artifact round
+      # trip; e2e-apps restores them.
+      - name: Upload platformd build for e2e-apps
+        uses: actions/upload-artifact@v4
+        with:
+          name: platformd-build
+          retention-days: 1
+          if-no-files-found: error
+          path: |
+            platformd-rs/target/release/platformd
+            platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge
+            platformd-rs/crates/apps/*/img.tar
+            scripts/fixtures/*/img.tar
 
   # Build the two third-party grain images daemonlessly (skopeo + umoci +
   # static-musl sidecars) — the same toolchain e2e uses. Each build.sh pulls
@@ -321,15 +346,11 @@ jobs:
           sudo install -m 0755 "$tmp/umoci" /usr/local/bin/umoci
           umoci --version | sed -n 1p
 
-      - name: Cargo cache
-        uses: actions/cache@v4
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            platformd-rs/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('platformd-rs/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          workspaces: platformd-rs
+          cache-on-failure: true
 
       # Add the musl target to the PINNED toolchain. Each build.sh runs its own
       # `rustup target add` from the repo root, which lands on the default
@@ -356,6 +377,97 @@ jobs:
             [ -s "$f" ] || { echo "missing or empty: $f"; exit 1; }
             echo "ok: $f ($(du -h "$f" | cut -f1))"
           done
+
+      - name: Upload workspace image for e2e-apps
+        uses: actions/upload-artifact@v4
+        with:
+          name: img-workspace
+          path: apps/workspace/img.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  # The scenarios that need a third-party grain image, run against the
+  # platformd build the e2e job uploaded and the images the build jobs
+  # uploaded. `!cancelled()` so a failed leg elsewhere in grain-images
+  # (fail-fast is off there) doesn't skip this job silently — a missing
+  # artifact fails the download step instead, which is the honest outcome.
+  e2e-apps:
+    runs-on: ubuntu-latest
+    needs: [e2e, images, grain-images]
+    if: ${{ !cancelled() && needs.e2e.result == 'success' }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install skopeo + crun + busybox-static + socat + git
+        run: sudo apt-get update && sudo apt-get install -y skopeo crun busybox-static socat git
+
+      - name: Install umoci
+        run: |
+          set -euo pipefail
+          case "$(uname -m)" in
+            x86_64) A=amd64 ;; aarch64) A=arm64 ;; *) echo "no umoci for $(uname -m)"; exit 1 ;;
+          esac
+          tmp="$(mktemp -d)"
+          curl -fsSL "https://github.com/opencontainers/umoci/releases/latest/download/umoci.linux.${A}" -o "$tmp/umoci"
+          sudo install -m 0755 "$tmp/umoci" /usr/local/bin/umoci
+          umoci --version | sed -n 1p
+
+      - name: Install runsc
+        run: |
+          set -euo pipefail
+          ARCH="$(uname -m)"
+          URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}"
+          tmp="$(mktemp -d)"
+          curl -fsSL "${URL}/runsc" -o "$tmp/runsc"
+          curl -fsSL "${URL}/runsc.sha512" -o "$tmp/runsc.sha512"
+          ( cd "$tmp" && sha512sum -c runsc.sha512 )
+          sudo install -m 0755 "$tmp/runsc" /usr/local/bin/runsc
+          runsc --version | sed -n 1p
+
+      - name: Allow unprivileged user namespaces
+        run: |
+          sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0 || true
+          sudo sysctl -w kernel.unprivileged_userns_clone=1 || true
+
+      - name: Download platformd build
+        uses: actions/download-artifact@v4
+        with:
+          name: platformd-build
+          path: .
+      - name: Download forgejo image
+        uses: actions/download-artifact@v4
+        with:
+          name: img-forgejo
+          path: apps/forgejo
+      - name: Download workspace image
+        uses: actions/download-artifact@v4
+        with:
+          name: img-workspace
+          path: apps/workspace
+      - name: Restore executable bits
+        run: |
+          chmod +x platformd-rs/target/release/platformd \
+            platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge
+          ls -la apps/forgejo/img.tar apps/workspace/img.tar
+
+      # The state-template seal fetch.sh skips in the pack-only grain-images
+      # leg (docs/grain-templates.md): boot forgejo once under runsc, run its
+      # first-boot init, seal ./template/. Same env fetch.sh uses.
+      - name: Seal forgejo state template
+        run: |
+          set -euo pipefail
+          DARUDE_WORKSPACE="$PWD" DARUDE_DEFAULT_ISOLATION=gvisor DARUDE_RUNSC_IGNORE_CGROUPS=1 \
+            platformd-rs/target/release/platformd build-state-template apps/forgejo
+          du -sh apps/forgejo/template
+
+      # The agent-coding workspace story (agent principal + forgejo +
+      # workspace + attenuated reviewer delegation), 12 assertions. The
+      # require flag turns any self-skip into a failure: the images are
+      # staged, so a skip here means something is wrong.
+      - name: e2e — workspace-agent (forgejo + workspace + delegation)
+        env:
+          DARUDE_E2E_REQUIRE_WORKSPACE_AGENT: "1"
+        run: bash scripts/e2e-workspace-agent-rs.sh
 
   # Build the all-in-one deploy container (deploy/Dockerfile). Heavy — it
   # compiles the full Rust workspace plus the Java apps inside the image — so
@@ -398,6 +510,7 @@ jobs:
           - outline
           - photoprism
           - rustpad
+          - silverbullet
           - wave
     steps:
       - uses: actions/checkout@v4
@@ -417,15 +530,12 @@ jobs:
       - name: Install outline host deps (postgresql-contrib + redis-server)
         run: sudo apt-get install -y postgresql-contrib redis-server
 
-      - name: Cargo cache
-        uses: actions/cache@v4
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            platformd-rs/target
-          key: cargo-${{ runner.os }}-${{ hashFiles('platformd-rs/Cargo.lock') }}
-          restore-keys: cargo-${{ runner.os }}-
+          workspaces: platformd-rs
+          cache-on-failure: true
+          key: ${{ matrix.app }}
 
       # Build upstream from source + pack img.tar. We do NOT build platformd, so
       # fetch.sh's state-template seal self-skips (it guards on `[ -x platformd
@@ -445,6 +555,45 @@ jobs:
           [ -s "$f" ] || { echo "missing or empty: $f"; exit 1; }
           echo "ok: $f ($(du -h "$f" | cut -f1))"
 
+      - name: Upload ${{ matrix.app }} image for e2e-apps
+        uses: actions/upload-artifact@v4
+        with:
+          name: img-${{ matrix.app }}
+          path: apps/${{ matrix.app }}/img.tar
+          retention-days: 1
+          if-no-files-found: error
+
+  # The bridged apps' own patch/integration validators. Each test.sh clones
+  # a pinned upstream, applies apps/<x>/patches, and builds/vets the touched
+  # packages (or, for nodered, drives the settings strategy under node;
+  # for mealie, builds the bridge). One leg per app; the toolchain script
+  # provides go/node/rust. Not a required check, like grain-images.
+  app-patches:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        app: [forgejo, miniflux, nodered, mealie]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install grain build toolchain
+        run: bash scripts/setup-ubuntu.sh
+
+      - name: Rust cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: platformd-rs
+          cache-on-failure: true
+          key: patches-${{ matrix.app }}
+
+      - name: apps/${{ matrix.app }}/test.sh
+        run: |
+          set -euo pipefail
+          [ -f /etc/profile.d/go.sh ] && . /etc/profile.d/go.sh || true
+          [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env" || true
+          bash apps/${{ matrix.app }}/test.sh
+
   # cargo audit — RustSec advisory scan over Cargo.lock, including the
   # vendored capnp/capnp-rpc and geiserx_ts_* forks. A hard gate: a new
   # advisory against a dependency fails the run. The advisories that
@@ -457,17 +606,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Cargo cache
+      # The audit itself takes seconds; `cargo install cargo-audit` took six
+      # minutes of every run. Cache the built binary, keyed on its version.
+      - name: Cache cargo-audit binary
+        id: audit-bin
         uses: actions/cache@v4
         with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-          key: cargo-audit-${{ runner.os }}-${{ hashFiles('platformd-rs/Cargo.lock') }}
-          restore-keys: cargo-audit-${{ runner.os }}-
+          path: ~/.cargo/bin/cargo-audit
+          key: cargo-audit-bin-${{ runner.os }}-0.22
 
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        if: steps.audit-bin.outputs.cache-hit != 'true'
+        run: cargo install cargo-audit --version '^0.22' --locked
 
       - name: cargo audit
         working-directory: platformd-rs
