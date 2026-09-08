@@ -560,6 +560,13 @@ a design proposal; each proposal says so in its first line.
   platform volumes, the FUSE mount plane.
 - [`remote-host.md`](docs/remote-host.md) — a workspace-shaped grain
   over SSH; SSH access as a capability.
+- [`self-discovery.md`](docs/self-discovery.md) — `self.v1`: a grain's
+  view of its own authority (held caps, slots, sever, observe,
+  announce); the handshake and replay paths unified behind it.
+- [`capscript.md`](docs/capscript.md) — the script grain: persistent
+  user-editable Python whose namespace is the stash, deployed
+  functions served as synthesized interfaces, and scripted delegation
+  (closure caps, durable across restarts).
 
 **Shipped — specific apps**
 
@@ -570,14 +577,8 @@ a design proposal; each proposal says so in its first line.
 - [`demo-video.md`](docs/demo-video.md) — the "Mine, Ours, Everyone's"
   demo script.
 
-**Design proposals — not implemented**
+**Design proposal — not implemented**
 
-- [`capscript.md`](docs/capscript.md) — scripted delegation and
-  user-authored grains.
-- [`self-discovery.md`](docs/self-discovery.md) — the authority shelf and
-  a unified self/metacap surface. Overlaps with capscript on how an
-  agent acquires authority; one of the two should be chosen before
-  either is built.
 - [`multi-node.md`](docs/multi-node.md) — a distributed membrane over a
   trusted platformd mesh.
 
