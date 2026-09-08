@@ -15,9 +15,10 @@ name: ci
 #
 #   e2e  — the sandbox end-to-end scenarios that need runsc (the gVisor
 #          isolation tier; the core grain chain runs on it too). Skips the
-#          wave scenario (heavy: OpenJDK 8 + a large fetch). Each gVisor
-#          assertion self-skips if the runner can't execute runsc, so a
-#          restricted runner degrades gracefully rather than failing.
+#          wave scenario (heavy: OpenJDK 8 + a large fetch). The gVisor
+#          e2e runs with DARUDE_E2E_REQUIRE_GVISOR=1: runsc is installed
+#          here, and a skip would leave the shipped isolation tier
+#          untested while the job stays green, so a skip is a failure.
 #          Also runs scripts/pack-first-party.sh, which is itself an
 #          image build (the first-party grains, `FROM scratch` via pack-oci).
 #
@@ -50,8 +51,9 @@ name: ci
 #
 #   supply-chain — `cargo audit` (RustSec advisories) over Cargo.lock,
 #          including the vendored capnp/capnp-rpc/geiserx_ts_* forks.
-#          Advisory-only (continue-on-error) until the forks are triaged;
-#          tighten to a hard gate once the baseline is clean.
+#          A hard gate: the baseline is clean, and the advisories that
+#          have no upgrade path from this tree are listed, each with its
+#          reason, in platformd-rs/.cargo/audit.toml.
 
 on:
   pull_request:
@@ -204,7 +206,15 @@ jobs:
       # additionally needs OpenJDK 8 + a large fetch.
       - name: e2e — MVP chain (membrane + sever)
         run: bash scripts/e2e-mvp-rs.sh
+      # The gVisor tier is the shipped default, so a skip here is a red
+      # job, not a green one: the script self-skips on dev boxes without
+      # runsc, but the gate has runsc installed above and must exercise it.
+      # (The e2e used to skip on every hosted run because its probe ran
+      # runsc without --rootless as the non-root runner user; the probe now
+      # mirrors the supervisor's rootless choice.)
       - name: e2e — gVisor isolation tier
+        env:
+          DARUDE_E2E_REQUIRE_GVISOR: "1"
         run: bash scripts/e2e-gvisor-rs.sh
       - name: e2e — host-kernel image tier (crun)
         run: bash scripts/e2e-crun-rs.sh
@@ -228,7 +238,7 @@ jobs:
       # slot at runtime, and the tool surface changing to match. Was
       # written but wired into nothing — neither `npm run e2e` nor CI —
       # so its 12 assertions ran only if someone invoked it by hand.
-      - name: e2e — slot rebinding (offer into a requires: slot)
+      - name: "e2e — slot rebinding (offer into a requires: slot)"
         run: bash scripts/e2e-slot-rs.sh
       # Late readiness: a grain whose http.sock binds well after launch.
       # Guards the readiness gate against regressing to "proxy as soon as
@@ -428,14 +438,14 @@ jobs:
           echo "ok: $f ($(du -h "$f" | cut -f1))"
 
   # cargo audit — RustSec advisory scan over Cargo.lock, including the
-  # vendored capnp/capnp-rpc and geiserx_ts_* forks. Advisory-only for now
-  # (continue-on-error): it SURFACES advisories in the CI log without gating
-  # merges, because the vendored forks haven't been triaged against the DB.
-  # Once the baseline is clean (or known advisories are pinned in an
-  # audit.toml ignore list), drop continue-on-error to make this a hard gate.
+  # vendored capnp/capnp-rpc and geiserx_ts_* forks. A hard gate: a new
+  # advisory against a dependency fails the run. The advisories that
+  # cannot be upgraded away from this tree (an unpatched crate, a lockfile
+  # entry nothing here compiles) live in platformd-rs/.cargo/audit.toml,
+  # each with the reason it is safe to carry — add there, with a reason,
+  # never here with continue-on-error.
   supply-chain:
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 

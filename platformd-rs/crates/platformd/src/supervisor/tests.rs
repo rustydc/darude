@@ -233,6 +233,45 @@ fn rootless_userns_adds_single_uid_map() {
     assert_eq!(users, 1, "user ns not duplicated");
 }
 
+fn devpts_options(cfg: &serde_json::Value) -> Vec<String> {
+    cfg["mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["type"].as_str() == Some("devpts"))
+        .expect("base spec mounts devpts")["options"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| o.as_str().unwrap().to_string())
+        .collect()
+}
+
+#[test]
+fn rootless_userns_drops_devpts_gid_the_single_uid_map_cannot_satisfy() {
+    // Under a 1-wide gid map, gid 5 does not exist in the user namespace,
+    // and mounting devpts with `gid=5` fails EINVAL — the grain dies at
+    // launch. The single-uid path strips the option (as `crun spec
+    // --rootless` does); the rest of the stanza survives.
+    let spec = ispec(&["/bin/true"]);
+    let mut cfg = darude_sandbox::build_oci_config(&spec);
+    assert!(
+        devpts_options(&cfg).iter().any(|o| o == "gid=5"),
+        "base spec carries the standard gid=5: {:?}",
+        devpts_options(&cfg)
+    );
+    apply_rootless_userns(&mut cfg, 1000, 1000);
+    let opts = devpts_options(&cfg);
+    assert!(!opts.iter().any(|o| o.starts_with("gid=")), "gid dropped: {opts:?}");
+    for keep in ["newinstance", "ptmxmode=0666", "mode=0620"] {
+        assert!(opts.iter().any(|o| o == keep), "{keep} retained: {opts:?}");
+    }
+    // The range-mapped path maps gid 5 onto a real sub-gid, so it keeps it.
+    let mut ranged = darude_sandbox::build_oci_config(&spec);
+    apply_range_userns(&mut ranged, 1000, 1000, 100_000, 65_536, 200_000, 65_536);
+    assert!(devpts_options(&ranged).iter().any(|o| o == "gid=5"));
+}
+
 #[test]
 fn range_userns_maps_second_uid_into_subid_range() {
     // Multi-uid grain (CAP_SETUID): container-root → host uid (size 1) plus

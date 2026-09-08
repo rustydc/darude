@@ -301,7 +301,7 @@ impl Filesystem for BridgeFs {
         }
     }
 
-    fn getattr(&mut self, _req: &Request, ino: u64, reply: ReplyAttr) {
+    fn getattr(&mut self, _req: &Request, ino: u64, _fh: Option<u64>, reply: ReplyAttr) {
         let Some(path) = self.path_of(ino) else { return reply.error(libc::ENOENT) };
         // A file open for write that hasn't flushed yet won't stat on
         // the provider (a fresh create) or would stat stale (a modify);

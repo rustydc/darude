@@ -13,7 +13,6 @@
 use std::path::{Path, PathBuf};
 
 use anyhow::{anyhow, Context, Result};
-use rand::rngs::OsRng;
 use russh::keys::ssh_key::LineEnding;
 use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 
@@ -137,7 +136,7 @@ pub fn load_or_mint_key(dir: &Path) -> Result<PrivateKey> {
         return Err(anyhow!("private key at {} is unreadable", path.display()));
     }
     std::fs::create_dir_all(dir)?;
-    let key = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)
+    let key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
         .map_err(|e| anyhow!("mint ed25519 key: {e}"))?;
     let pem = key.to_openssh(LineEnding::LF).map_err(|e| anyhow!("encode key: {e}"))?;
     std::fs::write(&path, pem.as_bytes()).with_context(|| format!("write {}", path.display()))?;
@@ -279,7 +278,7 @@ mod tests {
     fn pin_read_clear_cycle() {
         let d = tmp("pin");
         // A real (parseable) public key, so the fingerprint round-trips.
-        let host_line = PrivateKey::random(&mut OsRng, Algorithm::Ed25519)
+        let host_line = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
             .unwrap()
             .public_key()
             .to_openssh()

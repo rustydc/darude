@@ -1,11 +1,13 @@
 # Audit → Observation: observation is a capability
 
-**Status: design proposal, not yet implemented.** This supersedes the
-current audit path (the coalesced `audit_events` table + the per-call
-`BrokerEvent::Audit`). It records where that path falls short, why the
-shortfall is structural rather than a missing feature, and the model we
-mean to replace it with. Nothing here ships yet; the last section stages
-the migration.
+**Status: implemented.** Every stage of the migration at the end of this
+note has shipped: authority-scoped audit reads, cap-subtree scoping,
+two-phase records, `observer.v1` `fire` (verified end to end by
+`scripts/e2e-observer-rs.sh`), opt-in content capture, and `gate`. The
+body below is kept as the rationale: it records where the original
+audit path (the coalesced `audit_events` table + the per-call
+`BrokerEvent::Audit`) fell short, why the shortfall was structural
+rather than a missing feature, and the model that replaced it.
 
 ## What audit is today
 

@@ -213,9 +213,12 @@ impl client::Handler for ClientHandler {
 
     async fn check_server_key(
         &mut self,
-        server_public_key: &russh::keys::ssh_key::PublicKey,
+        server_public_key: &russh::keys::PublicKeyOrCertificate,
     ) -> Result<bool, Self::Error> {
-        let presented = match server_public_key.to_openssh() {
+        // A host certificate is pinned by the key it certifies: the pin
+        // file has always held a bare public key, and that is what an
+        // admin compares against `ssh-keyscan` output.
+        let presented = match server_public_key.public_key().to_openssh() {
             Ok(s) => s,
             Err(_) => return Ok(false),
         };

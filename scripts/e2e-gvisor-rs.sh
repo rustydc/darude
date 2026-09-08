@@ -20,10 +20,23 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+# A skip is a pass on a dev box that simply lacks gVisor. On the CI gate it
+# must not be: the gVisor tier is the shipped default, and a skip there
+# means the platform's isolation boundary went untested while the job
+# stayed green. DARUDE_E2E_REQUIRE_GVISOR=1 turns every skip into a FAIL.
+REQUIRE=${DARUDE_E2E_REQUIRE_GVISOR:-0}
+skip() {
+  echo "SKIP: $*"
+  if [ "$REQUIRE" = "1" ]; then
+    echo "FAIL: DARUDE_E2E_REQUIRE_GVISOR=1 — the gVisor e2e must run here, not skip"
+    exit 1
+  fi
+  exit 0
+}
+
 RUNSC=${DARUDE_RUNSC:-$(command -v runsc || true)}
 if [ -z "$RUNSC" ] || [ ! -x "$RUNSC" ]; then
-  echo "SKIP: runsc not installed (set \$DARUDE_RUNSC or run scripts/setup-ubuntu.sh)"
-  exit 0
+  skip "runsc not installed (set \$DARUDE_RUNSC or run scripts/setup-ubuntu.sh)"
 fi
 
 PLATFORM=${DARUDE_RUNSC_PLATFORM:-systrap}
@@ -31,13 +44,16 @@ IGNORE_CGROUPS=${DARUDE_RUNSC_IGNORE_CGROUPS:-1}
 
 # Smoke-check that runsc can actually execute here. Some sandboxed CI
 # runners ship/allow the binary but block the syscalls runsc needs
-# (ptrace/seccomp/user-ns). In that case SKIP rather than fail the gate —
-# the launch path is also covered by the darude-sandbox unit tests and the
-# gvisor-session-spike. A real host runs the full assertion below.
+# (ptrace/seccomp/user-ns). The probe must mirror what the supervisor
+# will do at launch: a non-root platformd runs runsc --rootless (a
+# single-uid userns, no newuidmap), so a non-root probe must too —
+# without it, runsc reaches for newuidmap, fails, and the whole e2e
+# used to self-skip on every hosted runner (which run as a non-root
+# user) while looking like an environment limitation.
 IGNORE_FLAG=""; [ "$IGNORE_CGROUPS" = "1" ] && IGNORE_FLAG="--ignore-cgroups"
-if ! "$RUNSC" --platform="$PLATFORM" $IGNORE_FLAG --network=none "do" true >/dev/null 2>&1; then
-  echo "SKIP: runsc present but can't execute here (platform=$PLATFORM); skipping gVisor e2e"
-  exit 0
+ROOTLESS_FLAG=""; [ "$(id -u)" != "0" ] && ROOTLESS_FLAG="--rootless"
+if ! "$RUNSC" --platform="$PLATFORM" $IGNORE_FLAG $ROOTLESS_FLAG --network=none "do" true >/dev/null 2>&1; then
+  skip "runsc present but can't execute here (platform=$PLATFORM, uid=$(id -u)); skipping gVisor e2e"
 fi
 
 DATA_DIR=${DARUDE_DATA_DIR:-/tmp/darude-gvisor-e2e-data}
@@ -290,6 +306,7 @@ echo "PASS: web-fetch bundle wires the egress bridge → host UDS (no host trust
 # grain bridge. Self-skips without static busybox + skopeo + umoci.
 if [ -z "$IMG_BUSYBOX" ] || [ "$IMG_TOOLS" != 1 ]; then
   echo "SKIP: need static busybox + skopeo + umoci → image-grain scenario"
+  [ "$REQUIRE" = "1" ] && { echo "FAIL: DARUDE_E2E_REQUIRE_GVISOR=1 — image-grain scenario must run"; exit 1; }
 else
   # Build an OCI image from a busybox rootfs: umoci layout → populate rootfs →
   # repack → oci-archive in the app dir. Pin the manifest to the *built* digest
@@ -409,6 +426,7 @@ fi
 LF_MUSL=platformd-rs/target/x86_64-unknown-linux-musl/release/llm-fake
 if [ "$IMG_TOOLS" != 1 ]; then
   echo "SKIP: need skopeo + umoci → packed-image scenario"
+  [ "$REQUIRE" = "1" ] && { echo "FAIL: DARUDE_E2E_REQUIRE_GVISOR=1 — packed-image scenario must run"; exit 1; }
 else
   # Always rebuild (incremental = cheap): a stale musl binary from
   # before a runtime/wire change fails the handshake in confusing ways.
@@ -465,6 +483,7 @@ fi
 # with its capnp handshake — proving the catalog conversion end to end.
 if [ "$IMG_TOOLS" != 1 ]; then
   echo "SKIP: need skopeo + umoci → seeded-catalog-image scenario"
+  [ "$REQUIRE" = "1" ] && { echo "FAIL: DARUDE_E2E_REQUIRE_GVISOR=1 — seeded-catalog-image scenario must run"; exit 1; }
 else
   [ -x platformd-rs/target/x86_64-unknown-linux-musl/release/cap-echo ] \
     || (cd platformd-rs && cargo build --release -p darude-cap-echo --target x86_64-unknown-linux-musl)

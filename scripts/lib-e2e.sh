@@ -256,8 +256,8 @@ print(m[0]['route_url'] if m and m[0].get('route_url') else '')
 # flag cleared.
 follow_handoff() {
   local jar="$1" url="$2"
-  local code loc val host hdrs i
-  for i in 1 2 3 4 5 6 7 8; do
+  local code loc val host hdrs
+  for _ in 1 2 3 4 5 6 7 8; do
     hdrs=$(curl -s -o /dev/null -D - -b "$jar" -c "$jar" "$url" | tr -d '\r')
     code=$(printf '%s\n' "$hdrs" | sed -nE '1s#^HTTP/[0-9.]+ ([0-9]+).*#\1#p')
     val=$(printf '%s\n' "$hdrs" \
