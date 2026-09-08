@@ -260,7 +260,7 @@ fn html(body: &'static str) -> Response {
 fn redirect(location: &str) -> Response {
     Response::builder()
         .status(StatusCode::FOUND)
-        .header("location", location)
+        .header("location", header_or(location, "/"))
         .body(Body::empty())
         .unwrap()
 }
@@ -487,8 +487,16 @@ fn sanitize_user(u: &UserRow, avatar_updated_at: Option<i64>) -> serde_json::Val
 fn sanitize_next_path(s: Option<&str>) -> Option<String> {
     let s = s?;
     // Only same-origin paths. Reject anything that could exfiltrate the
-    // session via a 302 to an attacker-controlled site.
-    if !s.starts_with('/') || s.starts_with("//") {
+    // session via a 302 to an attacker-controlled site: a scheme, a
+    // protocol-relative `//host`, or the `/\host` spelling browsers fold
+    // into it.
+    if !s.starts_with('/') || s.starts_with("//") || s.starts_with("/\\") {
+        return None;
+    }
+    // The value becomes a `location` header. Anything outside visible
+    // ASCII (control bytes, a CR/LF header injection, non-ASCII a proxy
+    // may mangle) is illegal there; a real path arrives percent-encoded.
+    if s.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
         return None;
     }
     Some(s.to_string())
@@ -2511,9 +2519,14 @@ async fn route_api_volume_fs_download(
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", mime)
+        // A name is whatever the volume held it under; a control byte in
+        // it must degrade to a plain attachment, not panic the handler.
         .header(
             "content-disposition",
-            format!("attachment; filename=\"{}\"", name.replace('"', "_")),
+            header_or(
+                &format!("attachment; filename=\"{}\"", name.replace('"', "_")),
+                "attachment",
+            ),
         )
         .header("cache-control", "private, no-store")
         .body(Body::from(bytes))
@@ -2772,7 +2785,13 @@ fn launched_response(
         .collect();
     // Primary = the public-facing grain: the routed grain (a package
     // is one grain now, so this is just "the grain, if routed").
-    let primary = launched.iter().find(|l| l.instance.route_host.is_some()).unwrap_or(&launched[0]);
+    // (`unwrap_or(&launched[0])` would index eagerly, so an empty launch
+    // set panicked even though `find` never needed the fallback.)
+    let Some(primary) =
+        launched.iter().find(|l| l.instance.route_host.is_some()).or_else(|| launched.first())
+    else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "package launched no grains");
+    };
     json(
         StatusCode::OK,
         serde_json::json!({
@@ -5605,7 +5624,7 @@ async fn route_handoff_redeem(
     Response::builder()
         .status(StatusCode::FOUND)
         .header("set-cookie", set_cookie)
-        .header("location", next)
+        .header("location", header_or(&next, "/"))
         .body(Body::empty())
         .unwrap()
 }
@@ -6826,6 +6845,34 @@ mod tests {
     }
 
     #[test]
+    fn sanitize_next_path_keeps_only_same_origin_header_safe_paths() {
+        // Ordinary same-origin paths pass through (percent-encoded ones
+        // included: they are visible ASCII).
+        assert_eq!(sanitize_next_path(Some("/shell/")).as_deref(), Some("/shell/"));
+        assert_eq!(sanitize_next_path(Some("/a?b=c%20d#e")).as_deref(), Some("/a?b=c%20d#e"));
+        // Off-origin spellings are refused.
+        assert_eq!(sanitize_next_path(Some("https://evil.example/")), None);
+        assert_eq!(sanitize_next_path(Some("//evil.example/")), None);
+        assert_eq!(sanitize_next_path(Some("/\\evil.example/")), None);
+        assert_eq!(sanitize_next_path(Some("shell/")), None);
+        // Bytes illegal in a `location` header are refused rather than
+        // reaching a header builder that would panic the request task.
+        assert_eq!(sanitize_next_path(Some("/%0A")).as_deref(), Some("/%0A"));
+        assert_eq!(sanitize_next_path(Some("/\n")), None);
+        assert_eq!(sanitize_next_path(Some("/a\r\nSet-Cookie: x=y")), None);
+        assert_eq!(sanitize_next_path(Some("/a b")), None);
+        assert_eq!(sanitize_next_path(Some("/é")), None);
+        assert_eq!(sanitize_next_path(None), None);
+    }
+
+    #[test]
+    fn redirect_with_an_illegal_location_degrades_to_root() {
+        let r = redirect("/\nX-Injected: 1");
+        assert_eq!(r.status(), StatusCode::FOUND);
+        assert_eq!(r.headers().get("location").unwrap(), "/");
+    }
+
+    #[test]
     fn audit_read_scope_filters_by_caretaker() {
         // The pull-story read scope (docs/audit.md): unscoped for admin,
         // caretaker-subtree-filtered for a principal, empty-set fails closed.
@@ -6951,6 +6998,14 @@ mod tests {
         assert_eq!(v["instanceId"], "i-chat", "routed grain is primary");
         assert_eq!(v["routeUrl"], "http://chat-abc.localhost:7777/");
         assert_eq!(v["instances"].as_array().unwrap().len(), 3);
+        // An unrouted-only set falls back to the first grain.
+        let resp = launched_response(&launched[..2], "pkg", "http", "localhost:7777");
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["instanceId"], "i-prov");
+        // An empty set is an error response, never a panic.
+        let resp = launched_response(&[], "pkg", "http", "localhost:7777");
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     fn test_state() -> AppState {
