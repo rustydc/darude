@@ -26,7 +26,16 @@ ROOT="$(cd "$HERE/../.." && pwd)"
 T=x86_64-unknown-linux-musl
 TAG="${TAG:-darude.local/mealie}"
 MEALIE_VERSION="${MEALIE_VERSION:-v2.8.0}"
-BASE="${BASE:-ghcr.io/mealie-recipes/mealie:${MEALIE_VERSION}}"
+# The default version is pinned by digest as well (a tag can be re-pushed;
+# a digest cannot). Refresh with the version:
+#   skopeo inspect --format '{{.Digest}}' docker://ghcr.io/mealie-recipes/mealie:<version>
+# An overridden MEALIE_VERSION pulls by tag (no digest known for it).
+MEALIE_DIGEST=sha256:63aef46d90975d9cf9c0fdb9399fc2fe36acd222e1db6be99c504b9ccdbee967
+if [ "$MEALIE_VERSION" = "v2.8.0" ]; then
+  BASE="${BASE:-ghcr.io/mealie-recipes/mealie@${MEALIE_DIGEST}}"
+else
+  BASE="${BASE:-ghcr.io/mealie-recipes/mealie:${MEALIE_VERSION}}"
+fi
 OUT="$HERE/img.tar"
 
 command -v skopeo >/dev/null || { echo "build: need skopeo"; exit 1; }

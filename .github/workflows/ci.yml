@@ -158,30 +158,15 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y capnproto skopeo crun musl-tools busybox-static socat
 
       # umoci unpacks/builds the OCI image the image-grain e2e installs.
+      # Pinned version + out-of-band sha256 (scripts/install-umoci.sh).
       - name: Install umoci
-        run: |
-          set -euo pipefail
-          case "$(uname -m)" in
-            x86_64) A=amd64 ;; aarch64) A=arm64 ;; *) echo "no umoci for $(uname -m)"; exit 0 ;;
-          esac
-          tmp="$(mktemp -d)"
-          curl -fsSL "https://github.com/opencontainers/umoci/releases/latest/download/umoci.linux.${A}" -o "$tmp/umoci"
-          sudo install -m 0755 "$tmp/umoci" /usr/local/bin/umoci
-          umoci --version | sed -n 1p
+        run: bash scripts/install-umoci.sh
 
-      # gVisor (runsc) for the isolation-tier e2e. Same fetch as
-      # scripts/setup-ubuntu.sh, sha512-verified.
+      # gVisor (runsc) for the isolation-tier e2e. Same pinned fetch as
+      # scripts/setup-ubuntu.sh and the deploy image.
+      # Pinned release + out-of-band sha512 (scripts/install-runsc.sh).
       - name: Install runsc
-        run: |
-          set -euo pipefail
-          ARCH="$(uname -m)"
-          URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}"
-          tmp="$(mktemp -d)"
-          curl -fsSL "${URL}/runsc" -o "$tmp/runsc"
-          curl -fsSL "${URL}/runsc.sha512" -o "$tmp/runsc.sha512"
-          ( cd "$tmp" && sha512sum -c runsc.sha512 )
-          sudo install -m 0755 "$tmp/runsc" /usr/local/bin/runsc
-          runsc --version | sed -n 1p
+        run: bash scripts/install-runsc.sh
 
       # Ubuntu 24.04 runners restrict unprivileged user namespaces via
       # AppArmor, which runsc needs. Best-effort relax.
@@ -350,16 +335,9 @@ jobs:
       - name: Install capnproto + skopeo + musl-tools
         run: sudo apt-get update && sudo apt-get install -y capnproto skopeo musl-tools
 
+      # Pinned version + out-of-band sha256 (scripts/install-umoci.sh).
       - name: Install umoci
-        run: |
-          set -euo pipefail
-          case "$(uname -m)" in
-            x86_64) A=amd64 ;; aarch64) A=arm64 ;; *) echo "no umoci for $(uname -m)"; exit 1 ;;
-          esac
-          tmp="$(mktemp -d)"
-          curl -fsSL "https://github.com/opencontainers/umoci/releases/latest/download/umoci.linux.${A}" -o "$tmp/umoci"
-          sudo install -m 0755 "$tmp/umoci" /usr/local/bin/umoci
-          umoci --version | sed -n 1p
+        run: bash scripts/install-umoci.sh
 
       - name: Rust cache
         uses: Swatinem/rust-cache@v2
@@ -416,28 +394,13 @@ jobs:
       - name: Install skopeo + crun + busybox-static + socat + git
         run: sudo apt-get update && sudo apt-get install -y skopeo crun busybox-static socat git
 
+      # Pinned version + out-of-band sha256 (scripts/install-umoci.sh).
       - name: Install umoci
-        run: |
-          set -euo pipefail
-          case "$(uname -m)" in
-            x86_64) A=amd64 ;; aarch64) A=arm64 ;; *) echo "no umoci for $(uname -m)"; exit 1 ;;
-          esac
-          tmp="$(mktemp -d)"
-          curl -fsSL "https://github.com/opencontainers/umoci/releases/latest/download/umoci.linux.${A}" -o "$tmp/umoci"
-          sudo install -m 0755 "$tmp/umoci" /usr/local/bin/umoci
-          umoci --version | sed -n 1p
+        run: bash scripts/install-umoci.sh
 
+      # Pinned release + out-of-band sha512 (scripts/install-runsc.sh).
       - name: Install runsc
-        run: |
-          set -euo pipefail
-          ARCH="$(uname -m)"
-          URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}"
-          tmp="$(mktemp -d)"
-          curl -fsSL "${URL}/runsc" -o "$tmp/runsc"
-          curl -fsSL "${URL}/runsc.sha512" -o "$tmp/runsc.sha512"
-          ( cd "$tmp" && sha512sum -c runsc.sha512 )
-          sudo install -m 0755 "$tmp/runsc" /usr/local/bin/runsc
-          runsc --version | sed -n 1p
+        run: bash scripts/install-runsc.sh
 
       - name: Allow unprivileged user namespaces
         run: |

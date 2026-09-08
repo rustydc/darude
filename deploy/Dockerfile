@@ -45,10 +45,10 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       openjdk-21-jdk-headless openjdk-8-jre-headless \
     && rm -rf /var/lib/apt/lists/*
 
-# umoci (pack-app-image.sh's OCI unpacker) isn't an apt package —
-# release binary, same fetch as CI's "Install umoci" step.
-RUN curl -fsSL "https://github.com/opencontainers/umoci/releases/latest/download/umoci.linux.amd64" \
-      -o /usr/local/bin/umoci && chmod 0755 /usr/local/bin/umoci
+# umoci (pack-app-image.sh's OCI unpacker) isn't an apt package — the
+# pinned, checksummed release binary, via the same script CI uses.
+COPY scripts/install-umoci.sh /tmp/install-umoci.sh
+RUN SUDO= bash /tmp/install-umoci.sh && rm -f /tmp/install-umoci.sh
 
 RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
 ENV PATH=/root/.cargo/bin:$PATH
@@ -128,21 +128,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       crun skopeo \
     && rm -rf /var/lib/apt/lists/*
 
-# gVisor (runsc) — the default isolation tier (docs/isolation-tiers.md).
-# Same sha512-verified fetch as CI and scripts/setup-ubuntu.sh.
-RUN set -eux; \
-    ARCH="$(uname -m)"; \
-    URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}"; \
-    curl -fsSL "${URL}/runsc" -o /tmp/runsc; \
-    curl -fsSL "${URL}/runsc.sha512" -o /tmp/runsc.sha512; \
-    (cd /tmp && sha512sum -c runsc.sha512); \
-    install -m 0755 /tmp/runsc /usr/local/bin/runsc; \
-    rm -f /tmp/runsc /tmp/runsc.sha512; \
-    runsc --version
-
-# umoci isn't an apt package — same release binary as the build stage.
-RUN curl -fsSL "https://github.com/opencontainers/umoci/releases/latest/download/umoci.linux.amd64" \
-      -o /usr/local/bin/umoci && chmod 0755 /usr/local/bin/umoci
+# gVisor (runsc) — the default isolation tier (docs/isolation-tiers.md) —
+# and umoci: the same pinned, checksummed fetches as CI and
+# scripts/setup-ubuntu.sh (one place to bump: the scripts).
+COPY scripts/install-runsc.sh scripts/install-umoci.sh /tmp/
+RUN SUDO= bash /tmp/install-runsc.sh && SUDO= bash /tmp/install-umoci.sh \
+    && rm -f /tmp/install-runsc.sh /tmp/install-umoci.sh
 
 WORKDIR /opt/darude
 # platformd is the only host binary. Every grain rides its packed archive,

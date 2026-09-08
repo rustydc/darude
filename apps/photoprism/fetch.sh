@@ -33,6 +33,19 @@ case "$(uname -m)" in
     ;;
 esac
 URL="${PHOTOPRISM_PKG_URL:-https://dl.photoprism.app/pkg/linux/${ARCH}.tar.gz}"
+# dl.photoprism.app only serves a rolling "latest" tarball (no versioned
+# path, no checksum sidecar), so the build pins the bytes instead: the
+# sha256 of the tarball as recorded when the pin was last refreshed.
+# Refresh: download the tarball, run `sha256sum`, paste; note the
+# server's ETag/Last-Modified alongside so the bump is traceable.
+#   amd64: ETag "dka30qzuq0iw6ullfb", Last-Modified 2026-07-28 (414 MB)
+# A custom PHOTOPRISM_PKG_URL (or PHOTOPRISM_SHA256="") skips the check.
+case "$ARCH" in
+  amd64) DEFAULT_SHA256=914c51098d67a631785f4cb1b589b19fad7381ad559d34923ec231eb776de998 ;;
+  *)     DEFAULT_SHA256="" ;;   # arm64: not recorded yet; unverified
+esac
+if [ -n "${PHOTOPRISM_PKG_URL:-}" ]; then DEFAULT_SHA256=""; fi
+PHOTOPRISM_SHA256="${PHOTOPRISM_SHA256-$DEFAULT_SHA256}"
 DIST="dist/photoprism"
 
 if [ -x "$DIST/bin/photoprism" ] && [ -z "${PHOTOPRISM_CLEAN:-}" ]; then
@@ -45,11 +58,25 @@ else
 
   echo "photoprism: downloading $URL..."
   mkdir -p "$DIST"
+  PKG="$(mktemp -t photoprism-pkg.XXXXXX)"
+  trap 'rm -f "$PKG"' EXIT
   if command -v curl >/dev/null; then
-    curl -fL "$URL" | tar -xz -C "$DIST"
+    curl -fL "$URL" -o "$PKG"
   else
-    wget -qO- "$URL" | tar -xz -C "$DIST"
+    wget -qO "$PKG" "$URL"
   fi
+  if [ -n "$PHOTOPRISM_SHA256" ]; then
+    echo "$PHOTOPRISM_SHA256  $PKG" | sha256sum -c - >/dev/null || {
+      echo "photoprism: SHA256 MISMATCH for $URL (got $(sha256sum "$PKG" | cut -d' ' -f1));" \
+           "upstream published a new build — verify it and refresh the pin in fetch.sh" >&2
+      exit 1
+    }
+    echo "photoprism: tarball sha256 verified."
+  else
+    echo "photoprism: WARNING: no sha256 pin for this URL/arch; installing unverified." >&2
+  fi
+  tar -xz -C "$DIST" -f "$PKG"
+  rm -f "$PKG"
 
   if [ ! -x "$DIST/bin/photoprism" ]; then
     echo "photoprism: extraction finished but $DIST/bin/photoprism is missing" >&2
