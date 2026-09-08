@@ -5,10 +5,16 @@ by the platform (`rpc/self_cap.rs`, `rpc/discovery.rs`): the read half
 (`held`, `get`, slots), `sever` and `observe`, `announce` (which the
 capscript grain's deploy path uses), and the compatibility shim that
 projects it onto the old `requires:` resolver; basic-chat holds it.
-Still open: step 5 (retiring the bespoke push paths — `RebindRequires`,
-`restored`, the offer re-push — now that the pull path exists), and
-the deferred `tag`/`spawn` operations and platform-synthesized caps via
-`get()`. This is the design of
+Step 5's push-path retirement is mostly done too: the `restored`
+re-vend push is deleted, and `RebindRequires` survives only as the
+`EvictSessions` fallback behind an admin sever (`state.rs`). What this
+doc calls `watch(cb)` was built and then retired — graveyard stage 2;
+the `self.v1` method answers Unimplemented — in favour of the
+platform-pushed `Grain.slotBound`/`slotRevoked` (docs/grain-abi-v2.md),
+which basic-chat's `refresh_requires` rides. Still open: the deferred
+`tag`/`spawn`/`attenuateAndDelegate` operations, platform-synthesized
+caps via `get()` beyond `delegate`, and the manager slots (spawner,
+notify) that remain `requires:`-only. This is the design of
 record for a grain/agent/user's view of *its own authority* — how it
 discovers the caps it holds, organizes them, and administers the subtree it
 rooted. It unifies several things the platform does today in separate,
@@ -271,8 +277,10 @@ validate an unproven model. Sequence it so each step stands alone:
    name (the provider is the only party that knows what its objectId means),
    recorded on the `saved_caps` row and used as the entry label (else the
    interface). Advisory only; the holder can override it later via the shelf.
-   `watch(cb)`
-   fires the callback (coalesced) on an authority change — a broker
+   `watch(cb)` — *since retired* (graveyard stage 2: the method still
+   exists in `self-v1.capnp` and answers Unimplemented; the platform now
+   pushes `Grain.slotBound`/`slotRevoked` instead, docs/grain-abi-v2.md) —
+   fired the callback (coalesced) on an authority change — a broker
    `subscribe` (a new removable-listener handle) bridged over an mpsc to a
    LocalSet task that owns the cap; the `Subscription` lives in that task,
    so a dead callback (grain gone) tears the watch down with no listener
@@ -311,10 +319,14 @@ validate an unproven model. Sequence it so each step stands alone:
    grains are unchanged. Proven end to end by
    `tests/handshake_over_discovery.rs` (real install → wire → resolve).
 5. **Retire the push paths** — `RebindRequires`, `restored`, bespoke offer
-   delivery — only once nothing depends on them. ⏳ *Audited; not yet
-   retireable — none of the three is dead.* The prerequisite (consumers
-   pulling instead of receiving-pushed) is unmet for all three, so deleting
-   any now breaks the platform. Readiness, per path:
+   delivery — only once nothing depends on them. ✅ *Mostly done* (the
+   per-path notes below are the audit trail, oldest first): the `restored`
+   re-vend push arm is deleted; `RebindRequires` is reduced to the
+   `EvictSessions` fallback behind an admin sever; offer delivery is
+   slot-targeted (`slotBound`) rather than a re-push. The
+   `RefreshTrigger`-on-`Self.watch` mechanism described next was itself
+   superseded: basic-chat's `refresh_requires` is driven from the
+   registration path (`Self.watch` is graveyard). Readiness, per path:
 
    - **`RebindRequires`** (evict + re-handshake on a requires-sever) — **one
      sender**: the admin `sever` endpoint (`http.rs`), only for a
@@ -488,7 +500,8 @@ reach it without a big-bang substrate rewrite.
   grain's *provides* are computed per principal+rights.
 - **Watch semantics.** Reuse the coalesced `trigger.v1` delivery; a busy
   authority (many rapid shares/severs) should coalesce to one re-enumerate.
-- **This is a proposal.** None of `Self`, the generalized walk, the
-  filing-tree store, or the discovery handshake exists yet. The audit
-  read-scope walk and the observer attach machinery do, and they are the
-  proof the shape is buildable.
+- **What exists and what doesn't** is the status line at the top: `Self`,
+  the generalized walk, and the discovery handshake are built; the
+  filing-tree store lives on as named shelves (docs/shelves.md); `watch`
+  was built and retired. The caveats above are the caveats of the design
+  as built.

@@ -21,8 +21,9 @@
 --   reach — which network the bytes leave on. 'platform' is the
 --     platform's own dial, which is SSRF/LAN-floored for everyone with no
 --     override. A transport ('transport:<instance_id>') is a
---     grain-provided netstack — a tailnet, a VPN — and is NOT wired yet
---     (step 4); the column exists now so adding one needs no migration.
+--     grain-provided netstack — a tailnet, a VPN — served by that grain's
+--     CONNECT/ASSOCIATE socket (platformd-foundation/src/egress.rs,
+--     `reach_transport`; the egress-tailscale grain is the first).
 --     Reach is fixed at the root and inherited unchanged: a platform cap
 --     can never be attenuated into a transport cap, since they are
 --     separate trees over separate networks.

@@ -504,9 +504,8 @@ stays; only its *read scope* changes.
 
 ## Honest caveats
 
-- This is a **design proposal**. None of `observer.v1`, the `GrantParams`
-  observer field, the observing caretaker, or the enforcer migration exists
-  yet.
+- Every stage of §Migration has shipped (see the status line at the top);
+  what follows are the caveats of the design as built, not of a proposal.
 - `fire` is best-effort by construction (fire-and-forget over a coalescing,
   hibernation-crossing delivery path). It is a large improvement on today's
   post-hoc, silently-dropped record, but it is not a guarantee that every

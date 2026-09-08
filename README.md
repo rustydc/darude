@@ -74,11 +74,15 @@ third-party apps.
 
 First-party grains (`platformd-rs/crates/apps/`):
 
-- **agent** — the user-facing chat, shipped as one multi-grain package:
-  OpenAI + Anthropic providers behind a model router, a chat UI, and
-  three tool grains (web search, web fetch, code exec)
-  auto-wired (chat → router → providers) and auto-offered into
-  the chat on launch. The chat can also spawn **attenuated subagents**:
+- **the agent cluster** — the user-facing chat is not one package but a
+  *recipe*: `scripts/dev-setup.sh` launches eight single-grain packages
+  (the OpenAI, Anthropic and OpenRouter providers, the model router,
+  basic-chat, and the web-search, web-fetch and code-exec tools), wires
+  chat → router and code-exec → web-fetch into their `requires` slots,
+  and powerbox-offers the tools into the chat — every edge an ordinary,
+  severable grant made after launch. (Multi-grain packages and
+  install-time wiring were retired; the recipe is the pattern.) The chat
+  can also spawn **attenuated subagents**:
   a `subagent_spawn` tool spawns a sibling chat grain whose entire
   authority — the llm backend plus whichever tools the model selects —
   is delegated at spawn time as fresh, severable broker grants chained

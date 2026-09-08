@@ -935,9 +935,11 @@ impl AppCtx {
 
     /// Re-pull the grain's requires bindings from Self and update the live
     /// caps (migration step 5, RebindRequires — docs/self-discovery.md).
-    /// Fired on a `Self.watch` authority-change poke, so a severed/rebound
-    /// binding is picked up reactively instead of only via the platform's
-    /// evict + re-handshake (which stays live as the fallback). Each slot
+    /// Fired from the registration path (`Self.watch`, its original
+    /// trigger, is graveyard: the platform pushes `slotBound`/`slotRevoked`
+    /// instead), so a severed/rebound binding is picked up reactively
+    /// instead of only via the platform's evict + re-handshake (which
+    /// stays live as the fallback). Each slot
     /// re-pulls independently: `Ok(None)` (positively severed) CLEARS the
     /// binding, `Err(())` (a transient discovery hiccup) leaves it untouched.
     /// Covers every requires slot Self can vend today — `llm` (a grant leaf)
