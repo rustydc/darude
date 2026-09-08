@@ -29,9 +29,9 @@ use capnp::introspect::TypeVariant;
 use capnp::private::capability::ClientHook;
 use capnp::schema::StructSchema;
 use capnp_rpc::pry;
-use darude_runtime::rights;
 use darude_runtime::introspect::{self, InterfaceInfo, SchemaCache, Value};
 use darude_runtime::json_value::{json_to_value, value_to_json};
+use darude_runtime::rights;
 // capnpc-generated code triggers style lints; we don't own it, so
 // silence them rather than patch generated output.
 #[allow(unused_parens, dead_code, clippy::all)]
@@ -79,11 +79,7 @@ impl Inner {
         // no_proxy(): the bridge talks to Node-RED on loopback. Only
         // Node-RED's own HTTP Request nodes should see HTTPS_PROXY.
         let http = reqwest::Client::builder().no_proxy().build()?;
-        Ok(Self {
-            http,
-            stash: RefCell::new(Vec::new()),
-            registry: RefCell::new(None),
-        })
+        Ok(Self { http, stash: RefCell::new(Vec::new()), registry: RefCell::new(None) })
     }
 
     /// Replace the tool stash with a fresh projection of held authority,
@@ -120,13 +116,19 @@ impl Inner {
                 Err(anyhow!("no schema for interface {:#x}", t.interface_id))
             };
             if let Err(e) = loaded {
-                tracing::warn!(iface = format!("{:#x}", t.interface_id), "nodered-bridge: load tool schema: {e}");
+                tracing::warn!(
+                    iface = format!("{:#x}", t.interface_id),
+                    "nodered-bridge: load tool schema: {e}"
+                );
                 continue;
             }
             let iface = match cache.interface(t.interface_id) {
                 Ok(i) => i,
                 Err(e) => {
-                    tracing::warn!(iface = format!("{:#x}", t.interface_id), "nodered-bridge: introspect tool: {e}");
+                    tracing::warn!(
+                        iface = format!("{:#x}", t.interface_id),
+                        "nodered-bridge: introspect tool: {e}"
+                    );
                     continue;
                 }
             };
@@ -175,8 +177,8 @@ impl Inner {
             match serde_json::to_vec_pretty(&catalog) {
                 Ok(bytes) => {
                     let tmp = format!("{path}.tmp");
-                    if let Err(e) = std::fs::write(&tmp, &bytes)
-                        .and_then(|_| std::fs::rename(&tmp, &path))
+                    if let Err(e) =
+                        std::fs::write(&tmp, &bytes).and_then(|_| std::fs::rename(&tmp, &path))
                     {
                         tracing::warn!("nodered-bridge: write caps file {path}: {e}");
                     }
@@ -612,9 +614,13 @@ impl nodered_v1::Server for NoderedBridge {
         let inner = self.inner.clone();
         let principal = self.principal.clone();
         Promise::from_future(async move {
-            let body =
-                NoderedBridge::get_text(&inner, &principal, context_url(&scope, &key), "getContext")
-                    .await?;
+            let body = NoderedBridge::get_text(
+                &inner,
+                &principal,
+                context_url(&scope, &key),
+                "getContext",
+            )
+            .await?;
             results.get().set_value_json(&body);
             Ok(())
         })
@@ -767,9 +773,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let inner = Rc::new(Inner::new()?);
@@ -837,9 +841,7 @@ fn main() -> Result<()> {
                     // Re-arm persisted watches: re-derive each saved
                     // token's durable Trigger via Self.restore (the
                     // pushed `restored` re-vend is retired).
-                    if let Some(sc) =
-                        ctx.requires.take::<darude_runtime::self_::Client>("self")
-                    {
+                    if let Some(sc) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
                         watches.rearm_from_self(&sc).await;
                         // (Self.watch is graveyard — slotBound/slotRevoked
                         // diffs arrive through the profile's
@@ -867,13 +869,12 @@ fn main() -> Result<()> {
                         watches: watches.clone(),
                     };
                     let cap: nodered_v1::Client = capnp_rpc::new_client(bridge);
-                    Ok(SessionProvides::new()
-                        .add_with_schema(
-                            "nodered.v1",
-                            cap.into_client_hook(),
-                            <nodered_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
-                            NODERED_V1_SCHEMA.to_vec(),
-                        ))
+                    Ok(SessionProvides::new().add_with_schema(
+                        "nodered.v1",
+                        cap.into_client_hook(),
+                        <nodered_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                        NODERED_V1_SCHEMA.to_vec(),
+                    ))
                 })
             })
         };
@@ -1113,7 +1114,8 @@ mod tests {
     fn rev_from_v2_flows_extracts_rev() {
         // The v2 Admin API answers { rev, flows }; rev is Node-RED's own
         // opaque hash of the workspace, new on every deploy.
-        let body = r#"{"rev":"abc123def4567890","flows":[{"id":"t1","type":"tab","label":"Flow 1"}]}"#;
+        let body =
+            r#"{"rev":"abc123def4567890","flows":[{"id":"t1","type":"tab","label":"Flow 1"}]}"#;
         assert_eq!(rev_from_v2_flows(body).unwrap(), "abc123def4567890");
     }
 

@@ -48,10 +48,7 @@ mod tests {
         assert_eq!(grain_slug_from_host("localhost", &hosts), None);
         assert_eq!(grain_slug_from_host("localhost:7777", &hosts), None);
         assert_eq!(grain_slug_from_host("darude.example.com", &hosts), None);
-        assert_eq!(
-            grain_slug_from_host("wave-abc.localhost", &hosts).as_deref(),
-            Some("wave-abc")
-        );
+        assert_eq!(grain_slug_from_host("wave-abc.localhost", &hosts).as_deref(), Some("wave-abc"));
         assert_eq!(
             grain_slug_from_host("wave-abc.localhost:7777", &hosts).as_deref(),
             Some("wave-abc")

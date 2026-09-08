@@ -55,7 +55,8 @@ pub fn enumerate_held(
                 continue;
             }
             if let Some(logical) = c.logical.as_deref() {
-                if let Some(Requirement::Interface { interface, .. }) = grain.requires.get(logical) {
+                if let Some(Requirement::Interface { interface, .. }) = grain.requires.get(logical)
+                {
                     c.interface = Some(interface.clone());
                 }
             }
@@ -82,7 +83,13 @@ mod tests {
         Arc::new(Broker::new(Db::memory().unwrap()).unwrap())
     }
 
-    fn grant(b: &Broker, subject: &str, logical: Option<&str>, rights: Vec<String>, iface: Option<&str>) -> String {
+    fn grant(
+        b: &Broker,
+        subject: &str,
+        logical: Option<&str>,
+        rights: Vec<String>,
+        iface: Option<&str>,
+    ) -> String {
         b.grant_capability(&GrantParams {
             subject_id: subject.into(),
             object_id: "obj".into(),

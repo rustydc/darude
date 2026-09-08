@@ -579,9 +579,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let inner = Rc::new(Inner::new()?);
@@ -641,9 +639,7 @@ fn main() -> Result<()> {
                     // Re-arm persisted watches: re-derive each saved
                     // token's durable Trigger via Self.restore (the
                     // pushed `restored` re-vend is retired).
-                    if let Some(sc) =
-                        ctx.requires.take::<darude_runtime::self_::Client>("self")
-                    {
+                    if let Some(sc) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
                         watches.rearm_from_self(&sc).await;
                     }
 
@@ -654,20 +650,17 @@ fn main() -> Result<()> {
                         watches: watches.clone(),
                     };
                     let cap: memos_v1::Client = capnp_rpc::new_client(bridge);
-                    Ok(SessionProvides::new()
-                        .add_with_schema(
-                            "memos.v1",
-                            cap.into_client_hook(),
-                            <memos_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
-                            MEMOS_V1_SCHEMA.to_vec(),
-                        ))
+                    Ok(SessionProvides::new().add_with_schema(
+                        "memos.v1",
+                        cap.into_client_hook(),
+                        <memos_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                        MEMOS_V1_SCHEMA.to_vec(),
+                    ))
                 })
             })
         };
         tracing::info!("memos-bridge: ready");
-        serve_sessions(factory)
-            .await
-            .map_err(|e| anyhow!("serve_sessions: {e}"))?;
+        serve_sessions(factory).await.map_err(|e| anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())

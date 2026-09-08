@@ -124,9 +124,10 @@ fn run_dir() -> PathBuf {
 /// the tailnet. The node key persists in the state dir so a restart rejoins
 /// as the same node rather than churning a fresh ephemeral peer.
 async fn connect(settings: &Settings, state_dir: &str) -> Result<Device> {
-    let mut config = Config::default_with_key_file(PathBuf::from(state_dir).join("ts_node_key.json"))
-        .await
-        .map_err(|e| anyhow::anyhow!("load key file: {e}"))?;
+    let mut config =
+        Config::default_with_key_file(PathBuf::from(state_dir).join("ts_node_key.json"))
+            .await
+            .map_err(|e| anyhow::anyhow!("load key file: {e}"))?;
 
     let control = settings.control_url.trim();
     if !control.is_empty() {
@@ -134,11 +135,8 @@ async fn connect(settings: &Settings, state_dir: &str) -> Result<Device> {
             url::Url::parse(control).map_err(|e| anyhow::anyhow!("control url: {e}"))?;
     }
     let hostname = settings.hostname.trim();
-    config.requested_hostname = Some(if hostname.is_empty() {
-        "darude-egress".to_string()
-    } else {
-        hostname.to_string()
-    });
+    config.requested_hostname =
+        Some(if hostname.is_empty() { "darude-egress".to_string() } else { hostname.to_string() });
     // Leaf node: never accept subnet routes and never advertise ourselves as
     // an exit node — this grain reaches peers, it does not reshape the tailnet.
     config.accept_routes = false;
@@ -263,16 +261,14 @@ mod config_ui {
     use hyper_util::rt::TokioIo;
 
     use crate::proxy::SharedServer;
-    use crate::{attempt_connect, SharedStatus, Settings};
+    use crate::{attempt_connect, Settings, SharedStatus};
 
     fn has_write(req: &Request<Incoming>) -> bool {
         req.headers()
             .get("x-darude-permissions")
             .and_then(|v| v.to_str().ok())
             .map(|s| {
-                s.split(',')
-                    .map(|p| p.trim())
-                    .any(|p| p == "owner" || p == "edit" || p == "admin")
+                s.split(',').map(|p| p.trim()).any(|p| p == "owner" || p == "edit" || p == "admin")
             })
             .unwrap_or(false)
     }

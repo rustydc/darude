@@ -59,8 +59,7 @@ where
     let hook = Box::new(capnp_rpc::local::Client::new(TwoFace {
         primary,
         second: darude_wire::restorable_capnp::recreatable::ServerDispatch { server: rec },
-        second_id:
-            <darude_wire::restorable_capnp::recreatable::Client as HasTypeId>::TYPE_ID,
+        second_id: <darude_wire::restorable_capnp::recreatable::Client as HasTypeId>::TYPE_ID,
     }));
     C::new(hook)
 }

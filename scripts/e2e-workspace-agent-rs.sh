@@ -32,27 +32,41 @@
 #
 # Self-skips (exit 0) when runsc can't run here or the forgejo/workspace
 # image artifacts aren't staged (apps/forgejo/fetch.sh, apps/workspace/
-# build.sh), so it's safe in the main e2e chain.
+# build.sh), so it's safe in the main e2e chain. On the CI gate the
+# images ARE staged (the e2e-apps job), so DARUDE_E2E_REQUIRE_WORKSPACE_AGENT=1
+# turns every skip into a failure — this script ran for 0 seconds and
+# reported green on every hosted run before that.
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+REQUIRE=${DARUDE_E2E_REQUIRE_WORKSPACE_AGENT:-0}
+skip() {
+  echo "SKIP: $*"
+  if [ "$REQUIRE" = "1" ]; then
+    echo "FAIL: DARUDE_E2E_REQUIRE_WORKSPACE_AGENT=1 — this e2e must run here, not skip"
+    exit 1
+  fi
+  exit 0
+}
+
 RUNSC=${DARUDE_RUNSC:-$(command -v runsc || true)}
 if [ -z "$RUNSC" ] || [ ! -x "$RUNSC" ]; then
-  echo "SKIP: runsc not installed (set \$DARUDE_RUNSC or run scripts/setup-ubuntu.sh)"
-  exit 0
+  skip "runsc not installed (set \$DARUDE_RUNSC or run scripts/setup-ubuntu.sh)"
 fi
 PLATFORM=${DARUDE_RUNSC_PLATFORM:-systrap}
 IGNORE_CGROUPS=${DARUDE_RUNSC_IGNORE_CGROUPS:-1}
 IGNORE_FLAG=""; [ "$IGNORE_CGROUPS" = "1" ] && IGNORE_FLAG="--ignore-cgroups"
-if ! "$RUNSC" --platform="$PLATFORM" $IGNORE_FLAG --network=none "do" true >/dev/null 2>&1; then
-  echo "SKIP: runsc present but can't execute here (platform=$PLATFORM)"
-  exit 0
+# Mirror the supervisor: a non-root platformd runs runsc --rootless, so a
+# non-root probe must too (see e2e-gvisor-rs.sh for the history).
+ROOTLESS_FLAG=""; [ "$(id -u)" != "0" ] && ROOTLESS_FLAG="--rootless"
+if ! "$RUNSC" --platform="$PLATFORM" $IGNORE_FLAG $ROOTLESS_FLAG --network=none "do" true >/dev/null 2>&1; then
+  skip "runsc present but can't execute here (platform=$PLATFORM, uid=$(id -u))"
 fi
 for f in apps/forgejo/img.tar apps/workspace/img.tar; do
-  [ -s "$f" ] || { echo "SKIP: $f not staged (run the app's fetch.sh/build.sh)"; exit 0; }
+  [ -s "$f" ] || skip "$f not staged (run the app's fetch.sh/build.sh)"
 done
-[ -d apps/forgejo/template ] || { echo "SKIP: apps/forgejo/template not sealed (run fetch.sh with platformd built)"; exit 0; }
+[ -d apps/forgejo/template ] || skip "apps/forgejo/template not sealed (run fetch.sh with platformd built)"
 
 # shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"

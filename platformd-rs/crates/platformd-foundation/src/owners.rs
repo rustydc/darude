@@ -42,11 +42,7 @@ pub fn set_owner(
     // the rights are the grain's owner vocabulary so the owner acts with
     // concrete, enforceable rights (and still carries the `owner` marker
     // for apps that key an admin tier off it).
-    let rights = if owner_roles.is_empty() {
-        vec!["owner".into()]
-    } else {
-        owner_roles.to_vec()
-    };
+    let rights = if owner_roles.is_empty() { vec!["owner".into()] } else { owner_roles.to_vec() };
     broker.grant_capability(&GrantParams {
         subject_id: user_id.into(),
         object_id: instance_id.into(),
@@ -73,11 +69,7 @@ pub fn get_owner(db: &Db, instance_id: &str) -> Result<Option<String>> {
     })
 }
 
-pub fn list_instances_for_user(
-    broker: &Broker,
-    db: &Db,
-    user_id: &str,
-) -> Result<Vec<String>> {
+pub fn list_instances_for_user(broker: &Broker, db: &Db, user_id: &str) -> Result<Vec<String>> {
     // Owned and shared alike: any live cap whose subject is the user
     // and whose object is a live instance. The app_instances join
     // excludes tombstoned grains and non-instance objects (the
@@ -125,15 +117,12 @@ pub fn list_instances_for_user(
                 "SELECT id, parent_id FROM app_instances
                  WHERE deleted_at IS NULL ORDER BY created_at ASC",
             )?;
-            let rows = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-            })?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
-    let parent_of: std::collections::HashMap<&str, Option<&str>> = tree
-        .iter()
-        .map(|(id, p)| (id.as_str(), p.as_deref()))
-        .collect();
+    let parent_of: std::collections::HashMap<&str, Option<&str>> =
+        tree.iter().map(|(id, p)| (id.as_str(), p.as_deref())).collect();
     for (id, _) in &tree {
         if seen.contains(id) {
             continue;
@@ -161,7 +150,12 @@ pub fn list_instances_for_user(
 /// has an unrevoked share cap on it. (Grants are grain-level since
 /// migration 0012; the grain decides which interfaces the rights
 /// expose at handshake time.)
-pub fn check_app_access(broker: &Broker, db: &Db, user_id: &str, instance_id: &str) -> Result<Option<String>> {
+pub fn check_app_access(
+    broker: &Broker,
+    db: &Db,
+    user_id: &str,
+    instance_id: &str,
+) -> Result<Option<String>> {
     check_app_access_full(broker, db, user_id, instance_id).map(|opt| opt.map(|a| a.rights_json))
 }
 
@@ -222,11 +216,7 @@ pub fn check_app_access_full(
                 }
                 (None, None) => None,
             };
-            return Ok(Some(AccessGrant {
-                rights_json,
-                display_tag,
-                cap_id: Some(cap_id),
-            }));
+            return Ok(Some(AccessGrant { rights_json, display_tag, cap_id: Some(cap_id) }));
         }
         // Shelf leg — the third grant source (docs/shelves.md): a live
         // shelf cap the user holds ∧ a live item for this instance ∧
@@ -500,7 +490,10 @@ mod tests {
         // gets nothing on the parent.
         share(&broker, "bob", "child", None);
         assert!(check_app_access_full(&broker, &db, "bob", "inst").unwrap().is_none());
-        assert_eq!(list_instances_for_user(&broker, &db, "bob").unwrap(), vec!["child", "grandchild"]);
+        assert_eq!(
+            list_instances_for_user(&broker, &db, "bob").unwrap(),
+            vec!["child", "grandchild"]
+        );
     }
 
     #[test]
@@ -536,8 +529,7 @@ mod tests {
         seed_child(&db, "grandchild", "child");
         set_owner(&broker, "inst", "alice", &["owner".into()]).unwrap();
         db.with(|c| {
-            c.execute("UPDATE app_instances SET deleted_at = 99 WHERE id = 'child'", [])
-                .unwrap();
+            c.execute("UPDATE app_instances SET deleted_at = 99 WHERE id = 'child'", []).unwrap();
         });
         // A tombstoned link is not an authorization edge: the walk
         // stops at it in both directions of use.
@@ -581,15 +573,9 @@ mod tests {
         let shelf = crate::shelves::create_shelf(broker, db, &alice, "team").unwrap();
         let item =
             crate::shelves::add_item(broker, db, &alice, &shelf.id, "inst", None, None).unwrap();
-        let share_cap = crate::shelves::share_shelf(
-            broker,
-            db,
-            &alice,
-            &shelf.id,
-            &carol,
-            &["view".into()],
-        )
-        .unwrap();
+        let share_cap =
+            crate::shelves::share_shelf(broker, db, &alice, &shelf.id, &carol, &["view".into()])
+                .unwrap();
         (shelf, share_cap, item.id)
     }
 

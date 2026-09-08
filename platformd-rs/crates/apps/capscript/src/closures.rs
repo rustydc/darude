@@ -118,8 +118,7 @@ fn analyze_outer(
             _ => None,
         })
         .collect();
-    let nested_names: BTreeSet<String> =
-        nested.iter().map(|f| f.name.to_string()).collect();
+    let nested_names: BTreeSet<String> = nested.iter().map(|f| f.name.to_string()).collect();
     // Names bound in the outer frame (params + assignment-ish targets),
     // NOT counting nested def names — those are code, not capturable.
     let mut outer_bound: BTreeSet<String> = BTreeSet::new();
@@ -195,8 +194,7 @@ fn analyze_outer(
         }
 
         let path = format!("{}.{inner_name}", outer.name);
-        let env: Vec<String> =
-            captures.iter().map(|c| format!("\"{c}\": {c}")).collect();
+        let env: Vec<String> = captures.iter().map(|c| format!("\"{c}\": {c}")).collect();
         edits.push((
             call.range().start().to_usize(),
             call.range().end().to_usize(),
@@ -227,11 +225,8 @@ fn inner_sig(src: &str, f: &ast::StmtFunctionDef) -> FnSig {
             .unwrap_or(PyTy::Str);
         params.push((name, ty));
     }
-    let ret = f
-        .returns
-        .as_ref()
-        .map(|r| PyTy::from_annotation(&src[r.range()]))
-        .unwrap_or(PyTy::Str);
+    let ret =
+        f.returns.as_ref().map(|r| PyTy::from_annotation(&src[r.range()])).unwrap_or(PyTy::Str);
     let doc = f.body.first().and_then(|s| match s {
         ast::Stmt::Expr(e) => match e.value.as_ref() {
             ast::Expr::StringLiteral(sl) => Some(sl.value.to_str().trim().to_string()),
@@ -496,10 +491,7 @@ fn walk_expr<'a>(e: &'a ast::Expr, f: &mut dyn FnMut(&'a ast::Expr)) {
             walk_expr(&x.slice, f);
         }
         E::Slice(x) => {
-            [&x.lower, &x.upper, &x.step]
-                .into_iter()
-                .flatten()
-                .for_each(|v| walk_expr(v, f));
+            [&x.lower, &x.upper, &x.step].into_iter().flatten().for_each(|v| walk_expr(v, f));
         }
         E::Await(x) => walk_expr(&x.value, f),
         E::Yield(x) => {
@@ -644,7 +636,11 @@ def make_lens(prefix: str, quota: int) -> callable:
             a.transformed
         );
         // The inner def dedents to column 0.
-        assert!(s.inner_src.starts_with("async def read(path: str) -> str:\n    \"\"\""), "{}", s.inner_src);
+        assert!(
+            s.inner_src.starts_with("async def read(path: str) -> str:\n    \"\"\""),
+            "{}",
+            s.inner_src
+        );
     }
 
     #[test]

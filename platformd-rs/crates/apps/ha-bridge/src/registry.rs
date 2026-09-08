@@ -92,9 +92,7 @@ pub fn parse_floors(raw: &Value) -> Vec<Floor> {
 pub fn parse_labels(raw: &Value) -> Vec<Label> {
     raw.as_array()
         .map(|rows| {
-            rows.iter()
-                .map(|r| Label { id: s(r, "label_id"), name: s(r, "name") })
-                .collect()
+            rows.iter().map(|r| Label { id: s(r, "label_id"), name: s(r, "name") }).collect()
         })
         .unwrap_or_default()
 }
@@ -150,9 +148,7 @@ pub fn parse_entities(raw: &Value, devices: &[Device]) -> Vec<EntityEntry> {
                         labels: r
                             .get("labels")
                             .and_then(Value::as_array)
-                            .map(|l| {
-                                l.iter().filter_map(Value::as_str).map(String::from).collect()
-                            })
+                            .map(|l| l.iter().filter_map(Value::as_str).map(String::from).collect())
                             .unwrap_or_default(),
                     }
                 })
@@ -222,24 +218,21 @@ pub fn filter_entities(
 // --- Fetch wrappers (one WS command each) ---
 
 pub async fn fetch_floors(ws: &Rc<WsClient>) -> Result<Vec<Floor>, capnp::Error> {
-    let raw =
-        ws.command("floor registry", json!({"type": "config/floor_registry/list"})).await?;
+    let raw = ws.command("floor registry", json!({"type": "config/floor_registry/list"})).await?;
     let mut floors = parse_floors(&raw);
     floors.sort_by_key(|f| f.level);
     Ok(floors)
 }
 
 pub async fn fetch_labels(ws: &Rc<WsClient>) -> Result<Vec<Label>, capnp::Error> {
-    let raw =
-        ws.command("label registry", json!({"type": "config/label_registry/list"})).await?;
+    let raw = ws.command("label registry", json!({"type": "config/label_registry/list"})).await?;
     let mut labels = parse_labels(&raw);
     labels.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(labels)
 }
 
 pub async fn fetch_devices(ws: &Rc<WsClient>) -> Result<Vec<Device>, capnp::Error> {
-    let raw =
-        ws.command("device registry", json!({"type": "config/device_registry/list"})).await?;
+    let raw = ws.command("device registry", json!({"type": "config/device_registry/list"})).await?;
     let mut devices = parse_devices(&raw);
     devices.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(devices)
@@ -248,8 +241,7 @@ pub async fn fetch_devices(ws: &Rc<WsClient>) -> Result<Vec<Device>, capnp::Erro
 pub async fn fetch_entities(ws: &Rc<WsClient>) -> Result<Vec<EntityEntry>, capnp::Error> {
     let devices_raw =
         ws.command("device registry", json!({"type": "config/device_registry/list"})).await?;
-    let raw =
-        ws.command("entity registry", json!({"type": "config/entity_registry/list"})).await?;
+    let raw = ws.command("entity registry", json!({"type": "config/entity_registry/list"})).await?;
     Ok(parse_entities(&raw, &parse_devices(&devices_raw)))
 }
 

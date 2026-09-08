@@ -117,6 +117,8 @@ bytes = "1"
 # crates.io redirects every `capnp` edge — ours, capnp-rpc's, and
 # capnp-futures' — onto the one vendored copy, so there's a single capnp
 # in the graph and generated code stays binary-compatible.
+# Inventory, patches against pristine crates.io, and the rebase plan for
+# everything under vendor/: vendor/README.md.
 [patch.crates-io]
 capnp = { path = "vendor/capnp" }
 # Vendored fork of tailscale-rs (GeiserX) for the egress-tailscale grain

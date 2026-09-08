@@ -52,11 +52,8 @@ impl web_fetch_v1::Server for WebFetch {
         let req = pry!(pry!(params.get()).get_req());
         let url = pry!(pry!(req.get_url()).to_str()).to_string();
         let requested = req.get_max_bytes() as usize;
-        let max_bytes = if requested == 0 {
-            DEFAULT_TEXT_BYTES
-        } else {
-            requested.min(MAX_TEXT_BYTES)
-        };
+        let max_bytes =
+            if requested == 0 { DEFAULT_TEXT_BYTES } else { requested.min(MAX_TEXT_BYTES) };
         let client = self.client.clone();
 
         Promise::from_future(async move {
@@ -147,7 +144,12 @@ fn is_binary(content_type: &str) -> bool {
 /// Best-effort file name for a fetched blob: the URL's last path
 /// segment, query stripped. Display/type-hint only — empty is fine.
 fn file_name_from_url(url: &str) -> String {
-    url.split(['?', '#']).next().unwrap_or("").trim_end_matches('/').rsplit('/').next()
+    url.split(['?', '#'])
+        .next()
+        .unwrap_or("")
+        .trim_end_matches('/')
+        .rsplit('/')
+        .next()
         .filter(|seg| seg.contains('.') && !seg.contains(':'))
         .unwrap_or("")
         .to_string()
@@ -173,9 +175,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let client = reqwest::Client::builder()
@@ -192,17 +192,13 @@ fn main() -> Result<()> {
             Rc::new(move |_ctx: SessionContext| {
                 let client = client.clone();
                 Box::pin(async move {
-                    let cap: web_fetch_v1::Client = capnp_rpc::new_client(WebFetch {
-                        client: (*client).clone(),
-                    });
-                    Ok(SessionProvides::new()
-                        .add("web.fetch.v1", cap.into_client_hook()))
+                    let cap: web_fetch_v1::Client =
+                        capnp_rpc::new_client(WebFetch { client: (*client).clone() });
+                    Ok(SessionProvides::new().add("web.fetch.v1", cap.into_client_hook()))
                 })
             });
         tracing::info!("web-fetch: ready");
-        serve_sessions(factory)
-            .await
-            .map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
+        serve_sessions(factory).await.map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
@@ -220,10 +216,7 @@ mod tests {
     fn fetch_round_trips_against_local_server() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             // Minimal HTTP/1.1 server: one response with a known body.
@@ -267,15 +260,11 @@ mod tests {
     /// local resources.
     #[test]
     fn rejects_non_http_scheme() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
-            let cap: web_fetch_v1::Client = capnp_rpc::new_client(WebFetch {
-                client: reqwest::Client::new(),
-            });
+            let cap: web_fetch_v1::Client =
+                capnp_rpc::new_client(WebFetch { client: reqwest::Client::new() });
             let mut req = cap.fetch_request();
             req.get().init_req().set_url("file:///etc/passwd");
             let resp = req.send().promise.await.unwrap();

@@ -99,10 +99,8 @@ pub fn enumerate_functions(src: &str) -> Vec<FnSig> {
             i += 1;
             continue;
         };
-        let name: String = rest
-            .chars()
-            .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-            .collect();
+        let name: String =
+            rest.chars().take_while(|c| c.is_ascii_alphanumeric() || *c == '_').collect();
         if name.is_empty() || name.starts_with('_') {
             i += 1;
             continue;
@@ -181,7 +179,9 @@ fn parse_params(sig: &str) -> Vec<(String, PyTy)> {
             Some((n, a)) => (n.trim(), a.trim()),
             None => (no_default.trim(), ""),
         };
-        if name.is_empty() || !name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_') {
+        if name.is_empty()
+            || !name.chars().next().is_some_and(|c| c.is_ascii_lowercase() || c == '_')
+        {
             continue;
         }
         params.push((name.to_string(), PyTy::from_annotation(ann)));
@@ -309,7 +309,13 @@ fn slot_for<'a>(l: &'a Layout, name: &str) -> &'a (String, PyTy, u32) {
 }
 
 /// Build one struct node (param or result) into `nb`.
-fn build_struct(mut nb: node::Builder, id: u64, scope: u64, display: &str, fields: &[(String, PyTy)]) {
+fn build_struct(
+    mut nb: node::Builder,
+    id: u64,
+    scope: u64,
+    display: &str,
+    fields: &[(String, PyTy)],
+) {
     nb.set_id(id);
     nb.set_display_name(display);
     nb.set_scope_id(scope);
@@ -392,11 +398,7 @@ pub fn synthesize(
     }
     let name_by_ordinal: Vec<String> = (0..count as u16)
         .map(|o| {
-            ordinals
-                .iter()
-                .find(|(_, v)| **v == o)
-                .map(|(k, _)| k.clone())
-                .expect("dense ordinals")
+            ordinals.iter().find(|(_, v)| **v == o).map(|(k, _)| k.clone()).expect("dense ordinals")
         })
         .collect();
 
@@ -410,10 +412,8 @@ pub fn synthesize(
     // drops out of the CGR (outstanding caps answer the placeholder).
     let fn_ifaces: BTreeMap<String, u64> =
         fns.iter().map(|f| (f.name.clone(), derive_id(&[key, &f.name, "fn"]))).collect();
-    let closure_ifaces: BTreeMap<String, u64> = closures
-        .iter()
-        .map(|s| (s.path.clone(), derive_id(&[key, &s.path, "closure"])))
-        .collect();
+    let closure_ifaces: BTreeMap<String, u64> =
+        closures.iter().map(|s| (s.path.clone(), derive_id(&[key, &s.path, "closure"]))).collect();
 
     let mut msg = capnp::message::Builder::new_default();
     let mut cgr: code_generator_request::Builder = msg.init_root();
@@ -474,10 +474,7 @@ pub fn synthesize(
                 continue;
             }
             let (params, ret): (Vec<(String, PyTy)>, Vec<(String, PyTy)>) = match by_ordinal[o] {
-                Some(f) => (
-                    f.params.clone(),
-                    vec![("result".to_string(), f.ret)],
-                ),
+                Some(f) => (f.params.clone(), vec![("result".to_string(), f.ret)]),
                 // Placeholder for a deleted function: empty structs.
                 None => (Vec::new(), Vec::new()),
             };
@@ -553,8 +550,7 @@ pub fn synthesize(
     // The project interface gets one entry; each function/closure
     // interface repeats its docstring on its single method.
     {
-        let mut si =
-            cgr.init_source_info((1 + fn_ifaces.len() + closures.len()) as u32);
+        let mut si = cgr.init_source_info((1 + fn_ifaces.len() + closures.len()) as u32);
         {
             let mut e = si.reborrow().get(0);
             e.set_id(iface_id);
@@ -575,9 +571,7 @@ pub fn synthesize(
         for (i, (name, fid)) in fn_ifaces.iter().enumerate() {
             let mut e = si.reborrow().get(1 + i as u32);
             e.set_id(*fid);
-            if let Some(doc) =
-                fns.iter().find(|f| &f.name == name).and_then(|f| f.doc.as_deref())
-            {
+            if let Some(doc) = fns.iter().find(|f| &f.name == name).and_then(|f| f.doc.as_deref()) {
                 e.init_members(1).get(0).set_doc_comment(doc);
             }
         }
@@ -872,11 +866,7 @@ def no_doc(data: bytes, ratio: float):
         assert_eq!(fn_iface.methods.len(), 1);
         assert_eq!(fn_iface.methods[0].name, "greet");
         assert_eq!(fn_iface.methods[0].doc.as_deref(), Some("Say hello `count` times."));
-        assert_eq!(
-            fn_iface.methods[0].param_type_id,
-            greet.param_type_id,
-            "one layout, two views"
-        );
+        assert_eq!(fn_iface.methods[0].param_type_id, greet.param_type_id, "one layout, two views");
 
         // Lowers to a tool def through the shared path.
         let param_schema = cache.struct_schema(greet.param_type_id).unwrap();
@@ -893,10 +883,8 @@ def no_doc(data: bytes, ratio: float):
             ("loud".to_string(), Value::Bool(true)),
         ]);
         let mut msg = capnp::message::Builder::new_default();
-        let mut b = msg
-            .init_root::<capnp::any_pointer::Builder>()
-            .init_dynamic(param_schema)
-            .unwrap();
+        let mut b =
+            msg.init_root::<capnp::any_pointer::Builder>().init_dynamic(param_schema).unwrap();
         introspect::value_to_struct(&mut b, &v).unwrap();
         let r = msg
             .get_root_as_reader::<capnp::any_pointer::Reader>()

@@ -27,12 +27,12 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use crate::state::AppState;
 use aes_gcm::aead::Aead;
 use aes_gcm::{Aes128Gcm, KeyInit, Nonce};
 use anyhow::{anyhow, Context, Result};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD as B64;
 use base64::Engine;
-use crate::state::AppState;
 use darude_broker::Db;
 use hkdf::Hkdf;
 use p256::ecdsa::signature::Signer;
@@ -162,9 +162,8 @@ impl Vapid {
 
     fn jwt(&self, aud: &str, sub: &str, exp: u64) -> String {
         let header = B64.encode(br#"{"typ":"JWT","alg":"ES256"}"#);
-        let claims = B64.encode(
-            serde_json::json!({ "aud": aud, "exp": exp, "sub": sub }).to_string(),
-        );
+        let claims =
+            B64.encode(serde_json::json!({ "aud": aud, "exp": exp, "sub": sub }).to_string());
         let signing_input = format!("{header}.{claims}");
         let sig: Signature = SigningKey::from(&self.secret).sign(signing_input.as_bytes());
         format!("{signing_input}.{}", B64.encode(sig.to_bytes()))
@@ -448,8 +447,7 @@ pub async fn watch_powerbox(state: AppState, ctx: Arc<PushCtx>) {
         for (_, owner, interface) in new {
             let title = "Capability request";
             let body = format!("A grain is asking for {interface} — open the shell to decide.");
-            let note =
-                Notification { title, body: &body, url: "/shell/powerbox", tag: "powerbox" };
+            let note = Notification { title, body: &body, url: "/shell/powerbox", tag: "powerbox" };
             if let Err(e) = send_to_user(&ctx, &state.db, &owner, &note).await {
                 tracing::warn!("push: powerbox ping: {e:#}");
             }
@@ -578,8 +576,7 @@ mod tests {
             .decode("BCVxsr7N_eNgVRqvHtD0zTZsEc6-VV-JvLexhqUzORcxaOzi6-AYWXvTBHm4bjyPjs7Vd8pZGH6SRpkNtoIAiw4")
             .unwrap();
         let auth_secret = B64.decode("BTBZMqHH6r4Tts7J_aSIgg").unwrap();
-        let salt: [u8; 16] =
-            B64.decode("DGv6ra1nlYgDCS1FRnbzlw").unwrap().try_into().unwrap();
+        let salt: [u8; 16] = B64.decode("DGv6ra1nlYgDCS1FRnbzlw").unwrap().try_into().unwrap();
         let as_secret = SecretKey::from_slice(
             &B64.decode("yfWPiYE-n46HLnH0KqZOF1fJJU3MYrct3AELtAQ-oRw").unwrap(),
         )
@@ -589,7 +586,8 @@ mod tests {
             B64.encode(as_secret.public_key().to_encoded_point(false).as_bytes()),
             "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8"
         );
-        let plaintext = B64.decode("V2hlbiBJIGdyb3cgdXAsIEkgd2FudCB0byBiZSBhIHdhdGVybWVsb24").unwrap();
+        let plaintext =
+            B64.decode("V2hlbiBJIGdyb3cgdXAsIEkgd2FudCB0byBiZSBhIHdhdGVybWVsb24").unwrap();
         let msg = encrypt_with(&as_secret, &salt, &ua_public, &auth_secret, &plaintext).unwrap();
         assert_eq!(
             B64.encode(&msg),
@@ -627,8 +625,7 @@ mod tests {
         let as_public = &msg[21..21 + idlen];
         let ct = &msg[21 + idlen..];
         let as_pub = PublicKey::from_sec1_bytes(as_public).unwrap();
-        let shared =
-            p256::ecdh::diffie_hellman(ua_secret.to_nonzero_scalar(), as_pub.as_affine());
+        let shared = p256::ecdh::diffie_hellman(ua_secret.to_nonzero_scalar(), as_pub.as_affine());
         let mut key_info = Vec::new();
         key_info.extend_from_slice(b"WebPush: info\x00");
         key_info.extend_from_slice(ua_public);
@@ -661,9 +658,9 @@ mod tests {
         let v2 = Vapid::load_or_create(&dir).unwrap();
         assert_eq!(v1.public_key_b64(), v2.public_key_b64(), "key persists");
 
-        let authz =
-            v1.authorization("https://fcm.googleapis.com/fcm/send/abc123", "https://darude.example")
-                .unwrap();
+        let authz = v1
+            .authorization("https://fcm.googleapis.com/fcm/send/abc123", "https://darude.example")
+            .unwrap();
         let t = authz
             .strip_prefix("vapid t=")
             .and_then(|r| r.split_once(", k="))
@@ -690,7 +687,8 @@ mod tests {
     #[test]
     fn queue_delta_pings_new_and_dismisses_emptied_owners() {
         use std::collections::HashSet;
-        let req = |id: &str, owner: &str| (id.to_string(), owner.to_string(), "web.fetch.v1".to_string());
+        let req =
+            |id: &str, owner: &str| (id.to_string(), owner.to_string(), "web.fetch.v1".to_string());
         let seen: HashSet<String> = ["r1".into(), "r2".into()].into();
         let prev: HashSet<String> = ["alice".into(), "bob".into()].into();
 

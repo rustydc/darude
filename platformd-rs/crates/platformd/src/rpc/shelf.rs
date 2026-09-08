@@ -48,9 +48,7 @@ pub struct ShelfCtx {
 
 impl ShelfCtx {
     fn route_url(&self, route_host: &Option<String>) -> Option<String> {
-        route_host
-            .as_ref()
-            .map(|h| format!("{}://{}.{}/", self.public_scheme, h, self.public_host))
+        route_host.as_ref().map(|h| format!("{}://{}.{}/", self.public_scheme, h, self.public_host))
     }
 
     fn poke(&self) {
@@ -98,10 +96,9 @@ fn grain_entry_hook(
     interface: &str,
     session_id: &str,
 ) -> Option<Box<dyn ClientHook>> {
-    let access =
-        crate::owners::check_app_access_full(&ctx.broker, &ctx.db, &user.id, instance_id)
-            .ok()
-            .flatten()?;
+    let access = crate::owners::check_app_access_full(&ctx.broker, &ctx.db, &user.id, instance_id)
+        .ok()
+        .flatten()?;
     let cap_id = access.cap_id?;
     let row = ctx.broker.get_capability(&cap_id).ok().flatten()?;
     let rights: Vec<String> = serde_json::from_str(&row.rights_json).unwrap_or_default();
@@ -152,7 +149,9 @@ impl shelf::Server for ShelfImpl {
                     });
                     let mut oc = ent.init_cap();
                     oc.set_label(e.label.as_str());
-                    if let Some((iface_id, schema)) = darude_wire::schema_for_interface("factory.v1") {
+                    if let Some((iface_id, schema)) =
+                        darude_wire::schema_for_interface("factory.v1")
+                    {
                         oc.set_interface_id(iface_id);
                         oc.set_schema(schema);
                     }
@@ -210,17 +209,14 @@ impl shelf::Server for ShelfImpl {
         }
         // Only instance-backed caps make shelf entries (factories are
         // projected from the catalog, never added by cap).
-        let is_instance: bool = self
-            .ctx
-            .db
-            .with(|c| {
-                c.query_row(
-                    "SELECT 1 FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
-                    rusqlite::params![row.object_id],
-                    |_| Ok(true),
-                )
-                .unwrap_or(false)
-            });
+        let is_instance: bool = self.ctx.db.with(|c| {
+            c.query_row(
+                "SELECT 1 FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
+                rusqlite::params![row.object_id],
+                |_| Ok(true),
+            )
+            .unwrap_or(false)
+        });
         if !is_instance {
             return Promise::err(capnp::Error::failed(
                 "shelf add: cap does not point at a live instance".into(),
@@ -459,9 +455,7 @@ impl NamedShelfImpl {
 
     fn require_edit(&self) -> Result<(), capnp::Error> {
         if !self.grant_rights().iter().any(|r| r == crate::shelves::RIGHT_EDIT) {
-            return Err(capnp::Error::failed(
-                "shelf: this share does not include edit".into(),
-            ));
+            return Err(capnp::Error::failed("shelf: this share does not include edit".into()));
         }
         Ok(())
     }
@@ -506,12 +500,11 @@ impl shelf::Server for NamedShelfImpl {
                 ent.set_url(url.as_str());
             }
             // The item's callable interface: the grain's declared api.
-            let Some(iface) = crate::rpc::offer::read_manifest_for_instance(
-                &self.ctx.db,
-                &item.instance_id,
-            )
-            .ok()
-            .and_then(|m| m.grain.api.clone()) else {
+            let Some(iface) =
+                crate::rpc::offer::read_manifest_for_instance(&self.ctx.db, &item.instance_id)
+                    .ok()
+                    .and_then(|m| m.grain.api.clone())
+            else {
                 continue; // HTTP-only grain: entry stands, no cap
             };
             if let Some((iface_id, _)) = darude_wire::schema_for_interface(&iface) {
@@ -526,8 +519,7 @@ impl shelf::Server for NamedShelfImpl {
                 .flatten()
                 .map(|u| PrincipalKey { username: u.handle, display_name: u.display_name })
                 .unwrap_or_else(PrincipalKey::anonymous);
-            let Some(row) =
-                self.ctx.broker.get_capability(&item.authority_cap).ok().flatten()
+            let Some(row) = self.ctx.broker.get_capability(&item.authority_cap).ok().flatten()
             else {
                 continue;
             };

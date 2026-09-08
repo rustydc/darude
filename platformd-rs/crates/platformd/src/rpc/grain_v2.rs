@@ -167,10 +167,8 @@ impl bootstrap::Server for BootstrapImpl {
             tracing::info!(instance = %instance_id, gen = generation,
                 slots = slots.len(), "grain v2: registered");
 
-            let ctl: grain_ctl::Client = capnp_rpc::new_client(GrainCtlImpl {
-                instance_id: instance_id.clone(),
-                broker,
-            });
+            let ctl: grain_ctl::Client =
+                capnp_rpc::new_client(GrainCtlImpl { instance_id: instance_id.clone(), broker });
             let mut r = results.get();
             r.set_ctl(ctl);
             // Identity is provisioned at birth, not wired: an
@@ -221,8 +219,7 @@ impl grain_ctl::Server for GrainCtlImpl {
         // — the boot registry is their authority. Merely-compiled app
         // interfaces (cap_echo.v1) still ship bytes: the platform
         // deliberately learns app schemas only from grains.
-        let bytes: &[u8] =
-            if darude_wire::platform_seeded(&name) { &[] } else { schema };
+        let bytes: &[u8] = if darude_wire::platform_seeded(&name) { &[] } else { schema };
         pry!(self
             .broker
             .record_interface_claim(&self.instance_id, &name, interface_id, bytes)

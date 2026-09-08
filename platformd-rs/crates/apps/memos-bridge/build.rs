@@ -7,11 +7,10 @@ fn main() {
     let out_dir = std::env::var("OUT_DIR").unwrap();
     println!("cargo:rerun-if-changed=memos-v1.capnp");
     capnpc::CompilerCommand::new()
-        .file("memos-v1.capnp").crate_provides("darude_wire", [0xc4f1a3d5e7b9c2f4u64])
+        .file("memos-v1.capnp")
+        .crate_provides("darude_wire", [0xc4f1a3d5e7b9c2f4u64])
         .import_path("../../../schemas")
-        .raw_code_generator_request_path(
-            std::path::Path::new(&out_dir).join("memos-v1.schema.bin"),
-        )
+        .raw_code_generator_request_path(std::path::Path::new(&out_dir).join("memos-v1.schema.bin"))
         .run()
         .expect("capnpc memos-v1.capnp");
     // Rewrite the CGR's sourceInfo with docs extracted from the schema

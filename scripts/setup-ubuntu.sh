@@ -129,47 +129,23 @@ need_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
   python3-venv
 
 # gVisor (runsc) — the untrusted-grain isolation tier (docs/isolation-
-# tiers.md). Not an apt package; fetched from the gVisor release bucket
-# with sha512 verification. Skipped if already present.
+# tiers.md). Not an apt package; scripts/install-runsc.sh fetches the
+# pinned release and checks it against a sha512 recorded out of band
+# (the same script CI and the deploy image use). Skips when the pinned
+# version is already installed; an older/newer one is replaced.
 step "gVisor (runsc)"
-if have runsc; then
-  note "$(runsc --version | sed -n 1p) already installed; skipping."
-else
-  GVISOR_ARCH="$(uname -m)"
-  GVISOR_URL="https://storage.googleapis.com/gvisor/releases/release/latest/${GVISOR_ARCH}"
-  TMP_RUNSC=$(mktemp -d)
-  curl -fsSL "${GVISOR_URL}/runsc" -o "$TMP_RUNSC/runsc"
-  curl -fsSL "${GVISOR_URL}/runsc.sha512" -o "$TMP_RUNSC/runsc.sha512"
-  ( cd "$TMP_RUNSC" && sha512sum -c runsc.sha512 )
-  need_sudo install -m 0755 "$TMP_RUNSC/runsc" /usr/local/bin/runsc
-  rm -rf "$TMP_RUNSC"
-  note "$(runsc --version | sed -n 1p)"
-fi
+if [ "$(id -u)" = "0" ]; then SUDO="" ; else SUDO="sudo"; fi
+SUDO="$SUDO" bash "$(dirname "${BASH_SOURCE[0]}")/install-runsc.sh"
 
 # umoci — unpacks an OCI image to a rootfs for the `runtime: image` packaging
 # (skopeo, an apt package above, pulls the image; umoci unpacks it; see
-# stage_image_rootfs). Not an apt package; a static release binary.
+# stage_image_rootfs). Not an apt package; scripts/install-umoci.sh fetches
+# the pinned release binary and checks its sha256.
 step "umoci (OCI image unpack)"
-if have umoci; then
-  note "$(umoci --version | sed -n 1p) already installed; skipping."
-else
-  case "$(uname -m)" in
-    x86_64) UMOCI_ARCH=amd64 ;;
-    aarch64) UMOCI_ARCH=arm64 ;;
-    *) UMOCI_ARCH="" ;;
-  esac
-  if [ -n "$UMOCI_ARCH" ]; then
-    TMP_UMOCI=$(mktemp -d)
-    # v0.6.0 renamed the assets umoci.<arch> -> umoci.linux.<arch>.
-    curl -fsSL "https://github.com/opencontainers/umoci/releases/latest/download/umoci.linux.${UMOCI_ARCH}" \
-      -o "$TMP_UMOCI/umoci"
-    need_sudo install -m 0755 "$TMP_UMOCI/umoci" /usr/local/bin/umoci
-    rm -rf "$TMP_UMOCI"
-    note "$(umoci --version | sed -n 1p)"
-  else
-    note "no umoci release for $(uname -m); skipping (image packaging unavailable)."
-  fi
-fi
+case "$(uname -m)" in
+  x86_64|aarch64) SUDO="$SUDO" bash "$(dirname "${BASH_SOURCE[0]}")/install-umoci.sh" ;;
+  *) note "no umoci release for $(uname -m); skipping (image packaging unavailable)." ;;
+esac
 # Rootless runsc needs no extra packages: the supervisor runs it with
 # --rootless whenever platformd is non-root, which uses a single-uid
 # /proc/self/uid_map — so no /etc/subuid ranges and no uidmap/newuidmap
@@ -334,8 +310,8 @@ note "rust target: x86_64-unknown-linux-musl (static egress bridge)"
 # in the workspace resolves through rust-toolchain.toml, so the
 # component has to live there, not on the default toolchain).
 ( cd "$(dirname "$0")/../platformd-rs" \
-  && rustup component add clippy >/dev/null 2>&1 || true )
-note "rust component: clippy"
+  && rustup component add clippy rustfmt >/dev/null 2>&1 || true )
+note "rust components: clippy, rustfmt (scripts/fmt.sh --check is the CI gate)"
 
 # --- corepack: yarn + pnpm --------------------------------------
 

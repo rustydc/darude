@@ -6,6 +6,23 @@
 # using these. A script with extra stray processes to reap lists their
 # `pkill -f` patterns in E2E_KILL_EXTRA (space-separated).
 
+# Every curl in an e2e talks to the local platformd, including the
+# per-grain SUBDOMAIN hops (<slug>.localhost:<port>) of the handoff
+# dance. Whether `*.localhost` resolves is a property of the host's
+# resolver (systemd-resolved does it, plain glibc/musl and some hosted
+# runners don't), so take the resolver out of the picture: a private
+# curlrc that pins every connection to 127.0.0.1 on the URL's own port
+# (`--connect-to ::127.0.0.1:` — the Host header and the URL are left
+# alone, so routing-by-Host is exercised exactly as in production).
+# CURL_HOME makes curl read this file instead of ~/.curlrc.
+# Set DARUDE_E2E_NO_CURLRC=1 to opt out (e.g. to test a real resolver).
+if [ "${DARUDE_E2E_NO_CURLRC:-0}" != "1" ]; then
+  _e2e_curl_home="${TMPDIR:-/tmp}/darude-e2e-curl"
+  mkdir -p "$_e2e_curl_home"
+  printf 'connect-to = "::127.0.0.1:"\n' > "$_e2e_curl_home/.curlrc"
+  export CURL_HOME="$_e2e_curl_home"
+fi
+
 # Build the release platformd. Always invoke cargo — its own freshness
 # check makes the no-op case sub-second, and gating on `[ -x "$BIN" ]`
 # meant an edited source tree silently tested last build's binary.

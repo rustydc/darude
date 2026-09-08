@@ -166,9 +166,7 @@ fn route_offer(
     iface: &str,
 ) -> Result<Option<String>> {
     let covers = |s: &MatchingSlot| {
-        s.required_rights
-            .iter()
-            .all(|r| effective_rights.iter().any(|g| g == r))
+        s.required_rights.iter().all(|r| effective_rights.iter().any(|g| g == r))
     };
     match slot_param {
         // Explicit tools route.
@@ -176,14 +174,10 @@ fn route_offer(
         // Explicit slot pick: validate hard, never fall back.
         Some(name) => {
             let Some(slot) = candidates.iter().find(|s| s.logical == name) else {
-                return Err(anyhow!(
-                    "target has no requires slot `{name}` for interface {iface}"
-                ));
+                return Err(anyhow!("target has no requires slot `{name}` for interface {iface}"));
             };
-            if let Some(missing) = slot
-                .required_rights
-                .iter()
-                .find(|r| !effective_rights.iter().any(|g| &g == r))
+            if let Some(missing) =
+                slot.required_rights.iter().find(|r| !effective_rights.iter().any(|g| &g == r))
             {
                 return Err(anyhow!(
                     "slot `{name}` requires right `{missing}`, which this offer \
@@ -205,10 +199,8 @@ fn route_offer(
                 candidates.iter().filter(|s| !s.untyped && covers(s)).collect();
             match eligible.len() {
                 0 => {
-                    let fallback: Vec<&MatchingSlot> = candidates
-                        .iter()
-                        .filter(|s| s.untyped && s.many && covers(s))
-                        .collect();
+                    let fallback: Vec<&MatchingSlot> =
+                        candidates.iter().filter(|s| s.untyped && s.many && covers(s)).collect();
                     match fallback.len() {
                         1 => Ok(Some(fallback[0].logical.clone())),
                         _ => Ok(None),
@@ -219,8 +211,7 @@ fn route_offer(
                 // interface-id guess. The powerbox UI surfaces this
                 // error as an explicit choice.
                 _ => {
-                    let names: Vec<&str> =
-                        eligible.iter().map(|s| s.logical.as_str()).collect();
+                    let names: Vec<&str> = eligible.iter().map(|s| s.logical.as_str()).collect();
                     Err(anyhow!(
                         "ambiguous offer: target accepts {iface} in slots {} \
                          — pass `slot` to pick one, or \"\" for the tool channel",
@@ -300,15 +291,12 @@ pub async fn offer_cap(
     // `Some` -> the user's pick, filtered to what the grain actually
     // declares (so the UI can't smuggle a right the grain doesn't
     // understand). Empty result is a legitimate read-only grant.
-    let declared_rights: Vec<String> =
-        crate::manifest::grain_declared_roles(source_grain);
+    let declared_rights: Vec<String> = crate::manifest::grain_declared_roles(source_grain);
     let effective_rights: Vec<String> = match &params.rights {
         None => declared_rights.clone(),
-        Some(picked) => declared_rights
-            .iter()
-            .filter(|r| picked.iter().any(|p| p == *r))
-            .cloned()
-            .collect(),
+        Some(picked) => {
+            declared_rights.iter().filter(|r| picked.iter().any(|p| p == *r)).cloned().collect()
+        }
     };
     // 1b. Route the offer: a requires slot on the target (typed
     // binding via the session handshake) vs the tool channel (opaque
@@ -341,12 +329,8 @@ pub async fn offer_cap(
             &primary_iface,
         );
     }
-    let chosen_slot = route_offer(
-        params.slot.as_deref(),
-        &candidates,
-        &effective_rights,
-        &primary_iface,
-    )?;
+    let chosen_slot =
+        route_offer(params.slot.as_deref(), &candidates, &effective_rights, &primary_iface)?;
 
     if let Some(slot) = chosen_slot {
         // Singular slot: at most one binding — a new bind REPLACES the
@@ -499,11 +483,7 @@ pub async fn slot_target_grant(
         return Ok(None);
     };
     let rights: Vec<String> = serde_json::from_str(&row.rights_json).unwrap_or_default();
-    let label = row
-        .offer_label
-        .clone()
-        .filter(|l| !l.is_empty())
-        .unwrap_or_else(|| iface.clone());
+    let label = row.offer_label.clone().filter(|l| !l.is_empty()).unwrap_or_else(|| iface.clone());
     // Manifest slots when the target has a readable manifest (a user
     // subject doesn't — its runtime claims, if any, still route), plus
     // the runtime slot claims. ONLY `many:` slots are eligible: a
@@ -515,11 +495,7 @@ pub async fn slot_target_grant(
     let mut candidates = read_manifest_for_instance(db, target)
         .map(|m| matching_slots(&m.grain, &iface))
         .unwrap_or_default();
-    merge_slot_claims(
-        &mut candidates,
-        broker.list_slot_claims(target).unwrap_or_default(),
-        &iface,
-    );
+    merge_slot_claims(&mut candidates, broker.list_slot_claims(target).unwrap_or_default(), &iface);
     candidates.retain(|c| c.many);
     // Auto-route; ambiguity (>1 typed slot) is a stash fallback here,
     // not an error — a direct mint has no user to ask.
@@ -577,9 +553,8 @@ async fn push_slot_bound(
         // next registration's snapshot delivers the binding.
         return Ok(());
     };
-    let row = broker
-        .get_capability(cap_id)?
-        .ok_or_else(|| anyhow!("grant row {cap_id} vanished"))?;
+    let row =
+        broker.get_capability(cap_id)?.ok_or_else(|| anyhow!("grant row {cap_id} vanished"))?;
     let iface = row.offer_interface.clone().unwrap_or_default();
     // Dial as the offerer when there is one — the requires resolver's
     // exact rule, so the pushed cap is attributed identically to the
@@ -636,10 +611,7 @@ pub fn owner_principal_for(db: &Db, instance_id: &str) -> PrincipalKey {
 fn lookup_owner_principal(db: &Db, instance_id: &str) -> Option<PrincipalKey> {
     let owner_id = crate::owners::get_owner(db, instance_id).ok().flatten()?;
     let user = crate::users::get_user_by_id(db, &owner_id).ok().flatten()?;
-    Some(PrincipalKey {
-        username: user.handle,
-        display_name: user.display_name,
-    })
+    Some(PrincipalKey { username: user.handle, display_name: user.display_name })
 }
 
 /// Pull the human display name for a username out of the users
@@ -733,10 +705,7 @@ mod tests {
     #[test]
     fn slot_target_grant_binds_direct_mints() {
         use darude_broker::{Broker, GrantParams, SlotClaim};
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let db = darude_broker::Db::memory().unwrap();
@@ -748,22 +717,28 @@ mod tests {
             // typed singular "llm" slot at runtime (no manifest staged —
             // slot claims alone must route).
             broker
-                .record_slot_claim("agent", &SlotClaim {
-                    name: "tools".into(),
-                    interface: String::new(),
-                    rights: Vec::new(),
-                    many: true,
-                    doc: String::new(),
-                })
+                .record_slot_claim(
+                    "agent",
+                    &SlotClaim {
+                        name: "tools".into(),
+                        interface: String::new(),
+                        rights: Vec::new(),
+                        many: true,
+                        doc: String::new(),
+                    },
+                )
                 .unwrap();
             broker
-                .record_slot_claim("agent", &SlotClaim {
-                    name: "llm".into(),
-                    interface: "llm.chat.v1".into(),
-                    rights: Vec::new(),
-                    many: false,
-                    doc: String::new(),
-                })
+                .record_slot_claim(
+                    "agent",
+                    &SlotClaim {
+                        name: "llm".into(),
+                        interface: "llm.chat.v1".into(),
+                        rights: Vec::new(),
+                        many: false,
+                        doc: String::new(),
+                    },
+                )
                 .unwrap();
 
             // 1. A shelf-share-shaped mint (shelves.v1, no typed match)
@@ -782,7 +757,12 @@ mod tests {
                 })
                 .unwrap();
             let chosen = slot_target_grant(
-                &shelf_cap, "agent", &db, &broker, sessions.clone(), starter.clone(),
+                &shelf_cap,
+                "agent",
+                &db,
+                &broker,
+                sessions.clone(),
+                starter.clone(),
             )
             .await
             .unwrap();
@@ -822,11 +802,10 @@ mod tests {
                     offer_interface: Some("llm.chat.v1".into()),
                 })
                 .unwrap();
-            let chosen = slot_target_grant(
-                &deleg, "agent", &db, &broker, sessions.clone(), starter.clone(),
-            )
-            .await
-            .unwrap();
+            let chosen =
+                slot_target_grant(&deleg, "agent", &db, &broker, sessions.clone(), starter.clone())
+                    .await
+                    .unwrap();
             assert_eq!(chosen.as_deref(), Some("tools"), "singular slots are powerbox-only");
             let old_row = broker.get_capability(&old).unwrap().unwrap();
             assert_eq!(old_row.logical.as_deref(), Some("llm"), "singular binding untouched");
@@ -847,9 +826,7 @@ mod tests {
                 })
                 .unwrap();
             let chosen =
-                slot_target_grant(&stray, "loner", &db, &broker, sessions, starter)
-                    .await
-                    .unwrap();
+                slot_target_grant(&stray, "loner", &db, &broker, sessions, starter).await.unwrap();
             assert_eq!(chosen, None);
             let row = broker.get_capability(&stray).unwrap().unwrap();
             assert_eq!(row.logical, None);
@@ -901,8 +878,7 @@ requires:
         // Interface IDENTITY is the capnp type id, not the name: an
         // ALIAS (a second name registered for the same schema) matches
         // the slot, while an unregistered stranger name does not.
-        let (fetch_id, fetch_schema) =
-            darude_wire::schema_for_interface("web.fetch.v1").unwrap();
+        let (fetch_id, fetch_schema) = darude_wire::schema_for_interface("web.fetch.v1").unwrap();
         darude_wire::register_schema("test.fetch.alias", fetch_id, fetch_schema.to_vec());
         assert_eq!(
             matching_slots(g, "test.fetch.alias").len(),

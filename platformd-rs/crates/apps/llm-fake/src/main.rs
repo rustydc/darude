@@ -8,8 +8,8 @@ use agent_core::{ModelClient, ModelTurn, StepParams, ToolCall, Turn};
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::llm_chat_v1;
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use futures::future::LocalBoxFuture;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -44,11 +44,7 @@ fn parse_directives(msg: &str) -> Vec<ToolCall> {
         if name.is_empty() {
             continue;
         }
-        out.push(ToolCall {
-            id: format!("call_fake_{}", out.len() + 1),
-            name,
-            args_json: args,
-        });
+        out.push(ToolCall { id: format!("call_fake_{}", out.len() + 1), name, args_json: args });
     }
     out
 }
@@ -62,11 +58,8 @@ impl ModelClient for DirectiveClient {
             // before the last user message belongs to earlier turns and
             // must not shift our directive index (or leak its tool
             // results into the closing echo).
-            let since = conv
-                .iter()
-                .rposition(|t| matches!(t, Turn::User(_)))
-                .map(|i| i + 1)
-                .unwrap_or(0);
+            let since =
+                conv.iter().rposition(|t| matches!(t, Turn::User(_))).map(|i| i + 1).unwrap_or(0);
             let tail = &conv[since..];
             let step_no = tail.iter().filter(|t| matches!(t, Turn::Assistant { .. })).count();
             if let Some(call) = self.directives.get(step_no) {
@@ -172,15 +165,10 @@ impl ModelClient for ScriptClient {
     fn step<'a>(&'a self, p: StepParams<'a>) -> LocalBoxFuture<'a, Result<ModelTurn>> {
         let StepParams { conv, sink, .. } = p;
         Box::pin(async move {
-            let since = conv
-                .iter()
-                .rposition(|t| matches!(t, Turn::User(_)))
-                .map(|i| i + 1)
-                .unwrap_or(0);
-            let step_no = conv[since..]
-                .iter()
-                .filter(|t| matches!(t, Turn::Assistant { .. }))
-                .count();
+            let since =
+                conv.iter().rposition(|t| matches!(t, Turn::User(_))).map(|i| i + 1).unwrap_or(0);
+            let step_no =
+                conv[since..].iter().filter(|t| matches!(t, Turn::Assistant { .. })).count();
             if let Some(call) = self.calls.get(step_no) {
                 return Ok(ModelTurn {
                     text: String::new(),
@@ -435,10 +423,7 @@ fn split_for_streaming(s: &str) -> Vec<String> {
 }
 
 fn now_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }
 
 fn main() -> Result<()> {
@@ -448,22 +433,17 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let factory: darude_runtime::sessions::SessionFactory =
-            Rc::new(|_ctx: SessionContext| {
-                Box::pin(async {
-                    let cap: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
-                    Ok(SessionProvides::new().add("llm.chat.v1", cap.into_client_hook()))
-                })
-            });
+        let factory: darude_runtime::sessions::SessionFactory = Rc::new(|_ctx: SessionContext| {
+            Box::pin(async {
+                let cap: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
+                Ok(SessionProvides::new().add("llm.chat.v1", cap.into_client_hook()))
+            })
+        });
         tracing::info!("llm-fake: ready");
-        serve_sessions(factory)
-            .await
-            .map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
+        serve_sessions(factory).await.map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())

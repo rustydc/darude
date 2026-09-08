@@ -45,8 +45,8 @@ use crate::manifest::{
 };
 use crate::rpc::{InstanceStarter, SessionPool};
 use darude_sandbox::{
-    build_oci_config, resolve, resolve_from_host_path, runsc_global_flags,
-    OciBind, OciGrainSpec, OciResourceLimits, Runtime, TrustClass,
+    build_oci_config, resolve, resolve_from_host_path, runsc_global_flags, OciBind, OciGrainSpec,
+    OciResourceLimits, Runtime, TrustClass,
 };
 use std::future::Future;
 use std::pin::Pin;
@@ -101,6 +101,7 @@ mod sweeps;
 #[cfg(test)]
 mod tests;
 
+pub use launch::{cgroup_decision, log_cgroup_enforcement_at_boot, CgroupDecision, CgroupSource};
 pub use order::topological_order;
 pub use resolvers::{SupervisorRequiresResolver, SupervisorStarter};
 pub use row::AppInstanceRow;
@@ -340,7 +341,9 @@ impl Supervisor {
         *self.cmd_tx.borrow_mut() = Some(tx);
     }
 
-    pub fn cmd_tx(&self) -> Option<tokio::sync::mpsc::UnboundedSender<crate::state::SupervisorCmd>> {
+    pub fn cmd_tx(
+        &self,
+    ) -> Option<tokio::sync::mpsc::UnboundedSender<crate::state::SupervisorCmd>> {
         self.cmd_tx.borrow().clone()
     }
 
@@ -367,9 +370,7 @@ impl Supervisor {
     /// same grain fails fast rather than queueing.
     pub async fn begin_maintenance(&self, instance_id: &str) -> Result<QuiesceInfo> {
         if !self.maintenance_holds.borrow_mut().insert(instance_id.to_string()) {
-            return Err(anyhow!(
-                "a backup/restore is already in progress for {instance_id}"
-            ));
+            return Err(anyhow!("a backup/restore is already in progress for {instance_id}"));
         }
         match self.quiesce_stopped(instance_id).await {
             Ok(info) => Ok(info),
@@ -422,7 +423,10 @@ impl Supervisor {
             ));
         }
         let clean_exit = if was_running {
-            Some(!self.was_sigkilled(instance_id) && self.last_exit_success(instance_id) == Some(true))
+            Some(
+                !self.was_sigkilled(instance_id)
+                    && self.last_exit_success(instance_id) == Some(true),
+            )
         } else {
             None
         };
@@ -457,29 +461,19 @@ impl Supervisor {
     /// Used by the state-template build to tell Ready from Stopped after
     /// a combined await (Ready-or-Stopped fails fast on an early exit).
     pub fn status(&self, instance_id: &str) -> Option<InstanceStatus> {
-        self.state
-            .borrow()
-            .get(instance_id)
-            .map(|s| *s.status.borrow())
+        self.state.borrow().get(instance_id).map(|s| *s.status.borrow())
     }
 
     /// Whether the sweep had to SIGKILL this instance (SIGTERM ignored).
     pub fn was_sigkilled(&self, instance_id: &str) -> bool {
-        self.state
-            .borrow()
-            .get(instance_id)
-            .map(|s| s.sigkilled.get())
-            .unwrap_or(false)
+        self.state.borrow().get(instance_id).map(|s| s.sigkilled.get()).unwrap_or(false)
     }
 
     /// Whether the instance's last child exit was a clean success
     /// (exit 0 — the entrypoint handled SIGTERM and flushed). None if
     /// unknown / never exited. State-template builds require Some(true).
     pub fn last_exit_success(&self, instance_id: &str) -> Option<bool> {
-        self.state
-            .borrow()
-            .get(instance_id)
-            .and_then(|s| s.last_exit.borrow().map(|e| e.success()))
+        self.state.borrow().get(instance_id).and_then(|s| s.last_exit.borrow().map(|e| e.success()))
     }
 
     /// Drop a (stopped) instance from the in-memory map + the read
@@ -513,9 +507,7 @@ impl Supervisor {
     /// `Rc` (the resolver needs `Rc<Self>`).
     pub fn install_requires_resolver(self: &Rc<Self>) {
         self.sessions
-            .set_requires_resolver(Rc::new(SupervisorRequiresResolver {
-                sup: self.clone(),
-            }));
+            .set_requires_resolver(Rc::new(SupervisorRequiresResolver { sup: self.clone() }));
         // Platform-channel rights: the grain's full owner vocabulary,
         // so rights-gated factories construct their complete surface.
         let sup = self.clone();
@@ -577,17 +569,11 @@ impl Supervisor {
     }
 
     pub fn http_socket(&self, instance_id: &str) -> Option<PathBuf> {
-        self.state
-            .borrow()
-            .get(instance_id)
-            .and_then(|s| s.http_socket_path.clone())
+        self.state.borrow().get(instance_id).and_then(|s| s.http_socket_path.clone())
     }
 
     pub fn route_host(&self, instance_id: &str) -> Option<String> {
-        self.state
-            .borrow()
-            .get(instance_id)
-            .and_then(|s| s.row.route_host.clone())
+        self.state.borrow().get(instance_id).and_then(|s| s.row.route_host.clone())
     }
 
     pub fn route_host_to_instance(&self, host: &str) -> Option<String> {
@@ -703,9 +689,8 @@ impl Supervisor {
         let links = self.db.with(|c| -> Result<Vec<(String, Option<String>)>> {
             let mut stmt =
                 c.prepare("SELECT id, parent_id FROM app_instances WHERE deleted_at IS NULL")?;
-            let rows = stmt.query_map([], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
-            })?;
+            let rows = stmt
+                .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
         let mut children: HashMap<String, Vec<String>> = HashMap::new();
@@ -878,12 +863,9 @@ impl Supervisor {
             self.start_instance(row).await?;
         }
         // Now wait for Ready.
-        let state = self
-            .state
-            .borrow()
-            .get(instance_id)
-            .cloned()
-            .ok_or_else(|| anyhow!("ensure_running: state missing after start for {instance_id}"))?;
+        let state = self.state.borrow().get(instance_id).cloned().ok_or_else(|| {
+            anyhow!("ensure_running: state missing after start for {instance_id}")
+        })?;
         loop {
             // Subscribe BEFORE reading status to avoid a missed-notify
             // race: if the grain transitions to Ready between our read
@@ -924,8 +906,7 @@ impl Supervisor {
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
             *s.status.borrow_mut() = InstanceStatus::Ready;
             s.status_change.notify_waiters();
-            s.log
-                .marker(&format!("ready after {:.1}s", s.started_at.elapsed().as_secs_f64()));
+            s.log.marker(&format!("ready after {:.1}s", s.started_at.elapsed().as_secs_f64()));
             tracing::info!(instance = %s.manifest.id, "supervisor: ready");
         }
         self.push_snapshot(instance_id);

@@ -36,8 +36,8 @@ use agent_core::ModelClient;
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::llm_chat_v1;
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use serde_json::{json, Value};
 
 pub(crate) const DEFAULT_MODEL: &str = "gpt-4o-mini";
@@ -83,7 +83,11 @@ impl llm_chat_v1::Server for OpenAIProvider {
             model_in
         } else {
             let saved = self.model.borrow().clone();
-            if saved.is_empty() { DEFAULT_MODEL.to_string() } else { saved }
+            if saved.is_empty() {
+                DEFAULT_MODEL.to_string()
+            } else {
+                saved
+            }
         };
         let temp = req.get_temperature();
         let temperature = if temp.is_nan() { None } else { Some(temp) };
@@ -130,9 +134,11 @@ impl llm_chat_v1::Server for OpenAIProvider {
             resp.set_text(client::output_text(&j));
             resp.set_model(j.get("model").and_then(Value::as_str).unwrap_or(""));
             if let Some(u) = j.get("usage") {
-                resp.set_input_tokens(u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32);
+                resp.set_input_tokens(
+                    u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32
+                );
                 resp.set_output_tokens(
-                    u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
+                    u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0) as u32
                 );
             }
             resp.set_provider_response_id(j.get("id").and_then(Value::as_str).unwrap_or(""));
@@ -403,7 +409,8 @@ mod tests {
 
     // The CGR for the test schema — stands in for the OpaqueCap.schema
     // payload that ships on the wire in production.
-    const AGENT_TEST_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/agent_test.schema.bin"));
+    const AGENT_TEST_SCHEMA: &[u8] =
+        include_bytes!(concat!(env!("OUT_DIR"), "/agent_test.schema.bin"));
 
     #[test]
     fn models_from_ids_filters_and_sorts() {
@@ -429,7 +436,8 @@ mod tests {
             mut results: hello::GreetResults,
         ) -> Promise<(), capnp::Error> {
             let name = pry!(pry!(pry!(params.get()).get_name()).to_str()).to_string();
-            let msg = if name.is_empty() { "hello there".to_string() } else { format!("hello {name}") };
+            let msg =
+                if name.is_empty() { "hello there".to_string() } else { format!("hello {name}") };
             results.get().set_message(&msg);
             Promise::ok(())
         }
@@ -508,8 +516,14 @@ mod tests {
     #[test]
     fn basic_dispatch() {
         block_on(async {
-            let provider =
-                OpenAIProvider { api_key: Rc::new(RefCell::new(String::new())), model: Rc::new(RefCell::new(String::new())), fake: true, fake_script: vec![], http: reqwest::Client::new(), models: Rc::new(RefCell::new(None)) };
+            let provider = OpenAIProvider {
+                api_key: Rc::new(RefCell::new(String::new())),
+                model: Rc::new(RefCell::new(String::new())),
+                fake: true,
+                fake_script: vec![],
+                http: reqwest::Client::new(),
+                models: Rc::new(RefCell::new(None)),
+            };
             let client: llm_chat_v1::Client = capnp_rpc::new_client(provider);
 
             let mut req = client.agent_request();
@@ -573,8 +587,14 @@ mod tests {
                 tool_call_turn("c3", "bureau_callGreeter", json!({ "g": "cap://greeter" })),
                 text_turn("all done"),
             ];
-            let provider =
-                OpenAIProvider { api_key: Rc::new(RefCell::new(String::new())), model: Rc::new(RefCell::new(String::new())), fake: true, fake_script: script, http: reqwest::Client::new(), models: Rc::new(RefCell::new(None)) };
+            let provider = OpenAIProvider {
+                api_key: Rc::new(RefCell::new(String::new())),
+                model: Rc::new(RefCell::new(String::new())),
+                fake: true,
+                fake_script: script,
+                http: reqwest::Client::new(),
+                models: Rc::new(RefCell::new(None)),
+            };
             let client: llm_chat_v1::Client = capnp_rpc::new_client(provider);
 
             let mut req = client.agent_request();

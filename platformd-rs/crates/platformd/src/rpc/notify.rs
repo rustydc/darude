@@ -132,7 +132,8 @@ impl user_notify_v1::Server for NotifyImpl {
         let tag = if tag.is_empty() { format!("grain:{}", self.instance_id) } else { tag };
         // Tapping the notification opens the grain in the shell.
         let url = format!("/shell/grain/{}", self.instance_id);
-        let (db, push, instance_id) = (self.db.clone(), self.push.clone(), self.instance_id.clone());
+        let (db, push, instance_id) =
+            (self.db.clone(), self.push.clone(), self.instance_id.clone());
         Promise::from_future(async move {
             let note = push::Notification { title: &title, body: &body, url: &url, tag: &tag };
             let delivered = push::send_to_user(&push, &db, &owner, &note)
@@ -179,7 +180,8 @@ impl user_notify_v1::Server for NotifyImpl {
             )));
         }
         let tag = if tag.is_empty() { format!("grain:{}", self.instance_id) } else { tag };
-        let (db, push, instance_id) = (self.db.clone(), self.push.clone(), self.instance_id.clone());
+        let (db, push, instance_id) =
+            (self.db.clone(), self.push.clone(), self.instance_id.clone());
         Promise::from_future(async move {
             push::send_dismiss_to_user(&push, &db, &owner, &tag)
                 .await

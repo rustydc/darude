@@ -94,6 +94,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use darude_broker::{
     AuditInput, AuditStatus, Broker, EgressContact, EgressDomainState, EgressScope,
@@ -150,6 +151,7 @@ enum Deny {
     IpLiteralNotAllowlisted,
     BlockedAddress,
     Unresolvable,
+    ConnectFailed,
     DomainBlocked,
     ApprovalPending,
     UdpPromptIpLiteral,
@@ -170,6 +172,7 @@ impl Deny {
                  one rooted at a transport that reaches it"
             }
             Deny::Unresolvable => "host did not resolve",
+            Deny::ConnectFailed => "host resolved but the connection failed or timed out",
             Deny::DomainBlocked => "host blocked for this grain (egress domain ledger)",
             Deny::ApprovalPending => "host awaiting owner egress approval (prompt mode)",
             Deny::UdpPromptIpLiteral => {
@@ -201,6 +204,9 @@ impl Deny {
             Deny::ApprovalPending => {
                 b"HTTP/1.1 403 Egress Approval Pending\r\nContent-Length: 0\r\n\r\n"
             }
+            // Not a policy refusal: the platform tried and the network said
+            // no, which a client should retry, not re-request approval for.
+            Deny::ConnectFailed => b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
             _ => b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
         }
     }
@@ -349,11 +355,7 @@ fn resolve_egress(
     }));
     let reach = if let Some(provider) = reach.strip_prefix("transport:") {
         Reach::Transport(
-            data_dir
-                .join("instances")
-                .join(provider)
-                .join("run")
-                .join("egress-out.sock"),
+            data_dir.join("instances").join(provider).join("run").join("egress-out.sock"),
         )
     } else if reach == "lan" {
         Reach::Lan
@@ -363,6 +365,69 @@ fn resolve_egress(
         Reach::Platform
     };
     Some((policy, reach))
+}
+
+/// Resource ceilings for one grain's proxy. A grain is untrusted code
+/// with a socket into the platform process: without these, one grain
+/// could pin the platform's file descriptors open forever (a connect to
+/// a black-holed address, a tunnel neither side ever closes) or exhaust
+/// them outright by opening connections in a loop.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Upper bound on a single upstream TCP dial (`DARUDE_EGRESS_CONNECT_SECS`).
+    pub connect_timeout: Duration,
+    /// A spliced tunnel with no bytes in either direction for this long
+    /// is closed (`DARUDE_EGRESS_IDLE_SECS`; `0` means never).
+    pub idle_timeout: Option<Duration>,
+    /// Concurrent connections one grain may hold open through its proxy
+    /// (`DARUDE_EGRESS_MAX_CONNS`); the rest get a 503 at accept.
+    pub max_conns: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            connect_timeout: Duration::from_secs(10),
+            idle_timeout: Some(Duration::from_secs(30 * 60)),
+            max_conns: 256,
+        }
+    }
+}
+
+impl Limits {
+    /// The process-wide limits, read from the environment once. Bad
+    /// values fall back to the default for that field (logged).
+    pub fn from_env() -> Limits {
+        static CACHED: std::sync::OnceLock<Limits> = std::sync::OnceLock::new();
+        *CACHED.get_or_init(|| {
+            let d = Limits::default();
+            let secs = |var: &str| -> Option<u64> {
+                let raw = std::env::var(var).ok()?;
+                match raw.trim().parse::<u64>() {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        tracing::warn!("{var}={raw:?} is not a whole number of seconds; ignoring");
+                        None
+                    }
+                }
+            };
+            Limits {
+                connect_timeout: secs("DARUDE_EGRESS_CONNECT_SECS")
+                    .filter(|s| *s > 0)
+                    .map(Duration::from_secs)
+                    .unwrap_or(d.connect_timeout),
+                idle_timeout: match secs("DARUDE_EGRESS_IDLE_SECS") {
+                    Some(0) => None,
+                    Some(s) => Some(Duration::from_secs(s)),
+                    None => d.idle_timeout,
+                },
+                max_conns: secs("DARUDE_EGRESS_MAX_CONNS")
+                    .filter(|n| *n > 0)
+                    .map(|n| n as usize)
+                    .unwrap_or(d.max_conns),
+            }
+        })
+    }
 }
 
 /// Spawn the proxy task for one grain. `listener` is already bound to
@@ -382,25 +447,68 @@ pub fn start(
     subject_id: String,
     data_dir: std::path::PathBuf,
 ) {
+    start_with_limits(listener, broker, subject_id, data_dir, Limits::from_env())
+}
+
+/// `start` with explicit ceilings (tests; `start` reads them from the
+/// environment).
+pub fn start_with_limits(
+    listener: UnixListener,
+    broker: Arc<Broker>,
+    subject_id: String,
+    data_dir: std::path::PathBuf,
+    limits: Limits,
+) {
     tokio::task::spawn_local(async move {
+        // Live connections through THIS grain's proxy. Everything runs on
+        // one LocalSet thread, so a plain Cell is the whole bookkeeping.
+        let live = std::rc::Rc::new(std::cell::Cell::new(0usize));
         loop {
-            let (stream, _) = match listener.accept().await {
+            let (mut stream, _) = match listener.accept().await {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::warn!(subject = %subject_id, "egress: accept failed: {e}");
                     break;
                 }
             };
+            if live.get() >= limits.max_conns {
+                tracing::warn!(
+                    subject = %subject_id,
+                    max = limits.max_conns,
+                    "egress: connection cap reached; refusing"
+                );
+                tokio::task::spawn_local(async move {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 503 Egress Connection Cap\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await;
+                });
+                continue;
+            }
+            live.set(live.get() + 1);
+            let guard = LiveGuard(live.clone());
             let broker = broker.clone();
             let subject = subject_id.clone();
             let data_dir = data_dir.clone();
             tokio::task::spawn_local(async move {
-                if let Err(e) = handle_conn(stream, broker, subject, data_dir).await {
+                let _guard = guard;
+                if let Err(e) = handle_conn(stream, broker, subject, data_dir, limits).await {
                     tracing::debug!("egress: connection ended: {e}");
                 }
             });
         }
     });
+}
+
+/// Decrements the grain's live-connection count however the connection
+/// task ends (return, `?`, panic unwind).
+struct LiveGuard(std::rc::Rc<std::cell::Cell<usize>>);
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
 }
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -410,6 +518,7 @@ async fn handle_conn(
     broker: Arc<Broker>,
     subject: String,
     data_dir: std::path::PathBuf,
+    limits: Limits,
 ) -> std::io::Result<()> {
     // Read the request head (everything up to and including the blank
     // line). Anything after it is the start of the body / tunnel and is
@@ -483,8 +592,7 @@ async fn handle_conn(
     if method.eq_ignore_ascii_case("CONNECT") {
         // target = host:port
         let (host, port) = split_host_port(target, 443);
-        let result =
-            resolve_checked(&host, port, &policy, &states, prompt, &reach).await;
+        let result = resolve_checked(&host, port, &policy, &states, prompt, &reach, &limits).await;
         // TOFU ledger: remember every host this grain asked for —
         // allowed (stamping the auto/manifest approval), denied, or
         // parked pending the owner. 'all' mode skips the allowed rows.
@@ -494,14 +602,18 @@ async fn handle_conn(
         match result {
             Ok((upstream, _)) => {
                 if !quiet {
-                    audit(&broker, &subject, format!("CONNECT {host}:{port}"), AuditStatus::Ok, None);
+                    audit(
+                        &broker,
+                        &subject,
+                        format!("CONNECT {host}:{port}"),
+                        AuditStatus::Ok,
+                        None,
+                    );
                 }
-                client
-                    .write_all(b"HTTP/1.1 200 Connection established\r\n\r\n")
-                    .await?;
+                client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
                 // CONNECT clients send nothing before the 200, so `rest`
                 // is normally empty; forward it anyway for safety.
-                splice_upstream(&mut client, upstream, &rest).await?;
+                splice_upstream(&mut client, upstream, &rest, limits.idle_timeout).await?;
                 Ok(())
             }
             Err(d) => {
@@ -522,8 +634,7 @@ async fn handle_conn(
         let authority = &after[..slash];
         let path = if slash < after.len() { &after[slash..] } else { "/" };
         let (host, port) = split_host_port(authority, 80);
-        let result =
-            resolve_checked(&host, port, &policy, &states, prompt, &reach).await;
+        let result = resolve_checked(&host, port, &policy, &states, prompt, &reach, &limits).await;
         if should_record(quiet, result.is_ok()) {
             let _ = broker.record_egress_contact(&subject, &host, contact_of(&result));
         }
@@ -544,7 +655,7 @@ async fn handle_conn(
                 let rewritten = format!("{method} {path} HTTP/1.1{rest_of_head}");
                 let mut preamble = rewritten.into_bytes();
                 preamble.extend_from_slice(&rest);
-                splice_upstream(&mut client, upstream, &preamble).await?;
+                splice_upstream(&mut client, upstream, &preamble, limits.idle_timeout).await?;
                 Ok(())
             }
             Err(d) => {
@@ -560,9 +671,7 @@ async fn handle_conn(
             }
         }
     } else {
-        client
-            .write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n")
-            .await?;
+        client.write_all(b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\n\r\n").await?;
         Ok(())
     }
 }
@@ -640,7 +749,7 @@ const ASSOC_REFRESH: std::time::Duration = std::time::Duration::from_secs(5);
 
 impl AssocState {
     fn new(broker: Arc<Broker>, subject: String, data_dir: std::path::PathBuf) -> Self {
-            let states = broker.egress_states_for_instance(&subject).unwrap_or_default();
+        let states = broker.egress_states_for_instance(&subject).unwrap_or_default();
         let mode = broker.egress_mode(&subject).unwrap_or_else(|_| "auto".to_string());
         let policy = resolve_egress(&broker, &subject, &data_dir);
         Self {
@@ -690,9 +799,8 @@ impl AssocState {
         // No live capability: drop the datagram like any other denial.
         let Some((policy, reach)) = self.policy.clone() else {
             if self.reported.insert((host.clone(), false)) {
-                let _ = self
-                    .broker
-                    .record_egress_contact(&self.subject, &host, EgressContact::Denied);
+                let _ =
+                    self.broker.record_egress_contact(&self.subject, &host, EgressContact::Denied);
                 audit(
                     &self.broker,
                     &self.subject,
@@ -759,9 +867,8 @@ impl AssocState {
         let quiet = self.mode == "all";
         let Some((policy, _)) = self.policy.clone() else {
             if self.reported.insert((host.clone(), false)) {
-                let _ = self
-                    .broker
-                    .record_egress_contact(&self.subject, &host, EgressContact::Denied);
+                let _ =
+                    self.broker.record_egress_contact(&self.subject, &host, EgressContact::Denied);
                 audit(
                     &self.broker,
                     &self.subject,
@@ -844,10 +951,8 @@ impl AssocState {
             Reach::Transport(_) => return Err(Deny::TransportUdpUnsupported),
             Reach::Platform => false,
         };
-        let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
-            .await
-            .map_err(|_| Deny::Unresolvable)?
-            .collect();
+        let addrs: Vec<std::net::SocketAddr> =
+            tokio::net::lookup_host((host, port)).await.map_err(|_| Deny::Unresolvable)?.collect();
         let mut saw_blocked = false;
         for addr in addrs {
             if !addr.is_ipv4() {
@@ -1145,28 +1250,53 @@ fn admit(
 /// connecting to the *resolved* `SocketAddr` without re-resolving is what
 /// closes the DNS-rebinding window: there is no gap between the address
 /// we checked and the address we dial.
-async fn reach_direct(host: &str, port: u16, allow_private: bool) -> Result<TcpStream, Deny> {
-    let addrs: Vec<std::net::SocketAddr> = tokio::net::lookup_host((host, port))
-        .await
-        .map_err(|_| Deny::Unresolvable)?
-        .collect();
+async fn reach_direct(
+    host: &str,
+    port: u16,
+    allow_private: bool,
+    connect_timeout: Duration,
+) -> Result<TcpStream, Deny> {
+    let addrs: Vec<std::net::SocketAddr> =
+        tokio::net::lookup_host((host, port)).await.map_err(|_| Deny::Unresolvable)?.collect();
     if addrs.is_empty() {
         return Err(Deny::Unresolvable);
     }
     let mut saw_blocked = false;
+    let mut tried = false;
     for addr in addrs {
         if ip_is_blocked(addr.ip(), allow_private) {
             saw_blocked = true;
             continue;
         }
-        if let Ok(s) = TcpStream::connect(addr).await {
+        tried = true;
+        if let Ok(s) = timed_connect(addr, connect_timeout).await {
             return Ok(s);
         }
     }
     if saw_blocked {
         Err(Deny::BlockedAddress)
+    } else if tried {
+        Err(Deny::ConnectFailed)
     } else {
         Err(Deny::Unresolvable)
+    }
+}
+
+/// One bounded TCP dial. A black-holed address (firewalled, or a host
+/// that simply never answers the SYN) must not hold a connection — and
+/// its slot under the grain's cap — for the kernel's minutes-long
+/// default; the timeout is reported as an ordinary connect error so the
+/// caller falls through to the next address.
+async fn timed_connect(
+    addr: std::net::SocketAddr,
+    connect_timeout: Duration,
+) -> std::io::Result<TcpStream> {
+    match tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await {
+        Ok(r) => r,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("connect {addr}: timed out after {connect_timeout:?}"),
+        )),
     }
 }
 
@@ -1189,13 +1319,10 @@ async fn reach_transport(
     host: &str,
     port: u16,
 ) -> Result<UnixStream, Deny> {
-    let mut up = UnixStream::connect(transport_sock)
-        .await
-        .map_err(|_| Deny::TransportUnavailable)?;
+    let mut up =
+        UnixStream::connect(transport_sock).await.map_err(|_| Deny::TransportUnavailable)?;
     let req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
-    up.write_all(req.as_bytes())
-        .await
-        .map_err(|_| Deny::TransportUnavailable)?;
+    up.write_all(req.as_bytes()).await.map_err(|_| Deny::TransportUnavailable)?;
     // Read just the status line/head; the transport answers 200 then goes
     // binary, so stop at the blank line and splice from there.
     let mut buf = Vec::with_capacity(256);
@@ -1207,10 +1334,7 @@ async fn reach_transport(
         if buf.len() > 8192 {
             return Err(Deny::TransportRefused);
         }
-        let n = up
-            .read(&mut tmp)
-            .await
-            .map_err(|_| Deny::TransportUnavailable)?;
+        let n = up.read(&mut tmp).await.map_err(|_| Deny::TransportUnavailable)?;
         if n == 0 {
             return Err(Deny::TransportUnavailable);
         }
@@ -1243,10 +1367,13 @@ async fn resolve_checked(
     states: &[EgressDomainState],
     prompt: bool,
     reach: &Reach,
+    limits: &Limits,
 ) -> Result<(Upstream, &'static str), Deny> {
     let adm = admit(host, policy, states, prompt, Proto::Tcp)?;
     let up = match reach {
-        Reach::Platform => Upstream::Direct(reach_direct(host, port, false).await?),
+        Reach::Platform => {
+            Upstream::Direct(reach_direct(host, port, false, limits.connect_timeout).await?)
+        }
         // LAN reach unlocks the private ranges ONLY for an IP literal.
         // `check_host` has already established that a literal is named
         // explicitly by the scope (an any-host scope refuses bare literals
@@ -1257,9 +1384,9 @@ async fn resolve_checked(
         // and the resolve-side check must keep refusing it. The old
         // `private_egress` design got this right by only ever granting
         // literals; moving the decision to the reach must not lose it.
-        Reach::Lan => {
-            Upstream::Direct(reach_direct(host, port, is_ip_literal(host)).await?)
-        }
+        Reach::Lan => Upstream::Direct(
+            reach_direct(host, port, is_ip_literal(host), limits.connect_timeout).await?,
+        ),
         Reach::Transport(sock) => Upstream::Transport(reach_transport(sock, host, port).await?),
     };
     Ok((up, adm.via))
@@ -1272,19 +1399,75 @@ async fn splice_upstream(
     client: &mut UnixStream,
     upstream: Upstream,
     preamble: &[u8],
+    idle: Option<Duration>,
 ) -> std::io::Result<()> {
     match upstream {
         Upstream::Direct(mut up) => {
             if !preamble.is_empty() {
                 up.write_all(preamble).await?;
             }
-            tokio::io::copy_bidirectional(client, &mut up).await.ok();
+            relay(client, &mut up, idle).await.ok();
         }
         Upstream::Transport(mut up) => {
             if !preamble.is_empty() {
                 up.write_all(preamble).await?;
             }
-            tokio::io::copy_bidirectional(client, &mut up).await.ok();
+            relay(client, &mut up, idle).await.ok();
+        }
+    }
+    Ok(())
+}
+
+/// `tokio::io::copy_bidirectional` with an idle clock: bytes in either
+/// direction reset it, and a tunnel that stays silent for `idle` is
+/// closed from both ends. Half-close is honoured like the tokio
+/// version's (EOF on one side shuts down the other side's write half
+/// and the surviving direction keeps flowing until it too ends).
+///
+/// `None` means no idle limit at all.
+async fn relay<A, B>(a: &mut A, b: &mut B, idle: Option<Duration>) -> std::io::Result<()>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut ar, mut aw) = tokio::io::split(a);
+    let (mut br, mut bw) = tokio::io::split(b);
+    let mut abuf = vec![0u8; 16 * 1024];
+    let mut bbuf = vec![0u8; 16 * 1024];
+    let (mut a_open, mut b_open) = (true, true);
+    // "Never" is a year: long past any real session, and well inside the
+    // range `Instant` arithmetic supports.
+    let idle = idle.unwrap_or(Duration::from_secs(365 * 24 * 3600));
+    let timer = tokio::time::sleep(idle);
+    tokio::pin!(timer);
+    while a_open || b_open {
+        tokio::select! {
+            r = ar.read(&mut abuf), if a_open => match r? {
+                0 => {
+                    a_open = false;
+                    let _ = bw.shutdown().await;
+                }
+                n => {
+                    bw.write_all(&abuf[..n]).await?;
+                    timer.as_mut().reset(tokio::time::Instant::now() + idle);
+                }
+            },
+            r = br.read(&mut bbuf), if b_open => match r? {
+                0 => {
+                    b_open = false;
+                    let _ = aw.shutdown().await;
+                }
+                n => {
+                    aw.write_all(&bbuf[..n]).await?;
+                    timer.as_mut().reset(tokio::time::Instant::now() + idle);
+                }
+            },
+            _ = &mut timer => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "egress tunnel idle timeout",
+                ));
+            }
         }
     }
     Ok(())
@@ -1347,11 +1530,7 @@ fn is_ip_literal(host: &str) -> bool {
 /// prefixes; bare entries cover both) and selects the IP-literal rule:
 /// TCP refuses bare literals under an "any host" policy, UDP permits
 /// public ones (see `Target::AnyHostIpLiteral`).
-fn check_host(
-    host: &str,
-    policy: &EgressPolicy,
-    proto: Proto,
-) -> Result<Target, Deny> {
+fn check_host(host: &str, policy: &EgressPolicy, proto: Proto) -> Result<Target, Deny> {
     let host = host.trim_end_matches('.'); // drop FQDN trailing dot
     let is_ip_literal = is_ip_literal(host);
     fn applicable(entry: &str, proto: Proto) -> Option<&str> {
@@ -1377,7 +1556,12 @@ fn check_host(
     if policy.allow.is_empty() {
         return Ok(Target::AnyHostName); // any host (still SSRF-filtered after resolve)
     }
-    if policy.allow.iter().filter_map(|e| applicable(e, proto)).any(|entry| host_matches(host, entry)) {
+    if policy
+        .allow
+        .iter()
+        .filter_map(|e| applicable(e, proto))
+        .any(|entry| host_matches(host, entry))
+    {
         Ok(Target::AllowlistedName)
     } else {
         Err(Deny::NotAllowlisted)
@@ -1416,10 +1600,7 @@ fn state_matches(
     states: &[EgressDomainState],
     pred: impl Fn(&EgressDomainState) -> bool,
 ) -> bool {
-    let bare = host
-        .trim_end_matches('.')
-        .trim_start_matches('[')
-        .trim_end_matches(']');
+    let bare = host.trim_end_matches('.').trim_start_matches('[').trim_end_matches(']');
     states.iter().filter(|s| pred(s)).any(|s| host_matches(bare, &s.host))
 }
 
@@ -1502,7 +1683,7 @@ fn ip_is_hard_blocked(ip: IpAddr) -> bool {
                 || v6.is_multicast()
                 || (seg[0] & 0xffc0) == 0xfe80          // fe80::/10 link-local
                 || seg[0] == 0x2002                     // 2002::/16 6to4
-                || (seg[0] == 0x2001 && seg[1] == 0)    // 2001::/32 Teredo
+                || (seg[0] == 0x2001 && seg[1] == 0) // 2001::/32 Teredo
         }
     }
 }
@@ -1527,7 +1708,13 @@ fn ip_is_private(ip: IpAddr) -> bool {
     }
 }
 
-fn audit(broker: &Broker, subject: &str, operation: String, status: AuditStatus, error: Option<String>) {
+fn audit(
+    broker: &Broker,
+    subject: &str,
+    operation: String,
+    status: AuditStatus,
+    error: Option<String>,
+) {
     let _ = broker.audit(&AuditInput {
         caretaker_id: format!("egress:{subject}"),
         subject_id: subject.to_string(),
@@ -1650,7 +1837,18 @@ mod tests {
 
     #[test]
     fn ssrf_blocks_internal_v4() {
-        for s in ["127.0.0.1", "10.1.2.3", "172.16.0.1", "172.31.255.1", "192.168.1.1", "169.254.169.254", "100.64.0.1", "0.0.0.0", "224.0.0.1", "255.255.255.255"] {
+        for s in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "172.31.255.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "224.0.0.1",
+            "255.255.255.255",
+        ] {
             assert!(ip_is_blocked(s.parse().unwrap(), false), "{s} should be blocked");
         }
     }
@@ -1671,11 +1869,11 @@ mod tests {
         // v6 branch.
         assert!(ip_is_blocked("::7f00:1".parse().unwrap(), false)); // ::127.0.0.1
         assert!(ip_is_blocked("::a9fe:a9fe".parse().unwrap(), false)); // ::169.254.169.254
-        // NAT64 well-known prefix embedding an internal v4.
+                                                                       // NAT64 well-known prefix embedding an internal v4.
         assert!(ip_is_blocked("64:ff9b::7f00:1".parse().unwrap(), false)); // loopback
         assert!(ip_is_blocked("64:ff9b::a9fe:a9fe".parse().unwrap(), false)); // metadata
-        // NAT64-embedded RFC1918: private, so refused for a resolved name
-        // (the default, allow_private=false) just like a bare 10.0.0.1.
+                                                                              // NAT64-embedded RFC1918: private, so refused for a resolved name
+                                                                              // (the default, allow_private=false) just like a bare 10.0.0.1.
         assert!(ip_is_blocked("64:ff9b::a00:1".parse().unwrap(), false));
         assert!(ip_is_private("64:ff9b::a00:1".parse().unwrap()));
         // 6to4 and Teredo transition ranges.
@@ -1700,7 +1898,7 @@ mod tests {
         assert!(ip_is_blocked("fc00::1".parse().unwrap(), false)); // ULA
         assert!(ip_is_blocked("fe80::1".parse().unwrap(), false)); // link-local
         assert!(ip_is_blocked("ff02::1".parse().unwrap(), false)); // multicast
-        // v4-mapped metadata address
+                                                                   // v4-mapped metadata address
         assert!(ip_is_blocked("::ffff:169.254.169.254".parse().unwrap(), false));
     }
 
@@ -1714,7 +1912,14 @@ mod tests {
     fn admin_grant_unlocks_private_but_not_hard_blocked() {
         // The carve-out: merely-private ranges open up for an IP literal
         // carrying an admin private-egress grant…
-        for s in ["10.1.2.3", "172.16.0.1", "192.168.1.10", "100.64.0.1", "fc00::1", "::ffff:192.168.1.10"] {
+        for s in [
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.10",
+            "100.64.0.1",
+            "fc00::1",
+            "::ffff:192.168.1.10",
+        ] {
             assert!(ip_is_blocked(s.parse().unwrap(), false), "{s} blocked without a grant");
             assert!(!ip_is_blocked(s.parse().unwrap(), true), "{s} allowed when granted");
         }
@@ -1741,7 +1946,10 @@ mod tests {
         // class prompt mode gates) and bare literals stay refused over TCP.
         let any = policy(&[]);
         assert_eq!(check_host("anything.example", &any, Proto::Tcp), Ok(Target::AnyHostName));
-        assert_eq!(check_host("192.168.1.10", &any, Proto::Tcp), Err(Deny::IpLiteralNotAllowlisted));
+        assert_eq!(
+            check_host("192.168.1.10", &any, Proto::Tcp),
+            Err(Deny::IpLiteralNotAllowlisted)
+        );
     }
 
     // --- the capability layer wired into the proxy (docs/egress-caps.md) ---
@@ -1766,10 +1974,7 @@ mod tests {
             Some(EgressScope::Hosts(manifest.clone()))
         );
         // Relaunching must not mint a second one.
-        assert_eq!(
-            ensure_instance_egress_cap(&broker, "inst-1", &owner, &manifest).unwrap(),
-            id
-        );
+        assert_eq!(ensure_instance_egress_cap(&broker, "inst-1", &owner, &manifest).unwrap(), id);
     }
 
     #[test]
@@ -1827,9 +2032,8 @@ mod tests {
         // would quietly restore it.
         let (broker, owner) = owned_instance();
         let manifest = vec!["api.example.com".to_string()];
-        let cap = ensure_instance_egress_cap(&broker, "inst-1", &owner, &manifest)
-            .unwrap()
-            .unwrap();
+        let cap =
+            ensure_instance_egress_cap(&broker, "inst-1", &owner, &manifest).unwrap().unwrap();
         assert!(resolve_egress(&broker, "inst-1", std::path::Path::new("/tmp")).is_some());
 
         broker.sever(&cap, "revoked").unwrap();
@@ -1845,9 +2049,8 @@ mod tests {
         // even though the manifest named the wider set at launch.
         let (broker, owner) = owned_instance();
         let manifest = vec!["a.example.com".to_string(), "b.example.com".to_string()];
-        let cap = ensure_instance_egress_cap(&broker, "inst-1", &owner, &manifest)
-            .unwrap()
-            .unwrap();
+        let cap =
+            ensure_instance_egress_cap(&broker, "inst-1", &owner, &manifest).unwrap().unwrap();
         broker
             .db()
             .with(|c| -> anyhow::Result<()> {
@@ -1923,7 +2126,10 @@ mod tests {
         assert_eq!(a.via, "auto");
         // A host the scope names explicitly never prompts — that consent
         // happened when the scope was set.
-        assert_eq!(admit("api.example.com", &named, &[], true, Proto::Tcp).unwrap().via, "capability");
+        assert_eq!(
+            admit("api.example.com", &named, &[], true, Proto::Tcp).unwrap().via,
+            "capability"
+        );
     }
 
     #[test]
@@ -1932,10 +2138,7 @@ mod tests {
         // prompt mode refuses outright rather than pending. (TCP never
         // reaches this class — check_host refuses unlisted literals.)
         let any = policy(&[]);
-        assert_eq!(
-            admit("9.9.9.9", &any, &[], true, Proto::Udp),
-            Err(Deny::UdpPromptIpLiteral)
-        );
+        assert_eq!(admit("9.9.9.9", &any, &[], true, Proto::Udp), Err(Deny::UdpPromptIpLiteral));
         // In auto mode the same datagram target is allowed.
         assert_eq!(admit("9.9.9.9", &any, &[], false, Proto::Udp).unwrap().via, "auto");
     }
@@ -1991,10 +2194,8 @@ mod tests {
     use darude_broker::{Broker, Db};
 
     fn temp_sock(tag: &str) -> std::path::PathBuf {
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        let nanos =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         std::env::temp_dir().join(format!("darude-egress-test-{tag}-{nanos}.sock"))
     }
 
@@ -2062,10 +2263,8 @@ mod tests {
             EgressScope::Hosts(allow.iter().map(|s| s.to_string()).collect())
         };
         broker.attenuate_egress_cap(&root, subject, &scope, None).unwrap();
-        let nanos = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_nanos();
+        let nanos =
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
         let data_dir = std::env::temp_dir().join(format!("darude-egress-dd-{nanos}"));
         std::fs::create_dir_all(data_dir.join("instances").join(provider).join("run")).unwrap();
         data_dir
@@ -2116,9 +2315,7 @@ mod tests {
         // Empty allowlist = "any host", but a bare IP literal must still
         // be refused (it bypasses name filtering).
         let local = tokio::task::LocalSet::new();
-        local
-            .run_until(assert_denied(&[], b"CONNECT 1.2.3.4:443 HTTP/1.1\r\n\r\n"))
-            .await;
+        local.run_until(assert_denied(&[], b"CONNECT 1.2.3.4:443 HTTP/1.1\r\n\r\n")).await;
     }
 
     #[tokio::test]
@@ -2151,7 +2348,12 @@ mod tests {
         local
             .run_until(async {
                 seed_egress_cap(&broker, "inst-test", &[]);
-                start(listener, broker.clone(), "inst-test".into(), std::path::PathBuf::from("/tmp"));
+                start(
+                    listener,
+                    broker.clone(),
+                    "inst-test".into(),
+                    std::path::PathBuf::from("/tmp"),
+                );
                 let resp = connect_and_get_status(
                     &sock,
                     b"CONNECT evil.example:443 HTTP/1.1\r\nHost: evil.example:443\r\n\r\n",
@@ -2188,7 +2390,12 @@ mod tests {
         local
             .run_until(async {
                 seed_egress_cap(&broker, "inst-test", &[]);
-                start(listener, broker.clone(), "inst-test".into(), std::path::PathBuf::from("/tmp"));
+                start(
+                    listener,
+                    broker.clone(),
+                    "inst-test".into(),
+                    std::path::PathBuf::from("/tmp"),
+                );
                 let req = b"CONNECT api.new-tool.invalid:443 HTTP/1.1\r\n\r\n";
                 let resp = connect_and_get_status(&sock, req).await;
                 assert!(
@@ -2199,7 +2406,9 @@ mod tests {
                 assert_eq!(pending.len(), 1);
                 assert_eq!(pending[0].1, "api.new-tool.invalid");
 
-                broker.approve_egress_domain("inst-test", "api.new-tool.invalid", "owner1").unwrap();
+                broker
+                    .approve_egress_domain("inst-test", "api.new-tool.invalid", "owner1")
+                    .unwrap();
                 let resp = connect_and_get_status(&sock, req).await;
                 // Past the gate now: the failure is plain 403 (DNS on
                 // .invalid), not approval-pending.
@@ -2231,7 +2440,12 @@ mod tests {
         local
             .run_until(async {
                 seed_egress_cap(&broker, "inst-test", &["api.openai.com"]);
-                start(listener, broker.clone(), "inst-test".into(), std::path::PathBuf::from("/tmp"));
+                start(
+                    listener,
+                    broker.clone(),
+                    "inst-test".into(),
+                    std::path::PathBuf::from("/tmp"),
+                );
                 let resp =
                     connect_and_get_status(&sock, b"CONNECT evil.example:443 HTTP/1.1\r\n\r\n")
                         .await;
@@ -2276,7 +2490,12 @@ mod tests {
         local
             .run_until(async {
                 seed_egress_cap(&broker, "inst-test", &[]);
-                start(listener, broker.clone(), "inst-test".into(), std::path::PathBuf::from("/tmp"));
+                start(
+                    listener,
+                    broker.clone(),
+                    "inst-test".into(),
+                    std::path::PathBuf::from("/tmp"),
+                );
                 let resp =
                     connect_and_get_status(&sock, b"CONNECT 1.2.3.4:443 HTTP/1.1\r\n\r\n").await;
                 assert!(resp.contains("403 Forbidden"), "expected 403, got: {resp:?}");
@@ -2343,7 +2562,8 @@ mod tests {
     async fn udp_prompt_mode_parks_names_but_refuses_literals() {
         let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
         broker.set_egress_mode("inst-test", "prompt", "owner1").unwrap();
-        let mut assoc = AssocState::new(broker, "inst-test".into(), std::path::PathBuf::from("/tmp"));
+        let mut assoc =
+            AssocState::new(broker, "inst-test".into(), std::path::PathBuf::from("/tmp"));
         let any = policy(&[]);
         // A name gates on owner approval exactly like a TCP CONNECT…
         assert_eq!(
@@ -2373,7 +2593,12 @@ mod tests {
         local
             .run_until(async {
                 seed_egress_cap(&broker, "inst-test", &[]);
-                start(listener, broker.clone(), "inst-test".into(), std::path::PathBuf::from("/tmp"));
+                start(
+                    listener,
+                    broker.clone(),
+                    "inst-test".into(),
+                    std::path::PathBuf::from("/tmp"),
+                );
                 let mut c = UnixStream::connect(&sock).await.unwrap();
                 c.write_all(b"ASSOCIATE * HTTP/1.1\r\n\r\n").await.unwrap();
                 let mut buf = vec![0u8; 256];
@@ -2408,7 +2633,12 @@ mod tests {
         local
             .run_until(async {
                 seed_egress_cap(&broker, "inst-test", &[]);
-                start(listener, broker.clone(), "inst-test".into(), std::path::PathBuf::from("/tmp"));
+                start(
+                    listener,
+                    broker.clone(),
+                    "inst-test".into(),
+                    std::path::PathBuf::from("/tmp"),
+                );
                 let mut c = UnixStream::connect(&sock).await.unwrap();
                 c.write_all(b"ASSOCIATE * HTTP/1.1\r\n\r\n").await.unwrap();
                 let mut buf = vec![0u8; 256];
@@ -2439,11 +2669,7 @@ mod tests {
             }
             buf.extend_from_slice(&tmp[..n]);
         }
-        if write_half
-            .write_all(b"HTTP/1.1 200 Association Established\r\n\r\n")
-            .await
-            .is_err()
-        {
+        if write_half.write_all(b"HTTP/1.1 200 Association Established\r\n\r\n").await.is_err() {
             return;
         }
         while let Ok(Some((dest, data))) = read_frame(&mut reader).await {
@@ -2660,5 +2886,151 @@ mod tests {
             })
             .await;
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn relay_passes_bytes_both_ways_and_honours_half_close() {
+        // client <-> (relay) <-> upstream, all in memory.
+        let (mut client, mut client_side) = tokio::io::duplex(4096);
+        let (mut upstream, mut upstream_side) = tokio::io::duplex(4096);
+        let relay_task = tokio::spawn(async move {
+            relay(&mut client_side, &mut upstream_side, Some(Duration::from_secs(5))).await
+        });
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        upstream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        upstream.write_all(b"pong").await.unwrap();
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+        // Client closes its write side: upstream sees EOF, its reply still
+        // gets through, and the relay ends cleanly once both sides are done.
+        client.shutdown().await.unwrap();
+        assert_eq!(upstream.read(&mut buf).await.unwrap(), 0);
+        upstream.write_all(b"last").await.unwrap();
+        upstream.shutdown().await.unwrap();
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"last");
+        assert_eq!(client.read(&mut buf).await.unwrap(), 0);
+        relay_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_closes_a_silent_tunnel_after_the_idle_limit() {
+        let (mut client, mut client_side) = tokio::io::duplex(4096);
+        let (mut upstream, mut upstream_side) = tokio::io::duplex(4096);
+        let relay_task = tokio::spawn(async move {
+            relay(&mut client_side, &mut upstream_side, Some(Duration::from_millis(150))).await
+        });
+        // Traffic keeps it alive past the first window...
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            client.write_all(b"x").await.unwrap();
+            let mut b = [0u8; 1];
+            upstream.read_exact(&mut b).await.unwrap();
+        }
+        // ...then silence ends it: the relay returns TimedOut and both
+        // in-memory peers observe EOF because the halves were dropped.
+        let err = relay_task.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let mut b = [0u8; 1];
+        assert_eq!(client.read(&mut b).await.unwrap(), 0);
+        assert_eq!(upstream.read(&mut b).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn relay_without_an_idle_limit_stays_open() {
+        let (mut client, mut client_side) = tokio::io::duplex(64);
+        let (_upstream, mut upstream_side) = tokio::io::duplex(64);
+        let relay_task =
+            tokio::spawn(async move { relay(&mut client_side, &mut upstream_side, None).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!relay_task.is_finished(), "an unlimited relay must not time out");
+        client.shutdown().await.unwrap();
+        drop(client);
+        drop(_upstream);
+        let _ = relay_task.await;
+    }
+
+    #[tokio::test]
+    async fn connections_past_the_grain_cap_get_503() {
+        // Cap of one: the first connection (a half-sent request head, so it
+        // stays open) occupies the slot; the second is refused at accept
+        // without touching policy; once the first ends the slot frees up.
+        let sock = temp_sock("cap");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                seed_egress_cap(&broker, "inst-test", &[]);
+                let limits = Limits { max_conns: 1, ..Limits::default() };
+                start_with_limits(
+                    listener,
+                    broker,
+                    "inst-test".into(),
+                    std::path::PathBuf::from("/tmp"),
+                    limits,
+                );
+                let mut first = UnixStream::connect(&sock).await.unwrap();
+                first.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n").await.unwrap();
+                // Let the accept loop register the first connection.
+                tokio::task::yield_now().await;
+                let resp =
+                    connect_and_get_status(&sock, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+                assert!(resp.starts_with("HTTP/1.1 503"), "expected 503, got: {resp:?}");
+                drop(first);
+                // The freed slot admits the next connection, which then
+                // fails on its own merits (400: not a proxy request).
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+                let resp =
+                    connect_and_get_status(&sock, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+                assert!(resp.starts_with("HTTP/1.1 400"), "expected 400, got: {resp:?}");
+            })
+            .await;
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn direct_dial_times_out_instead_of_hanging() {
+        // Hermetic black hole: a listener whose accept queue is already
+        // full. Linux drops the SYN of any further connection (with the
+        // default tcp_abort_on_overflow=0) instead of refusing it, so the
+        // dial neither completes nor fails — exactly the case the bound
+        // exists for. Nothing here leaves the host.
+        use socket2::{Domain, Protocol, Socket, Type};
+        let listener = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        listener.bind(&"127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
+        listener.listen(0).unwrap();
+        let addr: std::net::SocketAddr = listener.local_addr().unwrap().as_socket().unwrap();
+        // Fill the queue with connections nobody accepts (non-blocking,
+        // so a dropped SYN among these stalls nothing).
+        let fillers: Vec<Socket> = (0..16)
+            .map(|_| {
+                let s = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+                s.set_nonblocking(true).unwrap();
+                let _ = s.connect(&addr.into());
+                s
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
+        let started = std::time::Instant::now();
+        let r = timed_connect(addr, Duration::from_millis(300)).await;
+        let err = r.expect_err("the dial must not complete against a full backlog");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
+        assert!(started.elapsed() < Duration::from_secs(5), "dial did not time out");
+        drop(fillers);
+        drop(listener);
+    }
+
+    #[test]
+    fn limits_default_to_sane_ceilings() {
+        let d = Limits::default();
+        assert_eq!(d.connect_timeout, Duration::from_secs(10));
+        assert_eq!(d.idle_timeout, Some(Duration::from_secs(1800)));
+        assert_eq!(d.max_conns, 256);
     }
 }

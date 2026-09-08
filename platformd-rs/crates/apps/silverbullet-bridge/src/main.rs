@@ -350,9 +350,7 @@ impl silverbullet_v1::Server for SilverbulletBridge {
                         .case_insensitive(!req.get_case_sensitive())
                         .size_limit(1 << 20)
                         .build()
-                        .map_err(|e| {
-                            capnp::Error::failed(format!("queryPages pattern: {e}"))
-                        })?,
+                        .map_err(|e| capnp::Error::failed(format!("queryPages pattern: {e}")))?,
                 )
             };
             let max_matches = match req.get_max_matches_per_page() {
@@ -389,8 +387,7 @@ impl silverbullet_v1::Server for SilverbulletBridge {
                         // tag/attrs alone.
                         let line_matches = match pattern {
                             Some(re) => {
-                                let hits =
-                                    pages::collect_line_matches(&text, re, max_matches);
+                                let hits = pages::collect_line_matches(&text, re, max_matches);
                                 if hits.is_empty() {
                                     return None;
                                 }
@@ -528,18 +525,10 @@ fn write_meta(src: &WireFile, mut dest: silverbullet_v1::file_meta::Builder) {
 
 fn meta_from_headers(path: &str, headers: &reqwest::header::HeaderMap) -> WireFile {
     let get_i64 = |name: &str| -> i64 {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse().ok())
-            .unwrap_or(0)
+        headers.get(name).and_then(|v| v.to_str().ok()).and_then(|s| s.parse().ok()).unwrap_or(0)
     };
     let get_str = |name: &str| -> String {
-        headers
-            .get(name)
-            .and_then(|v| v.to_str().ok())
-            .unwrap_or_default()
-            .to_string()
+        headers.get(name).and_then(|v| v.to_str().ok()).unwrap_or_default().to_string()
     };
     WireFile {
         name: path.to_string(),
@@ -564,13 +553,9 @@ fn is_page(name: &str) -> bool {
 fn check_path(path: &str) -> Result<(), capnp::Error> {
     if path.is_empty()
         || path.starts_with('/')
-        || path
-            .split('/')
-            .any(|seg| seg.is_empty() || seg == "." || seg == "..")
+        || path.split('/').any(|seg| seg.is_empty() || seg == "." || seg == "..")
     {
-        return Err(capnp::Error::failed(format!(
-            "silverbullet.v1: invalid space path {path:?}"
-        )));
+        return Err(capnp::Error::failed(format!("silverbullet.v1: invalid space path {path:?}")));
     }
     Ok(())
 }
@@ -611,11 +596,7 @@ struct ChangeData {
 /// `since` when nothing is newer). A file whose lastModified > created is
 /// Modified, else Added. Deletes can't be seen by polling a listing — the
 /// row just vanishes.
-fn parse_changes(
-    files: Vec<WireFile>,
-    since: i64,
-    limit: u32,
-) -> (Vec<ChangeData>, i64) {
+fn parse_changes(files: Vec<WireFile>, since: i64, limit: u32) -> (Vec<ChangeData>, i64) {
     let mut kept: Vec<ChangeData> = files
         .into_iter()
         .filter_map(|f| {
@@ -655,9 +636,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let inner = Rc::new(Inner::new()?);
@@ -700,9 +679,7 @@ fn main() -> Result<()> {
                     // Re-arm persisted watches: re-derive each saved
                     // token's durable Trigger via Self.restore (the
                     // pushed `restored` re-vend is retired).
-                    if let Some(sc) =
-                        ctx.requires.take::<darude_runtime::self_::Client>("self")
-                    {
+                    if let Some(sc) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
                         watches.rearm_from_self(&sc).await;
                     }
 
@@ -712,20 +689,17 @@ fn main() -> Result<()> {
                         watches: watches.clone(),
                     };
                     let cap: silverbullet_v1::Client = capnp_rpc::new_client(bridge);
-                    Ok(SessionProvides::new()
-                        .add_with_schema(
-                            "silverbullet.v1",
-                            cap.into_client_hook(),
-                            <silverbullet_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
-                            SILVERBULLET_V1_SCHEMA.to_vec(),
-                        ))
+                    Ok(SessionProvides::new().add_with_schema(
+                        "silverbullet.v1",
+                        cap.into_client_hook(),
+                        <silverbullet_v1::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                        SILVERBULLET_V1_SCHEMA.to_vec(),
+                    ))
                 })
             })
         };
         tracing::info!("silverbullet-bridge: ready");
-        serve_sessions(factory)
-            .await
-            .map_err(|e| anyhow!("serve_sessions: {e}"))?;
+        serve_sessions(factory).await.map_err(|e| anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
@@ -736,12 +710,7 @@ mod tests {
     use super::*;
 
     fn wf(name: &str, created: i64, modified: i64) -> WireFile {
-        WireFile {
-            name: name.into(),
-            created,
-            last_modified: modified,
-            ..Default::default()
-        }
+        WireFile { name: name.into(), created, last_modified: modified, ..Default::default() }
     }
 
     #[test]

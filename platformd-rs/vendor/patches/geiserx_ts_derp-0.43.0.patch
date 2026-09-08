@@ -1,0 +1,23 @@
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/geiserx_ts_derp/src/dial.rs b/geiserx_ts_derp/src/dial.rs
+--- a/geiserx_ts_derp/src/dial.rs
++++ b/geiserx_ts_derp/src/dial.rs
+@@ -195,13 +195,15 @@
+     hostname: String,
+     port: u16,
+ ) -> io::Result<Option<TcpStream>> {
++    // darude fork: DERP relay connections go through the grain's CONNECT
++    // proxy when set (docs/egress-providers.md; ts_http_util::dial), since
++    // the sandbox has no direct route out.
+     match ip {
+         IpUsage::Disable => Ok(None),
+         IpUsage::FixedAddr(ip) => {
+-            let ip = ip.into();
+-
+-            TcpStream::connect((ip, port)).await.map(Some)
++            let ip: std::net::IpAddr = ip.into();
++            ts_http_util::dial(&ip.to_string(), port).await.map(Some)
+         }
+-        IpUsage::UseDns => TcpStream::connect((hostname, port)).await.map(Some),
++        IpUsage::UseDns => ts_http_util::dial(&hostname, port).await.map(Some),
+     }
+ }

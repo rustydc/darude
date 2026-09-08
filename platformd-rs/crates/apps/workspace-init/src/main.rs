@@ -49,7 +49,9 @@ use anyhow::{anyhow, Result};
 use capnp::capability::FromClientHook;
 use darude_forgejo_git_shim::{forgejo_v1, serve, RepoEntry, Repos};
 use darude_runtime::rights;
-use darude_runtime::sessions::{serve_grain, GrainProfile, SessionContext, SessionFactory, SessionProvides, SlotDecl};
+use darude_runtime::sessions::{
+    serve_grain, GrainProfile, SessionContext, SessionFactory, SessionProvides, SlotDecl,
+};
 use darude_runtime::watch::WatchSet;
 use darude_runtime::workspace_v1;
 use std::collections::HashSet;
@@ -57,7 +59,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use crate::process::ProcessManager;
-use crate::workspace::{exit_hit, Watches, WatchScope, WorkspaceV1Impl, WATCH_POLL_INTERVAL};
+use crate::workspace::{exit_hit, WatchScope, Watches, WorkspaceV1Impl, WATCH_POLL_INTERVAL};
 
 const GIT_LISTEN: &str = "127.0.0.1:9419";
 const GIT_BASE: &str = "http://127.0.0.1:9419";
@@ -183,9 +185,8 @@ fn setup_home() {
     let mut home = persist.clone();
     if orig != persist {
         let orig_path = Path::new(&orig);
-        let already = std::fs::read_link(orig_path)
-            .map(|t| t == Path::new(&persist))
-            .unwrap_or(false);
+        let already =
+            std::fs::read_link(orig_path).map(|t| t == Path::new(&persist)).unwrap_or(false);
         if already {
             home = orig.clone();
         } else {
@@ -645,8 +646,10 @@ mod tests {
 
     #[test]
     fn insteadof_skips_blank_canonical() {
-        let rewrites =
-            vec![("http://127.0.0.1:9419/web.git".to_string(), vec!["".to_string(), "  ".to_string()])];
+        let rewrites = vec![(
+            "http://127.0.0.1:9419/web.git".to_string(),
+            vec!["".to_string(), "  ".to_string()],
+        )];
         let cfg = insteadof_config(&rewrites);
         // Only the header — nothing to rewrite.
         assert_eq!(cfg, INSTEADOF_HEADER);
@@ -656,8 +659,14 @@ mod tests {
     #[test]
     fn insteadof_one_block_per_canonical_across_repos() {
         let rewrites = vec![
-            ("http://127.0.0.1:9419/a.git".to_string(), vec!["https://h1/forgejo.grain/repo.git".to_string()]),
-            ("http://127.0.0.1:9419/b.git".to_string(), vec!["https://h2/forgejo.grain/repo.git".to_string()]),
+            (
+                "http://127.0.0.1:9419/a.git".to_string(),
+                vec!["https://h1/forgejo.grain/repo.git".to_string()],
+            ),
+            (
+                "http://127.0.0.1:9419/b.git".to_string(),
+                vec!["https://h2/forgejo.grain/repo.git".to_string()],
+            ),
         ];
         let cfg = insteadof_config(&rewrites);
         assert_eq!(cfg.matches("[url ").count(), 2);

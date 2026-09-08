@@ -22,9 +22,9 @@
 // handlers directly; the capnp servers in rpc/shelf.rs call the same
 // functions and add cap minting on top.
 
-use darude_runtime::now_millis;
 use anyhow::{anyhow, Result};
 use darude_broker::{Broker, Db};
+use darude_runtime::now_millis;
 use rusqlite::params;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -91,17 +91,11 @@ pub fn parse_entry_id(entry_id: &str) -> Result<(EntryKind, &str)> {
 /// Factory.spawn cap, and the shelf's factory projection — published ⇒
 /// any real (non-anonymous) user; restricted ⇒ holds a launch grant;
 /// admins always.
-pub fn may_launch_package(
-    broker: &Broker,
-    user: &crate::users::UserRow,
-    package_id: &str,
-) -> bool {
+pub fn may_launch_package(broker: &Broker, user: &crate::users::UserRow, package_id: &str) -> bool {
     if user.is_admin {
         return true;
     }
-    let policy = broker
-        .launch_policy(package_id)
-        .unwrap_or_else(|_| "published".into());
+    let policy = broker.launch_policy(package_id).unwrap_or_else(|_| "published".into());
     match policy.as_str() {
         "restricted" => broker.may_launch(&user.id, package_id).unwrap_or(false),
         _ => !user.is_anonymous,
@@ -115,7 +109,10 @@ struct Meta {
     hidden: bool,
 }
 
-fn meta_map(db: &Db, user_id: &str) -> Result<std::collections::HashMap<(EntryKind, String), Meta>> {
+fn meta_map(
+    db: &Db,
+    user_id: &str,
+) -> Result<std::collections::HashMap<(EntryKind, String), Meta>> {
     db.with(|c| -> Result<_> {
         let mut stmt = c.prepare(
             "SELECT kind, ref_id, label, position, hidden FROM shelf_entries WHERE user_id = ?1",
@@ -153,7 +150,11 @@ fn primary_interface(grain: &crate::manifest::GrainConfig) -> Option<String> {
 /// offer un-hide). Sorted by effective position: explicit positions
 /// first (ascending), then unpinned entries in creation order —
 /// grains before factories.
-pub fn list_shelf(db: &Db, broker: &Broker, user: &crate::users::UserRow) -> Result<Vec<ShelfEntryView>> {
+pub fn list_shelf(
+    db: &Db,
+    broker: &Broker,
+    user: &crate::users::UserRow,
+) -> Result<Vec<ShelfEntryView>> {
     let meta = meta_map(db, &user.id)?;
     let mut entries: Vec<ShelfEntryView> = Vec::new();
 
@@ -187,9 +188,7 @@ pub fn list_shelf(db: &Db, broker: &Broker, user: &crate::users::UserRow) -> Res
             entry_id: entry_id(EntryKind::Grain, &instance_id),
             kind: EntryKind::Grain,
             ref_id: instance_id.clone(),
-            label: m
-                .and_then(|m| m.label.clone())
-                .unwrap_or(name),
+            label: m.and_then(|m| m.label.clone()).unwrap_or(name),
             app_id: package_id,
             interface,
             route_host,
@@ -334,7 +333,6 @@ pub async fn spawn_from_package(
     package_id: &str,
     display_name: Option<&str>,
 ) -> Result<Vec<crate::install::LaunchedGrain>, SpawnError> {
-
     if !may_launch_package(broker, user, package_id) {
         return Err(SpawnError { status: 403, msg: "not authorized to launch this app".into() });
     }
@@ -352,12 +350,11 @@ pub async fn spawn_from_package(
 
     // Launch all auto_start grains + from: wiring + sibling-scoped
     // spawn caps. Owner = caller.
-    let launched =
-        crate::install::launch_auto_start_grains(db, broker, &pkg, data_dir, &user.id)
-            .await
-            // `{e:#}` keeps the anyhow context chain — the root cause,
-            // not just the outermost wrapper.
-            .map_err(|e| SpawnError { status: 500, msg: format!("{e:#}") })?;
+    let launched = crate::install::launch_auto_start_grains(db, broker, &pkg, data_dir, &user.id)
+        .await
+        // `{e:#}` keeps the anyhow context chain — the root cause,
+        // not just the outermost wrapper.
+        .map_err(|e| SpawnError { status: 500, msg: format!("{e:#}") })?;
     if launched.is_empty() {
         return Err(SpawnError::bad(
             "package has no auto_start grains to launch (library package)",
@@ -382,9 +379,8 @@ pub async fn spawn_from_package(
     // Start everything.
     if let Some(tx) = supervisor_tx {
         for lg in &launched {
-            let _ = tx.send(crate::state::SupervisorCmd::StartInstance(
-                lg.instance.instance_id.clone(),
-            ));
+            let _ = tx
+                .send(crate::state::SupervisorCmd::StartInstance(lg.instance.instance_id.clone()));
         }
     }
 
@@ -442,7 +438,9 @@ api: subagent.v1
         let data = std::env::temp_dir().join(format!("darude-shelf-data-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&data).unwrap();
         let launched = rt
-            .block_on(crate::install::launch_auto_start_grains(&fx.db, &fx.broker, &pkg, &data, owner))
+            .block_on(crate::install::launch_auto_start_grains(
+                &fx.db, &fx.broker, &pkg, &data, owner,
+            ))
             .unwrap();
         launched[0].instance.instance_id.clone()
     }

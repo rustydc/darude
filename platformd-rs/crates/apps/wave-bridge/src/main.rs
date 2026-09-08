@@ -205,13 +205,9 @@ impl wave_v1::Server for WaveBridge {
             // wavelet view and pick the blip out. The view is one
             // in-process robot.fetchWave; fine at bridge call rates.
             let view = fetch_wave_view(&inner, &participant, &wave_id).await?;
-            let blip = view
-                .blips
-                .iter()
-                .find(|b| b.blipId == blip_id)
-                .ok_or_else(|| {
-                    capnp::Error::failed(format!("wave getBlip: no blip {blip_id} in {wave_id}"))
-                })?;
+            let blip = view.blips.iter().find(|b| b.blipId == blip_id).ok_or_else(|| {
+                capnp::Error::failed(format!("wave getBlip: no blip {blip_id} in {wave_id}"))
+            })?;
             let mut resp = results.get().init_resp();
             resp.set_text(&blip.text);
             resp.set_author(&blip.creator);
@@ -377,23 +373,15 @@ impl wave_v1::Server for WaveBridge {
         // between the channel and the SSE stream and exits on either.
         let (cancel_tx, cancel_rx) = tokio::sync::oneshot::channel::<()>();
         let task = tokio::task::spawn_local(async move {
-            if let Err(e) = run_subscription_stream(
-                inner,
-                participant,
-                wave_ids,
-                subscriber,
-                cancel_rx,
-            )
-            .await
+            if let Err(e) =
+                run_subscription_stream(inner, participant, wave_ids, subscriber, cancel_rx).await
             {
                 tracing::warn!("wave subscription ended: {e}");
             }
         });
 
-        let sub: wave_v1::subscription::Client = capnp_rpc::new_client(SubscriptionImpl {
-            cancel: Some(cancel_tx),
-            _task: task,
-        });
+        let sub: wave_v1::subscription::Client =
+            capnp_rpc::new_client(SubscriptionImpl { cancel: Some(cancel_tx), _task: task });
         results.get().set_subscription(sub);
         Promise::ok(())
     }
@@ -415,17 +403,12 @@ impl wave_v1::Server for WaveBridge {
         // wave's SSE endpoint streams every event the participant
         // can see.
         let task = tokio::task::spawn_local(async move {
-            if let Err(e) =
-                run_listen_stream(inner, participant, listener, cancel_rx).await
-            {
+            if let Err(e) = run_listen_stream(inner, participant, listener, cancel_rx).await {
                 tracing::warn!("wave listen ended: {e}");
             }
         });
         let sub: darude_wire::change_listener_capnp::subscription::Client =
-            capnp_rpc::new_client(SubscriptionImpl {
-                cancel: Some(cancel_tx),
-                _task: task,
-            });
+            capnp_rpc::new_client(SubscriptionImpl { cancel: Some(cancel_tx), _task: task });
         results.get().set_subscription(sub);
         Promise::ok(())
     }
@@ -482,10 +465,7 @@ impl wave_v1::Server for WaveBridge {
                 .into_client_hook();
             Ok::<_, capnp::Error>((wave_id, hook))
         })());
-        let scope = WatchScope {
-            wave_id,
-            participant: self.participant.clone(),
-        };
+        let scope = WatchScope { wave_id, participant: self.participant.clone() };
         let inner = self.inner.clone();
         let watches = self.watches.clone();
         Promise::from_future(async move {
@@ -558,19 +538,11 @@ fn parse_search_results(json: &serde_json::Value) -> (u32, Vec<WaveDigest>) {
         .and_then(|d| d.get("searchResults"))
         .or_else(|| json.get("searchResults"))
         .unwrap_or(&serde_json::Value::Null);
-    let num_results = results
-        .get("numResults")
-        .and_then(|v| v.as_u64())
-        .unwrap_or(0) as u32;
-    let digests_json = results
-        .get("digests")
-        .and_then(|v| v.as_array())
-        .cloned()
-        .unwrap_or_default();
-    let digests: Vec<WaveDigest> = digests_json
-        .into_iter()
-        .map(|v| serde_json::from_value(v).unwrap_or_default())
-        .collect();
+    let num_results = results.get("numResults").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+    let digests_json =
+        results.get("digests").and_then(|v| v.as_array()).cloned().unwrap_or_default();
+    let digests: Vec<WaveDigest> =
+        digests_json.into_iter().map(|v| serde_json::from_value(v).unwrap_or_default()).collect();
     (num_results, digests)
 }
 
@@ -700,22 +672,13 @@ async fn fetch_search_json(
 /// the wave-level modification time per digest, so any committed delta
 /// (blip edit, participant change, new wave) advances it.
 fn max_digest_last_modified(json: &serde_json::Value) -> i64 {
-    parse_search_results(json)
-        .1
-        .iter()
-        .map(|d| d.lastModified as i64)
-        .max()
-        .unwrap_or(0)
+    parse_search_results(json).1.iter().map(|d| d.lastModified as i64).max().unwrap_or(0)
 }
 
 /// Max blip lastModified in one wave's fetchWave view. Every document
 /// op (append, annotate, markup) bumps the touched blip's timestamp.
 fn max_blip_last_modified(view: &WireWaveView) -> i64 {
-    view.blips
-        .iter()
-        .map(|b| b.lastModified as i64)
-        .max()
-        .unwrap_or(0)
+    view.blips.iter().map(|b| b.lastModified as i64).max().unwrap_or(0)
 }
 
 /// Read the change signal for one watch scope: the wave's own blip
@@ -1034,13 +997,20 @@ async fn dispatch_listen_event(
 #[derive(Deserialize)]
 #[allow(non_snake_case)]
 struct WireChangeEvent {
-    #[serde(default)] waveId: String,
-    #[serde(default)] waveletId: String,
-    #[serde(default)] author: String,
-    #[serde(default)] timestamp: u64,
-    #[serde(default)] version: u64,
-    #[serde(default)] kind: String,
-    #[serde(default)] blipId: String,
+    #[serde(default)]
+    waveId: String,
+    #[serde(default)]
+    waveletId: String,
+    #[serde(default)]
+    author: String,
+    #[serde(default)]
+    timestamp: u64,
+    #[serde(default)]
+    version: u64,
+    #[serde(default)]
+    kind: String,
+    #[serde(default)]
+    blipId: String,
 }
 
 fn main() -> Result<()> {
@@ -1050,9 +1020,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let inner = Rc::new(Inner::new()?);
@@ -1114,18 +1082,12 @@ fn main() -> Result<()> {
                     // Re-arm persisted watches: re-derive each saved
                     // token's durable Trigger via Self.restore (the
                     // pushed `restored` re-vend is retired).
-                    if let Some(sc) =
-                        ctx.requires.take::<darude_runtime::self_::Client>("self")
-                    {
+                    if let Some(sc) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
                         watches.rearm_from_self(&sc).await;
                     }
 
-                    let bridge = WaveBridge {
-                        inner: factory_inner,
-                        participant,
-                        can_mutate,
-                        watches,
-                    };
+                    let bridge =
+                        WaveBridge { inner: factory_inner, participant, can_mutate, watches };
                     let cap: wave_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new().add_with_schema(
                         "wave.v1",
@@ -1136,9 +1098,7 @@ fn main() -> Result<()> {
                 })
             });
         tracing::info!("wave-bridge: ready");
-        serve_sessions(factory)
-            .await
-            .map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
+        serve_sessions(factory).await.map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())

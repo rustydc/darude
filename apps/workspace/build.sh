@@ -17,7 +17,10 @@ HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT="$(cd "$HERE/../.." && pwd)"
 T=x86_64-unknown-linux-musl
 TAG="${TAG:-darude.local/workspace}"
-BASE="${BASE:-mcr.microsoft.com/devcontainers/base:ubuntu}"
+# Pinned by digest (the `:ubuntu` tag is a moving target that rebuilds
+# weekly). Refresh: `skopeo inspect --format '{{.Digest}}' docker://mcr.microsoft.com/devcontainers/base:ubuntu`
+# and bump the comment's date with it. Recorded 2026-09-08.
+BASE="${BASE:-mcr.microsoft.com/devcontainers/base@sha256:00e84e24112159d45c0262f07cb013cb58cb6a415f3e1c743d4a3115ac5d76c6}"
 TTYD_VERSION="${TTYD_VERSION:-1.7.7}"
 OUT="$HERE/img.tar"
 

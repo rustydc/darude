@@ -7,7 +7,8 @@ fn main() {
     let out_dir = std::env::var("OUT_DIR").unwrap();
     println!("cargo:rerun-if-changed=rustpad-v1.capnp");
     capnpc::CompilerCommand::new()
-        .file("rustpad-v1.capnp").crate_provides("darude_wire", [0x9d7f3b2c4e5a6f81u64, 0xc4f1a3d5e7b9c2f4u64])
+        .file("rustpad-v1.capnp")
+        .crate_provides("darude_wire", [0x9d7f3b2c4e5a6f81u64, 0xc4f1a3d5e7b9c2f4u64])
         .import_path("../../../schemas")
         .raw_code_generator_request_path(
             std::path::Path::new(&out_dir).join("rustpad-v1.schema.bin"),

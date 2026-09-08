@@ -12,9 +12,9 @@
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use darude_broker::{Broker, Db};
+use darude_platformd_http::http::build_router;
 use darude_platformd_lib::auth::{create_session, SESSION_COOKIE_NAME};
 use darude_platformd_lib::handoff;
-use darude_platformd_http::http::build_router;
 use darude_platformd_lib::owners;
 use darude_platformd_lib::snapshot::{SnapshotEntry, SupervisorSnapshot};
 use darude_platformd_lib::state::{AppState, AppStateInner};
@@ -77,9 +77,8 @@ fn seed_state() -> (AppState, String, String) {
         server_salt: SALT.into(),
         public_host: "localhost:7777".into(),
         public_scheme: "http".into(),
-        trust_proxy: false,
         supervisor_tx: None,
-            events: Default::default(),
+        events: Default::default(),
     });
     (state, session.id, alice.id)
 }
@@ -106,11 +105,7 @@ async fn grain_handoff_mints_redeem_url_for_authorized_user() {
     );
 
     // The token in the URL must verify and bind alice → this grain.
-    let token = url
-        .split("token=")
-        .nth(1)
-        .and_then(|s| s.split('&').next())
-        .expect("token param");
+    let token = url.split("token=").nth(1).and_then(|s| s.split('&').next()).expect("token param");
     let token = urlencoding::decode(token).unwrap().into_owned();
     let payload = handoff::verify_handoff_token(SALT, &token).expect("token verifies");
     assert_eq!(payload.user_id, alice_id);

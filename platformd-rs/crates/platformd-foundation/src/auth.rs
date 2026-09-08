@@ -28,8 +28,7 @@ pub fn hash_password(password: &str) -> Result<String> {
     let params = Params::new(SCRYPT_LOG_N, SCRYPT_R, SCRYPT_P, SCRYPT_KEYLEN)
         .map_err(|e| anyhow!("scrypt params: {e}"))?;
     let mut out = vec![0u8; SCRYPT_KEYLEN];
-    scrypt(password.as_bytes(), &salt, &params, &mut out)
-        .map_err(|e| anyhow!("scrypt: {e}"))?;
+    scrypt(password.as_bytes(), &salt, &params, &mut out).map_err(|e| anyhow!("scrypt: {e}"))?;
     Ok(format!(
         "scrypt${}${}${}${}${}",
         1u32 << SCRYPT_LOG_N,
@@ -128,38 +127,36 @@ pub fn create_session(db: &Db, user_id: &str, user_agent: Option<&str>) -> Resul
 
 pub fn find_session(db: &Db, token: &str) -> Result<Option<SessionRow>> {
     let now = wall_clock_millis();
-    let row = db.with(|c| -> Result<Option<SessionRow>> {
-        let res: Option<(String, String, i64, i64, i64, Option<String>)> = c
-            .query_row(
-                "SELECT id, user_id, created_at, last_used_at, expires_at, user_agent
+    let row =
+        db.with(|c| -> Result<Option<SessionRow>> {
+            let res: Option<(String, String, i64, i64, i64, Option<String>)> = c
+                .query_row(
+                    "SELECT id, user_id, created_at, last_used_at, expires_at, user_agent
                  FROM sessions WHERE id = ?1",
-                params![token],
-                |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, String>(1)?,
-                        r.get::<_, i64>(2)?,
-                        r.get::<_, i64>(3)?,
-                        r.get::<_, i64>(4)?,
-                        r.get::<_, Option<String>>(5)?,
-                    ))
-                },
-            )
-            .ok();
-        Ok(res.map(|(id, user_id, created_at, last_used_at, expires_at, user_agent)| {
-            SessionRow { id, user_id, created_at, last_used_at, expires_at, user_agent }
-        }))
-    })?;
+                    params![token],
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            r.get::<_, i64>(3)?,
+                            r.get::<_, i64>(4)?,
+                            r.get::<_, Option<String>>(5)?,
+                        ))
+                    },
+                )
+                .ok();
+            Ok(res.map(|(id, user_id, created_at, last_used_at, expires_at, user_agent)| {
+                SessionRow { id, user_id, created_at, last_used_at, expires_at, user_agent }
+            }))
+        })?;
     let Some(row) = row else { return Ok(None) };
     if row.expires_at < now {
         delete_session(db, token)?;
         return Ok(None);
     }
     db.with(|c| -> Result<()> {
-        c.execute(
-            "UPDATE sessions SET last_used_at = ?1 WHERE id = ?2",
-            params![now, token],
-        )?;
+        c.execute("UPDATE sessions SET last_used_at = ?1 WHERE id = ?2", params![now, token])?;
         Ok(())
     })?;
     Ok(Some(row))
@@ -177,13 +174,8 @@ pub fn delete_session(db: &Db, token: &str) -> Result<()> {
 /// admin. Reuses an existing unexpired token if one is around.
 pub fn ensure_setup_token(db: &Db) -> Result<Option<String>> {
     let now = wall_clock_millis();
-    let admin_count: i64 = db.with(|c| {
-        c.query_row(
-            "SELECT COUNT(*) FROM users WHERE is_admin = 1",
-            [],
-            |r| r.get(0),
-        )
-    })?;
+    let admin_count: i64 = db
+        .with(|c| c.query_row("SELECT COUNT(*) FROM users WHERE is_admin = 1", [], |r| r.get(0)))?;
     if admin_count > 0 {
         return Ok(None);
     }
@@ -230,10 +222,7 @@ pub fn consume_setup_token(db: &Db, token: &str) -> Result<bool> {
         return Ok(false);
     }
     db.with(|c| -> Result<()> {
-        c.execute(
-            "UPDATE setup_tokens SET used_at = ?1 WHERE token = ?2",
-            params![now, token],
-        )?;
+        c.execute("UPDATE setup_tokens SET used_at = ?1 WHERE token = ?2", params![now, token])?;
         Ok(())
     })?;
     Ok(true)
@@ -245,7 +234,8 @@ pub fn parse_cookies(header: Option<&str>) -> std::collections::HashMap<String, 
     for part in h.split(';') {
         let part = part.trim();
         if let Some((k, v)) = part.split_once('=') {
-            let v = urlencoding::decode(v).map(|c| c.into_owned()).unwrap_or_else(|_| v.to_string());
+            let v =
+                urlencoding::decode(v).map(|c| c.into_owned()).unwrap_or_else(|_| v.to_string());
             out.insert(k.to_string(), v);
         }
     }
@@ -254,10 +244,7 @@ pub fn parse_cookies(header: Option<&str>) -> std::collections::HashMap<String, 
 
 pub fn wall_clock_millis() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 #[cfg(test)]

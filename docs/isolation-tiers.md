@@ -242,8 +242,13 @@ The gate has **flipped**: the default is gVisor. The knobs:
   **`DARUDE_RUNSC_IGNORE_CGROUPS`** — runsc binary + platform + the cgroup
   override. The cgroup knob now **auto-detects**: unset, the supervisor probes
   for a writable, delegated cgroup-v2 subtree and enforces the limits if one
-  exists, else falls back to `--ignore-cgroups` (graceful, not a hard fail).
-  `1`/`0` forces ignore/enforce.
+  exists, else falls back to `--ignore-cgroups` — graceful, not a hard fail,
+  but **loud**: one warning at boot and one per launch say the grain's
+  memory/pid/CPU caps are advisory. `1` forces ignore (the warning names the
+  override); `0` forces enforce, and with no delegated subtree the launch
+  fails at runsc/crun instead of silently running unlimited. The caps
+  themselves are 2 GiB, 2048 pids, and `DARUDE_GRAIN_CPUS` CPUs (default 2)
+  per grain.
 - **`DARUDE_RUNSC_ROOTLESS`** — force runsc's unprivileged-userns mode on/off.
   Unset, the supervisor derives it from platformd's effective uid (non-root →
   rootless), so the *normal* deployment — platformd as a service user — is

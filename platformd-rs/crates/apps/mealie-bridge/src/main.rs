@@ -74,13 +74,7 @@ impl Inner {
             std::env::var("MEALIE_USERNAME").unwrap_or_else(|_| DEFAULT_USER.to_string());
         let password =
             std::env::var("MEALIE_PASSWORD").unwrap_or_else(|_| DEFAULT_PASSWORD.to_string());
-        Ok(Self {
-            http,
-            base,
-            username,
-            password,
-            token: Mutex::new(None),
-        })
+        Ok(Self { http, base, username, password, token: Mutex::new(None) })
     }
 
     /// Exchange the household credentials for a Bearer token via
@@ -89,10 +83,7 @@ impl Inner {
         let resp = self
             .http
             .post(format!("{}/api/auth/token", self.base))
-            .form(&[
-                ("username", self.username.as_str()),
-                ("password", self.password.as_str()),
-            ])
+            .form(&[("username", self.username.as_str()), ("password", self.password.as_str())])
             .send()
             .await
             .and_then(|r| r.error_for_status())
@@ -136,10 +127,8 @@ impl Inner {
             if let Some(b) = body {
                 rb = rb.json(b);
             }
-            let resp = rb
-                .send()
-                .await
-                .map_err(|e| capnp::Error::failed(format!("mealie {ctx}: {e}")))?;
+            let resp =
+                rb.send().await.map_err(|e| capnp::Error::failed(format!("mealie {ctx}: {e}")))?;
             if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
                 // Token likely expired — drop it and log in again once.
                 self.invalidate().await;
@@ -213,9 +202,8 @@ impl mealie_v1::Server for MealieBridge {
         let inner = self.inner.clone();
         let url = format!("{}?perPage=100", self.lists_url());
         Promise::from_future(async move {
-            let resp: WirePage<WireList> = inner
-                .exec_json(Method::GET, &url, None, "listLists")
-                .await?;
+            let resp: WirePage<WireList> =
+                inner.exec_json(Method::GET, &url, None, "listLists").await?;
             let mut out = results.get().init_lists(resp.items.len() as u32);
             for (i, l) in resp.items.iter().enumerate() {
                 write_list(l, out.reborrow().get(i as u32));
@@ -252,9 +240,8 @@ impl mealie_v1::Server for MealieBridge {
         let url = self.lists_url();
         Promise::from_future(async move {
             let body = serde_json::json!({ "name": name });
-            let list: WireList = inner
-                .exec_json(Method::POST, &url, Some(&body), "createList")
-                .await?;
+            let list: WireList =
+                inner.exec_json(Method::POST, &url, Some(&body), "createList").await?;
             write_list(&list, results.get().init_list());
             Ok(())
         })
@@ -305,12 +292,7 @@ impl mealie_v1::Server for MealieBridge {
                 body.insert("labelId".into(), label_id.into());
             }
             let coll: WireItemsCollection = inner
-                .exec_json(
-                    Method::POST,
-                    &url,
-                    Some(&serde_json::Value::Object(body)),
-                    "addItem",
-                )
+                .exec_json(Method::POST, &url, Some(&serde_json::Value::Object(body)), "addItem")
                 .await?;
             let item = coll
                 .first()
@@ -375,18 +357,9 @@ impl mealie_v1::Server for MealieBridge {
         let url = format!("{}/{id}", self.items_url());
         Promise::from_future(async move {
             let mask = vec!["checked".to_string()];
-            let item = update_item_rmw(
-                &inner,
-                &url,
-                &mask,
-                "",
-                0.0,
-                checked,
-                0,
-                "",
-                "setItemChecked",
-            )
-            .await?;
+            let item =
+                update_item_rmw(&inner, &url, &mask, "", 0.0, checked, 0, "", "setItemChecked")
+                    .await?;
             write_item(&item, results.get().init_item());
             Ok(())
         })
@@ -427,9 +400,8 @@ impl mealie_v1::Server for MealieBridge {
             let body = serde_json::json!({
                 "recipeIncrementQuantity": if scale > 0.0 { scale } else { 1.0 },
             });
-            let list: WireList = inner
-                .exec_json(Method::POST, &url, Some(&body), "addRecipeToList")
-                .await?;
+            let list: WireList =
+                inner.exec_json(Method::POST, &url, Some(&body), "addRecipeToList").await?;
             write_list(&list, results.get().init_list());
             Ok(())
         })
@@ -457,9 +429,8 @@ impl mealie_v1::Server for MealieBridge {
             if !search.is_empty() {
                 url.push_str(&format!("&search={}", urlencode(&search)));
             }
-            let resp: WirePage<WireRecipe> = inner
-                .exec_json(Method::GET, &url, None, "searchRecipes")
-                .await?;
+            let resp: WirePage<WireRecipe> =
+                inner.exec_json(Method::GET, &url, None, "searchRecipes").await?;
             let mut out = results.get().init_resp();
             let mut recipes = out.reborrow().init_recipes(resp.items.len() as u32);
             for (i, r) in resp.items.iter().enumerate() {
@@ -480,9 +451,7 @@ impl mealie_v1::Server for MealieBridge {
         let inner = self.inner.clone();
         let url = format!("{}/api/recipes/{slug}", inner.base);
         Promise::from_future(async move {
-            let recipe: WireRecipe = inner
-                .exec_json(Method::GET, &url, None, "getRecipe")
-                .await?;
+            let recipe: WireRecipe = inner.exec_json(Method::GET, &url, None, "getRecipe").await?;
             write_recipe(&recipe, results.get().init_recipe());
             Ok(())
         })
@@ -502,9 +471,8 @@ impl mealie_v1::Server for MealieBridge {
         Promise::from_future(async move {
             let body = serde_json::json!({ "url": recipe_url, "includeTags": false });
             // Mealie returns the created recipe's slug as a bare JSON string.
-            let slug: String = inner
-                .exec_json(Method::POST, &url, Some(&body), "importRecipeUrl")
-                .await?;
+            let slug: String =
+                inner.exec_json(Method::POST, &url, Some(&body), "importRecipeUrl").await?;
             results.get().set_slug(&slug);
             Ok(())
         })
@@ -569,9 +537,7 @@ impl mealie_v1::Server for MealieBridge {
             // policy), persists the row, and keeps the live wrapper firing
             // until the next handshake upgrades it to the durable re-vend.
             let cursor = if since > 0 { since } else { now_millis() };
-            let tok = watches
-                .register(notify_hook, WatchScope { list_id }, cursor)
-                .await?;
+            let tok = watches.register(notify_hook, WatchScope { list_id }, cursor).await?;
             let watch_cap: mealie_v1::watch::Client =
                 capnp_rpc::new_client(WatchImpl { token: tok, watches });
             results.get().set_watch(watch_cap);
@@ -645,9 +611,7 @@ async fn fetch_changes(
         "{}/api/households/shopping/items?perPage={CHANGES_LIMIT}&orderBy=update_at&orderDirection=desc",
         inner.base
     );
-    let resp: WirePage<WireItem> = inner
-        .exec_json(Method::GET, &url, None, "changesSince")
-        .await?;
+    let resp: WirePage<WireItem> = inner.exec_json(Method::GET, &url, None, "changesSince").await?;
     Ok(parse_changes(resp.items, since, list_id, limit as usize))
 }
 
@@ -705,8 +669,7 @@ async fn update_item_rmw(
         }
     }
     let coll: WireItemsCollection = inner.exec_json(Method::PUT, url, Some(&obj), ctx).await?;
-    coll.first()
-        .ok_or_else(|| capnp::Error::failed(format!("mealie {ctx}: no item returned")))
+    coll.first().ok_or_else(|| capnp::Error::failed(format!("mealie {ctx}: no item returned")))
 }
 
 // === Wire types (Mealie JSON) ===
@@ -785,10 +748,7 @@ struct WireItemsCollection {
 impl WireItemsCollection {
     /// The item a create/update touched: prefer updated, else created.
     fn first(self) -> Option<WireItem> {
-        self.updated_items
-            .into_iter()
-            .next()
-            .or_else(|| self.created_items.into_iter().next())
+        self.updated_items.into_iter().next().or_else(|| self.created_items.into_iter().next())
     }
 }
 
@@ -903,9 +863,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let inner = Rc::new(Inner::new()?);
@@ -955,17 +913,12 @@ fn main() -> Result<()> {
                     // Re-arm persisted watches: re-derive each saved
                     // token's durable Trigger via Self.restore (the
                     // pushed `restored` re-vend is retired).
-                    if let Some(sc) =
-                        ctx.requires.take::<darude_runtime::self_::Client>("self")
-                    {
+                    if let Some(sc) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
                         watches.rearm_from_self(&sc).await;
                     }
 
-                    let bridge = MealieBridge {
-                        inner: inner.clone(),
-                        can_write,
-                        watches: watches.clone(),
-                    };
+                    let bridge =
+                        MealieBridge { inner: inner.clone(), can_write, watches: watches.clone() };
                     let cap: mealie_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new().add_with_schema(
                         "mealie.v1",
@@ -977,9 +930,7 @@ fn main() -> Result<()> {
             })
         };
         tracing::info!("mealie-bridge: ready");
-        serve_sessions(factory)
-            .await
-            .map_err(|e| anyhow!("serve_sessions: {e}"))?;
+        serve_sessions(factory).await.map_err(|e| anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())

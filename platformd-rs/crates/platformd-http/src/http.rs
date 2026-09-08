@@ -260,20 +260,15 @@ fn html(body: &'static str) -> Response {
 fn redirect(location: &str) -> Response {
     Response::builder()
         .status(StatusCode::FOUND)
-        .header("location", location)
+        .header("location", header_or(location, "/"))
         .body(Body::empty())
         .unwrap()
 }
 
-
-
 /// Wall-clock millis since the epoch (matches the platformd convention).
 fn now_millis() -> i64 {
     use std::time::{SystemTime, UNIX_EPOCH};
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(0)
 }
 
 /// `; Secure` when the shell is served over https, so the session bearer is
@@ -309,10 +304,8 @@ fn clear_cookie(secure: bool) -> HeaderValue {
 /// cookie platformd consumes itself; a grain has no use for it and forwarding
 /// it only widens the blast radius of a compromised grain. Both are stripped
 /// from the forwarded `Cookie` header on every proxy path.
-const RESERVED_FORWARD_COOKIES: [&str; 2] = [
-    SESSION_COOKIE_NAME,
-    darude_platformd_lib::handoff::GRAIN_COOKIE_NAME,
-];
+const RESERVED_FORWARD_COOKIES: [&str; 2] =
+    [SESSION_COOKIE_NAME, darude_platformd_lib::handoff::GRAIN_COOKIE_NAME];
 
 /// Drop reserved platform cookies from a `Cookie` header value. Returns the
 /// sanitized value, or `None` if nothing survives (in which case the caller
@@ -411,6 +404,10 @@ fn grain_cookie_attrs(state: &AppState) -> &'static str {
         || host.ends_with(".localhost");
     if localhost_ctx {
         "SameSite=None; Secure; Partitioned"
+    } else if state.public_scheme == "https" {
+        // A seven-day bearer for the grain: on a real https deploy it must
+        // never ride plaintext. (The shell session cookie already does this.)
+        "SameSite=Lax; Secure"
     } else {
         "SameSite=Lax"
     }
@@ -473,7 +470,6 @@ fn rewrite_grain_set_cookies(mut resp: Response, state: &AppState) -> Response {
 
 // --- Session extraction -----------------------------------------------------
 
-
 fn sanitize_user(u: &UserRow, avatar_updated_at: Option<i64>) -> serde_json::Value {
     // Field names are snake_case to match the shell HTML's reads
     // (me.is_admin, me.display_name, u.created_at, etc. in
@@ -492,11 +488,59 @@ fn sanitize_user(u: &UserRow, avatar_updated_at: Option<i64>) -> serde_json::Val
     })
 }
 
+/// The CSRF gate for state-changing shell requests (see `route_by_host`).
+/// `public_host` is the shell's `host[:port]`; `origin` and `sfs` are the
+/// request's `Origin` and `Sec-Fetch-Site` headers.
+///
+/// Allowed: an `Origin` whose host is the shell (loopback spellings of a
+/// loopback shell host count as the same); no `Origin` and either no
+/// `Sec-Fetch-Site` (not a browser) or one of `same-origin` / `none`
+/// (user-initiated navigation). Refused: any other origin — a grain
+/// subdomain (same-site, so `Sec-Fetch-Site: same-site`), or anything
+/// cross-site.
+fn same_origin_request(public_host: &str, origin: Option<&str>, sfs: Option<&str>) -> bool {
+    fn host_of(url_or_host: &str) -> (String, Option<u16>) {
+        let hp = url_or_host.split("://").nth(1).unwrap_or(url_or_host);
+        let hp = hp.split('/').next().unwrap_or(hp).to_ascii_lowercase();
+        let (h, p) = match hp.rfind(':') {
+            // `[::1]:7777` / `host:7777`; a bare v6 literal has no port here.
+            Some(i) if !hp.ends_with(']') => (hp[..i].to_string(), hp[i + 1..].parse().ok()),
+            _ => (hp.clone(), None),
+        };
+        let h = match h.as_str() {
+            "127.0.0.1" | "[::1]" | "::1" => "localhost".to_string(),
+            _ => h,
+        };
+        (h, p)
+    }
+    match origin {
+        Some(o) if o != "null" => {
+            let (oh, op) = host_of(o);
+            let (sh, sp) = host_of(public_host);
+            let default = |scheme: &str| if scheme == "https" { 443 } else { 80 };
+            let oscheme = o.split("://").next().unwrap_or("http");
+            oh == sh && op.unwrap_or(default(oscheme)) == sp.unwrap_or(default(oscheme))
+        }
+        // `Origin: null` is an opaque origin (a sandboxed frame, a data: URL):
+        // never the shell.
+        Some(_) => false,
+        None => matches!(sfs, None | Some("same-origin") | Some("none")),
+    }
+}
+
 fn sanitize_next_path(s: Option<&str>) -> Option<String> {
     let s = s?;
     // Only same-origin paths. Reject anything that could exfiltrate the
-    // session via a 302 to an attacker-controlled site.
-    if !s.starts_with('/') || s.starts_with("//") {
+    // session via a 302 to an attacker-controlled site: a scheme, a
+    // protocol-relative `//host`, or the `/\host` spelling browsers fold
+    // into it.
+    if !s.starts_with('/') || s.starts_with("//") || s.starts_with("/\\") {
+        return None;
+    }
+    // The value becomes a `location` header. Anything outside visible
+    // ASCII (control bytes, a CR/LF header injection, non-ASCII a proxy
+    // may mangle) is illegal there; a real path arrives percent-encoded.
+    if s.bytes().any(|b| !(0x21..=0x7e).contains(&b)) {
         return None;
     }
     Some(s.to_string())
@@ -619,10 +663,7 @@ async fn route_login_post(
 ) -> Response {
     let handle_key = body.handle.trim().to_ascii_lowercase();
     if login_locked_out(&handle_key) {
-        return err(
-            StatusCode::TOO_MANY_REQUESTS,
-            "too many failed attempts; try again later",
-        );
+        return err(StatusCode::TOO_MANY_REQUESTS, "too many failed attempts; try again later");
     }
     // Resolve the user + hash, but ALWAYS run exactly one scrypt verify —
     // against the real hash when present, a dummy otherwise — so timing
@@ -669,8 +710,7 @@ async fn route_login_post(
             "next": next,
         }),
     );
-    resp.headers_mut()
-        .insert("set-cookie", session_cookie(&session.id, cookie_secure(&state)));
+    resp.headers_mut().insert("set-cookie", session_cookie(&session.id, cookie_secure(&state)));
     resp
 }
 
@@ -710,13 +750,8 @@ async fn route_setup_post(
         Ok(false) => return err(StatusCode::BAD_REQUEST, "invalid or expired setup token"),
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let user = match create_user(
-        &state.db,
-        &body.handle,
-        &body.display_name,
-        &body.password,
-        true,
-    ) {
+    let user = match create_user(&state.db, &body.handle, &body.display_name, &body.password, true)
+    {
         Ok(u) => u,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
@@ -728,12 +763,9 @@ async fn route_setup_post(
         Ok(s) => s,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let mut resp = json(
-        StatusCode::OK,
-        serde_json::json!({ "ok": true, "user": sanitize_user(&user, None) }),
-    );
-    resp.headers_mut()
-        .insert("set-cookie", session_cookie(&session.id, cookie_secure(&state)));
+    let mut resp =
+        json(StatusCode::OK, serde_json::json!({ "ok": true, "user": sanitize_user(&user, None) }));
+    resp.headers_mut().insert("set-cookie", session_cookie(&session.id, cookie_secure(&state)));
     resp
 }
 
@@ -758,7 +790,8 @@ async fn route_signup_post(
 async fn route_api_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
     match session_user(&state, &headers) {
         Some(u) => {
-            let av = darude_platformd_lib::users::get_avatar_updated_at(&state.db, &u.id).ok().flatten();
+            let av =
+                darude_platformd_lib::users::get_avatar_updated_at(&state.db, &u.id).ok().flatten();
             json(StatusCode::OK, sanitize_user(&u, av))
         }
         None => err(StatusCode::UNAUTHORIZED, "not logged in"),
@@ -848,16 +881,16 @@ async fn route_api_me_avatar_put(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    let declared = headers
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let bytes = match axum::body::to_bytes(req.into_body(), darude_platformd_lib::users::AVATAR_MAX_BYTES).await {
-        Ok(b) => b,
-        // Over the limit (or a read error) — to_bytes caps at the limit.
-        Err(_) => return err(StatusCode::PAYLOAD_TOO_LARGE, "avatar too large (max 512 KiB)"),
-    };
+    let declared =
+        headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let bytes =
+        match axum::body::to_bytes(req.into_body(), darude_platformd_lib::users::AVATAR_MAX_BYTES)
+            .await
+        {
+            Ok(b) => b,
+            // Over the limit (or a read error) — to_bytes caps at the limit.
+            Err(_) => return err(StatusCode::PAYLOAD_TOO_LARGE, "avatar too large (max 512 KiB)"),
+        };
     let Some(ct) = darude_platformd_lib::users::avatar_content_type(&declared, &bytes) else {
         return err(StatusCode::BAD_REQUEST, "unsupported image (png, jpeg, webp, or gif only)");
     };
@@ -1003,20 +1036,13 @@ async fn route_api_instance_icon(
 /// request. Grains use it for presentation (an assistant bubble that
 /// wears the agent's face via /_darude/avatar/by-handle/); authority
 /// and audit attribution ride the capability layer, never this header.
-fn inject_acts_as_headers(
-    state: &AppState,
-    instance_id: &str,
-    out: &mut axum::http::HeaderMap,
-) {
-    let Ok(Some((agent_id, _cap_id))) = darude_platformd_lib::users::agent_for_grain(
-        &state.broker,
-        &state.db,
-        instance_id,
-    ) else {
+fn inject_acts_as_headers(state: &AppState, instance_id: &str, out: &mut axum::http::HeaderMap) {
+    let Ok(Some((agent_id, _cap_id))) =
+        darude_platformd_lib::users::agent_for_grain(&state.broker, &state.db, instance_id)
+    else {
         return;
     };
-    let Ok(Some(agent)) = darude_platformd_lib::users::get_user_by_id(&state.db, &agent_id)
-    else {
+    let Ok(Some(agent)) = darude_platformd_lib::users::get_user_by_id(&state.db, &agent_id) else {
         return;
     };
     if let Ok(v) = agent.handle.parse() {
@@ -1047,30 +1073,31 @@ async fn route_api_service_account_avatar_put(
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     if !user.is_admin {
-        let owner = darude_platformd_lib::users::service_account_owner(&state.db, &id)
-            .ok()
-            .flatten();
+        let owner =
+            darude_platformd_lib::users::service_account_owner(&state.db, &id).ok().flatten();
         if owner.as_deref() != Some(user.id.as_str()) {
             return err(StatusCode::FORBIDDEN, "only the agent's owner (or an admin)");
         }
     }
-    let declared = headers
-        .get("content-type")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let bytes = match axum::body::to_bytes(req.into_body(), darude_platformd_lib::users::AVATAR_MAX_BYTES).await {
-        Ok(b) => b,
-        Err(_) => return err(StatusCode::PAYLOAD_TOO_LARGE, "avatar too large (max 512 KiB)"),
-    };
+    let declared =
+        headers.get("content-type").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let bytes =
+        match axum::body::to_bytes(req.into_body(), darude_platformd_lib::users::AVATAR_MAX_BYTES)
+            .await
+        {
+            Ok(b) => b,
+            Err(_) => return err(StatusCode::PAYLOAD_TOO_LARGE, "avatar too large (max 512 KiB)"),
+        };
     let Some(ct) = darude_platformd_lib::users::avatar_content_type(&declared, &bytes) else {
         return err(StatusCode::BAD_REQUEST, "unsupported image (png, jpeg, webp, or gif only)");
     };
-    if let Err(e) = darude_platformd_lib::users::set_user_avatar(&state.db, &target.id, ct, &bytes) {
+    if let Err(e) = darude_platformd_lib::users::set_user_avatar(&state.db, &target.id, ct, &bytes)
+    {
         tracing::error!("set agent avatar: {e}");
         return err(StatusCode::INTERNAL_SERVER_ERROR, "store avatar");
     }
-    let av = darude_platformd_lib::users::get_avatar_updated_at(&state.db, &target.id).ok().flatten();
+    let av =
+        darude_platformd_lib::users::get_avatar_updated_at(&state.db, &target.id).ok().flatten();
     json(StatusCode::OK, sanitize_user(&target, av))
 }
 
@@ -1090,9 +1117,8 @@ async fn route_api_service_account_avatar_delete(
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     if !user.is_admin {
-        let owner = darude_platformd_lib::users::service_account_owner(&state.db, &id)
-            .ok()
-            .flatten();
+        let owner =
+            darude_platformd_lib::users::service_account_owner(&state.db, &id).ok().flatten();
         if owner.as_deref() != Some(user.id.as_str()) {
             return err(StatusCode::FORBIDDEN, "only the agent's owner (or an admin)");
         }
@@ -1151,13 +1177,22 @@ fn serve_grain_avatar(state: &AppState, _instance_id: &str, seg: &str) -> Respon
     }
 }
 
+/// What an unauthenticated avatar fetch gets: a neutral "?" tile seeded
+/// only on the text the requester supplied. No lookup happens, so the
+/// response is identical for a real id, a stale one, and a guess.
+fn avatar_placeholder_response(seg: &str) -> Response {
+    let key = seg.split('.').next().unwrap_or("");
+    avatar_svg_response(initials_avatar_svg("?", key))
+}
+
 /// The uploaded avatar for `user_id`, else a generated initials SVG from
 /// `name`. The initials background color is seeded on the real `user_id` so a
 /// user has one consistent color across every grain and the shell (the shell's
 /// `avatarColor` hashes the same id with the same algorithm). The seed only
 /// drives a hue — it never reaches the grain, which receives just the pixels.
 fn serve_user_avatar_or_initials(state: &AppState, user_id: &str, name: &str) -> Response {
-    if let Ok(Some((ct, bytes))) = darude_platformd_lib::users::get_user_avatar(&state.db, user_id) {
+    if let Ok(Some((ct, bytes))) = darude_platformd_lib::users::get_user_avatar(&state.db, user_id)
+    {
         return avatar_bytes_response(&ct, bytes);
     }
     avatar_svg_response(initials_avatar_svg(name, user_id))
@@ -1246,9 +1281,13 @@ async fn route_app_proxy(
     // request into that namespace; the per-app servlet defends in
     // depth, but blocking here keeps the surface unambiguous.
     // ...except the avatar endpoint, which the platform serves itself (the
-    // grain never sees the bytes — see serve_grain_avatar). No auth: the
-    // opaque id in the URL is an unguessable per-instance capability.
+    // grain never sees the bytes — see serve_grain_avatar). Gated on the
+    // shell session like everything else on this origin; without one the
+    // neutral placeholder, never a real avatar or a lookup.
     if let Some(seg) = rest.strip_prefix("_darude/avatar/") {
+        if session_user(&state, &headers).is_none() {
+            return avatar_placeholder_response(seg);
+        }
         return serve_grain_avatar(&state, &instance_id, seg);
     }
     if rest.starts_with("_darude/") || rest == "_darude" {
@@ -1265,11 +1304,14 @@ async fn route_app_proxy(
     // a post-share revocation takes effect immediately. The granted rights
     // become X-Darude-Permissions verbatim below — the grain declares and
     // interprets its own roles; the proxy never remaps them.
-    let Some(rights_json) =
-        darude_platformd_lib::owners::check_app_access(&state.broker, &state.db, &user.id, &instance_id)
-            .ok()
-            .flatten()
-    else {
+    let Some(rights_json) = darude_platformd_lib::owners::check_app_access(
+        &state.broker,
+        &state.db,
+        &user.id,
+        &instance_id,
+    )
+    .ok()
+    .flatten() else {
         return err(StatusCode::FORBIDDEN, "no access to this grain");
     };
     let rights: Vec<String> = serde_json::from_str(&rights_json).unwrap_or_default();
@@ -1306,10 +1348,7 @@ async fn route_app_proxy(
     let mut out_headers = forward_headers(req.headers());
     out_headers.insert("x-darude-user-id", header_or(&user.id, "0"));
     out_headers.insert("x-darude-username", header_or(&user.handle, "u"));
-    out_headers.insert(
-        "x-darude-display-name",
-        header_or(&user.display_name, "u"),
-    );
+    out_headers.insert("x-darude-display-name", header_or(&user.display_name, "u"));
     // Pass the grant's own rights through verbatim — no remapping. The
     // owner cap carries the grain's owner vocabulary (declared rights +
     // the `owner` marker), so an owner's header is those concrete rights,
@@ -1317,14 +1356,8 @@ async fn route_app_proxy(
     let perms = rights.join(",");
     out_headers.insert("x-darude-permissions", header_or(&perms, ""));
     inject_acts_as_headers(&state, &instance_id, &mut out_headers);
-    let path_and_query = format!(
-        "/{}{}",
-        rest,
-        req.uri()
-            .query()
-            .map(|q| format!("?{q}"))
-            .unwrap_or_default()
-    );
+    let path_and_query =
+        format!("/{}{}", rest, req.uri().query().map(|q| format!("?{q}")).unwrap_or_default());
     let result = if is_websocket_upgrade(req.headers()) {
         proxy_ws_to_uds(&sock, &path_and_query, req, out_headers).await
     } else {
@@ -1361,10 +1394,8 @@ fn http_route_allows(rights: &[String], require: &[String]) -> bool {
 fn strip_frame_headers(mut resp: Response) -> Response {
     let headers = resp.headers_mut();
     headers.remove("x-frame-options");
-    let csp = headers
-        .get("content-security-policy")
-        .and_then(|v| v.to_str().ok())
-        .map(|s| s.to_string());
+    let csp =
+        headers.get("content-security-policy").and_then(|v| v.to_str().ok()).map(|s| s.to_string());
     if let Some(csp) = csp {
         if csp.to_ascii_lowercase().contains("frame-ancestors") {
             let rebuilt = csp
@@ -1400,10 +1431,7 @@ fn is_websocket_upgrade(headers: &axum::http::HeaderMap) -> bool {
     headers
         .get(axum::http::header::CONNECTION)
         .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            s.split(',')
-                .any(|tok| tok.trim().eq_ignore_ascii_case("upgrade"))
-        })
+        .map(|s| s.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("upgrade")))
         .unwrap_or(false)
 }
 
@@ -1476,22 +1504,19 @@ async fn proxy_ws_to_uds(
     // spawn a task that joins both upgrades and copies bytes.
     let upstream_upgrade = hyper::upgrade::on(upstream_resp);
     tokio::spawn(async move {
-        let (client_up, upstream_up) =
-            match tokio::try_join!(client_upgrade, upstream_upgrade) {
-                Ok(p) => p,
-                Err(e) => {
-                    tracing::warn!("ws upgrade join failed: {e}");
-                    return;
-                }
-            };
+        let (client_up, upstream_up) = match tokio::try_join!(client_upgrade, upstream_upgrade) {
+            Ok(p) => p,
+            Err(e) => {
+                tracing::warn!("ws upgrade join failed: {e}");
+                return;
+            }
+        };
         // hyper::upgrade::Upgraded implements hyper::rt::{Read, Write};
         // wrap with TokioIo so tokio::io::copy_bidirectional accepts
         // them via the tokio AsyncRead/AsyncWrite traits.
         let mut client_io = TokioIo::new(client_up);
         let mut upstream_io = TokioIo::new(upstream_up);
-        if let Err(e) =
-            tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await
-        {
+        if let Err(e) = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await {
             // Normal close races land here as a Broken pipe / Connection
             // reset; only worth surfacing at debug level.
             tracing::debug!("ws copy_bidirectional ended: {e}");
@@ -1552,10 +1577,7 @@ async fn proxy_to_uds(
     Ok(builder.body(streamed)?)
 }
 
-async fn route_api_instances(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn route_api_instances(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
@@ -1632,11 +1654,18 @@ async fn route_api_shelf_patch(
         Ok(v) => v,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
-    let label = body
-        .label
-        .map(|l| { let l = l.trim().to_string(); (!l.is_empty()).then_some(l) });
-    if let Err(e) = darude_platformd_lib::shelf::set_entry(&state.db, &user.id, kind, ref_id, label, body.hidden)
-    {
+    let label = body.label.map(|l| {
+        let l = l.trim().to_string();
+        (!l.is_empty()).then_some(l)
+    });
+    if let Err(e) = darude_platformd_lib::shelf::set_entry(
+        &state.db,
+        &user.id,
+        kind,
+        ref_id,
+        label,
+        body.hidden,
+    ) {
         return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}"));
     }
     state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
@@ -1689,9 +1718,7 @@ fn require_shelf(
     let Some(shelf) = shelves::get_shelf(&state.db, shelf_id).ok().flatten() else {
         return Err(err(StatusCode::NOT_FOUND, "no such shelf"));
     };
-    let grant = shelves::shelf_grant(&state.broker, &state.db, &user.id, shelf_id)
-        .ok()
-        .flatten();
+    let grant = shelves::shelf_grant(&state.broker, &state.db, &user.id, shelf_id).ok().flatten();
     match &grant {
         Some(g) if g.can(right) => Ok((shelf, grant)),
         _ if admin_ok && user.is_admin => Ok((shelf, grant)),
@@ -1703,7 +1730,12 @@ fn require_shelf(
 /// One shelf, rendered for its holder: role, live items (with route
 /// info so the sidebar can open them), and — for the owner/admin —
 /// the share list.
-fn shelf_view(state: &AppState, user: &UserRow, shelf: &shelves::ShelfRow, grant: Option<&shelves::ShelfGrant>) -> serde_json::Value {
+fn shelf_view(
+    state: &AppState,
+    user: &UserRow,
+    shelf: &shelves::ShelfRow,
+    grant: Option<&shelves::ShelfGrant>,
+) -> serde_json::Value {
     let role = match grant {
         Some(g) if g.is_owner => "owner",
         Some(g) if g.can(shelves::RIGHT_EDIT) => "edit",
@@ -1715,19 +1747,20 @@ fn shelf_view(state: &AppState, user: &UserRow, shelf: &shelves::ShelfRow, grant
         .iter()
         .filter(|i| shelves::item_is_live(&state.broker, &state.db, i))
         .map(|i| {
-            let (name, route_host, status): (Option<String>, Option<String>, Option<String>) = state
-                .db
-                .with(|c| {
-                    c.query_row(
-                        "SELECT name, route_host, status FROM app_instances
+            let (name, route_host, status): (Option<String>, Option<String>, Option<String>) =
+                state
+                    .db
+                    .with(|c| {
+                        c.query_row(
+                            "SELECT name, route_host, status FROM app_instances
                          WHERE id = ?1 AND deleted_at IS NULL",
-                        rusqlite::params![i.instance_id],
-                        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-                    )
-                    .ok()
-                })
-                .map(|(n, h, s): (String, Option<String>, String)| (Some(n), h, Some(s)))
-                .unwrap_or((None, None, None));
+                            rusqlite::params![i.instance_id],
+                            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                        )
+                        .ok()
+                    })
+                    .map(|(n, h, s): (String, Option<String>, String)| (Some(n), h, Some(s)))
+                    .unwrap_or((None, None, None));
             serde_json::json!({
                 "id": i.id,
                 "instanceId": i.instance_id,
@@ -1757,15 +1790,18 @@ fn shelf_view(state: &AppState, user: &UserRow, shelf: &shelves::ShelfRow, grant
                     .ok()
                     .flatten()
                     .map(|u| u.handle);
-                let instance_name: Option<String> = handle.is_none().then(|| {
-                    state.db.with(|c| {
-                        c.query_row(
+                let instance_name: Option<String> = handle
+                    .is_none()
+                    .then(|| {
+                        state.db.with(|c| {
+                            c.query_row(
                             "SELECT name FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
                             rusqlite::params![subject],
                             |r| r.get::<_, String>(0),
                         ).ok()
+                        })
                     })
-                }).flatten();
+                    .flatten();
                 serde_json::json!({
                     "capId": cap_id, "userId": subject, "handle": handle,
                     "instanceName": instance_name, "rights": rights,
@@ -1806,7 +1842,8 @@ async fn route_api_shelves_get(State(state): State<AppState>, headers: HeaderMap
     let mut out = Vec::new();
     for id in shelf_ids {
         let Some(shelf) = shelves::get_shelf(&state.db, &id).ok().flatten() else { continue };
-        let Some(grant) = shelves::shelf_grant(&state.broker, &state.db, &user.id, &id).ok().flatten()
+        let Some(grant) =
+            shelves::shelf_grant(&state.broker, &state.db, &user.id, &id).ok().flatten()
         else {
             continue; // rows exist but every cap is severed
         };
@@ -1835,9 +1872,8 @@ async fn route_api_shelves_post(
     match shelves::create_shelf(&state.broker, &state.db, &user, &body.name) {
         Ok(shelf) => {
             state.events.send(darude_platformd_lib::events::BusEvent::Shelf);
-            let grant = shelves::shelf_grant(&state.broker, &state.db, &user.id, &shelf.id)
-                .ok()
-                .flatten();
+            let grant =
+                shelves::shelf_grant(&state.broker, &state.db, &user.id, &shelf.id).ok().flatten();
             json(StatusCode::OK, shelf_view(&state, &user, &shelf, grant.as_ref()))
         }
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
@@ -1925,6 +1961,12 @@ async fn route_api_shelf_items_post(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
+    // Same gate as the other curation routes, so a viewer gets the
+    // 403 they get everywhere else (add_item re-checks; this is the
+    // status code, not the authority).
+    if let Err(r) = require_shelf(&state, &user, &shelf_id, shelves::RIGHT_EDIT, false) {
+        return r;
+    }
     match shelves::add_item(
         &state.broker,
         &state.db,
@@ -2154,9 +2196,7 @@ fn require_volume(
     let Some(vol) = volumes::get_volume(&state.db, volume_id).ok().flatten() else {
         return Err(err(StatusCode::NOT_FOUND, "no such volume"));
     };
-    let grant = volumes::volume_grant(&state.broker, &state.db, &user.id, volume_id)
-        .ok()
-        .flatten();
+    let grant = volumes::volume_grant(&state.broker, &state.db, &user.id, volume_id).ok().flatten();
     match &grant {
         Some(g) if g.can(right) => Ok((vol, grant)),
         _ if admin_ok && user.is_admin => Ok((vol, grant)),
@@ -2230,8 +2270,8 @@ async fn route_api_volumes_get(State(state): State<AppState>, headers: HeaderMap
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    let vols = volumes::list_volumes_for_user(&state.broker, &state.db, &user.id)
-        .unwrap_or_default();
+    let vols =
+        volumes::list_volumes_for_user(&state.broker, &state.db, &user.id).unwrap_or_default();
     let out: Vec<serde_json::Value> = vols
         .iter()
         .map(|v| {
@@ -2370,7 +2410,14 @@ async fn route_api_volume_share_post(
                 Ok(Some(u)) => u,
                 _ => return err(StatusCode::BAD_REQUEST, "no such user"),
             };
-            volumes::share_volume(&state.broker, &state.db, &user, &volume_id, &target, &body.rights)
+            volumes::share_volume(
+                &state.broker,
+                &state.db,
+                &user,
+                &volume_id,
+                &target,
+                &body.rights,
+            )
         }
         (None, Some(instance_id)) => volumes::share_volume_with_grain(
             &state.broker,
@@ -2521,8 +2568,7 @@ async fn route_api_volume_fs_download(
                 meta.len()
             )));
         }
-        let name =
-            path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         Ok((std::fs::read(&path)?, name))
     })
     .await;
@@ -2535,9 +2581,14 @@ async fn route_api_volume_fs_download(
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", mime)
+        // A name is whatever the volume held it under; a control byte in
+        // it must degrade to a plain attachment, not panic the handler.
         .header(
             "content-disposition",
-            format!("attachment; filename=\"{}\"", name.replace('"', "_")),
+            header_or(
+                &format!("attachment; filename=\"{}\"", name.replace('"', "_")),
+                "attachment",
+            ),
         )
         .header("cache-control", "private, no-store")
         .body(Body::from(bytes))
@@ -2639,8 +2690,7 @@ async fn route_api_volume_fs_mkdir(
     if body.path.is_empty() {
         return err(StatusCode::BAD_REQUEST, "path is required");
     }
-    let path = match volume_fs_target(&state, &user, &volume_id, volumes::RIGHT_WRITE, &body.path)
-    {
+    let path = match volume_fs_target(&state, &user, &volume_id, volumes::RIGHT_WRITE, &body.path) {
         Ok(p) => p,
         Err(r) => return r,
     };
@@ -2685,10 +2735,7 @@ struct InstallAppPayload {
 /// GET /api/apps — list installed packages with manifest metadata.
 /// Anyone logged in can see; this is the source of the shell's apps
 /// tab. Returns id, name, provides[], requires{} for each package.
-async fn route_api_apps_list(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn route_api_apps_list(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if session_user(&state, &headers).is_none() {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     }
@@ -2712,7 +2759,9 @@ async fn route_api_apps_list(
         // launch path uses. Skip packages whose manifest is missing
         // or broken (could happen if the source dir was moved); the
         // shell shouldn't render broken entries.
-        let Ok(manifest) = darude_platformd_lib::rpc::offer::read_manifest_for_package(&state.db, &id) else {
+        let Ok(manifest) =
+            darude_platformd_lib::rpc::offer::read_manifest_for_package(&state.db, &id)
+        else {
             continue;
         };
         let primary = manifest.grain;
@@ -2721,7 +2770,12 @@ async fn route_api_apps_list(
             .iter()
             .map(|(logical, req)| {
                 let v = match req {
-                    darude_platformd_lib::manifest::Requirement::Interface { interface, rights, many, .. } => {
+                    darude_platformd_lib::manifest::Requirement::Interface {
+                        interface,
+                        rights,
+                        many,
+                        ..
+                    } => {
                         // `from` is always null now — install-time
                         // sibling wiring is gone. (Key kept for shell
                         // compat; the shell prompts for every unbound
@@ -2778,10 +2832,8 @@ fn launched_response(
     scheme: &str,
     host: &str,
 ) -> Response {
-    let route_url = |rh: &Option<String>| {
-        rh.as_ref()
-            .map(|h| format!("{}://{}.{}/", scheme, h, host))
-    };
+    let route_url =
+        |rh: &Option<String>| rh.as_ref().map(|h| format!("{}://{}.{}/", scheme, h, host));
     let instances: Vec<serde_json::Value> = launched
         .iter()
         .map(|lg| {
@@ -2795,10 +2847,13 @@ fn launched_response(
         .collect();
     // Primary = the public-facing grain: the routed grain (a package
     // is one grain now, so this is just "the grain, if routed").
-    let primary = launched
-        .iter()
-        .find(|l| l.instance.route_host.is_some())
-        .unwrap_or(&launched[0]);
+    // (`unwrap_or(&launched[0])` would index eagerly, so an empty launch
+    // set panicked even though `find` never needed the fallback.)
+    let Some(primary) =
+        launched.iter().find(|l| l.instance.route_host.is_some()).or_else(|| launched.first())
+    else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "package launched no grains");
+    };
     json(
         StatusCode::OK,
         serde_json::json!({
@@ -2879,7 +2934,11 @@ async fn install_and_launch(
     external: bool,
 ) -> Response {
     let res = if external {
-        darude_platformd_lib::install::install_app_external(&state.db, &state.workspace_root, app_dir_abs)
+        darude_platformd_lib::install::install_app_external(
+            &state.db,
+            &state.workspace_root,
+            app_dir_abs,
+        )
     } else {
         darude_platformd_lib::install::install_app(&state.db, &state.workspace_root, app_dir_abs)
     };
@@ -2945,7 +3004,8 @@ async fn route_install_app(
     // app_dir is a path relative to the workspace root.
     let abs = state.workspace_root.join(&body.app_dir);
     let owner_id = body.owner_id.unwrap_or_else(|| user.id.clone());
-    let resp = install_and_launch(&state, &abs, owner_id, body.provision.unwrap_or(true), false).await;
+    let resp =
+        install_and_launch(&state, &abs, owner_id, body.provision.unwrap_or(true), false).await;
     state.events.send(darude_platformd_lib::events::BusEvent::Apps);
     resp
 }
@@ -3035,10 +3095,7 @@ async fn route_upload_app(
     }
     if !dest.join("darude.app.yaml").exists() {
         let _ = tokio::fs::remove_dir_all(&dest).await;
-        return err(
-            StatusCode::BAD_REQUEST,
-            "package has no darude.app.yaml at the tar root",
-        );
+        return err(StatusCode::BAD_REQUEST, "package has no darude.app.yaml at the tar root");
     }
 
     let resp = install_and_launch(&state, &dest, user.id.clone(), true, true).await;
@@ -3046,10 +3103,7 @@ async fn route_upload_app(
     resp
 }
 
-async fn route_api_users_get(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn route_api_users_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
@@ -3064,17 +3118,12 @@ async fn route_api_users_get(
         }
     };
     let avatars = darude_platformd_lib::users::avatar_updated_map(&state.db).unwrap_or_default();
-    let arr: Vec<serde_json::Value> = users
-        .iter()
-        .map(|u| sanitize_user(u, avatars.get(&u.id).copied()))
-        .collect();
+    let arr: Vec<serde_json::Value> =
+        users.iter().map(|u| sanitize_user(u, avatars.get(&u.id).copied())).collect();
     json(StatusCode::OK, serde_json::Value::Array(arr))
 }
 
-async fn route_api_share_links_get(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn route_api_share_links_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
@@ -3125,7 +3174,8 @@ async fn route_api_share_links_delete(
     if !user.is_admin && row.created_by != user.id {
         return err(StatusCode::FORBIDDEN, "not your share link");
     }
-    match darude_platformd_lib::share_links::revoke_share_link(&state.broker, &token, &user.handle) {
+    match darude_platformd_lib::share_links::revoke_share_link(&state.broker, &token, &user.handle)
+    {
         Ok(true) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
         Ok(false) => err(StatusCode::NOT_FOUND, "no such share link"),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -3167,7 +3217,8 @@ async fn route_api_instance_wake(
         return resp;
     }
     if let Some(tx) = &state.supervisor_tx {
-        let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::StartInstance(instance_id.clone()));
+        let _ =
+            tx.send(darude_platformd_lib::state::SupervisorCmd::StartInstance(instance_id.clone()));
         json(StatusCode::OK, serde_json::json!({ "ok": true, "id": instance_id }))
     } else {
         err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running")
@@ -3203,10 +3254,7 @@ async fn route_api_instance_rename(
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     state.snapshot.rename(&instance_id, name);
-    json(
-        StatusCode::OK,
-        serde_json::json!({ "ok": true, "id": instance_id, "name": name }),
-    )
+    json(StatusCode::OK, serde_json::json!({ "ok": true, "id": instance_id, "name": name }))
 }
 
 // Owner-or-admin gate shared by the stop/delete/restart/rename
@@ -3225,7 +3273,8 @@ async fn route_api_instance_stop(
         return resp;
     }
     if let Some(tx) = &state.supervisor_tx {
-        let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::StopInstance(instance_id.clone()));
+        let _ =
+            tx.send(darude_platformd_lib::state::SupervisorCmd::StopInstance(instance_id.clone()));
         json(StatusCode::OK, serde_json::json!({ "ok": true, "id": instance_id }))
     } else {
         err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running")
@@ -3277,7 +3326,13 @@ async fn route_api_users_post(
     if !user.is_admin {
         return err(StatusCode::FORBIDDEN, "admin only");
     }
-    let new_user = match create_user(&state.db, &body.handle, &body.display_name, &body.password, body.is_admin) {
+    let new_user = match create_user(
+        &state.db,
+        &body.handle,
+        &body.display_name,
+        &body.password,
+        body.is_admin,
+    ) {
         Ok(u) => u,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
@@ -3312,16 +3367,20 @@ async fn route_api_admin_isolation_get(
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    let default_gvisor = darude_sandbox::gvisor_default(
-        std::env::var("DARUDE_DEFAULT_ISOLATION").ok().as_deref(),
-    );
+    let default_gvisor =
+        darude_sandbox::gvisor_default(std::env::var("DARUDE_DEFAULT_ISOLATION").ok().as_deref());
     let mut packages = Vec::new();
     let mut privileged_count = 0;
     for (id, digest, created_at) in rows {
-        let manifest = darude_platformd_lib::rpc::offer::read_manifest_for_package(&state.db, &id).ok();
+        let manifest =
+            darude_platformd_lib::rpc::offer::read_manifest_for_package(&state.db, &id).ok();
         let name = match &manifest {
             Some(m) => {
-                if m.name.is_empty() { m.id.clone() } else { m.name.clone() }
+                if m.name.is_empty() {
+                    m.id.clone()
+                } else {
+                    m.name.clone()
+                }
             }
             None => id.clone(),
         };
@@ -3408,10 +3467,7 @@ async fn route_api_admin_isolation_revoke(
     if !user.is_admin {
         return err(StatusCode::FORBIDDEN, "admin only");
     }
-    match state
-        .broker
-        .revoke_privileged_isolation(&body.content_digest, &user.id)
-    {
+    match state.broker.revoke_privileged_isolation(&body.content_digest, &user.id) {
         Ok(n) => json(StatusCode::OK, serde_json::json!({ "revoked": n })),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -3519,11 +3575,7 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
     // a capability whose reach names a transport grain.
     let mut routes: Vec<serde_json::Value> = Vec::new();
     for consumer_id in instance_names.keys() {
-        for provider_id in state
-            .broker
-            .egress_transports_for(consumer_id)
-            .unwrap_or_default()
-        {
+        for provider_id in state.broker.egress_transports_for(consumer_id).unwrap_or_default() {
             routes.push(serde_json::json!({
                 "consumerId": consumer_id,
                 "consumerName": instance_names.get(consumer_id),
@@ -3537,10 +3589,7 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
     // their grains (transparency); only admins grant/revoke.
     let mut grants: Vec<serde_json::Value> = Vec::new();
     for instance_id in instance_names.keys() {
-        for (cap_id, scope, reach) in state
-            .broker
-            .held_egress_caps(instance_id)
-            .unwrap_or_default()
+        for (cap_id, scope, reach) in state.broker.held_egress_caps(instance_id).unwrap_or_default()
         {
             if reach != "lan" {
                 continue;
@@ -3573,11 +3622,8 @@ async fn route_api_egress_get(State(state): State<AppState>, headers: HeaderMap)
             // "pending" only in prompt mode — a stale pending stamp on
             // an auto-mode grain is inert and shouldn't read as a
             // question waiting on anyone.
-            let prompt = state
-                .broker
-                .egress_mode(&d.instance_id)
-                .map(|m| m == "prompt")
-                .unwrap_or(false);
+            let prompt =
+                state.broker.egress_mode(&d.instance_id).map(|m| m == "prompt").unwrap_or(false);
             serde_json::json!({
                 "instanceId": d.instance_id,
                 "instanceName": instance_names.get(&d.instance_id),
@@ -3709,8 +3755,8 @@ async fn route_api_admin_egress_grant(
                 // attenuating under it — the root starts empty so it never
                 // grants more than was asked for.
                 if let Some((root_scope, _)) = state.broker.effective_egress_scope(&root)? {
-                    let widened = root_scope
-                        .union(&darude_broker::EgressScope::Hosts(hosts.clone()));
+                    let widened =
+                        root_scope.union(&darude_broker::EgressScope::Hosts(hosts.clone()));
                     state.broker.set_egress_scope(&root, &widened)?;
                 }
                 state.broker.replace_egress_cap(
@@ -3757,12 +3803,7 @@ async fn route_api_admin_egress_revoke(
         .unwrap_or_default()
         .into_iter()
         .filter(|(_, scope, reach)| {
-            reach == "lan"
-                && body
-                    .host
-                    .as_deref()
-                    .map(|h| scope.contains_host(h))
-                    .unwrap_or(true)
+            reach == "lan" && body.host.as_deref().map(|h| scope.contains_host(h)).unwrap_or(true)
         })
         .map(|(id, _, _)| id)
         .collect();
@@ -3876,12 +3917,10 @@ async fn route_api_egress_route_set(
         return err(StatusCode::BAD_REQUEST, "a grain cannot route egress through itself");
     }
     // The provider must actually provide egress (manifest `egress_provider`).
-    let is_provider = darude_platformd_lib::rpc::offer::read_manifest_for_instance(
-        &state.db,
-        &body.provider_id,
-    )
-    .map(|m| m.grain.egress_provider)
-    .unwrap_or(false);
+    let is_provider =
+        darude_platformd_lib::rpc::offer::read_manifest_for_instance(&state.db, &body.provider_id)
+            .map(|m| m.grain.egress_provider)
+            .unwrap_or(false);
     if !is_provider {
         return err(
             StatusCode::BAD_REQUEST,
@@ -4023,25 +4062,25 @@ async fn route_api_spawn_get(State(state): State<AppState>, headers: HeaderMap) 
                 == Some(&user.id)
     };
     let name_of = |id: &str| -> Option<String> {
-        state
-            .db
-            .with(|c| {
-                c.query_row(
-                    "SELECT name FROM app_instances WHERE id = ?1",
-                    rusqlite::params![id],
-                    |r| r.get::<_, String>(0),
-                )
-                .ok()
-            })
+        state.db.with(|c| {
+            c.query_row(
+                "SELECT name FROM app_instances WHERE id = ?1",
+                rusqlite::params![id],
+                |r| r.get::<_, String>(0),
+            )
+            .ok()
+        })
     };
     let entries: Vec<_> = rows
         .into_iter()
         .filter(|r| manages(&r.instance_id))
         .map(|r| {
-            let package_name =
-                darude_platformd_lib::rpc::offer::read_manifest_for_package(&state.db, &r.package_id)
-                    .map(|m| m.name)
-                    .ok();
+            let package_name = darude_platformd_lib::rpc::offer::read_manifest_for_package(
+                &state.db,
+                &r.package_id,
+            )
+            .map(|m| m.name)
+            .ok();
             serde_json::json!({
                 "instanceId": r.instance_id,
                 "instanceName": name_of(&r.instance_id),
@@ -4273,20 +4312,22 @@ async fn route_api_egress_scope(
         .held_egress_caps(&body.instance_id)
         .ok()
         .and_then(|v| v.into_iter().next().map(|(id, _, _)| id));
-    let result = match existing {
-        Some(cap_id) => state.broker.set_egress_scope(&cap_id, &scope).map(|_| cap_id),
-        None => darude_platformd_lib::users::ensure_user_egress_root(&state.broker, &state.db, &owner)
+    let result =
+        match existing {
+            Some(cap_id) => state.broker.set_egress_scope(&cap_id, &scope).map(|_| cap_id),
+            None => darude_platformd_lib::users::ensure_user_egress_root(
+                &state.broker,
+                &state.db,
+                &owner,
+            )
             .and_then(|root| {
-                state
-                    .broker
-                    .attenuate_egress_cap(&root, &body.instance_id, &scope, Some("shell"))
+                state.broker.attenuate_egress_cap(&root, &body.instance_id, &scope, Some("shell"))
             }),
-    };
+        };
     match result {
-        Ok(_) => json(
-            StatusCode::OK,
-            serde_json::json!({ "ok": true, "instanceId": body.instance_id }),
-        ),
+        Ok(_) => {
+            json(StatusCode::OK, serde_json::json!({ "ok": true, "instanceId": body.instance_id }))
+        }
         Err(e) => err(StatusCode::BAD_REQUEST, e.to_string()),
     }
 }
@@ -4368,10 +4409,14 @@ async fn route_share_link_create(
     // Same rule as direct shares: anyone with access can mint a link;
     // the token cap chains under the creator's own cap so revoking
     // their access kills the link and every redemption beneath it.
-    let access =
-        darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &instance_id)
-            .ok()
-            .flatten();
+    let access = darude_platformd_lib::owners::check_app_access_full(
+        &state.broker,
+        &state.db,
+        &user.id,
+        &instance_id,
+    )
+    .ok()
+    .flatten();
     if access.is_none() && !user.is_admin {
         return err(StatusCode::FORBIDDEN, "no access to instance");
     }
@@ -4413,20 +4458,36 @@ async fn route_shared_redeem(
     //   allow_signup=1    → bounce to /signup?token=...
     //   otherwise         → bounce to /login?next=/shared/<token>
     let user_opt = session_user(&state, &headers);
-    let (user, anon_session): (darude_platformd_lib::users::UserRow, Option<darude_platformd_lib::auth::SessionRow>) = match user_opt {
+    let (user, anon_session): (
+        darude_platformd_lib::users::UserRow,
+        Option<darude_platformd_lib::auth::SessionRow>,
+    ) = match user_opt {
         Some(u) => (u, None),
         None => {
-            let token_row = darude_platformd_lib::share_links::find_share_token(&state.broker, &token).ok().flatten();
+            let token_row =
+                darude_platformd_lib::share_links::find_share_token(&state.broker, &token)
+                    .ok()
+                    .flatten();
             if let Some(row) = &token_row {
+                // Validate BEFORE minting anything: a revoked, expired, or
+                // exhausted anonymous-enabled link used to create a user row,
+                // an objects row, a root cap, and a session on every hit —
+                // unauthenticated, unbounded — and only then refuse.
+                let status = darude_platformd_lib::share_links::status_for_token(Some(row));
+                if status != darude_platformd_lib::share_links::TokenStatus::Ok {
+                    return err(StatusCode::BAD_REQUEST, format!("share-link {}", status.as_str()));
+                }
                 if row.allow_anonymous {
                     let anon = match darude_platformd_lib::users::create_anonymous_user(&state.db) {
                         Ok(u) => u,
                         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
                     };
-                    let s = match darude_platformd_lib::auth::create_session(&state.db, &anon.id, None) {
-                        Ok(s) => s,
-                        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-                    };
+                    let s =
+                        match darude_platformd_lib::auth::create_session(&state.db, &anon.id, None)
+                        {
+                            Ok(s) => s,
+                            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+                        };
                     (anon, Some(s))
                 } else if row.allow_signup {
                     let target = format!("/signup?token={}", urlencoding::encode(&token));
@@ -4450,23 +4511,30 @@ async fn route_shared_redeem(
         }
     };
     // Validate + create the redeemer's child cap.
-    let outcome = match darude_platformd_lib::share_links::redeem_share_token(&state.broker, &token, &user.id) {
+    let outcome = match darude_platformd_lib::share_links::redeem_share_token(
+        &state.broker,
+        &token,
+        &user.id,
+    ) {
         Ok(o) => o,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     let (instance_id, _cap_id) = match outcome {
-        darude_platformd_lib::share_links::RedeemOutcome::Ok { instance_id, capability_id } => (instance_id, capability_id),
+        darude_platformd_lib::share_links::RedeemOutcome::Ok { instance_id, capability_id } => {
+            (instance_id, capability_id)
+        }
         darude_platformd_lib::share_links::RedeemOutcome::Refused(s) => {
             return err(StatusCode::BAD_REQUEST, format!("share-link {}", s.as_str()))
         }
     };
     // Look up the parent token cap's display_tag so we can thread it
     // into the handoff (X-Darude-Share-Tag).
-    let parent_tag: Option<String> = darude_platformd_lib::share_links::find_share_token(&state.broker, &token)
-        .ok()
-        .flatten()
-        .and_then(|t| state.broker.get_capability(&t.capability_id).ok().flatten())
-        .and_then(|c| c.display_tag);
+    let parent_tag: Option<String> =
+        darude_platformd_lib::share_links::find_share_token(&state.broker, &token)
+            .ok()
+            .flatten()
+            .and_then(|t| state.broker.get_capability(&t.capability_id).ok().flatten())
+            .and_then(|c| c.display_tag);
     let Some(snap) = state.snapshot.get(&instance_id) else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "instance not running");
     };
@@ -4510,10 +4578,11 @@ async fn route_signup_with_token(
     State(state): State<AppState>,
     Json(body): Json<SignupPayload>,
 ) -> Response {
-    let token_row = match darude_platformd_lib::share_links::find_share_token(&state.broker, &body.token) {
-        Ok(Some(r)) => r,
-        _ => return err(StatusCode::BAD_REQUEST, "share-link unknown"),
-    };
+    let token_row =
+        match darude_platformd_lib::share_links::find_share_token(&state.broker, &body.token) {
+            Ok(Some(r)) => r,
+            _ => return err(StatusCode::BAD_REQUEST, "share-link unknown"),
+        };
     if !token_row.allow_signup {
         return err(StatusCode::BAD_REQUEST, "signup not allowed for this link");
     }
@@ -4536,7 +4605,11 @@ async fn route_signup_with_token(
     // them an entry point to the grain that invited them.
     //
     // Redeem the share so the signup also lands on the SHARED grain.
-    let outcome = darude_platformd_lib::share_links::redeem_share_token(&state.broker, &body.token, &new_user.id);
+    let outcome = darude_platformd_lib::share_links::redeem_share_token(
+        &state.broker,
+        &body.token,
+        &new_user.id,
+    );
     let route_url = match outcome {
         Ok(darude_platformd_lib::share_links::RedeemOutcome::Ok { instance_id, .. }) => state
             .snapshot
@@ -4575,10 +4648,14 @@ async fn route_share_instance(
     // caller's own cap, so revoking the caller's access transitively
     // severs everything they shared onward. Admin without a cap row
     // shares unparented (a fresh root in the delegation tree).
-    let access =
-        darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &instance_id)
-            .ok()
-            .flatten();
+    let access = darude_platformd_lib::owners::check_app_access_full(
+        &state.broker,
+        &state.db,
+        &user.id,
+        &instance_id,
+    )
+    .ok()
+    .flatten();
     if access.is_none() && !user.is_admin {
         return err(StatusCode::FORBIDDEN, "no access to instance");
     }
@@ -4623,14 +4700,27 @@ async fn route_share_instance(
     let mut delivered = 0usize;
     let mut delivery_errors: Vec<String> = Vec::new();
     if target.is_agent() {
-        let bound = darude_platformd_lib::users::bound_grains_for_agent(&state.broker, &state.db, &target.id)
-            .unwrap_or_default();
+        let bound = darude_platformd_lib::users::bound_grains_for_agent(
+            &state.broker,
+            &state.db,
+            &target.id,
+        )
+        .unwrap_or_default();
         for (grain, _) in bound {
             if grain == instance_id {
                 continue;
             }
             let rights = delivery_rights_for(&state.db, &instance_id, &body.permissions);
-            match deliver_to_bound_grain(&state, &grain, &instance_id, Some(cap_id.clone()), &target.handle, rights).await {
+            match deliver_to_bound_grain(
+                &state,
+                &grain,
+                &instance_id,
+                Some(cap_id.clone()),
+                &target.handle,
+                rights,
+            )
+            .await
+            {
                 Ok(()) => delivered += 1,
                 Err(e) => delivery_errors.push(format!("{grain}: {e}")),
             }
@@ -4674,7 +4764,12 @@ async fn route_api_service_accounts_post(
         return err(StatusCode::FORBIDDEN, "anonymous users cannot create service accounts");
     }
     let display = body.display_name.clone().unwrap_or_else(|| body.handle.clone());
-    match darude_platformd_lib::users::create_service_account(&state.broker, &user.id, &body.handle, &display) {
+    match darude_platformd_lib::users::create_service_account(
+        &state.broker,
+        &user.id,
+        &body.handle,
+        &display,
+    ) {
         Ok(sa) => json(
             StatusCode::OK,
             serde_json::json!({ "ok": true, "serviceAccount": sanitize_user(&sa, None) }),
@@ -4698,9 +4793,8 @@ async fn route_api_service_accounts_get(
     let out: Vec<serde_json::Value> = rows
         .into_iter()
         .map(|(u, root_cap_id)| {
-            let owner_id = darude_platformd_lib::users::service_account_owner(&state.db, &u.id)
-                .ok()
-                .flatten();
+            let owner_id =
+                darude_platformd_lib::users::service_account_owner(&state.db, &u.id).ok().flatten();
             let bound: Vec<serde_json::Value> =
                 darude_platformd_lib::users::bound_grains_for_agent(&state.broker, &state.db, &u.id)
                     .unwrap_or_default()
@@ -4712,9 +4806,8 @@ async fn route_api_service_accounts_get(
             // Real avatar_updated_at, not None: agents can carry an
             // owner-uploaded avatar (route_api_service_account_avatar_put)
             // and the tab both gates the <img> and cache-busts on it.
-            let av = darude_platformd_lib::users::get_avatar_updated_at(&state.db, &u.id)
-                .ok()
-                .flatten();
+            let av =
+                darude_platformd_lib::users::get_avatar_updated_at(&state.db, &u.id).ok().flatten();
             let mut v = sanitize_user(&u, av);
             v["root_cap_id"] = serde_json::json!(root_cap_id);
             v["suspended"] = serde_json::json!(state.broker.is_severed(&root_cap_id));
@@ -4799,14 +4892,16 @@ fn share_parent_for(
         }
         _ => return Err((StatusCode::BAD_REQUEST, "no such agent".into())),
     };
-    let owner = darude_platformd_lib::users::service_account_owner(&state.db, &agent.id).ok().flatten();
+    let owner =
+        darude_platformd_lib::users::service_account_owner(&state.db, &agent.id).ok().flatten();
     if owner.as_deref() != Some(user.id.as_str()) && !user.is_admin {
         return Err((StatusCode::FORBIDDEN, "not your service account".into()));
     }
-    let held = darude_platformd_lib::users::agent_instance_shares(&state.broker, &state.db, &agent.id)
-        .unwrap_or_default()
-        .into_iter()
-        .find(|s| s.object_id == instance_id);
+    let held =
+        darude_platformd_lib::users::agent_instance_shares(&state.broker, &state.db, &agent.id)
+            .unwrap_or_default()
+            .into_iter()
+            .find(|s| s.object_id == instance_id);
     let Some(held) = held else {
         return Err((StatusCode::FORBIDDEN, "agent holds no capability on this instance".into()));
     };
@@ -4838,12 +4933,7 @@ fn delivery_rights_for(
     if declared.is_empty() {
         return None;
     }
-    Some(
-        declared
-            .into_iter()
-            .filter(|r| share_perms.iter().any(|p| p == r))
-            .collect(),
-    )
+    Some(declared.into_iter().filter(|r| share_perms.iter().any(|p| p == r)).collect())
 }
 
 /// Deliver a cap the agent holds to one of its bound grains via the
@@ -4904,9 +4994,14 @@ async fn route_api_service_account_bind(
         Err(resp) => return resp,
     };
     // The caller must hold the grain they're binding.
-    let access = darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.instance_id)
-        .ok()
-        .flatten();
+    let access = darude_platformd_lib::owners::check_app_access_full(
+        &state.broker,
+        &state.db,
+        &user.id,
+        &body.instance_id,
+    )
+    .ok()
+    .flatten();
     if access.is_none() && !user.is_admin {
         return err(StatusCode::FORBIDDEN, "no access to instance");
     }
@@ -4933,7 +5028,12 @@ async fn route_api_service_account_bind(
             "grain accepts no capabilities (no self.v1 require to pull stash grants, no `many:` requires slot) — it could never receive the agent's caps",
         );
     }
-    let cap_id = match darude_platformd_lib::users::bind_agent_grain(&state.broker, &state.db, &sa_id, &body.instance_id) {
+    let cap_id = match darude_platformd_lib::users::bind_agent_grain(
+        &state.broker,
+        &state.db,
+        &sa_id,
+        &body.instance_id,
+    ) {
         Ok(id) => id,
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
@@ -4941,14 +5041,25 @@ async fn route_api_service_account_bind(
     // share route covers future grants).
     let mut delivered = 0usize;
     let mut errors: Vec<String> = Vec::new();
-    if let Ok(shares) = darude_platformd_lib::users::agent_instance_shares(&state.broker, &state.db, &sa_id) {
+    if let Ok(shares) =
+        darude_platformd_lib::users::agent_instance_shares(&state.broker, &state.db, &sa_id)
+    {
         for s in shares {
             if s.object_id == body.instance_id {
                 continue;
             }
             let perms: Vec<String> = serde_json::from_str(&s.rights_json).unwrap_or_default();
             let rights = delivery_rights_for(&state.db, &s.object_id, &perms);
-            match deliver_to_bound_grain(&state, &body.instance_id, &s.object_id, Some(s.id.clone()), &target.handle, rights).await {
+            match deliver_to_bound_grain(
+                &state,
+                &body.instance_id,
+                &s.object_id,
+                Some(s.id.clone()),
+                &target.handle,
+                rights,
+            )
+            .await
+            {
                 Ok(()) => delivered += 1,
                 Err(e) => errors.push(format!("{}: {e}", s.object_id)),
             }
@@ -4972,7 +5083,12 @@ async fn route_api_service_account_unbind(
     if let Err(resp) = authorize_sa_action(&state, &user, &sa_id) {
         return resp;
     }
-    match darude_platformd_lib::users::unbind_agent_grain(&state.broker, &state.db, &sa_id, &body.instance_id) {
+    match darude_platformd_lib::users::unbind_agent_grain(
+        &state.broker,
+        &state.db,
+        &sa_id,
+        &body.instance_id,
+    ) {
         Ok(true) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
         Ok(false) => err(StatusCode::NOT_FOUND, "grain is not bound to this agent"),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -5008,10 +5124,9 @@ async fn route_api_instance_profile_get(
         return err(StatusCode::FORBIDDEN, "not the owner");
     }
     match state.broker.principal_profile(&instance_id) {
-        Ok((persona, notes)) => json(
-            StatusCode::OK,
-            serde_json::json!({ "persona": persona, "notes": notes }),
-        ),
+        Ok((persona, notes)) => {
+            json(StatusCode::OK, serde_json::json!({ "persona": persona, "notes": notes }))
+        }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
 }
@@ -5049,10 +5164,7 @@ async fn route_api_instance_profile_put(
 /// discovery walk, granted_edges. A user is a principal whose client
 /// happens to be the shell — this endpoint is that sentence as code.
 /// /api/capabilities remains the admin's raw-table view.
-async fn route_api_principal(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn route_api_principal(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
@@ -5101,10 +5213,7 @@ async fn route_api_principal(
     )
 }
 
-async fn route_api_capabilities(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-) -> Response {
+async fn route_api_capabilities(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
@@ -5262,11 +5371,7 @@ async fn route_api_audit(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    let limit: i64 = q
-        .get("limit")
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(200)
-        .min(1000);
+    let limit: i64 = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(200).min(1000);
     // Audit rows are buffered in the broker and flushed on a timer;
     // flush here so the log read is consistent with calls just made.
     if let Err(e) = state.broker.flush_audit() {
@@ -5329,8 +5434,7 @@ async fn route_sever_capability(
             // not just its future ones: push the best-effort
             // slotRevoked diff and evict so the next factory run sees
             // the broker's current truth.
-            if let (Some((holder, slot, label)), Some(tx)) = (bound, state.supervisor_tx.as_ref())
-            {
+            if let (Some((holder, slot, label)), Some(tx)) = (bound, state.supervisor_tx.as_ref()) {
                 let label = label.filter(|l| !l.is_empty()).unwrap_or_else(|| slot.clone());
                 let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::EvictSessions {
                     instance_id: holder,
@@ -5435,9 +5539,7 @@ fn build_handoff_url(
         return Err((StatusCode::FORBIDDEN, "no access"));
     };
     // Explicit override wins; otherwise inherit the grant's tag.
-    let tag = tag_override
-        .map(|s| s.to_string())
-        .or(grant.display_tag.clone());
+    let tag = tag_override.map(|s| s.to_string()).or(grant.display_tag.clone());
     let token = darude_platformd_lib::handoff::mint_handoff_token_tagged(
         &state.server_salt,
         user_id,
@@ -5469,10 +5571,8 @@ async fn route_grain_handoff(
     let Some(slug) = q.get("grain") else {
         return err(StatusCode::BAD_REQUEST, "missing grain");
     };
-    let next = q
-        .get("next")
-        .and_then(|s| sanitize_next_path(Some(s)))
-        .unwrap_or_else(|| "/".to_string());
+    let next =
+        q.get("next").and_then(|s| sanitize_next_path(Some(s))).unwrap_or_else(|| "/".to_string());
     match build_handoff_url(&state, &user.id, slug, q.get("tag").map(|s| s.as_str()), &next) {
         Ok(url) => json(StatusCode::OK, serde_json::json!({ "url": url })),
         Err((code, msg)) => err(code, msg),
@@ -5491,10 +5591,8 @@ async fn route_handoff_issue(
     let Some(slug) = q.get("grain") else {
         return err(StatusCode::BAD_REQUEST, "missing grain");
     };
-    let next = q
-        .get("next")
-        .and_then(|s| sanitize_next_path(Some(s)))
-        .unwrap_or_else(|| "/".to_string());
+    let next =
+        q.get("next").and_then(|s| sanitize_next_path(Some(s))).unwrap_or_else(|| "/".to_string());
     match build_handoff_url(&state, &user.id, slug, q.get("tag").map(|s| s.as_str()), &next) {
         Ok(url) => {
             // Browsers get an interstitial instead of a 302 chain. A PWA
@@ -5521,10 +5619,7 @@ async fn route_handoff_issue(
             if !wants_html {
                 return redirect(&url);
             }
-            let dest = format!(
-                "{}://{}.{}{}",
-                state.public_scheme, slug, state.public_host, next
-            );
+            let dest = format!("{}://{}.{}{}", state.public_scheme, slug, state.public_host, next);
             let page = format!(
                 concat!(
                     "<!doctype html><meta charset=\"utf-8\">",
@@ -5554,11 +5649,9 @@ async fn route_handoff_redeem(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let host = headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
-    let shell_hostname = state.public_host.split(':').next().unwrap_or("localhost").to_ascii_lowercase();
+    let host = headers.get("host").and_then(|v| v.to_str().ok()).unwrap_or("");
+    let shell_hostname =
+        state.public_host.split(':').next().unwrap_or("localhost").to_ascii_lowercase();
     let shell_hosts: Vec<&str> = vec![&shell_hostname, "localhost", "127.0.0.1"];
     let Some(slug) = darude_platformd_lib::grain::grain_slug_from_host(host, &shell_hosts) else {
         return err(StatusCode::BAD_REQUEST, "_handoff_redeem must hit a grain subdomain");
@@ -5575,7 +5668,9 @@ async fn route_handoff_redeem(
     let Some(token) = q.get("token") else {
         return err(StatusCode::BAD_REQUEST, "missing token");
     };
-    let Some(payload) = darude_platformd_lib::handoff::verify_handoff_token(&state.server_salt, token) else {
+    let Some(payload) =
+        darude_platformd_lib::handoff::verify_handoff_token(&state.server_salt, token)
+    else {
         return err(StatusCode::BAD_REQUEST, "invalid handoff token");
     };
     if payload.grain_id != entry.instance_id {
@@ -5594,14 +5689,12 @@ async fn route_handoff_redeem(
         cookie_val,
         grain_cookie_attrs(&state),
     );
-    let next = q
-        .get("next")
-        .and_then(|s| sanitize_next_path(Some(s)))
-        .unwrap_or_else(|| "/".to_string());
+    let next =
+        q.get("next").and_then(|s| sanitize_next_path(Some(s))).unwrap_or_else(|| "/".to_string());
     Response::builder()
         .status(StatusCode::FOUND)
         .header("set-cookie", set_cookie)
-        .header("location", next)
+        .header("location", header_or(&next, "/"))
         .body(Body::empty())
         .unwrap()
 }
@@ -5619,21 +5712,13 @@ async fn route_grain_subdomain(
     // avatar endpoint is the one exception — let it through to be served by
     // the platform below, once we've resolved which grain (and thus which
     // instance id) the request is for.
-    let avatar_seg = req
-        .uri()
-        .path()
-        .strip_prefix("/_darude/avatar/")
-        .map(|s| s.to_string());
+    let avatar_seg = req.uri().path().strip_prefix("/_darude/avatar/").map(|s| s.to_string());
     if req.uri().path().starts_with("/_darude/") && avatar_seg.is_none() {
         return err(StatusCode::NOT_FOUND, "not found");
     }
-    let host = req
-        .headers()
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let shell_hostname = state.public_host.split(':').next().unwrap_or("localhost").to_ascii_lowercase();
+    let host = req.headers().get("host").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let shell_hostname =
+        state.public_host.split(':').next().unwrap_or("localhost").to_ascii_lowercase();
     let shell_hosts: Vec<&str> = vec![&shell_hostname, "localhost", "127.0.0.1"];
     let Some(slug) = darude_platformd_lib::grain::grain_slug_from_host(&host, &shell_hosts) else {
         // Not a grain hostname → no route matches → 404.
@@ -5648,10 +5733,23 @@ async fn route_grain_subdomain(
         );
         return err(StatusCode::NOT_FOUND, "no such grain");
     };
-    // Avatar served by the platform — no grain cookie required (the opaque id
-    // is an unguessable per-instance capability), and the grain process never
-    // receives the request.
+    // Avatar served by the platform; the grain process never receives the
+    // request. It is keyed on the global user id or login handle (the old
+    // per-instance opaque id is gone), so it is gated on the same grain
+    // cookie as the page that embeds it: the browser sends that cookie
+    // with the <img> fetch. Without one, a neutral placeholder — the same
+    // bytes whether or not the id exists — so an unauthenticated probe of
+    // a grain host learns nothing about who has an account, and an
+    // uploaded avatar is never served to a stranger.
     if let Some(seg) = avatar_seg {
+        let cookies = parse_cookies(headers.get("cookie").and_then(|v| v.to_str().ok()));
+        let authed = cookies
+            .get(darude_platformd_lib::handoff::GRAIN_COOKIE_NAME)
+            .and_then(|c| darude_platformd_lib::handoff::verify_grain_cookie(&state.server_salt, c))
+            .is_some_and(|p| p.grain_id == entry.instance_id);
+        if !authed {
+            return avatar_placeholder_response(&seg);
+        }
         return serve_grain_avatar(&state, &entry.instance_id, &seg);
     }
     // Declared service-worker script: served as an anonymous GET, BEFORE
@@ -5719,14 +5817,21 @@ async fn route_grain_subdomain(
             .unwrap();
     };
     // Look up the user from the cookie's payload.
-    let Some(user) = darude_platformd_lib::users::get_user_by_id(&state.db, &payload.user_id).ok().flatten() else {
+    let Some(user) =
+        darude_platformd_lib::users::get_user_by_id(&state.db, &payload.user_id).ok().flatten()
+    else {
         return err(StatusCode::UNAUTHORIZED, "user gone");
     };
     // Re-verify access on every request — picks up post-sever
     // revocation even if the grain cookie is still alive.
-    let access = darude_platformd_lib::owners::check_app_access(&state.broker, &state.db, &user.id, &entry.instance_id)
-        .ok()
-        .flatten();
+    let access = darude_platformd_lib::owners::check_app_access(
+        &state.broker,
+        &state.db,
+        &user.id,
+        &entry.instance_id,
+    )
+    .ok()
+    .flatten();
     let Some(rights_json) = access else {
         // Drop the cookie + bounce back through handoff (which will
         // return 403 to the caller).
@@ -5772,10 +5877,7 @@ async fn route_grain_subdomain(
     let mut out_headers = forward_headers(req.headers());
     out_headers.insert("x-darude-user-id", header_or(&user.id, "0"));
     out_headers.insert("x-darude-username", header_or(&user.handle, "u"));
-    out_headers.insert(
-        "x-darude-display-name",
-        header_or(&user.display_name, "u"),
-    );
+    out_headers.insert("x-darude-display-name", header_or(&user.display_name, "u"));
     // Convert the broker's rights_json into the comma-joined header
     // form the grain reads. The owner cap carries the grain's owner
     // vocabulary (declared rights + `owner`), so an owner's header is
@@ -5864,24 +5966,31 @@ async fn route_by_host(
     req: Request<Body>,
     next: axum::middleware::Next,
 ) -> Response {
-    let host = req
-        .headers()
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let shell_hostname = state
-        .public_host
-        .split(':')
-        .next()
-        .unwrap_or("localhost")
-        .to_ascii_lowercase();
+    let host = req.headers().get("host").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
+    let shell_hostname =
+        state.public_host.split(':').next().unwrap_or("localhost").to_ascii_lowercase();
     let shell_hosts: Vec<&str> = vec![&shell_hostname, "localhost", "127.0.0.1"];
     let is_grain = match darude_platformd_lib::grain::grain_slug_from_host(&host, &shell_hosts) {
         Some(slug) => state.snapshot.lookup_route_host(&slug).is_some(),
         None => false,
     };
     if !is_grain {
+        // Shell-origin request. A state-changing one must come from the
+        // shell's own origin: grain hosts are `<slug>.<shell-host>`, which
+        // is SAME-SITE with the shell on a real domain, so SameSite=Lax on
+        // the session cookie does not stop a grain page from POSTing to
+        // /api/* with the user's session (a bodyless POST needs no
+        // preflight). Browsers always send Origin on cross-origin
+        // non-GET requests, and Sec-Fetch-Site on every request; a client
+        // sending neither (curl, the e2e scripts) is not a browser and
+        // carries no ambient session to ride.
+        if !req.method().is_safe() {
+            let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
+            let sfs = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok());
+            if !same_origin_request(&state.public_host, origin, sfs) {
+                return err(StatusCode::FORBIDDEN, "cross-origin request refused");
+            }
+        }
         return next.run(req).await;
     }
     let path = req.uri().path().to_string();
@@ -5891,18 +6000,10 @@ async fn route_by_host(
         let q: HashMap<String, String> = parts
             .uri
             .query()
-            .map(|s| {
-                url::form_urlencoded::parse(s.as_bytes())
-                    .into_owned()
-                    .collect()
-            })
+            .map(|s| url::form_urlencoded::parse(s.as_bytes()).into_owned().collect())
             .unwrap_or_default();
-        return route_handoff_redeem(
-            axum::extract::State(state),
-            headers,
-            axum::extract::Query(q),
-        )
-        .await;
+        return route_handoff_redeem(axum::extract::State(state), headers, axum::extract::Query(q))
+            .await;
     }
     let rebuilt = Request::from_parts(parts, body);
     route_grain_subdomain(axum::extract::State(state), headers, rebuilt).await
@@ -5961,17 +6062,25 @@ async fn route_api_powerbox_offer(
     // The user must hold a cap to both grains — anyone with access
     // (owner OR share-granted) can pass it on. check_app_access_full
     // walks owner rows + unrevoked share-grant chains.
-    let target_access =
-        darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.target)
-            .ok()
-            .flatten();
+    let target_access = darude_platformd_lib::owners::check_app_access_full(
+        &state.broker,
+        &state.db,
+        &user.id,
+        &body.target,
+    )
+    .ok()
+    .flatten();
     if target_access.is_none() && !user.is_admin {
         return err(StatusCode::FORBIDDEN, "no access to target grain");
     }
-    let source_access =
-        darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.source)
-            .ok()
-            .flatten();
+    let source_access = darude_platformd_lib::owners::check_app_access_full(
+        &state.broker,
+        &state.db,
+        &user.id,
+        &body.source,
+    )
+    .ok()
+    .flatten();
     if source_access.is_none() && !user.is_admin {
         return err(StatusCode::FORBIDDEN, "no access to source grain");
     }
@@ -5981,10 +6090,7 @@ async fn route_api_powerbox_offer(
     // introduction. None only for cap-less admin access.
     let parent_id = source_access.and_then(|g| g.cap_id);
     let Some(tx) = state.supervisor_tx.as_ref() else {
-        return err(
-            StatusCode::SERVICE_UNAVAILABLE,
-            "supervisor not running (test config)",
-        );
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running (test config)");
     };
     let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
     if tx
@@ -6085,7 +6191,9 @@ async fn route_api_powerbox_request_approve(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    let Some(req) = darude_platformd_lib::powerbox::get_request(&state.db, &request_id).ok().flatten() else {
+    let Some(req) =
+        darude_platformd_lib::powerbox::get_request(&state.db, &request_id).ok().flatten()
+    else {
         return err(StatusCode::NOT_FOUND, "no such request");
     };
     if req.status != "pending" {
@@ -6096,24 +6204,26 @@ async fn route_api_powerbox_request_approve(
     }
     // The decider must hold the source; the introduction chains under
     // that access. Same rule as the user-driven offer door.
-    let source_access =
-        darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &body.source)
-            .ok()
-            .flatten();
+    let source_access = darude_platformd_lib::owners::check_app_access_full(
+        &state.broker,
+        &state.db,
+        &user.id,
+        &body.source,
+    )
+    .ok()
+    .flatten();
     if source_access.is_none() && !user.is_admin {
         return err(StatusCode::FORBIDDEN, "no access to source grain");
     }
     // The source must actually provide what was asked for — checked
     // here for a clean 400 (offer_cap would fail later anyway).
-    let provides = darude_platformd_lib::rpc::offer::read_manifest_for_instance(&state.db, &body.source)
-        .ok()
-        .map(|m| m.grain.exports().contains(&req.interface))
-        .unwrap_or(false);
+    let provides =
+        darude_platformd_lib::rpc::offer::read_manifest_for_instance(&state.db, &body.source)
+            .ok()
+            .map(|m| m.grain.exports().contains(&req.interface))
+            .unwrap_or(false);
     if !provides {
-        return err(
-            StatusCode::BAD_REQUEST,
-            format!("source does not provide {}", req.interface),
-        );
+        return err(StatusCode::BAD_REQUEST, format!("source does not provide {}", req.interface));
     }
     let parent_id = source_access.and_then(|g| g.cap_id);
     let Some(tx) = state.supervisor_tx.as_ref() else {
@@ -6143,9 +6253,13 @@ async fn route_api_powerbox_request_approve(
         Ok(Err(msg)) => return err(StatusCode::BAD_REQUEST, &msg),
         Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "supervisor dropped"),
     }
-    if let Err(e) =
-        darude_platformd_lib::powerbox::resolve_request(&state.db, &request_id, true, Some(&body.source), &user.id)
-    {
+    if let Err(e) = darude_platformd_lib::powerbox::resolve_request(
+        &state.db,
+        &request_id,
+        true,
+        Some(&body.source),
+        &user.id,
+    ) {
         // The offer landed but the row race-resolved — surface it.
         return err(StatusCode::CONFLICT, format!("{e:#}"));
     }
@@ -6163,14 +6277,21 @@ async fn route_api_powerbox_request_deny(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    let Some(req) = darude_platformd_lib::powerbox::get_request(&state.db, &request_id).ok().flatten() else {
+    let Some(req) =
+        darude_platformd_lib::powerbox::get_request(&state.db, &request_id).ok().flatten()
+    else {
         return err(StatusCode::NOT_FOUND, "no such request");
     };
     if !user.is_admin && !darude_platformd_lib::powerbox::may_decide(&state.db, &user.id, &req) {
         return err(StatusCode::FORBIDDEN, "only the requesting grain's owner decides");
     }
-    if let Err(e) = darude_platformd_lib::powerbox::resolve_request(&state.db, &request_id, false, None, &user.id)
-    {
+    if let Err(e) = darude_platformd_lib::powerbox::resolve_request(
+        &state.db,
+        &request_id,
+        false,
+        None,
+        &user.id,
+    ) {
         return err(StatusCode::BAD_REQUEST, format!("{e:#}"));
     }
     state.events.send(darude_platformd_lib::events::BusEvent::Powerbox);
@@ -6184,21 +6305,23 @@ async fn route_api_grain_methods(State(state): State<AppState>, req: Request<Bod
     let Some(user) = session_user(&state, req.headers()) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    let grain_id = match req
-        .uri()
-        .path()
-        .strip_prefix("/api/grain/")
-        .and_then(|s| s.strip_suffix("/methods"))
-    {
-        Some(id) => id.to_string(),
-        None => return err(StatusCode::BAD_REQUEST, "bad path"),
-    };
+    let grain_id =
+        match req.uri().path().strip_prefix("/api/grain/").and_then(|s| s.strip_suffix("/methods"))
+        {
+            Some(id) => id.to_string(),
+            None => return err(StatusCode::BAD_REQUEST, "bad path"),
+        };
     // Drop `req` before any await so the handler future stays Send
     // (Request<Body> is held across the supervisor round-trip otherwise).
     drop(req);
-    let access = darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
-        .ok()
-        .flatten();
+    let access = darude_platformd_lib::owners::check_app_access_full(
+        &state.broker,
+        &state.db,
+        &user.id,
+        &grain_id,
+    )
+    .ok()
+    .flatten();
     if access.is_none() && !user.is_admin {
         return err(StatusCode::FORBIDDEN, "no access to grain");
     }
@@ -6275,10 +6398,14 @@ async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body
     let (grain_id, authority_cap_id, rights) = if let Some(cap_ref) = body.cap_ref {
         (cap_ref, None, Vec::new())
     } else {
-        let access =
-            darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &path_grain)
-                .ok()
-                .flatten();
+        let access = darude_platformd_lib::owners::check_app_access_full(
+            &state.broker,
+            &state.db,
+            &user.id,
+            &path_grain,
+        )
+        .ok()
+        .flatten();
         if access.is_none() && !user.is_admin {
             return err(StatusCode::FORBIDDEN, "no access to grain");
         }
@@ -6286,9 +6413,8 @@ async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body
         // returns. The cap_id (None for owners) anchors the audit/sever
         // caretaker.
         let authority_cap_id = access.as_ref().and_then(|a| a.cap_id.clone());
-        let rights: Vec<String> = access
-            .and_then(|a| serde_json::from_str(&a.rights_json).ok())
-            .unwrap_or_default();
+        let rights: Vec<String> =
+            access.and_then(|a| serde_json::from_str(&a.rights_json).ok()).unwrap_or_default();
         (path_grain, authority_cap_id, rights)
     };
 
@@ -6361,9 +6487,14 @@ async fn route_api_grain_schedule(State(state): State<AppState>, req: Request<Bo
         Some(id) => id.to_string(),
         None => return err(StatusCode::BAD_REQUEST, "bad path"),
     };
-    let access = darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
-        .ok()
-        .flatten();
+    let access = darude_platformd_lib::owners::check_app_access_full(
+        &state.broker,
+        &state.db,
+        &user.id,
+        &grain_id,
+    )
+    .ok()
+    .flatten();
     if access.is_none() && !user.is_admin {
         return err(StatusCode::FORBIDDEN, "no access to grain");
     }
@@ -6419,9 +6550,14 @@ async fn route_api_grain_schedules(State(state): State<AppState>, req: Request<B
         Some(id) => id.to_string(),
         None => return err(StatusCode::BAD_REQUEST, "bad path"),
     };
-    let access = darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
-        .ok()
-        .flatten();
+    let access = darude_platformd_lib::owners::check_app_access_full(
+        &state.broker,
+        &state.db,
+        &user.id,
+        &grain_id,
+    )
+    .ok()
+    .flatten();
     if access.is_none() && !user.is_admin {
         return err(StatusCode::FORBIDDEN, "no access to grain");
     }
@@ -6466,16 +6602,18 @@ async fn route_api_grain_schedule_cancel(
     }
     let grain_id = parts[0].to_string();
     let sched_id = parts[2].to_string();
-    let access = darude_platformd_lib::owners::check_app_access_full(&state.broker, &state.db, &user.id, &grain_id)
-        .ok()
-        .flatten();
+    let access = darude_platformd_lib::owners::check_app_access_full(
+        &state.broker,
+        &state.db,
+        &user.id,
+        &grain_id,
+    )
+    .ok()
+    .flatten();
     if access.is_none() && !user.is_admin {
         return err(StatusCode::FORBIDDEN, "no access to grain");
     }
-    match state
-        .broker
-        .delete_scheduled_trigger(&sched_id, Some(&grain_id))
-    {
+    match state.broker.delete_scheduled_trigger(&sched_id, Some(&grain_id)) {
         Ok(()) => Json(serde_json::json!({ "ok": true })).into_response(),
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -6562,32 +6700,17 @@ pub fn build_router(state: AppState) -> Router {
             get(route_api_instance_profile_get).put(route_api_instance_profile_put),
         )
         .route("/api/capabilities", get(route_api_capabilities))
-        .route(
-            "/api/capabilities/:cap_id/sever",
-            post(route_sever_capability),
-        )
+        .route("/api/capabilities/:cap_id/sever", post(route_sever_capability))
         .route("/api/audit", get(route_api_audit))
-        .route(
-            "/api/capabilities/:id/observer",
-            post(route_api_attach_observer),
-        )
+        .route("/api/capabilities/:id/observer", post(route_api_attach_observer))
         .route("/api/users", get(route_api_users_get).post(route_api_users_post))
         .route(
             "/api/service-accounts",
             get(route_api_service_accounts_get).post(route_api_service_accounts_post),
         )
-        .route(
-            "/api/service-accounts/:id/suspend",
-            post(route_api_service_account_suspend),
-        )
-        .route(
-            "/api/service-accounts/:id/bind",
-            post(route_api_service_account_bind),
-        )
-        .route(
-            "/api/service-accounts/:id/unbind",
-            post(route_api_service_account_unbind),
-        )
+        .route("/api/service-accounts/:id/suspend", post(route_api_service_account_suspend))
+        .route("/api/service-accounts/:id/bind", post(route_api_service_account_bind))
+        .route("/api/service-accounts/:id/unbind", post(route_api_service_account_unbind))
         .route(
             "/api/service-accounts/:id/avatar",
             axum::routing::put(route_api_service_account_avatar_put)
@@ -6616,34 +6739,13 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/apps/:package_id/launch", post(route_api_apps_launch))
         .route("/api/apps/:package_id/icon", get(route_api_app_icon))
         .route("/api/instances/:id/icon", get(route_api_instance_icon))
-        .route(
-            "/api/share-links",
-            get(route_api_share_links_get),
-        )
-        .route(
-            "/api/share-links/:token",
-            axum::routing::delete(route_api_share_links_delete),
-        )
-        .route(
-            "/api/instances/:instance_id/restart",
-            post(route_api_instance_restart),
-        )
-        .route(
-            "/api/instances/:instance_id/wake",
-            post(route_api_instance_wake),
-        )
-        .route(
-            "/api/instances/:instance_id/rename",
-            post(route_api_instance_rename),
-        )
-        .route(
-            "/api/instances/:instance_id/stop",
-            post(route_api_instance_stop),
-        )
-        .route(
-            "/api/instances/:instance_id",
-            axum::routing::delete(route_api_instance_delete),
-        )
+        .route("/api/share-links", get(route_api_share_links_get))
+        .route("/api/share-links/:token", axum::routing::delete(route_api_share_links_delete))
+        .route("/api/instances/:instance_id/restart", post(route_api_instance_restart))
+        .route("/api/instances/:instance_id/wake", post(route_api_instance_wake))
+        .route("/api/instances/:instance_id/rename", post(route_api_instance_rename))
+        .route("/api/instances/:instance_id/stop", post(route_api_instance_stop))
+        .route("/api/instances/:instance_id", axum::routing::delete(route_api_instance_delete))
         // Grain backup/restore (backup.rs): download the packed state
         // dir; upload one back into an existing grain.
         .route(
@@ -6679,19 +6781,13 @@ pub fn build_router(state: AppState) -> Router {
             "/api/powerbox/requests/:request_id/approve",
             post(route_api_powerbox_request_approve),
         )
-        .route(
-            "/api/powerbox/requests/:request_id/deny",
-            post(route_api_powerbox_request_deny),
-        )
+        .route("/api/powerbox/requests/:request_id/deny", post(route_api_powerbox_request_deny))
         // Console: introspect a grain's methods + invoke one live.
         .route("/api/grain/:id/methods", get(route_api_grain_methods))
         .route("/api/grain/:id/invoke", post(route_api_grain_invoke))
         .route("/api/grain/:id/schedule", post(route_api_grain_schedule))
         .route("/api/grain/:id/schedules", get(route_api_grain_schedules))
-        .route(
-            "/api/grain/:id/schedule/:sched_id/cancel",
-            post(route_api_grain_schedule_cancel),
-        )
+        .route("/api/grain/:id/schedule/:sched_id/cancel", post(route_api_grain_schedule_cancel))
         // Shell-side handoff issuer (issues a token redirecting to the
         // grain's /_handoff_redeem).
         .route("/api/grain-handoff", get(route_grain_handoff))
@@ -6706,18 +6802,13 @@ pub fn build_router(state: AppState) -> Router {
         // Catch-all: if Host matches a grain slug, do subdomain grain
         // dispatch; else 404.
         .fallback(route_grain_subdomain)
-        .layer(axum::middleware::from_fn_with_state(
-            state.clone(),
-            route_by_host,
-        ))
+        .layer(axum::middleware::from_fn_with_state(state.clone(), route_by_host))
         .with_state(state)
 }
 
 pub async fn serve(state: AppState, addr: SocketAddr) -> Result<()> {
     if let Some(tok) = ensure_setup_token(&state.db)? {
-        tracing::info!(
-            "platformd: no admin yet. Visit: http://{addr}/setup?token={tok}"
-        );
+        tracing::info!("platformd: no admin yet. Visit: http://{addr}/setup?token={tok}");
     }
     // Web Push: one shared context (VAPID key + HTTP client) for the
     // routes, and watchers that ping owners about pending powerbox
@@ -6725,8 +6816,14 @@ pub async fn serve(state: AppState, addr: SocketAddr) -> Result<()> {
     // ctx.vapid = None ⇒ push routes 503 and the watchers no-op, but
     // the shell still serves.
     let push_ctx = std::sync::Arc::new(darude_platformd_lib::push::PushCtx::init(&state));
-    tokio::task::spawn_local(darude_platformd_lib::push::watch_powerbox(state.clone(), push_ctx.clone()));
-    tokio::task::spawn_local(darude_platformd_lib::push::watch_egress(state.clone(), push_ctx.clone()));
+    tokio::task::spawn_local(darude_platformd_lib::push::watch_powerbox(
+        state.clone(),
+        push_ctx.clone(),
+    ));
+    tokio::task::spawn_local(darude_platformd_lib::push::watch_egress(
+        state.clone(),
+        push_ctx.clone(),
+    ));
     let app = build_router(state).layer(axum::Extension(push_ctx));
     let listener = tokio::net::TcpListener::bind(&addr).await?;
     tracing::info!("platformd: http listener {addr}");
@@ -6798,10 +6895,7 @@ mod tests {
         );
         // A header carrying only reserved cookies collapses to None so the
         // caller omits the header entirely.
-        assert_eq!(
-            sanitize_cookie_header("darude_session=abc; darude_grain=xyz"),
-            None
-        );
+        assert_eq!(sanitize_cookie_header("darude_session=abc; darude_grain=xyz"), None);
         // Prefix/suffix collisions are not stripped (exact name match only).
         assert_eq!(
             sanitize_cookie_header("darude_session_x=keep; xdarude_grain=keep"),
@@ -6836,10 +6930,7 @@ mod tests {
     #[test]
     fn forward_headers_drops_cookie_when_only_reserved() {
         let mut inbound = axum::http::HeaderMap::new();
-        inbound.insert(
-            axum::http::header::COOKIE,
-            "darude_grain=xyz".parse().unwrap(),
-        );
+        inbound.insert(axum::http::header::COOKIE, "darude_grain=xyz".parse().unwrap());
         let out = forward_headers(&inbound);
         assert!(out.get(axum::http::header::COOKIE).is_none());
     }
@@ -6850,6 +6941,61 @@ mod tests {
         // the fallback instead of panicking the request task.
         assert_eq!(header_or("user-42", "0").to_str().unwrap(), "user-42");
         assert_eq!(header_or("bad\nvalue", "0").to_str().unwrap(), "0");
+    }
+
+    #[test]
+    fn sanitize_next_path_keeps_only_same_origin_header_safe_paths() {
+        // Ordinary same-origin paths pass through (percent-encoded ones
+        // included: they are visible ASCII).
+        assert_eq!(sanitize_next_path(Some("/shell/")).as_deref(), Some("/shell/"));
+        assert_eq!(sanitize_next_path(Some("/a?b=c%20d#e")).as_deref(), Some("/a?b=c%20d#e"));
+        // Off-origin spellings are refused.
+        assert_eq!(sanitize_next_path(Some("https://evil.example/")), None);
+        assert_eq!(sanitize_next_path(Some("//evil.example/")), None);
+        assert_eq!(sanitize_next_path(Some("/\\evil.example/")), None);
+        assert_eq!(sanitize_next_path(Some("shell/")), None);
+        // Bytes illegal in a `location` header are refused rather than
+        // reaching a header builder that would panic the request task.
+        assert_eq!(sanitize_next_path(Some("/%0A")).as_deref(), Some("/%0A"));
+        assert_eq!(sanitize_next_path(Some("/\n")), None);
+        assert_eq!(sanitize_next_path(Some("/a\r\nSet-Cookie: x=y")), None);
+        assert_eq!(sanitize_next_path(Some("/a b")), None);
+        assert_eq!(sanitize_next_path(Some("/é")), None);
+        assert_eq!(sanitize_next_path(None), None);
+    }
+
+    #[test]
+    fn redirect_with_an_illegal_location_degrades_to_root() {
+        let r = redirect("/\nX-Injected: 1");
+        assert_eq!(r.status(), StatusCode::FOUND);
+        assert_eq!(r.headers().get("location").unwrap(), "/");
+    }
+
+    #[test]
+    fn same_origin_request_admits_the_shell_and_refuses_grains_and_strangers() {
+        let ok = |o: Option<&str>, s: Option<&str>| same_origin_request("darude.example.com", o, s);
+        // The shell's own origin, with the implicit https port.
+        assert!(ok(Some("https://darude.example.com"), None));
+        assert!(ok(Some("https://darude.example.com:443"), Some("same-origin")));
+        // A grain subdomain is same-SITE but not same-origin: refused.
+        assert!(!ok(Some("https://chat-abc.darude.example.com"), Some("same-site")));
+        // Cross-site, opaque, and wrong-port origins: refused.
+        assert!(!ok(Some("https://evil.example"), Some("cross-site")));
+        assert!(!ok(Some("null"), None));
+        assert!(!ok(Some("https://darude.example.com:8443"), None));
+        // No Origin: a non-browser (no Sec-Fetch-Site) or a user-initiated
+        // navigation passes; a browser reporting another site does not.
+        assert!(ok(None, None));
+        assert!(ok(None, Some("same-origin")));
+        assert!(ok(None, Some("none")));
+        assert!(!ok(None, Some("same-site")));
+        assert!(!ok(None, Some("cross-site")));
+        // Loopback dev: 127.0.0.1 and localhost are one origin, port-matched.
+        let dev = |o: &str| same_origin_request("localhost:7777", Some(o), None);
+        assert!(dev("http://localhost:7777"));
+        assert!(dev("http://127.0.0.1:7777"));
+        assert!(!dev("http://localhost:7778"));
+        assert!(!dev("http://chat-abc.localhost:7777"));
     }
 
     #[test]
@@ -6901,12 +7047,12 @@ mod tests {
         // Mock supervisor: reply Ok for "good", Err for anything else.
         tokio::spawn(async move {
             while let Some(cmd) = rx.recv().await {
-                if let darude_platformd_lib::state::SupervisorCmd::EnsureRunning { instance_id, respond } = cmd {
-                    let r = if instance_id == "good" {
-                        Ok(())
-                    } else {
-                        Err("boom".to_string())
-                    };
+                if let darude_platformd_lib::state::SupervisorCmd::EnsureRunning {
+                    instance_id,
+                    respond,
+                } = cmd
+                {
+                    let r = if instance_id == "good" { Ok(()) } else { Err("boom".to_string()) };
                     let _ = respond.send(r);
                 }
             }
@@ -6978,6 +7124,14 @@ mod tests {
         assert_eq!(v["instanceId"], "i-chat", "routed grain is primary");
         assert_eq!(v["routeUrl"], "http://chat-abc.localhost:7777/");
         assert_eq!(v["instances"].as_array().unwrap().len(), 3);
+        // An unrouted-only set falls back to the first grain.
+        let resp = launched_response(&launched[..2], "pkg", "http", "localhost:7777");
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        assert_eq!(v["instanceId"], "i-prov");
+        // An empty set is an error response, never a panic.
+        let resp = launched_response(&[], "pkg", "http", "localhost:7777");
+        assert_eq!(resp.status(), StatusCode::INTERNAL_SERVER_ERROR);
     }
 
     fn test_state() -> AppState {
@@ -6992,7 +7146,6 @@ mod tests {
             server_salt: "salt".into(),
             public_host: "localhost:7777".into(),
             public_scheme: "http".into(),
-            trust_proxy: false,
             supervisor_tx: None,
             events: Default::default(),
         })
@@ -7005,10 +7158,7 @@ mod tests {
         // Conflating them would make an empty box silently grant
         // everything, which is the wrong direction to be wrong in.
         assert_eq!(scope_from_payload(None), darude_broker::EgressScope::Any);
-        assert_eq!(
-            scope_from_payload(Some(vec![])),
-            darude_broker::EgressScope::Hosts(vec![])
-        );
+        assert_eq!(scope_from_payload(Some(vec![])), darude_broker::EgressScope::Hosts(vec![]));
         // Entries are normalized, and blanks dropped rather than becoming
         // an empty pattern that matches nothing useful.
         assert_eq!(
@@ -7024,16 +7174,24 @@ mod tests {
     #[test]
     fn egress_scope_edit_is_bounded_by_the_owners_root() {
         let st = test_state();
-        let alice =
-            darude_platformd_lib::users::create_user(&st.db, "alice", "Alice", "hunter2hunter2", false)
-                .unwrap();
+        let alice = darude_platformd_lib::users::create_user(
+            &st.db,
+            "alice",
+            "Alice",
+            "hunter2hunter2",
+            false,
+        )
+        .unwrap();
         darude_platformd_lib::owners::set_owner(&st.broker, "inst-1", &alice.id, &["owner".into()])
             .unwrap();
         let root =
             darude_platformd_lib::users::ensure_user_egress_root(&st.broker, &st.db, &alice.id)
                 .unwrap();
         st.broker
-            .set_egress_scope(&root, &darude_broker::EgressScope::Hosts(vec!["*.example.com".into()]))
+            .set_egress_scope(
+                &root,
+                &darude_broker::EgressScope::Hosts(vec!["*.example.com".into()]),
+            )
             .unwrap();
 
         // Granting a grain a host inside the ceiling works, and creates the
@@ -7055,7 +7213,10 @@ mod tests {
         // than they hold themselves.
         assert!(st
             .broker
-            .set_egress_scope(&cap, &darude_broker::EgressScope::Hosts(vec!["elsewhere.com".into()]))
+            .set_egress_scope(
+                &cap,
+                &darude_broker::EgressScope::Hosts(vec!["elsewhere.com".into()])
+            )
             .is_err());
     }
 
@@ -7073,8 +7234,22 @@ mod tests {
                 )
             })
             .unwrap();
-        let alice = darude_platformd_lib::users::create_user(&st.db, "alice", "Alice", "hunter2hunter2", false).unwrap();
-        let admin = darude_platformd_lib::users::create_user(&st.db, "boss", "Boss", "hunter2hunter2", true).unwrap();
+        let alice = darude_platformd_lib::users::create_user(
+            &st.db,
+            "alice",
+            "Alice",
+            "hunter2hunter2",
+            false,
+        )
+        .unwrap();
+        let admin = darude_platformd_lib::users::create_user(
+            &st.db,
+            "boss",
+            "Boss",
+            "hunter2hunter2",
+            true,
+        )
+        .unwrap();
         let mut anon = alice.clone();
         anon.is_anonymous = true;
 
@@ -7087,7 +7262,8 @@ mod tests {
         st.broker.set_launch_policy("pkg", "restricted").unwrap();
         assert!(check_launch_allowed(&st, &alice, "pkg").is_err());
         assert!(check_launch_allowed(&st, &admin, "pkg").is_ok());
-        let root = darude_platformd_lib::users::user_root_cap_id(&st.db, &alice.id).unwrap().unwrap();
+        let root =
+            darude_platformd_lib::users::user_root_cap_id(&st.db, &alice.id).unwrap().unwrap();
         st.broker.grant_launch(&alice.id, "pkg", &root).unwrap();
         assert!(check_launch_allowed(&st, &alice, "pkg").is_ok());
     }
@@ -7104,7 +7280,6 @@ mod tests {
             server_salt: "salt".into(),
             public_host: host.into(),
             public_scheme: scheme.into(),
-            trust_proxy: false,
             supervisor_tx: None,
             events: Default::default(),
         })
@@ -7128,14 +7303,13 @@ mod tests {
         // Partitioned it also rides service-worker script fetches (Chrome
         // withholds CHIPS cookies from those, which 302-bounced PWA grains'
         // SW registration into /_handoff).
+        // ...and Secure whenever the deploy is https: the grain cookie is a
+        // seven-day bearer.
         assert_eq!(
             grain_cookie_attrs(&state_for("https", "darude.example.com")),
-            "SameSite=Lax"
+            "SameSite=Lax; Secure"
         );
-        assert_eq!(
-            grain_cookie_attrs(&state_for("http", "darude.example.com")),
-            "SameSite=Lax"
-        );
+        assert_eq!(grain_cookie_attrs(&state_for("http", "darude.example.com")), "SameSite=Lax");
     }
 
     #[test]
@@ -7148,10 +7322,7 @@ mod tests {
         // re-stamp applies.
         let state = state_for("http", "localhost:7777");
         let resp = Response::builder()
-            .header(
-                "set-cookie",
-                "connect.sid=abc; Path=/; HttpOnly; SameSite=Lax",
-            )
+            .header("set-cookie", "connect.sid=abc; Path=/; HttpOnly; SameSite=Lax")
             .header("set-cookie", "io=xyz; Path=/; Secure")
             .header("content-type", "text/html")
             .body(Body::empty())
@@ -7186,22 +7357,15 @@ mod tests {
             .body(Body::empty())
             .unwrap();
         let out = rewrite_grain_set_cookies(resp, &state);
-        let c = out
-            .headers()
-            .get("set-cookie")
-            .unwrap()
-            .to_str()
-            .unwrap();
+        let c = out.headers().get("set-cookie").unwrap().to_str().unwrap();
         assert_eq!(c, "connect.sid=abc; Path=/; HttpOnly; SameSite=Lax");
     }
 
     #[test]
     fn grain_set_cookies_noop_without_cookies() {
         let state = state_for("https", "darude.example.com");
-        let resp = Response::builder()
-            .header("content-type", "text/html")
-            .body(Body::empty())
-            .unwrap();
+        let resp =
+            Response::builder().header("content-type", "text/html").body(Body::empty()).unwrap();
         let out = rewrite_grain_set_cookies(resp, &state);
         assert!(out.headers().get("set-cookie").is_none());
     }
@@ -7244,9 +7408,7 @@ mod tests {
             .method("POST")
             .uri("/login")
             .header("content-type", "application/json")
-            .body(Body::from(
-                serde_json::json!({"handle":"bob","password":"wrong"}).to_string(),
-            ))
+            .body(Body::from(serde_json::json!({"handle":"bob","password":"wrong"}).to_string()))
             .unwrap();
         let r = app.oneshot(req).await.unwrap();
         assert_eq!(r.status(), 401);
@@ -7286,10 +7448,7 @@ mod tests {
 
         // /api/me fails without it
         let app = build_router(state.clone());
-        let req = Request::builder()
-            .uri("/api/me")
-            .body(Body::empty())
-            .unwrap();
+        let req = Request::builder().uri("/api/me").body(Body::empty()).unwrap();
         let r = app.oneshot(req).await.unwrap();
         assert_eq!(r.status(), 401);
     }
@@ -7319,7 +7478,10 @@ mod tests {
     fn login_token(state: &AppState, handle: &str, _password: &str) -> String {
         let s = darude_platformd_lib::auth::create_session(
             &state.db,
-            &darude_platformd_lib::users::get_user_by_handle(&state.db, handle).unwrap().unwrap().id,
+            &darude_platformd_lib::users::get_user_by_handle(&state.db, handle)
+                .unwrap()
+                .unwrap()
+                .id,
             None,
         )
         .unwrap();
@@ -7424,10 +7586,7 @@ mod tests {
         // stale embed never shows a broken image.
         let resp = serve_grain_avatar(&state, "inst-xyz", "totally-unknown.webp");
         assert_eq!(resp.status(), 200);
-        assert_eq!(
-            resp.headers().get("content-type").unwrap(),
-            "image/svg+xml; charset=utf-8"
-        );
+        assert_eq!(resp.headers().get("content-type").unwrap(), "image/svg+xml; charset=utf-8");
 
         // The handle-keyed form (used by identity-bearing bridge apps like
         // forgejo) resolves by global login handle, independent of instance.
@@ -7531,7 +7690,7 @@ mod tests {
     fn delivery_rights_intersect_declared() {
         let st = test_state();
         stage_instance(&st, "pkg", "inst", FORGE_LIKE); // rights: [read, write]
-        // read-only share → read-only delivery.
+                                                        // read-only share → read-only delivery.
         assert_eq!(
             delivery_rights_for(&st.db, "inst", &["read".into()]),
             Some(vec!["read".into()])
@@ -7563,13 +7722,26 @@ mod tests {
     fn share_via_agent_chains_and_attenuates() {
         let st = test_state();
         stage_instance(&st, "pkg", "inst", FORGE_LIKE);
-        let alice =
-            darude_platformd_lib::users::create_user(&st.db, "alice", "Alice", "hunter2hunter2", false).unwrap();
-        let mallory =
-            darude_platformd_lib::users::create_user(&st.db, "mallory", "Mallory", "hunter2hunter2", false)
-                .unwrap();
-        let agent =
-            darude_platformd_lib::users::create_service_account(&st.broker, &alice.id, "coder", "Coder").unwrap();
+        let alice = darude_platformd_lib::users::create_user(
+            &st.db,
+            "alice",
+            "Alice",
+            "hunter2hunter2",
+            false,
+        )
+        .unwrap();
+        let mallory = darude_platformd_lib::users::create_user(
+            &st.db,
+            "mallory",
+            "Mallory",
+            "hunter2hunter2",
+            false,
+        )
+        .unwrap();
+        let agent = darude_platformd_lib::users::create_service_account(
+            &st.broker, &alice.id, "coder", "Coder",
+        )
+        .unwrap();
 
         // Default (no viaAgent): caller's parent + caller's handle.
         let (p, h) =
@@ -7633,7 +7805,8 @@ mod tests {
 
         let state = test_state();
         let user = create_user(&state.db, "carol", "C", "hunter2hunter2", false).unwrap();
-        let session = darude_platformd_lib::auth::create_session(&state.db, &user.id, None).unwrap();
+        let session =
+            darude_platformd_lib::auth::create_session(&state.db, &user.id, None).unwrap();
         let cookie = format!("{SESSION_COOKIE_NAME}={}", session.id);
 
         // PWA plumbing is unauthenticated and typed.
@@ -7674,8 +7847,7 @@ mod tests {
             client: reqwest::Client::new(),
             contact: "http://localhost:7777".into(),
         });
-        let with_push =
-            |s: AppState| build_router(s).layer(axum::Extension(ctx.clone()));
+        let with_push = |s: AppState| build_router(s).layer(axum::Extension(ctx.clone()));
 
         let r = with_push(state.clone())
             .oneshot(
@@ -7734,7 +7906,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
-        assert_eq!(darude_platformd_lib::push::subscriptions_for_user(&state.db, &user.id).unwrap().len(), 1);
+        assert_eq!(
+            darude_platformd_lib::push::subscriptions_for_user(&state.db, &user.id).unwrap().len(),
+            1
+        );
 
         let r = with_push(state.clone())
             .oneshot(
@@ -7752,7 +7927,9 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(r.status(), 200);
-        assert!(darude_platformd_lib::push::subscriptions_for_user(&state.db, &user.id).unwrap().is_empty());
+        assert!(darude_platformd_lib::push::subscriptions_for_user(&state.db, &user.id)
+            .unwrap()
+            .is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

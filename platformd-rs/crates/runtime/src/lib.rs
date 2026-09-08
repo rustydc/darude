@@ -64,21 +64,21 @@ pub use watch::now_millis;
 
 pub use darude_wire::accept_cap_capnp::accept_cap;
 pub use darude_wire::blob_capnp::blob;
-pub use darude_wire::code_exec_v1_capnp::code_exec_v1;
-pub use darude_wire::cap_v1_capnp::cap as cap_v1;
-pub use darude_wire::introspectable_capnp::opaque_cap;
-pub use darude_wire::change_listener_capnp::{change_listener, subscription};
-pub use darude_wire::text_writer_capnp::text_writer;
 pub use darude_wire::byte_writer_capnp::byte_writer;
+pub use darude_wire::cap_v1_capnp::cap as cap_v1;
+pub use darude_wire::change_listener_capnp::{change_listener, subscription};
+pub use darude_wire::code_exec_v1_capnp::code_exec_v1;
+pub use darude_wire::fs_v1_capnp::fs_v1;
+pub use darude_wire::introspectable_capnp::opaque_cap;
 pub use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
 pub use darude_wire::observer_v1_capnp::{exercise, observer};
-pub use darude_wire::subagent_capnp::{subagent_mgr, subagent_v1};
-pub use darude_wire::trigger_v1_capnp::trigger as trigger_iface;
-pub use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
-pub use darude_wire::web_search_v1_capnp::web_search_v1;
-pub use darude_wire::workspace_v1_capnp::workspace_v1;
-pub use darude_wire::fs_v1_capnp::fs_v1;
 /// The reflective self-discovery handle (`requires: self`), re-exported
 /// so a grain using only darude_runtime can take the binding — e.g. the
 /// pull-first watch re-arm (`WatchSet::rearm_from_self`).
 pub use darude_wire::self_v1_capnp::self_;
+pub use darude_wire::subagent_capnp::{subagent_mgr, subagent_v1};
+pub use darude_wire::text_writer_capnp::text_writer;
+pub use darude_wire::trigger_v1_capnp::trigger as trigger_iface;
+pub use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
+pub use darude_wire::web_search_v1_capnp::web_search_v1;
+pub use darude_wire::workspace_v1_capnp::workspace_v1;

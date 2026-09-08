@@ -87,7 +87,13 @@ impl Supervisor {
         let id2 = instance_id.to_string();
         tokio::task::spawn_local(async move {
             if let Err(e) = crate::rpc::grain_v2::serve_platform_sock(
-                sock, id2.clone(), pool, broker, resolver, on_ready, mk_principal,
+                sock,
+                id2.clone(),
+                pool,
+                broker,
+                resolver,
+                on_ready,
+                mk_principal,
             )
             .await
             {
@@ -154,11 +160,8 @@ impl Supervisor {
         let app_dir_rel = self.locate_app_dir(&row)?;
         let run_dir = self.data_dir.join("instances").join(&row.id).join("run");
         std::fs::create_dir_all(&run_dir)?;
-        let http_socket_path = if grain_has_http(&grain) {
-            Some(run_dir.join("http.sock"))
-        } else {
-            None
-        };
+        let http_socket_path =
+            if grain_has_http(&grain) { Some(run_dir.join("http.sock")) } else { None };
         if let Some(p) = &http_socket_path {
             let _ = std::fs::remove_file(p);
         }
@@ -243,8 +246,7 @@ impl Supervisor {
         let runtime = resolve(class);
         let state_dir_spec = PathBuf::from(&row.state_path);
         let run_dir_spec = run_dir.clone();
-        let (state_base, run_base) =
-            ("/darude/state".to_string(), "/darude/run".to_string());
+        let (state_base, run_base) = ("/darude/state".to_string(), "/darude/run".to_string());
         let mut env: Vec<(String, String)> = vec![
             ("DARUDE_STATE_DIR".into(), state_base.clone()),
             // The ephemeral (never-templated, never-cloned) side of the
@@ -263,10 +265,7 @@ impl Supervisor {
         // readiness. The surface itself is the signal; there is no
         // `abi:` knob.
         if grain_needs_rpc(&manifest.grain) {
-            env.push((
-                "DARUDE_PLATFORM_SOCKET".into(),
-                format!("{run_base}/platform.sock"),
-            ));
+            env.push(("DARUDE_PLATFORM_SOCKET".into(), format!("{run_base}/platform.sock")));
             self.ensure_platform_listener(&row.id, run_dir.join("platform.sock"), &grain);
         }
         // Inject the grain's public-facing host so apps can match
@@ -279,10 +278,7 @@ impl Supervisor {
         if let Some(host) = &row.route_host {
             let grain_host = format!("{}.{}", host, self.public_host);
             env.push(("DARUDE_GRAIN_HOST".into(), grain_host.clone()));
-            env.push((
-                "DARUDE_GRAIN_URL".into(),
-                format!("{}://{grain_host}", self.public_scheme),
-            ));
+            env.push(("DARUDE_GRAIN_URL".into(), format!("{}://{grain_host}", self.public_scheme)));
         }
         // Owner identity deliberately does NOT reach the grain's
         // environment. Grains are owner-agnostic: per-request identity
@@ -305,7 +301,9 @@ impl Supervisor {
         // there's nothing to leak by a name→IP mismatch.
         if proxied_egress {
             let proxy = format!("http://127.0.0.1:{EGRESS_PROXY_PORT}");
-            for k in ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"] {
+            for k in
+                ["HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy", "ALL_PROXY", "all_proxy"]
+            {
                 env.push((k.to_string(), proxy.clone()));
             }
             // Loopback never leaves the grain's netns, and grains do run
@@ -336,10 +334,8 @@ impl Supervisor {
         // absolute host path baked in.
         let workspace_str = self.workspace_root.to_string_lossy().into_owned();
         let raw_command = grain_command(&grain);
-        let mut command: Vec<String> = raw_command
-            .into_iter()
-            .map(|s| s.replace("{{workspace}}", &workspace_str))
-            .collect();
+        let mut command: Vec<String> =
+            raw_command.into_iter().map(|s| s.replace("{{workspace}}", &workspace_str)).collect();
 
         // Proxied-egress grains are launched under the egress bridge:
         // `darude-egress-bridge --listen 127.0.0.1:PORT --uds … -- <cmd>`.
@@ -551,30 +547,36 @@ impl Supervisor {
         let mut all_binds = volume_binds;
         all_binds.extend(fs_bridge_binds);
         let mut cmd = match runtime {
-            Runtime::Runsc => self.build_gvisor_command(
-                &row,
-                &command,
-                &env,
-                &run_dir_spec,
-                &state_dir_spec,
-                bridged,
-                grain.runtime.image(),
-                image_archive_abs.as_deref(),
-                &grain.caps,
-                &all_binds,
-            ).await?,
-            Runtime::Crun => self.build_crun_command(
-                &row,
-                &command,
-                &env,
-                &run_dir_spec,
-                &state_dir_spec,
-                bridged,
-                grain.runtime.image(),
-                image_archive_abs.as_deref(),
-                &grain.caps,
-                &all_binds,
-            ).await?,
+            Runtime::Runsc => {
+                self.build_gvisor_command(
+                    &row,
+                    &command,
+                    &env,
+                    &run_dir_spec,
+                    &state_dir_spec,
+                    bridged,
+                    grain.runtime.image(),
+                    image_archive_abs.as_deref(),
+                    &grain.caps,
+                    &all_binds,
+                )
+                .await?
+            }
+            Runtime::Crun => {
+                self.build_crun_command(
+                    &row,
+                    &command,
+                    &env,
+                    &run_dir_spec,
+                    &state_dir_spec,
+                    bridged,
+                    grain.runtime.image(),
+                    image_archive_abs.as_deref(),
+                    &grain.caps,
+                    &all_binds,
+                )
+                .await?
+            }
         };
         let spawn_what = match runtime {
             Runtime::Runsc => "spawn runsc",
@@ -633,8 +635,7 @@ impl Supervisor {
             let watch_pid = *state.pid.borrow();
             tokio::task::spawn_local(async move {
                 tokio::time::sleep(ready_deadline).await;
-                let current_pid =
-                    sup2.state.borrow().get(&id2).and_then(|s| *s.pid.borrow());
+                let current_pid = sup2.state.borrow().get(&id2).and_then(|s| *s.pid.borrow());
                 if current_pid != watch_pid || watch_pid.is_none() {
                     return;
                 }
@@ -685,8 +686,7 @@ impl Supervisor {
                 // owns the Stopped transition, and a newer launch owns the
                 // fresh watcher. Without this check a long-lived watcher
                 // could mark a NEW incarnation ready off the OLD sockets.
-                let current_pid =
-                    sup.state.borrow().get(&id).and_then(|s| *s.pid.borrow());
+                let current_pid = sup.state.borrow().get(&id).and_then(|s| *s.pid.borrow());
                 if current_pid != watch_pid || watch_pid.is_none() {
                     return;
                 }
@@ -814,16 +814,22 @@ impl Supervisor {
     /// mount (the app sees an empty path where it declared one — the
     /// fail-closed shape); a mount on a non-fs.v1 slot is a manifest
     /// smell we warn about and skip.
-    fn volume_binds(&self, instance_id: &str, grain: &crate::manifest::GrainConfig) -> Vec<OciBind> {
-        let grants =
-            match crate::volumes::live_volume_grants_for_instance(&self.broker, &self.db, instance_id)
-            {
-                Ok(g) => g,
-                Err(e) => {
-                    tracing::warn!(instance = %instance_id, error = %e, "volume grant lookup failed");
-                    return Vec::new();
-                }
-            };
+    fn volume_binds(
+        &self,
+        instance_id: &str,
+        grain: &crate::manifest::GrainConfig,
+    ) -> Vec<OciBind> {
+        let grants = match crate::volumes::live_volume_grants_for_instance(
+            &self.broker,
+            &self.db,
+            instance_id,
+        ) {
+            Ok(g) => g,
+            Err(e) => {
+                tracing::warn!(instance = %instance_id, error = %e, "volume grant lookup failed");
+                return Vec::new();
+            }
+        };
         let mut out = Vec::new();
         for (slot, req) in &grain.requires {
             let crate::manifest::Requirement::Interface { interface, mount: Some(mount), .. } = req
@@ -884,8 +890,7 @@ impl Supervisor {
             },
             _ => crate::rpc::session_pool::PrincipalKey::anonymous(),
         };
-        let starter: Rc<dyn InstanceStarter> =
-            Rc::new(SupervisorStarter { sup: self.clone() });
+        let starter: Rc<dyn InstanceStarter> = Rc::new(SupervisorStarter { sup: self.clone() });
         let provider = crate::rpc::lazy_provider::LazyProvider::direct(
             grant.provider_id.clone(),
             crate::volumes::FS_IFACE.to_string(),
@@ -968,12 +973,8 @@ impl Supervisor {
             // at the manifest's `mount:` path. Clear a stale one from a
             // prior boot first (the previous mount was already torn down
             // in that boot's reap).
-            let mountpoint = self
-                .data_dir
-                .join("instances")
-                .join(instance_id)
-                .join("fs-mounts")
-                .join(slot);
+            let mountpoint =
+                self.data_dir.join("instances").join(instance_id).join("fs-mounts").join(slot);
             let _ = std::fs::remove_dir_all(&mountpoint);
             // The mount's rw/ro mode follows the grant's mutate right,
             // exactly like a volume bind: a read-only grant mounts ro
@@ -982,10 +983,8 @@ impl Supervisor {
             // `write` is fs.v1/volume vocabulary; `control` is the mutate
             // right of a workspace-family provider (remote-host) serving
             // fs.v1 as a second face — accept either (docs/fs-caps.md).
-            let writable = g
-                .rights
-                .iter()
-                .any(|r| r == crate::volumes::RIGHT_WRITE || r == "control");
+            let writable =
+                g.rights.iter().any(|r| r == crate::volumes::RIGHT_WRITE || r == "control");
             match super::fs_bridge::mount(client, mountpoint.clone(), writable) {
                 Ok(handle) => {
                     tracing::info!(
@@ -1050,8 +1049,17 @@ impl Supervisor {
             .with_context(|| format!("instance {}: stage image rootfs task", row.id))?
             .with_context(|| format!("instance {}: stage image rootfs", row.id))?
         };
-        let mut spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, bridged, caps, volume_binds)
-            .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
+        let mut spec = gvisor_oci_spec_image(
+            rootfs,
+            command,
+            env,
+            run_dir,
+            state_dir,
+            bridged,
+            caps,
+            volume_binds,
+        )
+        .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
         let overlay =
             std::env::var("DARUDE_RUNSC_OVERLAY").unwrap_or_else(|_| "root:memory".into());
 
@@ -1081,23 +1089,12 @@ impl Supervisor {
         // there isn't, --ignore-cgroups so the launch degrades to limit-less
         // rather than hard-failing (legacy v1 hosts, rootless w/o delegation).
         // `DARUDE_RUNSC_IGNORE_CGROUPS` (1/0) forces either way.
-        let detected = cgroup2_enforceable(
-            std::path::Path::new("/sys/fs/cgroup"),
-            &std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(),
-        );
-        let (ignore_cgroups, cgroup_base) = match std::env::var("DARUDE_RUNSC_IGNORE_CGROUPS")
-            .ok()
-            .as_deref()
-        {
-            Some("1") | Some("true") => (true, None),
-            Some("0") | Some("false") => (false, detected),
-            _ => (detected.is_none(), detected),
-        };
+        let decision = cgroup_decision();
+        decision.warn_if_advisory(&row.id);
+        let ignore_cgroups = decision.ignore_cgroups();
         // See the crun path: app id, not the sandbox implementation.
         spec.hostname = Some(sanitize_hostname(&row.name));
-        spec.cgroups_path = cgroup_base
-            .filter(|_| !ignore_cgroups)
-            .map(|b| format!("{}/grain-{}", b.trim_end_matches('/'), row.id));
+        spec.cgroups_path = decision.grain_cgroup(&row.id);
         tracing::info!(
             instance = %row.id, %platform, rootless, ignore_cgroups,
             cgroups_path = ?spec.cgroups_path, "gvisor: runsc launch"
@@ -1121,7 +1118,11 @@ impl Supervisor {
             let gid = unsafe { libc::getegid() };
             let name = username_for_uid(uid);
             let (sub_uid_base, sub_uid_count) = resolve_subid_range(
-                "/etc/subuid", "DARUDE_SUBUID_BASE", "DARUDE_SUBUID_COUNT", uid, name.as_deref(),
+                "/etc/subuid",
+                "DARUDE_SUBUID_BASE",
+                "DARUDE_SUBUID_COUNT",
+                uid,
+                name.as_deref(),
             )
             .ok_or_else(|| {
                 anyhow!(
@@ -1133,11 +1134,21 @@ impl Supervisor {
                 )
             })?;
             let (sub_gid_base, sub_gid_count) = resolve_subid_range(
-                "/etc/subgid", "DARUDE_SUBGID_BASE", "DARUDE_SUBGID_COUNT", gid, name.as_deref(),
+                "/etc/subgid",
+                "DARUDE_SUBGID_BASE",
+                "DARUDE_SUBGID_COUNT",
+                gid,
+                name.as_deref(),
             )
             .unwrap_or((sub_uid_base, sub_uid_count));
             apply_range_userns(
-                &mut cfg, uid, gid, sub_uid_base, sub_uid_count, sub_gid_base, sub_gid_count,
+                &mut cfg,
+                uid,
+                gid,
+                sub_uid_base,
+                sub_uid_count,
+                sub_gid_base,
+                sub_gid_count,
             );
             // runsc honors the spec's range userns via newuidmap; the --rootless
             // flag would override it back to a single-uid map.
@@ -1149,7 +1160,8 @@ impl Supervisor {
         }
         std::fs::write(bundle.join("config.json"), serde_json::to_string_pretty(&cfg)?)?;
 
-        let global_flags = runsc_global_flags(&state_root, &platform, ignore_cgroups, flag_rootless, &overlay);
+        let global_flags =
+            runsc_global_flags(&state_root, &platform, ignore_cgroups, flag_rootless, &overlay);
         let cid = format!("grain-{}", row.id);
 
         // Record how to graceful-stop this grain via the OCI `kill` subcommand.
@@ -1175,11 +1187,7 @@ impl Supervisor {
         // and the grain enters a relaunch loop. A force-delete is a no-op when
         // there's nothing to remove, so run it unconditionally before launch.
         let mut reap = tokio::process::Command::new(&runsc);
-        reap.args(&global_flags)
-            .arg("delete")
-            .arg("--force")
-            .arg(&cid)
-            .env_clear();
+        reap.args(&global_flags).arg("delete").arg("--force").arg(&cid).env_clear();
         match reap.output().await {
             // Success means a stale container actually existed and was cleared.
             Ok(out) if out.status.success() => {
@@ -1200,9 +1208,7 @@ impl Supervisor {
 
         let mut c = tokio::process::Command::new(&runsc);
         c.args(global_flags);
-        c.arg("run")
-            .arg(format!("--bundle={}", bundle.display()))
-            .arg(&cid);
+        c.arg("run").arg(format!("--bundle={}", bundle.display())).arg(&cid);
         // runsc doesn't --clearenv the guest the way bwrap does; the guest's
         // env is exactly the OCI spec's process.env. Clear the host env on
         // the runsc process itself for hygiene — but keep PATH: when a grain
@@ -1283,35 +1289,38 @@ impl Supervisor {
         {
             let cached = cached.clone();
             let rootfs = rootfs.clone();
-            tokio::task::spawn_blocking(move || crate::state_templates::clone_dir(&cached, &rootfs))
-                .await
-                .with_context(|| format!("instance {}: clone image rootfs task", row.id))?
-                .with_context(|| format!("instance {}: clone image rootfs", row.id))?;
+            tokio::task::spawn_blocking(move || {
+                crate::state_templates::clone_dir(&cached, &rootfs)
+            })
+            .await
+            .with_context(|| format!("instance {}: clone image rootfs task", row.id))?
+            .with_context(|| format!("instance {}: clone image rootfs", row.id))?;
         }
 
-        let mut spec = gvisor_oci_spec_image(rootfs, command, env, run_dir, state_dir, bridged, caps, volume_binds)
-            .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
+        let mut spec = gvisor_oci_spec_image(
+            rootfs,
+            command,
+            env,
+            run_dir,
+            state_dir,
+            bridged,
+            caps,
+            volume_binds,
+        )
+        .map_err(|e| anyhow!("instance {}: {e}", row.id))?;
 
         // Resource caps: enforced only where crun can place a cgroup. Mirror the
         // runsc detection; without a writable delegated cgroup-v2 subtree, run
         // crun with its cgroup manager disabled (limit-less, like the bwrap
         // binary tier) rather than hard-failing.
-        let detected = cgroup2_enforceable(
-            std::path::Path::new("/sys/fs/cgroup"),
-            &std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(),
-        );
-        let enforce = match std::env::var("DARUDE_RUNSC_IGNORE_CGROUPS").ok().as_deref() {
-            Some("1") | Some("true") => None,
-            Some("0") | Some("false") => detected.clone(),
-            _ => detected.clone(),
-        };
+        let decision = cgroup_decision();
+        decision.warn_if_advisory(&row.id);
+        let enforce = decision.enforce_under.clone();
         // Hostname = the app id, so a shell prompt inside the grain reads
         // `root@workspace` instead of leaking the sandbox implementation
         // (`root@runsc`).
         spec.hostname = Some(sanitize_hostname(&row.name));
-        spec.cgroups_path = enforce
-            .as_ref()
-            .map(|b| format!("{}/grain-{}", b.trim_end_matches('/'), row.id));
+        spec.cgroups_path = decision.grain_cgroup(&row.id);
 
         // Rootless: when platformd is non-root, crun needs a user namespace +
         // single-uid map (container root → our uid) to create the other
@@ -1378,9 +1387,7 @@ impl Supervisor {
             // No enforceable cgroup → don't let crun try to create one.
             c.arg("--cgroup-manager=disabled");
         }
-        c.arg("run")
-            .arg(format!("--bundle={}", bundle.display()))
-            .arg(format!("grain-{}", row.id));
+        c.arg("run").arg(format!("--bundle={}", bundle.display())).arg(format!("grain-{}", row.id));
         // The grain's own env is the OCI spec's process.env; crun's *own*
         // process just needs enough to operate rootless (a writable runtime
         // dir + HOME for its state, PATH to find helpers). Clear the rest.
@@ -1421,10 +1428,8 @@ impl Supervisor {
         let pin = image.rsplit_once('@').map(|(_, d)| d);
         let images_dir = data_dir.join("runsc").join("images");
         let cache_for = |digest: &str| -> PathBuf {
-            let safe: String = digest
-                .chars()
-                .map(|c| if c.is_ascii_alphanumeric() { c } else { '-' })
-                .collect();
+            let safe: String =
+                digest.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '-' }).collect();
             images_dir.join(safe).join("rootfs")
         };
 
@@ -1576,7 +1581,11 @@ pub(super) fn gvisor_oci_spec_image(
     }
 
     let mut binds = vec![
-        OciBind { source: run_dir.to_path_buf(), destination: "/darude/run".into(), readonly: false },
+        OciBind {
+            source: run_dir.to_path_buf(),
+            destination: "/darude/run".into(),
+            readonly: false,
+        },
         OciBind {
             source: state_dir.to_path_buf(),
             destination: "/darude/state".into(),
@@ -1621,11 +1630,7 @@ pub(super) fn gvisor_oci_spec_image(
     ensure(&mut env, "XDG_CACHE_HOME", "/darude/state/cache");
     ensure(&mut env, "XDG_DATA_HOME", "/darude/state/data");
     ensure(&mut env, "XDG_CONFIG_HOME", "/darude/state/config");
-    ensure(
-        &mut env,
-        "PATH",
-        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
-    );
+    ensure(&mut env, "PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
 
     Ok(OciGrainSpec {
         hostname: None,
@@ -1639,12 +1644,17 @@ pub(super) fn gvisor_oci_spec_image(
         // Run from the grain's persistent state (also HOME); the image's own
         // WORKDIR isn't read yet.
         cwd: "/darude/state".into(),
-        limits: OciResourceLimits {
-            // Heavier than a binary grain: an image bundles a dev toolchain
-            // (compilers, language servers) that builds and runs code.
-            memory_bytes: Some(2 * 1024 * 1024 * 1024),
-            pids: Some(2048),
-            ..Default::default()
+        limits: {
+            let (cpu_quota_us, cpu_period_us) =
+                cpu_bandwidth(std::env::var("DARUDE_GRAIN_CPUS").ok().as_deref());
+            OciResourceLimits {
+                // Heavier than a binary grain: an image bundles a dev toolchain
+                // (compilers, language servers) that builds and runs code.
+                memory_bytes: Some(2 * 1024 * 1024 * 1024),
+                pids: Some(2048),
+                cpu_quota_us,
+                cpu_period_us,
+            }
         },
         cgroups_path: None,
         caps: caps.to_vec(),
@@ -1783,16 +1793,164 @@ pub(super) fn oci_copy_source(path: &std::path::Path) -> String {
 /// missing/malformed or carries no manifest.
 pub(super) fn read_oci_index_digest(layout_dir: &std::path::Path) -> Result<String> {
     let index = layout_dir.join("index.json");
-    let bytes = std::fs::read(&index)
-        .with_context(|| format!("read {}", index.display()))?;
-    let v: serde_json::Value = serde_json::from_slice(&bytes)
-        .with_context(|| format!("parse {}", index.display()))?;
+    let bytes = std::fs::read(&index).with_context(|| format!("read {}", index.display()))?;
+    let v: serde_json::Value =
+        serde_json::from_slice(&bytes).with_context(|| format!("parse {}", index.display()))?;
     v.get("manifests")
         .and_then(|m| m.get(0))
         .and_then(|m| m.get("digest"))
         .and_then(|d| d.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| anyhow!("no manifest digest in {}", index.display()))
+}
+
+/// CPU bandwidth for one grain from `DARUDE_GRAIN_CPUS` (a number of
+/// CPUs, fractional allowed; default 2; `0` means unlimited), as the
+/// OCI `(quota, period)` pair over a 100 ms period. Memory and pids
+/// already default to hard caps; without a CPU cap one grain spinning
+/// every core starves the platform process and every other grain on the
+/// box, which a hostile or merely runaway grain will do.
+pub(super) fn cpu_bandwidth(cpus: Option<&str>) -> (Option<i64>, Option<u64>) {
+    const PERIOD_US: u64 = 100_000;
+    let cpus = match cpus.map(str::trim) {
+        None | Some("") => 2.0,
+        Some(raw) => match raw.parse::<f64>() {
+            Ok(v) if v.is_finite() && v >= 0.0 => v,
+            _ => {
+                tracing::warn!("DARUDE_GRAIN_CPUS={raw:?} is not a CPU count; using 2");
+                2.0
+            }
+        },
+    };
+    if cpus == 0.0 {
+        return (None, None);
+    }
+    // At least 1 ms of quota, so a tiny fraction never rounds to "none".
+    let quota = ((cpus * PERIOD_US as f64).round() as i64).max(1_000);
+    (Some(quota), Some(PERIOD_US))
+}
+
+/// How this launch treats the OCI resource limits: enforced under a
+/// writable cgroup-v2 subtree, or advisory (written into the spec but
+/// binding nothing). Shared by the runsc and crun paths so both log the
+/// same way and honour `DARUDE_RUNSC_IGNORE_CGROUPS` identically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CgroupDecision {
+    /// The delegated subtree the grain's cgroup nests under; `None` means
+    /// the limits are advisory.
+    pub enforce_under: Option<String>,
+    /// What decided it: the operator's override, or the host probe.
+    pub source: CgroupSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CgroupSource {
+    /// `DARUDE_RUNSC_IGNORE_CGROUPS=1`: limits off by operator choice.
+    ForcedOff,
+    /// `DARUDE_RUNSC_IGNORE_CGROUPS=0`: enforce even if the probe found
+    /// nothing (the launch then fails at runsc/crun rather than silently
+    /// running unlimited).
+    ForcedOn,
+    /// Unset: whatever the probe found.
+    Probed,
+}
+
+impl CgroupDecision {
+    /// Whether runsc gets `--ignore-cgroups`. Only a probe that found
+    /// nothing (or an explicit off) ignores; forced-on never does, so a
+    /// host that cannot deliver the limits fails the launch loudly.
+    pub fn ignore_cgroups(&self) -> bool {
+        match self.source {
+            CgroupSource::ForcedOff => true,
+            CgroupSource::ForcedOn => false,
+            CgroupSource::Probed => self.enforce_under.is_none(),
+        }
+    }
+
+    /// The grain's own cgroup path under the delegated subtree, when enforcing.
+    pub fn grain_cgroup(&self, instance_id: &str) -> Option<String> {
+        self.enforce_under
+            .as_ref()
+            .filter(|_| !self.ignore_cgroups())
+            .map(|b| format!("{}/grain-{instance_id}", b.trim_end_matches('/')))
+    }
+
+    /// Fail loud, not silent: an operator reading the log must be able to
+    /// tell that a grain's memory/pid/CPU caps are not binding.
+    pub fn warn_if_advisory(&self, instance_id: &str) {
+        match (self.source, self.enforce_under.is_some()) {
+            (_, true) => {}
+            (CgroupSource::ForcedOff, false) => tracing::warn!(
+                instance = %instance_id,
+                "cgroup limits are ADVISORY for this grain: disabled by \
+                 DARUDE_RUNSC_IGNORE_CGROUPS=1 (memory/pid/CPU caps do not bind)"
+            ),
+            (CgroupSource::ForcedOn, false) => tracing::error!(
+                instance = %instance_id,
+                "DARUDE_RUNSC_IGNORE_CGROUPS=0 but no writable delegated cgroup-v2 \
+                 subtree was found; the launch will fail rather than run unlimited"
+            ),
+            (CgroupSource::Probed, false) => tracing::warn!(
+                instance = %instance_id,
+                "cgroup limits are ADVISORY for this grain: no writable delegated \
+                 cgroup-v2 subtree (run platformd under a systemd unit with \
+                 Delegate=yes, or as root on a cgroup-v2 host); memory/pid/CPU \
+                 caps do not bind"
+            ),
+        }
+    }
+}
+
+/// The decision for this host and environment. Pure over its inputs via
+/// `cgroup_decision_from`; this reads the real probe and env.
+pub fn cgroup_decision() -> CgroupDecision {
+    let detected = cgroup2_enforceable(
+        std::path::Path::new("/sys/fs/cgroup"),
+        &std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(),
+    );
+    cgroup_decision_from(detected, std::env::var("DARUDE_RUNSC_IGNORE_CGROUPS").ok().as_deref())
+}
+
+pub(super) fn cgroup_decision_from(
+    detected: Option<String>,
+    override_var: Option<&str>,
+) -> CgroupDecision {
+    match override_var {
+        Some("1") | Some("true") => {
+            CgroupDecision { enforce_under: None, source: CgroupSource::ForcedOff }
+        }
+        Some("0") | Some("false") => {
+            CgroupDecision { enforce_under: detected, source: CgroupSource::ForcedOn }
+        }
+        _ => CgroupDecision { enforce_under: detected, source: CgroupSource::Probed },
+    }
+}
+
+/// Boot-time version of `warn_if_advisory`: one line at startup saying
+/// whether grain resource limits will bind on this host at all, so the
+/// operator does not have to wait for the first launch to find out.
+pub fn log_cgroup_enforcement_at_boot() {
+    let d = cgroup_decision();
+    match (&d.enforce_under, d.source) {
+        (Some(base), _) => {
+            tracing::info!(cgroup_base = %base, "grain resource limits: enforced (cgroup v2)")
+        }
+        (None, CgroupSource::ForcedOff) => tracing::warn!(
+            "grain resource limits are ADVISORY: DARUDE_RUNSC_IGNORE_CGROUPS=1 (every \
+             grain's memory/pid/CPU caps are written but not enforced)"
+        ),
+        (None, CgroupSource::ForcedOn) => tracing::error!(
+            "DARUDE_RUNSC_IGNORE_CGROUPS=0 but no writable delegated cgroup-v2 subtree \
+             was found; every grain launch will fail until one is delegated"
+        ),
+        (None, CgroupSource::Probed) => tracing::warn!(
+            "grain resource limits are ADVISORY: no writable delegated cgroup-v2 subtree \
+             (run platformd under a systemd unit with Delegate=yes, or as root on a \
+             cgroup-v2 host). Every grain's memory/pid/CPU caps are written but not \
+             enforced. Set DARUDE_RUNSC_IGNORE_CGROUPS=1 to acknowledge, or =0 to \
+             refuse launches instead."
+        ),
+    }
 }
 
 /// Decide whether the gVisor tier can *enforce* the OCI resource limits, and
@@ -1812,15 +1970,26 @@ pub(super) fn sanitize_hostname(app_id: &str) -> String {
         .chars()
         .map(|c| {
             let c = c.to_ascii_lowercase();
-            if c.is_ascii_alphanumeric() { c } else { '-' }
+            if c.is_ascii_alphanumeric() {
+                c
+            } else {
+                '-'
+            }
         })
         .collect();
     out.truncate(63);
     let trimmed = out.trim_matches('-').to_string();
-    if trimmed.is_empty() { "grain".into() } else { trimmed }
+    if trimmed.is_empty() {
+        "grain".into()
+    } else {
+        trimmed
+    }
 }
 
-pub(super) fn cgroup2_enforceable(sysfs_cgroup: &std::path::Path, proc_self_cgroup: &str) -> Option<String> {
+pub(super) fn cgroup2_enforceable(
+    sysfs_cgroup: &std::path::Path,
+    proc_self_cgroup: &str,
+) -> Option<String> {
     use std::os::unix::ffi::OsStrExt;
     // A cgroup-v2 unified root carries cgroup.controllers; a v1/hybrid mount
     // (per-controller dirs) does not — we only target the unified hierarchy.
@@ -1868,8 +2037,12 @@ pub(super) fn cgroup2_enforceable(sysfs_cgroup: &std::path::Path, proc_self_cgro
 /// file (the shell's /api/instances/:id/log source). The old behavior
 /// — dumping every grain's output into platformd's combined stream —
 /// survives only at debug level, so the service log stays readable.
-pub(super) fn tail_lines<R>(stream: R, log: Rc<crate::grain_log::GrainLog>, tag: &'static str, prefix: String)
-where
+pub(super) fn tail_lines<R>(
+    stream: R,
+    log: Rc<crate::grain_log::GrainLog>,
+    tag: &'static str,
+    prefix: String,
+) where
     R: tokio::io::AsyncRead + Unpin + 'static,
 {
     use tokio::io::AsyncBufReadExt;

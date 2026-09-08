@@ -50,7 +50,8 @@ use hedgedoc_v1_capnp::hedgedoc_v1;
 // The self-contained CGR bytes the bridge ships as OpaqueCap.schema at
 // handshake, so the platform learns hedgedoc.v1 at runtime (persist + rehydrate)
 // without compiling it in.
-const HEDGEDOC_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/hedgedoc-v1.schema.bin"));
+const HEDGEDOC_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/hedgedoc-v1.schema.bin"));
 use futures::stream::{SplitSink, SplitStream};
 use futures::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -187,11 +188,7 @@ mod ot {
         /// Apply to a UTF-16 document, returning the new document.
         pub fn apply(&self, doc: &[u16]) -> Result<Vec<u16>> {
             if doc.len() as u64 != self.base_len {
-                bail!(
-                    "op base length {} != document length {}",
-                    self.base_len,
-                    doc.len()
-                );
+                bail!("op base length {} != document length {}", self.base_len, doc.len());
             }
             let mut out: Vec<u16> = Vec::with_capacity(self.target_len as usize);
             let mut idx = 0usize;
@@ -510,10 +507,9 @@ mod ot {
                     SyncState::AwaitingConfirm { outstanding: op.clone() },
                     Some((self.revision, op)),
                 ),
-                SyncState::AwaitingConfirm { outstanding } => (
-                    SyncState::AwaitingWithBuffer { outstanding, buffer: op },
-                    None,
-                ),
+                SyncState::AwaitingConfirm { outstanding } => {
+                    (SyncState::AwaitingWithBuffer { outstanding, buffer: op }, None)
+                }
                 SyncState::AwaitingWithBuffer { outstanding, buffer } => {
                     let buffer = buffer.compose(&op)?;
                     (SyncState::AwaitingWithBuffer { outstanding, buffer }, None)
@@ -599,10 +595,10 @@ mod sio {
     ///   - `Ok(None)` for frames we handle/ignore (open, connect, pong…),
     ///   - and signals an engine ping separately via `is_ping`.
     pub enum Frame {
-        EnginePing,        // "2" — must reply "3"
-        Event(Event),      // "42[...]"
-        Connect,           // "40..." socket.io CONNECT ack
-        Disconnect,        // "41" / engine close "1"
+        EnginePing,   // "2" — must reply "3"
+        Event(Event), // "42[...]"
+        Connect,      // "40..." socket.io CONNECT ack
+        Disconnect,   // "41" / engine close "1"
         Ignore,
     }
 
@@ -689,15 +685,13 @@ impl DocSession {
     /// loop. Returns once the session is ready to serve calls.
     async fn open(identity: String) -> Result<Rc<Self>> {
         let cookie = fetch_session_cookie().await.context("mint connect.sid")?;
-        let (sink, mut stream) = sio_connect(&cookie, &identity)
-            .await
-            .context("socket.io connect")?;
+        let (sink, mut stream) =
+            sio_connect(&cookie, &identity).await.context("socket.io connect")?;
         let sink = Rc::new(Mutex::new(sink));
 
         // Bootstrap: read frames until the initial `doc` lands.
-        let (doc, revision) = bootstrap_doc(&sink, &mut stream)
-            .await
-            .context("await initial doc")?;
+        let (doc, revision) =
+            bootstrap_doc(&sink, &mut stream).await.context("await initial doc")?;
         tracing::debug!(revision, len = doc.len(), "hedgedoc-bridge: doc loaded");
 
         let session = Rc::new(Self {
@@ -719,7 +713,8 @@ impl DocSession {
     }
 
     async fn emit_operation(&self, revision: u64, op: &TextOp) -> Result<()> {
-        let payload = sio::encode_event("operation", vec![json!(revision), op.to_json(), Value::Null]);
+        let payload =
+            sio::encode_event("operation", vec![json!(revision), op.to_json(), Value::Null]);
         self.sink.lock().await.send(Message::Text(payload)).await?;
         Ok(())
     }
@@ -727,10 +722,7 @@ impl DocSession {
     /// Build an op against the current mirror (via `build`), apply it
     /// locally, submit it, and await the ack. Returns the new document
     /// length (UTF-16 units).
-    async fn submit_edit(
-        self: &Rc<Self>,
-        build: impl FnOnce(&[u16]) -> TextOp,
-    ) -> Result<u64> {
+    async fn submit_edit(self: &Rc<Self>, build: impl FnOnce(&[u16]) -> TextOp) -> Result<u64> {
         let _guard = self.edit_lock.lock().await;
         let send = {
             let mut core = self.core.borrow_mut();
@@ -849,10 +841,7 @@ async fn wait_for(
 }
 
 /// Read frames until the initial `doc` event; seed the mirror from it.
-async fn bootstrap_doc(
-    sink: &Rc<Mutex<WsSink>>,
-    stream: &mut WsStream,
-) -> Result<(Vec<u16>, u64)> {
+async fn bootstrap_doc(sink: &Rc<Mutex<WsSink>>, stream: &mut WsStream) -> Result<(Vec<u16>, u64)> {
     let deadline = Instant::now() + CONNECT_TIMEOUT;
     loop {
         let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
@@ -1073,9 +1062,7 @@ impl hedgedoc_v1::Server for HedgedocCap {
                     let off = (offset as usize).min(doc.len());
                     let del = (length as usize).min(doc.len() - off);
                     let mut op = TextOp::new();
-                    op.retain(off as u32)
-                        .delete(del as u32)
-                        .retain((doc.len() - off - del) as u32);
+                    op.retain(off as u32).delete(del as u32).retain((doc.len() - off - del) as u32);
                     op
                 })
                 .await
@@ -1398,9 +1385,7 @@ fn main() -> Result<()> {
                     // Re-arm persisted watches: re-derive each saved
                     // token's durable Trigger via Self.restore (the
                     // pushed `restored` re-vend is retired).
-                    if let Some(sc) =
-                        ctx.requires.take::<darude_runtime::self_::Client>("self")
-                    {
+                    if let Some(sc) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
                         watches.rearm_from_self(&sc).await;
                     }
 
@@ -1542,7 +1527,8 @@ mod tests {
 
     #[test]
     fn encode_event_frame() {
-        let f = super::sio::encode_event("operation", vec![json!(3), json!([5, "hi"]), json!(null)]);
+        let f =
+            super::sio::encode_event("operation", vec![json!(3), json!([5, "hi"]), json!(null)]);
         assert_eq!(f, "42[\"operation\",3,[5,\"hi\"],null]");
     }
 

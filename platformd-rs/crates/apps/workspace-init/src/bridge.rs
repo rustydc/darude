@@ -37,8 +37,9 @@ const STDIN_FD: std::os::fd::RawFd = 0;
 /// code. Raw mode is held only for the duration of the session and restored
 /// before we return (so the caller can exit cleanly).
 pub fn run() -> Result<i32> {
-    let socket = std::env::var("WORKSPACE_LOCAL_SOCKET")
-        .map_err(|_| anyhow!("WORKSPACE_LOCAL_SOCKET not set (bridge must be launched by workspace-init)"))?;
+    let socket = std::env::var("WORKSPACE_LOCAL_SOCKET").map_err(|_| {
+        anyhow!("WORKSPACE_LOCAL_SOCKET not set (bridge must be launched by workspace-init)")
+    })?;
     // argv after the subcommand flag, if any; empty → manager's default shell.
     let argv: Vec<String> = std::env::args().skip(2).collect();
 

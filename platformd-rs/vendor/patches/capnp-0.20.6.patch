@@ -1,0 +1,989 @@
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp/src/any_pointer.rs b/capnp/src/any_pointer.rs
+--- a/capnp/src/any_pointer.rs
++++ b/capnp/src/any_pointer.rs
+@@ -77,6 +77,20 @@
+         Ok(FromClientHook::new(self.reader.get_capability()?))
+     }
+ 
++    /// Reads this pointer as a struct of the given runtime schema,
++    /// returning a dynamic reader. The receiving end of `init_dynamic`:
++    /// interpret a call's results against a schema only known at run
++    /// time.
++    pub fn get_dynamic(
++        &self,
++        schema: crate::schema::StructSchema,
++    ) -> Result<crate::dynamic_struct::Reader<'a>> {
++        Ok(crate::dynamic_struct::Reader::new(
++            self.reader.get_struct(None)?,
++            schema,
++        ))
++    }
++
+     //# Used by RPC system to implement pipelining. Applications
+     //# generally shouldn't use this directly.
+     #[cfg(feature = "alloc")]
+@@ -186,6 +200,35 @@
+             reader: self.builder.into_reader(),
+         }
+     }
++
++    /// Initializes this pointer as a struct of the given runtime schema,
++    /// returning a dynamic builder. The bridge from a schema only known
++    /// at run time (e.g. one parsed by `schema_loader::SchemaLoader`) to
++    /// the `dynamic_struct` API; pair with `capability::Client::new_call`
++    /// to fill the params of a call whose interface arrived at run time.
++    pub fn init_dynamic(
++        self,
++        schema: crate::schema::StructSchema,
++    ) -> crate::Result<crate::dynamic_struct::Builder<'a>> {
++        let size = crate::dynamic_struct::struct_size_from_schema(schema)?;
++        Ok(crate::dynamic_struct::Builder::new(
++            self.builder.init_struct(size),
++            schema,
++        ))
++    }
++
++    /// Like `init_dynamic`, but reuses an existing struct (or allocates a
++    /// default-sized one) rather than clearing first.
++    pub fn get_dynamic(
++        self,
++        schema: crate::schema::StructSchema,
++    ) -> crate::Result<crate::dynamic_struct::Builder<'a>> {
++        let size = crate::dynamic_struct::struct_size_from_schema(schema)?;
++        Ok(crate::dynamic_struct::Builder::new(
++            self.builder.get_struct(size, None)?,
++            schema,
++        ))
++    }
+ }
+ 
+ impl<'a> FromPointerBuilder<'a> for Builder<'a> {
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp/src/data_list.rs b/capnp/src/data_list.rs
+--- a/capnp/src/data_list.rs
++++ b/capnp/src/data_list.rs
+@@ -62,7 +62,7 @@
+         ListIter::new(self, l)
+     }
+ 
+-    pub fn reborrow(&self) -> Reader {
++    pub fn reborrow(&self) -> Reader<'_> {
+         Reader {
+             reader: self.reader,
+         }
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp/src/dynamic_list.rs b/capnp/src/dynamic_list.rs
+--- a/capnp/src/dynamic_list.rs
++++ b/capnp/src/dynamic_list.rs
+@@ -124,6 +124,25 @@
+     pub fn iter(self) -> ListIter<Reader<'a>, Result<dynamic_value::Reader<'a>>> {
+         ListIter::new(self, self.len())
+     }
++
++    /// Reads the capability element at `index` of a `List(Capability)`,
++    /// returning the underlying client hook. The dynamic `get` above only
++    /// yields a unit `Capability` marker (a cap-list's element type carries
++    /// no per-element interface in the schema), so a caller that needs the
++    /// live cap — the membrane re-wrapping a `List(Capability)` that crosses
++    /// it — uses this. Errors with `TypeMismatch` if the element type isn't
++    /// a capability. (Darude addition.)
++    #[cfg(feature = "alloc")]
++    pub fn get_capability(
++        &self,
++        index: u32,
++    ) -> Result<alloc::boxed::Box<dyn crate::private::capability::ClientHook>> {
++        assert!(index < self.reader.len());
++        match self.element_type.which() {
++            TypeVariant::Capability => self.reader.get_pointer_element(index).get_capability(),
++            _ => Err(Error::from_kind(ErrorKind::TypeMismatch)),
++        }
++    }
+ }
+ 
+ impl<'a> IndexMove<u32, Result<dynamic_value::Reader<'a>>> for Reader<'a> {
+@@ -347,6 +366,51 @@
+         }
+     }
+ 
++    /// Reads the capability element at `index` of a `List(Capability)`,
++    /// returning the underlying client hook. Mirrors `Reader::get_capability`
++    /// for the mutable side. Errors with `TypeMismatch` if the element type
++    /// isn't a capability. (Darude addition.)
++    #[cfg(feature = "alloc")]
++    pub fn get_capability(
++        &mut self,
++        index: u32,
++    ) -> Result<alloc::boxed::Box<dyn crate::private::capability::ClientHook>> {
++        assert!(index < self.builder.len());
++        match self.element_type.which() {
++            TypeVariant::Capability => self
++                .builder
++                .reborrow()
++                .get_pointer_element(index)
++                .get_capability(),
++            _ => Err(Error::from_kind(ErrorKind::TypeMismatch)),
++        }
++    }
++
++    /// Writes a capability into the element at `index` of a
++    /// `List(Capability)`. The dynamic `set` above refuses capability
++    /// elements (`ListCapabilityNotSupported`); this is the cap-aware
++    /// counterpart the membrane uses to put a re-wrapped child caretaker
++    /// back into a cap list. Errors with `TypeMismatch` if the element type
++    /// isn't a capability. (Darude addition.)
++    #[cfg(feature = "alloc")]
++    pub fn set_capability(
++        &mut self,
++        index: u32,
++        cap: alloc::boxed::Box<dyn crate::private::capability::ClientHook>,
++    ) -> Result<()> {
++        assert!(index < self.builder.len());
++        match self.element_type.which() {
++            TypeVariant::Capability => {
++                self.builder
++                    .reborrow()
++                    .get_pointer_element(index)
++                    .set_capability(cap);
++                Ok(())
++            }
++            _ => Err(Error::from_kind(ErrorKind::TypeMismatch)),
++        }
++    }
++
+     pub fn init(self, index: u32, size: u32) -> Result<dynamic_value::Builder<'a>> {
+         assert!(index < self.builder.len());
+         match self.element_type.which() {
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp/src/dynamic_struct.rs b/capnp/src/dynamic_struct.rs
+--- a/capnp/src/dynamic_struct.rs
++++ b/capnp/src/dynamic_struct.rs
+@@ -181,6 +181,33 @@
+         self.get(self.schema.get_field_by_name(field_name)?)
+     }
+ 
++    /// Reads a capability-typed field as its underlying client hook.
++    ///
++    /// The dynamic-value API can't carry a live capability — `get`
++    /// yields an opaque placeholder for `Capability` fields. Callers
++    /// that need the actual cap (the OpaqueCap agent dispatch reading a
++    /// cap out of a result struct) use this to pull the hook out
++    /// directly. `field` must be a capability-typed slot.
++    #[cfg(feature = "alloc")]
++    pub fn get_capability(
++        &self,
++        field: Field,
++    ) -> Result<alloc::boxed::Box<dyn crate::private::capability::ClientHook>> {
++        assert!(core::ptr::eq(
++            self.schema.raw.generic,
++            field.parent.raw.generic
++        ));
++        match field.get_proto().which()? {
++            field::Slot(slot) => self
++                .reader
++                .get_pointer_field(slot.get_offset() as usize)
++                .get_capability(),
++            field::Group(_) => Err(Error::failed(
++                "capability field cannot be a group".into(),
++            )),
++        }
++    }
++
+     /// If this struct has union fields, returns the one that is currently active.
+     /// Otherwise, returns None.
+     pub fn which(&self) -> Result<Option<Field>> {
+@@ -431,6 +458,38 @@
+         self.get(field)
+     }
+ 
++    /// Sets a capability-typed field from a client hook.
++    ///
++    /// The dynamic-value `set` path rejects capabilities
++    /// (`SettingDynamicCapabilitiesIsUnsupported`) because the
++    /// placeholder it would receive carries no hook. Callers building a
++    /// method's parameter struct dynamically (the OpaqueCap agent
++    /// dispatch binding a cap-ref back to a real cap) use this instead.
++    /// `field` must be a capability-typed slot.
++    #[cfg(feature = "alloc")]
++    pub fn set_capability(
++        &mut self,
++        field: Field,
++        cap: alloc::boxed::Box<dyn crate::private::capability::ClientHook>,
++    ) -> Result<()> {
++        assert!(core::ptr::eq(
++            self.schema.raw.generic,
++            field.parent.raw.generic
++        ));
++        match field.get_proto().which()? {
++            field::Slot(slot) => {
++                self.builder
++                    .reborrow()
++                    .get_pointer_field(slot.get_offset() as usize)
++                    .set_capability(cap);
++                Ok(())
++            }
++            field::Group(_) => Err(Error::failed(
++                "capability field cannot be a group".into(),
++            )),
++        }
++    }
++
+     pub fn which(&self) -> Result<Option<Field>> {
+         let node::Struct(st) = self.schema.get_proto().which()? else {
+             return Err(Error::from_kind(ErrorKind::NotAStruct));
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp/src/lib.rs b/capnp/src/lib.rs
+--- a/capnp/src/lib.rs
++++ b/capnp/src/lib.rs
+@@ -56,6 +56,10 @@
+ pub mod private;
+ pub mod raw;
+ pub mod schema;
++/// Runtime schema loading (the analogue of C++ `capnp::SchemaLoader`).
++/// Requires `std` for its process-global resolver table.
++#[cfg(feature = "std")]
++pub mod schema_loader;
+ pub mod serialize;
+ pub mod serialize_packed;
+ pub(crate) mod stringify;
+@@ -612,7 +616,7 @@
+     fn description(&self) -> &str {
+         &self.extra
+     }
+-    fn cause(&self) -> Option<&dyn (::std::error::Error)> {
++    fn cause(&self) -> Option<&dyn ::std::error::Error> {
+         None
+     }
+ }
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp/src/message.rs b/capnp/src/message.rs
+--- a/capnp/src/message.rs
++++ b/capnp/src/message.rs
+@@ -520,7 +520,7 @@
+         Ok(())
+     }
+ 
+-    pub fn get_segments_for_output(&self) -> OutputSegments {
++    pub fn get_segments_for_output(&self) -> OutputSegments<'_> {
+         self.arena.get_segments_for_output()
+     }
+ 
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp/src/private/arena.rs b/capnp/src/private/arena.rs
+--- a/capnp/src/private/arena.rs
++++ b/capnp/src/private/arena.rs
+@@ -274,7 +274,7 @@
+         self.inner.allocate_segment(minimum_size)
+     }
+ 
+-    pub fn get_segments_for_output(&self) -> OutputSegments {
++    pub fn get_segments_for_output(&self) -> OutputSegments<'_> {
+         let reff = &self.inner;
+         if reff.segments.len() == 1 {
+             let seg = &reff.segments[0];
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp/src/private/capability.rs b/capnp/src/private/capability.rs
+--- a/capnp/src/private/capability.rs
++++ b/capnp/src/private/capability.rs
+@@ -83,6 +83,24 @@
+ 
+     /// Repeatedly calls whenMoreResolved() until it returns nullptr.
+     fn when_resolved(&self) -> Promise<(), crate::Error>;
++
++    /// Darude membrane extension. If this hook is a broker caretaker,
++    /// returns its capability id; otherwise `None`. The platform uses
++    /// this to recognize a cap that is already inside the membrane so it
++    /// doesn't double-wrap it when forwarding. Defaulted to `None` so no
++    /// other `ClientHook` impl needs to care.
++    fn darude_caretaker_id(&self) -> Option<alloc::string::String> {
++        None
++    }
++
++    /// Darude membrane extension, sibling of `darude_caretaker_id`: a
++    /// caretaker hook returns itself as `Any` so the platform can
++    /// recover its concrete type when a branded cap crosses another
++    /// caretaker (the delegation-row mint in generic_caretaker.rs).
++    /// Defaulted to `None` so no other `ClientHook` impl needs to care.
++    fn darude_as_any(&self) -> Option<&dyn core::any::Any> {
++        None
++    }
+ }
+ 
+ impl Clone for alloc::boxed::Box<dyn ClientHook> {
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp/src/private/layout.rs b/capnp/src/private/layout.rs
+--- a/capnp/src/private/layout.rs
++++ b/capnp/src/private/layout.rs
+@@ -594,7 +594,19 @@
+     ) {
+         match (*tag).kind() {
+             WirePointerKind::Other => {
+-                panic!("Don't know how to handle OTHER")
++                // A capability pointer carries no inline object data: the live
++                // `ClientHook` lives in the message's cap table, not in the
++                // segment. There is nothing to zero in the segment here, and the
++                // wire pointer itself is overwritten by the caller. Releasing the
++                // cap-table slot requires the `CapTableBuilder`, which this
++                // arena-only helper does not have; callers that hold it (e.g.
++                // `PointerBuilder::clear`) drop the cap before recursing. Any slot
++                // not dropped there is simply unreferenced and released when the
++                // message is dropped. Upstream capnp panics here; we tolerate it
++                // so that re-initializing a field that holds a capability works.
++                if !(*tag).is_capability() {
++                    panic!("Don't know how to handle OTHER")
++                }
+             }
+             WirePointerKind::Struct => {
+                 let pointer_section: *mut WirePointer = ptr
+@@ -1978,8 +1990,19 @@
+         reff: *mut WirePointer,
+         cap: alloc::boxed::Box<dyn ClientHook>,
+     ) {
+-        // TODO if ref is not null, zero object.
+         unsafe {
++            // If the slot already holds a capability, release its cap-table
++            // entry before overwriting. Otherwise the previous cap is left
++            // orphaned in the table (no pointer references it, but it's still
++            // present), and serialization — which walks the whole cap table —
++            // would export it. This mirrors `PointerBuilder::clear`, which
++            // drops the cap for the same reason. Without it, re-`set`-ting a
++            // capability field (e.g. a membrane re-wrapping a copied cap in
++            // place) silently leaks the original.
++            #[cfg(feature = "alloc")]
++            if (*reff).is_capability() {
++                cap_table.drop_cap((*reff).cap_index() as usize);
++            }
+             (*reff).set_cap(cap_table.inject_cap(cap) as u32);
+         }
+     }
+@@ -3345,6 +3368,13 @@
+ 
+     pub fn clear(&mut self) {
+         unsafe {
++            // If this slot directly holds a capability, release its cap-table
++            // entry before zeroing — `zero_object` cannot reach the cap table.
++            #[cfg(feature = "alloc")]
++            if (*self.pointer).is_capability() {
++                self.cap_table
++                    .drop_cap((*self.pointer).cap_index() as usize);
++            }
+             wire_helpers::zero_object(self.arena, self.segment_id, self.pointer);
+             ptr::write_bytes(self.pointer, 0, 1);
+         }
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp/src/schema.rs b/capnp/src/schema.rs
+--- a/capnp/src/schema.rs
++++ b/capnp/src/schema.rs
+@@ -141,6 +141,21 @@
+     }
+ 
+     pub fn get_type(&self) -> introspect::Type {
++        // Runtime-loaded structs (see `schema_loader`) resolve field
++        // types through a process-global table keyed by the struct's
++        // `&'static RawStructSchema` pointer, because a bare
++        // `fn(u16) -> Type` cannot close over runtime data. Generated
++        // schemas miss the table and fall through to their static
++        // function pointer; the lookup is gated on an atomic so it costs
++        // nothing until a loader is actually used.
++        #[cfg(feature = "std")]
++        {
++            if let Some(t) =
++                crate::schema_loader::runtime_field_type(self.parent.raw.generic, self.index)
++            {
++                return t;
++            }
++        }
+         (self.parent.raw.field_types)(self.index)
+     }
+ 
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp/src/schema_loader.rs b/capnp/src/schema_loader.rs
+--- a/capnp/src/schema_loader.rs
++++ b/capnp/src/schema_loader.rs
+@@ -0,0 +1,532 @@
++//! Runtime schema loading — the Rust analogue of C++ `capnp::SchemaLoader`.
++//!
++//! The generated-code path bakes a `RawStructSchema` (encoded node +
++//! member-index tables) and a `field_types: fn(u16) -> Type` function
++//! pointer into static memory for every struct. That works for schemas
++//! known at compile time, but a process that receives a `schema.capnp`
++//! `CodeGeneratorRequest` (or bare `Node`s) over the wire — e.g. the
++//! `OpaqueCap` introspection protocol — has no such statics.
++//!
++//! `SchemaLoader` builds the same `RawStructSchema` / `RawEnumSchema`
++//! structures at runtime by copying each node into a leaked single-
++//! segment message (giving the `&'static [Word]` the rest of the
++//! introspection machinery expects) and computing the member tables
++//! from the node. The one thing a bare `fn` pointer can't do is close
++//! over runtime data, so the per-struct `field_types` resolver is held
++//! in a process-global table keyed by the struct's leaked
++//! `&'static RawStructSchema` pointer; `schema::Field::get_type`
++//! consults that table before falling back to the static function
++//! pointer. Loaded schemas are intentionally permanent (leaked), so the
++//! resolver table never needs to evict.
++//!
++//! Once loaded, a `schema::StructSchema` / `EnumSchema` produced here is
++//! indistinguishable from a generated one: `dynamic_struct`,
++//! `dynamic_list`, and `dynamic_value` all drive off `Field::get_type`
++//! and the member tables, so they work unchanged. Pair this with
++//! `any_pointer::Builder::init_dynamic` / `Reader::get_dynamic` and the
++//! low-level `capability::Client::new_call` to construct and dispatch
++//! calls against an interface whose definition only arrived at runtime.
++
++use alloc::boxed::Box;
++use alloc::string::String;
++use alloc::sync::Arc;
++use alloc::vec::Vec;
++use core::sync::atomic::{AtomicBool, Ordering};
++use std::collections::HashMap;
++use std::sync::{OnceLock, RwLock};
++
++use crate::introspect::{
++    RawBrandedStructSchema, RawEnumSchema, RawStructSchema, Type, TypeVariant,
++};
++use crate::schema::{EnumSchema, StructSchema};
++use crate::schema_capnp::{code_generator_request, field, node, type_};
++use crate::{message, Result, Word};
++
++// -- Process-global runtime field-type resolver table ------------------
++//
++// `schema::Field::get_type` calls `runtime_field_type` before invoking
++// the static `field_types` function pointer. For generated schemas the
++// lookup misses (their generic pointer was never registered) and the
++// fast-path atomic keeps the cost to a single relaxed load until the
++// first runtime schema is loaded.
++
++type Resolver = Arc<dyn Fn(u16) -> Type + Send + Sync>;
++
++static PRESENT: AtomicBool = AtomicBool::new(false);
++static REGISTRY: OnceLock<RwLock<HashMap<usize, Resolver>>> = OnceLock::new();
++
++fn registry() -> &'static RwLock<HashMap<usize, Resolver>> {
++    REGISTRY.get_or_init(|| RwLock::new(HashMap::new()))
++}
++
++/// Looks up the runtime field-type resolver for a struct, if one was
++/// registered by a `SchemaLoader`. Called from `schema::Field::get_type`.
++pub(crate) fn runtime_field_type(generic: &'static RawStructSchema, index: u16) -> Option<Type> {
++    if !PRESENT.load(Ordering::Relaxed) {
++        return None;
++    }
++    let key = generic as *const RawStructSchema as usize;
++    let resolver = {
++        let reg = registry().read().ok()?;
++        reg.get(&key)?.clone()
++    };
++    Some(resolver(index))
++}
++
++fn register_resolver(generic: &'static RawStructSchema, resolver: Resolver) {
++    let key = generic as *const RawStructSchema as usize;
++    registry()
++        .write()
++        .expect("schema_loader registry poisoned")
++        .insert(key, resolver);
++    PRESENT.store(true, Ordering::Relaxed);
++}
++
++// Dummy function pointers stored in the runtime `RawStructSchema` /
++// `RawBrandedStructSchema`. They are never invoked: `Field::get_type`
++// routes runtime structs through `runtime_field_type`, and the runtime
++// schemas we build carry no annotations.
++fn dummy_field_types(_: u16) -> Type {
++    TypeVariant::Void.into()
++}
++fn dummy_annotation_types(_: Option<u16>, _: u32) -> Type {
++    TypeVariant::Void.into()
++}
++
++// -- Leaking helpers ---------------------------------------------------
++
++fn leak_struct(s: RawStructSchema) -> &'static RawStructSchema {
++    Box::leak(Box::new(s))
++}
++
++/// Copies `node` into its own single-segment canonical message and leaks
++/// it, yielding the `&'static [Word]` that `StructSchema`/`EnumSchema`
++/// read their proto from. Canonicalization guarantees a single segment
++/// whose first word is the root pointer — exactly the layout
++/// `PointerReader::get_root_unchecked` expects.
++fn encode_node(node: node::Reader) -> Result<&'static [Word]> {
++    let mut msg = message::Builder::new_default();
++    msg.set_root(node)?;
++    let words = msg.into_reader().canonicalize()?;
++    Ok(Vec::leak(words))
++}
++
++/// Reconstructs a node reader from a leaked encoded node. Mirrors what
++/// `StructSchema::new` does internally; used by the field-type resolver
++/// so it can capture a plain `&'static [Word]` (which is `Send + Sync`)
++/// rather than a non-`Send` reader.
++fn read_node(encoded: &'static [Word]) -> node::Reader<'static> {
++    crate::any_pointer::Reader::new(unsafe {
++        crate::private::layout::PointerReader::get_root_unchecked(encoded.as_ptr() as *const u8)
++    })
++    .get_as()
++    .expect("leaked encoded node is a valid Node")
++}
++
++// -- Loaded entries ----------------------------------------------------
++
++#[derive(Clone, Copy)]
++struct StructEntry {
++    branded: RawBrandedStructSchema,
++}
++
++struct Inner {
++    // All nodes by id, including interfaces/consts — used for method and
++    // generic node lookups.
++    nodes: RwLock<HashMap<u64, &'static [Word]>>,
++    structs: RwLock<HashMap<u64, StructEntry>>,
++    enums: RwLock<HashMap<u64, RawEnumSchema>>,
++}
++
++impl Inner {
++    fn struct_schema(&self, id: u64) -> Option<StructSchema> {
++        self.structs
++            .read()
++            .ok()?
++            .get(&id)
++            .map(|e| StructSchema::from(e.branded))
++    }
++
++    fn enum_schema(&self, id: u64) -> Option<EnumSchema> {
++        self.enums.read().ok()?.get(&id).map(|&r| EnumSchema::from(r))
++    }
++
++    // Resolve a node-id reference to an introspect::Type. Unknown ids
++    // degrade to AnyPointer rather than panicking — a well-formed CGR
++    // carries the transitive closure, so this only bites on truncated
++    // input, where AnyPointer is the safe inert choice.
++    fn type_of_node(&self, id: u64) -> Type {
++        if let Some(e) = self.structs.read().ok().and_then(|m| m.get(&id).copied()) {
++            return TypeVariant::Struct(e.branded).into();
++        }
++        if let Some(r) = self.enums.read().ok().and_then(|m| m.get(&id).copied()) {
++            return TypeVariant::Enum(r).into();
++        }
++        TypeVariant::AnyPointer.into()
++    }
++
++    fn type_of(&self, t: type_::Reader) -> Type {
++        match t.which() {
++            Ok(type_::Void(())) => TypeVariant::Void.into(),
++            Ok(type_::Bool(())) => TypeVariant::Bool.into(),
++            Ok(type_::Int8(())) => TypeVariant::Int8.into(),
++            Ok(type_::Int16(())) => TypeVariant::Int16.into(),
++            Ok(type_::Int32(())) => TypeVariant::Int32.into(),
++            Ok(type_::Int64(())) => TypeVariant::Int64.into(),
++            Ok(type_::Uint8(())) => TypeVariant::UInt8.into(),
++            Ok(type_::Uint16(())) => TypeVariant::UInt16.into(),
++            Ok(type_::Uint32(())) => TypeVariant::UInt32.into(),
++            Ok(type_::Uint64(())) => TypeVariant::UInt64.into(),
++            Ok(type_::Float32(())) => TypeVariant::Float32.into(),
++            Ok(type_::Float64(())) => TypeVariant::Float64.into(),
++            Ok(type_::Text(())) => TypeVariant::Text.into(),
++            Ok(type_::Data(())) => TypeVariant::Data.into(),
++            Ok(type_::List(l)) => match l.get_element_type() {
++                Ok(el) => Type::list_of(self.type_of(el)),
++                Err(_) => TypeVariant::AnyPointer.into(),
++            },
++            Ok(type_::Enum(e)) => self.type_of_node(e.get_type_id()),
++            Ok(type_::Struct(s)) => self.type_of_node(s.get_type_id()),
++            Ok(type_::Interface(_)) => TypeVariant::Capability.into(),
++            Ok(type_::AnyPointer(_)) => TypeVariant::AnyPointer.into(),
++            Err(_) => TypeVariant::AnyPointer.into(),
++        }
++    }
++}
++
++/// Resolves a struct field's `introspect::Type` from the raw node.
++/// `Void` is returned for malformed input (rather than panicking inside
++/// `Field::get_type`, which has no error channel).
++fn resolve_field_type(inner: &Inner, node: node::Reader, index: u16) -> Type {
++    let Ok(node::Struct(st)) = node.which() else {
++        return TypeVariant::Void.into();
++    };
++    let Ok(fields) = st.get_fields() else {
++        return TypeVariant::Void.into();
++    };
++    if u32::from(index) >= fields.len() {
++        return TypeVariant::Void.into();
++    }
++    let f = fields.get(u32::from(index));
++    match f.which() {
++        Ok(field::Slot(slot)) => match slot.get_type() {
++            Ok(t) => inner.type_of(t),
++            Err(_) => TypeVariant::Void.into(),
++        },
++        Ok(field::Group(g)) => inner.type_of_node(g.get_type_id()),
++        Err(_) => TypeVariant::Void.into(),
++    }
++}
++
++// -- Public API --------------------------------------------------------
++
++/// Loads Cap'n Proto schema nodes at runtime and hands back
++/// `schema::StructSchema` / `EnumSchema` usable with the dynamic API.
++///
++/// Cloning a `SchemaLoader` yields another handle onto the same loaded
++/// set (it is internally `Arc`-shared).
++#[derive(Clone)]
++pub struct SchemaLoader {
++    inner: Arc<Inner>,
++}
++
++impl Default for SchemaLoader {
++    fn default() -> Self {
++        Self::new()
++    }
++}
++
++impl SchemaLoader {
++    pub fn new() -> Self {
++        Self {
++            inner: Arc::new(Inner {
++                nodes: RwLock::new(HashMap::new()),
++                structs: RwLock::new(HashMap::new()),
++                enums: RwLock::new(HashMap::new()),
++            }),
++        }
++    }
++
++    /// Loads every node in a serialized `CodeGeneratorRequest` (the
++    /// `OpaqueCap.schema` payload), as produced by `capnp compile -o-`
++    /// — a standard framed capnp stream message.
++    pub fn load_serialized(&self, bytes: &[u8]) -> Result<()> {
++        let reader = crate::serialize::read_message(bytes, Default::default())?;
++        let cgr: code_generator_request::Reader = reader.get_root()?;
++        self.load_code_generator_request(cgr)
++    }
++
++    /// Loads every node in an already-parsed `CodeGeneratorRequest`.
++    pub fn load_code_generator_request(
++        &self,
++        cgr: code_generator_request::Reader,
++    ) -> Result<()> {
++        for n in cgr.get_nodes()? {
++            self.load_node(n)?;
++        }
++        Ok(())
++    }
++
++    /// Loads a single node. Idempotent per id (re-loading the same id is
++    /// a no-op, matching C++ `SchemaLoader::loadOnce`).
++    pub fn load_node(&self, node: node::Reader) -> Result<()> {
++        let id = node.get_id();
++        if self.inner.nodes.read().unwrap().contains_key(&id) {
++            return Ok(());
++        }
++        let encoded = encode_node(node)?;
++        self.inner.nodes.write().unwrap().insert(id, encoded);
++
++        match node.which() {
++            Ok(node::Struct(st)) => {
++                let raw = leak_struct(RawStructSchema {
++                    encoded_node: encoded,
++                    nonunion_members: build_nonunion_members(st)?,
++                    members_by_discriminant: build_members_by_discriminant(st)?,
++                    members_by_name: build_members_by_name(st)?,
++                });
++                let branded = RawBrandedStructSchema {
++                    generic: raw,
++                    field_types: dummy_field_types,
++                    annotation_types: dummy_annotation_types,
++                };
++                self.inner
++                    .structs
++                    .write()
++                    .unwrap()
++                    .insert(id, StructEntry { branded });
++
++                // Register the runtime field-type resolver. Capturing the
++                // Arc<Inner> + the &'static encoded node (both Send+Sync)
++                // keeps the closure Send+Sync; the node table is fully
++                // populated by the time any resolver runs (lazily, from
++                // Field::get_type).
++                let inner = self.inner.clone();
++                let resolver: Resolver = Arc::new(move |index| {
++                    resolve_field_type(&inner, read_node(encoded), index)
++                });
++                register_resolver(raw, resolver);
++            }
++            Ok(node::Enum(_)) => {
++                let raw = RawEnumSchema {
++                    encoded_node: encoded,
++                    annotation_types: dummy_annotation_types,
++                };
++                self.inner.enums.write().unwrap().insert(id, raw);
++            }
++            // Interfaces, consts, annotations, files: recorded in `nodes`
++            // (so `get_node` / method lookup works) but carry no struct
++            // or enum schema of their own.
++            _ => {}
++        }
++        Ok(())
++    }
++
++    /// The loaded struct schema for `id`, if any.
++    pub fn get_struct(&self, id: u64) -> Option<StructSchema> {
++        self.inner.struct_schema(id)
++    }
++
++    /// The loaded enum schema for `id`, if any.
++    pub fn get_enum(&self, id: u64) -> Option<EnumSchema> {
++        self.inner.enum_schema(id)
++    }
++
++    /// The raw node proto for `id`, if loaded. Use this to read interface
++    /// methods (`node.which()? -> Interface; iface.get_methods()`), which
++    /// have no dedicated wrapper type in this crate.
++    pub fn get_node(&self, id: u64) -> Option<node::Reader<'static>> {
++        let encoded = *self.inner.nodes.read().ok()?.get(&id)?;
++        Some(read_node(encoded))
++    }
++
++    /// The `introspect::Type` naming node `id` (struct, enum, or — for an
++    /// interface — `Capability`). `None` if not loaded.
++    pub fn get_type(&self, id: u64) -> Option<Type> {
++        if let Some(e) = self.inner.structs.read().unwrap().get(&id).copied() {
++            return Some(TypeVariant::Struct(e.branded).into());
++        }
++        if let Some(r) = self.inner.enums.read().unwrap().get(&id).copied() {
++            return Some(TypeVariant::Enum(r).into());
++        }
++        match self.get_node(id)?.which() {
++            Ok(node::Interface(_)) => Some(TypeVariant::Capability.into()),
++            _ => None,
++        }
++    }
++}
++
++// -- Member-table construction -----------------------------------------
++
++fn fields_of<'a>(
++    st: node::struct_::Reader<'a>,
++) -> Result<crate::struct_list::Reader<'a, field::Owned>> {
++    st.get_fields()
++}
++
++fn build_nonunion_members(st: node::struct_::Reader) -> Result<&'static [u16]> {
++    let fields = fields_of(st)?;
++    let mut out: Vec<u16> = Vec::new();
++    for i in 0..fields.len() {
++        if fields.get(i).get_discriminant_value() == field::NO_DISCRIMINANT {
++            out.push(i as u16);
++        }
++    }
++    Ok(Vec::leak(out))
++}
++
++fn build_members_by_discriminant(st: node::struct_::Reader) -> Result<&'static [u16]> {
++    let fields = fields_of(st)?;
++    let count = st.get_discriminant_count() as usize;
++    let mut out: Vec<u16> = alloc::vec![0u16; count];
++    for i in 0..fields.len() {
++        let d = fields.get(i).get_discriminant_value();
++        if d != field::NO_DISCRIMINANT && (d as usize) < count {
++            out[d as usize] = i as u16;
++        }
++    }
++    Ok(Vec::leak(out))
++}
++
++fn build_members_by_name(st: node::struct_::Reader) -> Result<&'static [u16]> {
++    let fields = fields_of(st)?;
++    let mut pairs: Vec<(String, u16)> = Vec::new();
++    for i in 0..fields.len() {
++        let name = fields.get(i).get_name()?.to_str()?.to_string();
++        pairs.push((name, i as u16));
++    }
++    pairs.sort_by(|a, b| a.0.cmp(&b.0));
++    Ok(Vec::leak(pairs.into_iter().map(|(_, i)| i).collect()))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::dynamic_value;
++
++    const FIXTURE: &[u8] = include_bytes!("../tests/schemas/loader_test.cgr.bin");
++
++    // The fixture is a CodeGeneratorRequest; node ids are content-derived,
++    // so we look them up by the trailing component of their display name
++    // ("...loader_test.capnp:Sample") rather than hard-coding.
++    fn id_by_name(loader_bytes: &[u8], suffix: &str) -> u64 {
++        let reader = crate::serialize::read_message(loader_bytes, Default::default()).unwrap();
++        let cgr: code_generator_request::Reader = reader.get_root().unwrap();
++        for n in cgr.get_nodes().unwrap() {
++            let dn = n.get_display_name().unwrap().to_str().unwrap();
++            if dn.ends_with(suffix) {
++                return n.get_id();
++            }
++        }
++        panic!("no node ending in {suffix}");
++    }
++
++    #[test]
++    fn loads_and_round_trips_a_struct() {
++        let loader = SchemaLoader::new();
++        loader.load_serialized(FIXTURE).unwrap();
++
++        let sample_id = id_by_name(FIXTURE, ":Sample");
++        let schema = loader.get_struct(sample_id).expect("Sample loaded");
++
++        // Field lookup by name + type resolution come from the runtime
++        // resolver (the static field_types fn is a never-called dummy).
++        let name_field = schema.get_field_by_name("name").unwrap();
++        assert!(matches!(name_field.get_type().which(), TypeVariant::Text));
++        let inner_field = schema.get_field_by_name("inner").unwrap();
++        assert!(matches!(inner_field.get_type().which(), TypeVariant::Struct(_)));
++        let tags_field = schema.get_field_by_name("tags").unwrap();
++        assert!(matches!(tags_field.get_type().which(), TypeVariant::List(_)));
++        let color_field = schema.get_field_by_name("color").unwrap();
++        assert!(matches!(color_field.get_type().which(), TypeVariant::Enum(_)));
++
++        // Build a message dynamically, then read it back dynamically.
++        let mut msg = message::Builder::new_default();
++        {
++            let root = msg.init_root::<crate::any_pointer::Builder>();
++            let mut b = root.init_dynamic(schema).unwrap();
++            b.set_named("flag", dynamic_value::Reader::Bool(true)).unwrap();
++            b.set_named("i32v", dynamic_value::Reader::Int32(-7)).unwrap();
++            b.set_named("u64v", dynamic_value::Reader::UInt64(42)).unwrap();
++            b.set_named("name", dynamic_value::Reader::Text("hello".into()))
++                .unwrap();
++            // Nested struct.
++            let dynamic_value::Builder::Struct(mut inner) =
++                b.reborrow().init_named("inner").unwrap()
++            else {
++                panic!("inner is a struct");
++            };
++            inner
++                .set_named("label", dynamic_value::Reader::Text("lbl".into()))
++                .unwrap();
++            inner.set_named("count", dynamic_value::Reader::UInt32(3)).unwrap();
++            // List of text.
++            let dynamic_value::Builder::List(mut tags) =
++                b.reborrow().initn_named("tags", 2).unwrap()
++            else {
++                panic!("tags is a list");
++            };
++            tags.set(0, dynamic_value::Reader::Text("a".into())).unwrap();
++            tags.set(1, dynamic_value::Reader::Text("b".into())).unwrap();
++            // Union arm.
++            b.set_named("asText", dynamic_value::Reader::Text("u".into()))
++                .unwrap();
++        }
++
++        let root = msg
++            .get_root_as_reader::<crate::any_pointer::Reader>()
++            .unwrap();
++        let r = root.get_dynamic(schema).unwrap();
++        assert!(matches!(
++            r.get_named("flag").unwrap(),
++            dynamic_value::Reader::Bool(true)
++        ));
++        assert!(matches!(
++            r.get_named("i32v").unwrap(),
++            dynamic_value::Reader::Int32(-7)
++        ));
++        let dynamic_value::Reader::Text(name) = r.get_named("name").unwrap() else {
++            panic!("name is text");
++        };
++        assert_eq!(name.to_str().unwrap(), "hello");
++
++        let dynamic_value::Reader::Struct(inner) = r.get_named("inner").unwrap() else {
++            panic!("inner is struct");
++        };
++        let dynamic_value::Reader::Text(lbl) = inner.get_named("label").unwrap() else {
++            panic!("label is text");
++        };
++        assert_eq!(lbl.to_str().unwrap(), "lbl");
++
++        let dynamic_value::Reader::List(tags) = r.get_named("tags").unwrap() else {
++            panic!("tags is list");
++        };
++        assert_eq!(tags.len(), 2);
++
++        // Active union field reads back as the arm we set.
++        let active = r.which().unwrap().expect("union has an active field");
++        assert_eq!(active.get_proto().get_name().unwrap().to_str().unwrap(), "asText");
++    }
++
++    #[test]
++    fn exposes_interface_methods() {
++        let loader = SchemaLoader::new();
++        loader.load_serialized(FIXTURE).unwrap();
++        let echo_id = id_by_name(FIXTURE, ":Echo");
++        let node = loader.get_node(echo_id).expect("Echo loaded");
++        let node::Interface(iface) = node.which().unwrap() else {
++            panic!("Echo is an interface");
++        };
++        let methods = iface.get_methods().unwrap();
++        assert_eq!(methods.len(), 1);
++        let ping = methods.get(0);
++        assert_eq!(ping.get_name().unwrap().to_str().unwrap(), "ping");
++        // Param/result struct types resolve to loaded Sample schemas.
++        assert!(loader.get_struct(ping.get_param_struct_type()).is_some());
++        assert!(loader.get_struct(ping.get_result_struct_type()).is_some());
++        assert!(matches!(
++            loader.get_type(echo_id),
++            Some(t) if matches!(t.which(), TypeVariant::Capability)
++        ));
++    }
++}
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp/src/serialize.rs b/capnp/src/serialize.rs
+--- a/capnp/src/serialize.rs
++++ b/capnp/src/serialize.rs
+@@ -251,7 +251,7 @@
+         self,
+         slice: &[u8],
+         segment_table_bytes_len: usize,
+-    ) -> SliceSegments {
++    ) -> SliceSegments<'_> {
+         assert!(self.total_words * BYTES_PER_WORD <= slice.len());
+         BufferSegments {
+             buffer: slice,
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp/src/text_list.rs b/capnp/src/text_list.rs
+--- a/capnp/src/text_list.rs
++++ b/capnp/src/text_list.rs
+@@ -62,7 +62,7 @@
+         ListIter::new(self, l)
+     }
+ 
+-    pub fn reborrow(&self) -> Reader {
++    pub fn reborrow(&self) -> Reader<'_> {
+         Reader {
+             reader: self.reader,
+         }
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp/tests/schemas/loader_test.capnp b/capnp/tests/schemas/loader_test.capnp
+--- a/capnp/tests/schemas/loader_test.capnp
++++ b/capnp/tests/schemas/loader_test.capnp
+@@ -0,0 +1,36 @@
++@0xb1c2d3e4f5061728;
++# Fixture schema for the runtime SchemaLoader test. Exercises scalars,
++# text/data, enum, nested struct, list, union, and an interface method.
++
++enum Color {
++  red @0;
++  green @1;
++  blue @2;
++}
++
++struct Inner {
++  label @0 :Text;
++  count @1 :UInt32;
++}
++
++struct Sample {
++  flag      @0 :Bool;
++  i32v      @1 :Int32;
++  u64v      @2 :UInt64;
++  f64v      @3 :Float64;
++  name      @4 :Text;
++  blob      @5 :Data;
++  color     @6 :Color;
++  inner     @7 :Inner;
++  tags      @8 :List(Text);
++  nums      @9 :List(UInt16);
++  union {
++    none    @10 :Void;
++    asText  @11 :Text;
++    asInner @12 :Inner;
++  }
++}
++
++interface Echo {
++  ping @0 (req :Sample) -> (resp :Sample);
++}
+Binary files a/capnp/tests/schemas/loader_test.cgr.bin and b/capnp/tests/schemas/loader_test.cgr.bin differ

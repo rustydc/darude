@@ -1,0 +1,432 @@
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp-rpc/src/broken.rs b/capnp-rpc/src/broken.rs
+--- a/capnp-rpc/src/broken.rs
++++ b/capnp-rpc/src/broken.rs
+@@ -66,7 +66,7 @@
+ }
+ 
+ impl RequestHook for Request {
+-    fn get(&mut self) -> any_pointer::Builder {
++    fn get(&mut self) -> any_pointer::Builder<'_> {
+         let mut result: any_pointer::Builder = self.message.get_root().unwrap();
+         result.imbue_mut(&mut self.cap_table);
+         result
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp-rpc/src/lib.rs b/capnp-rpc/src/lib.rs
+--- a/capnp-rpc/src/lib.rs
++++ b/capnp-rpc/src/lib.rs
+@@ -69,6 +69,9 @@
+ use std::task::{Context, Poll};
+ 
+ pub use crate::rpc::Disconnector;
++/// Darude membrane export audit (warn-mode tripwire). See
++/// `rpc::set_membrane_auditor`.
++pub use crate::rpc::{set_membrane_auditor, MembraneAuditEvent};
+ use crate::task_set::TaskSet;
+ 
+ pub use crate::reconnect::{auto_reconnect, lazy_auto_reconnect, SetTarget};
+@@ -100,7 +103,11 @@
+ mod attach;
+ mod broken;
+ mod flow_control;
+-mod local;
++// darude fork: `local` exposed so we can build a generic
++// forwarding ClientHook in platformd without re-implementing
++// capnp-rpc's Request/Params/Results/Pipeline machinery. Only
++// visibility changed; semantics identical to upstream.
++pub mod local;
+ mod queued;
+ mod reconnect;
+ mod rpc;
+@@ -117,10 +124,10 @@
+     ///
+     /// The standard RPC implementation initializes it as a Message as defined
+     /// in `schema/rpc.capnp`.
+-    fn get_body(&mut self) -> ::capnp::Result<::capnp::any_pointer::Builder>;
++    fn get_body(&mut self) -> ::capnp::Result<::capnp::any_pointer::Builder<'_>>;
+ 
+     /// Same as `get_body()`, but returns the corresponding reader type.
+-    fn get_body_as_reader(&self) -> ::capnp::Result<::capnp::any_pointer::Reader>;
++    fn get_body_as_reader(&self) -> ::capnp::Result<::capnp::any_pointer::Reader<'_>>;
+ 
+     /// Sends the message. Returns a promise that resolves once the send has completed.
+     /// Dropping the returned promise does *not* cancel the send.
+@@ -147,7 +154,7 @@
+     ///
+     /// The standard RPC implementation interprets it as a Message as defined
+     /// in `schema/rpc.capnp`.
+-    fn get_body(&self) -> ::capnp::Result<::capnp::any_pointer::Reader>;
++    fn get_body(&self) -> ::capnp::Result<::capnp::any_pointer::Reader<'_>>;
+ }
+ 
+ /// A two-way RPC connection.
+@@ -516,7 +523,7 @@
+     A: ::capnp::message::Allocator,
+ {
+     builder: ::capnp::message::Builder<A>,
+-    cap_table: Vec<Option<Box<dyn (::capnp::private::capability::ClientHook)>>>,
++    cap_table: Vec<Option<Box<dyn ::capnp::private::capability::ClientHook>>>,
+ }
+ 
+ impl<A> ImbuedMessageBuilder<A>
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp-rpc/src/local.rs b/capnp-rpc/src/local.rs
+--- a/capnp-rpc/src/local.rs
++++ b/capnp-rpc/src/local.rs
+@@ -34,7 +34,7 @@
+ 
+ pub trait ResultsDoneHook {
+     fn add_ref(&self) -> Box<dyn ResultsDoneHook>;
+-    fn get(&self) -> ::capnp::Result<any_pointer::Reader>;
++    fn get(&self) -> ::capnp::Result<any_pointer::Reader<'_>>;
+ }
+ 
+ impl Clone for Box<dyn ResultsDoneHook> {
+@@ -54,7 +54,7 @@
+ }
+ 
+ impl ResponseHook for Response {
+-    fn get(&self) -> ::capnp::Result<any_pointer::Reader> {
++    fn get(&self) -> ::capnp::Result<any_pointer::Reader<'_>> {
+         self.results.get()
+     }
+ }
+@@ -74,7 +74,7 @@
+ }
+ 
+ impl ParamsHook for Params {
+-    fn get(&self) -> ::capnp::Result<any_pointer::Reader> {
++    fn get(&self) -> ::capnp::Result<any_pointer::Reader<'_>> {
+         let mut result: any_pointer::Reader = self.request.get_root_as_reader()?;
+         result.imbue(&self.cap_table);
+         Ok(result)
+@@ -116,7 +116,7 @@
+ }
+ 
+ impl ResultsHook for Results {
+-    fn get(&mut self) -> ::capnp::Result<any_pointer::Builder> {
++    fn get(&mut self) -> ::capnp::Result<any_pointer::Builder<'_>> {
+         match *self {
+             Self {
+                 message: Some(ref mut message),
+@@ -192,7 +192,7 @@
+             inner: self.inner.clone(),
+         })
+     }
+-    fn get(&self) -> ::capnp::Result<any_pointer::Reader> {
++    fn get(&self) -> ::capnp::Result<any_pointer::Reader<'_>> {
+         let mut result: any_pointer::Reader = self.inner.message.get_root_as_reader()?;
+         result.imbue(&self.inner.cap_table);
+         Ok(result)
+@@ -230,7 +230,7 @@
+ }
+ 
+ impl RequestHook for Request {
+-    fn get(&mut self) -> any_pointer::Builder {
++    fn get(&mut self) -> any_pointer::Builder<'_> {
+         let mut result: any_pointer::Builder = self.message.get_root().unwrap();
+         result.imbue_mut(&mut self.cap_table);
+         result
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp-rpc/src/rpc.rs b/capnp-rpc/src/rpc.rs
+--- a/capnp-rpc/src/rpc.rs
++++ b/capnp-rpc/src/rpc.rs
+@@ -48,6 +48,96 @@
+ use crate::task_set::TaskSet;
+ use crate::{broken, local, queued};
+ 
++// ---------------------------------------------------------------------------
++// Darude membrane export audit (warn-mode tripwire).
++//
++// The Darude membrane invariant is that no capability without a
++// broker caretaker beneath it ever escapes into app space. Today that
++// is enforced by hand at every wrapping site (the schema-walking
++// re-wrapper in `generic_caretaker.rs`); a single missed site leaks a
++// raw cap *silently* — unrevocable, unaudited, no error.
++//
++// This is a structural backstop that removes the *silence*. `platformd`
++// is the capnp client on every grain connection, so every cap it hands
++// a grain is serialized through `write_descriptor` below. When that cap
++// is foreign to the connection it's being written to (the `else` arm of
++// `write_descriptor`), exactly one of two things is true:
++//
++//   * `get_brand() == 0`  → a platformd-LOCAL object: a broker
++//     caretaker, or a platform service handed out raw by design
++//     (spawn/schedule/saver/deliver, the bootstrap). Legitimate.
++//   * `get_brand() != 0`  → a cap hosted by ANOTHER connection (a
++//     different grain), being forwarded raw into this one — i.e. a cap
++//     that crossed the membrane without a caretaker. That is the leak.
++//
++// So the brand alone discriminates "membraned/local" from "raw foreign
++// cap" — no per-object marker needed. When a brand!=0 non-caretaker cap
++// is about to be exported, the tripwire fails closed: it notifies the
++// installed auditor (so the leak is loud and located) AND refuses the
++// export, substituting a broken cap so the peer receives a clean error
++// on use rather than a live, unrevocable, unaudited reference.
++//
++// Process-gated by installation: `platformd` calls `set_membrane_auditor`
++// at startup; grains link the same crate but never install one, so the
++// tripwire only runs in the platform process (where the invariant lives).
++
++use std::sync::OnceLock;
++
++/// Details of a raw, non-membraned capability about to be exported to a
++/// peer. `brand` is the originating connection's id; `ptr` is the cap's
++/// locally-unique identifier (for correlating repeated leaks).
++pub struct MembraneAuditEvent {
++    pub brand: usize,
++    pub ptr: usize,
++}
++
++static MEMBRANE_AUDITOR: OnceLock<fn(&MembraneAuditEvent)> = OnceLock::new();
++
++/// Install the Darude membrane export auditor. Called once by the
++/// platform process at startup; grains never call it, so the tripwire is
++/// platformd-only. Installing the auditor ALSO arms the fail-closed
++/// blocking (see `membrane_blocking_enabled`): the membrane invariant —
++/// "no raw, non-caretaker cap is exported" — only holds in the platform
++/// process, which is the one wrapping caps in caretakers. Grains hold no
++/// caretakers and legitimately PROXY foreign caps (a cap A->B->C handoff
++/// re-exports a brand!=0 cap with no caretaker), so blocking there would
++/// break ordinary capnp proxying. Idempotent — a second call is ignored.
++pub fn set_membrane_auditor(f: fn(&MembraneAuditEvent)) {
++    let _ = MEMBRANE_AUDITOR.set(f);
++}
++
++/// Whether fail-closed membrane blocking is active in THIS process. Tied
++/// to auditor installation so the tripwire — both the notification and the
++/// broken-cap substitution — runs only where the membrane invariant is
++/// enforced (platformd), never in grains that merely proxy caps. Without
++/// this gate, a grain forwarding a third party's cap would refuse the
++/// export and hand its peer a broken cap.
++fn membrane_blocking_enabled() -> bool {
++    MEMBRANE_AUDITOR.get().is_some()
++}
++
++/// The leak decision, factored out so it can be tested without a live
++/// connection. A cap being exported in the `else` arm of
++/// `write_descriptor` is foreign to the connection it's written to.
++/// `brand == 0` means it's a platformd-LOCAL object (a broker caretaker,
++/// or a platform service handed out raw by design); `brand != 0` means
++/// it's hosted by ANOTHER connection (a grain) and is being forwarded
++/// raw. The latter, when not already a caretaker, is the leak.
++fn membrane_export_is_leak(brand: usize, has_caretaker: bool) -> bool {
++    brand != 0 && !has_caretaker
++}
++
++/// Notify the installed auditor (if any) when an export looks like a
++/// raw-cap leak. The blocking decision is made separately at the call
++/// site (via `membrane_export_is_leak`); this only surfaces the event.
++fn audit_membrane_export(brand: usize, has_caretaker: bool, ptr: usize) {
++    if membrane_export_is_leak(brand, has_caretaker) {
++        if let Some(auditor) = MEMBRANE_AUDITOR.get() {
++            auditor(&MembraneAuditEvent { brand, ptr });
++        }
++    }
++}
++
+ pub type QuestionId = u32;
+ pub type AnswerId = QuestionId;
+ pub type ExportId = u32;
+@@ -132,7 +222,7 @@
+         }
+     }
+ 
+-    pub fn iter(&self) -> ExportTableIter<T> {
++    pub fn iter(&self) -> ExportTableIter<'_, T> {
+         ExportTableIter {
+             table: self,
+             idx: 0,
+@@ -1438,6 +1528,29 @@
+             };
+             Ok(result)
+         } else {
++            // Darude membrane export tripwire (fail-closed). `inner` is
++            // foreign to this connection; see `audit_membrane_export` for
++            // the brand-based leak rule. A raw, non-membraned cap crossing
++            // the membrane is refused: we notify the auditor and substitute
++            // a broken cap, so the peer gets a clean error on use instead of
++            // a live, unrevocable, unaudited reference. The broken cap is
++            // brand 0 (platformd-local), so re-exporting it does not
++            // re-trip the wire.
++            let has_caretaker = inner.darude_caretaker_id().is_some();
++            let brand = inner.get_brand();
++            audit_membrane_export(brand, has_caretaker, inner.get_ptr());
++            // Block only where the membrane is enforced (platformd). In a
++            // grain — which installs no auditor — this same code path runs
++            // for ordinary cap proxying, and refusing there would hand the
++            // peer a broken cap. See `membrane_blocking_enabled`.
++            if membrane_blocking_enabled() && membrane_export_is_leak(brand, has_caretaker) {
++                let blocked = crate::broken::new_cap(Error::failed(format!(
++                    "membrane: refused to export a non-membraned capability \
++                     (brand {brand:#x}) — a raw cap crossed the membrane \
++                     without a caretaker beneath it"
++                )));
++                return Self::write_descriptor(state, blocked, descriptor);
++            }
+             let ptr = inner.get_ptr();
+             let contains_key = state.exports_by_cap.borrow().contains_key(&ptr);
+             if contains_key {
+@@ -1733,7 +1846,7 @@
+ }
+ 
+ impl<VatId> ResponseHook for Response<VatId> {
+-    fn get(&self) -> ::capnp::Result<any_pointer::Reader> {
++    fn get(&self) -> ::capnp::Result<any_pointer::Reader<'_>> {
+         match *self.variant {
+             ResponseVariant::Rpc(ref state) => {
+                 match state
+@@ -1768,7 +1881,7 @@
+     cap_table: Vec<Option<Box<dyn ClientHook>>>,
+ }
+ 
+-fn get_call(message: &mut Box<dyn crate::OutgoingMessage>) -> ::capnp::Result<call::Builder> {
++fn get_call(message: &mut Box<dyn crate::OutgoingMessage>) -> ::capnp::Result<call::Builder<'_>> {
+     let message_root: message::Builder = message.get_body()?.get_as()?;
+     match message_root.which()? {
+         message::Call(call) => call,
+@@ -1796,7 +1909,7 @@
+         })
+     }
+ 
+-    fn init_call(&mut self) -> call::Builder {
++    fn init_call(&mut self) -> call::Builder<'_> {
+         let message_root: message::Builder = self.message.get_body().unwrap().get_as().unwrap();
+         message_root.init_call()
+     }
+@@ -1922,7 +2035,7 @@
+ }
+ 
+ impl<VatId> RequestHook for Request<VatId> {
+-    fn get(&mut self) -> any_pointer::Builder {
++    fn get(&mut self) -> any_pointer::Builder<'_> {
+         use ::capnp::traits::ImbueMut;
+         let mut builder = get_call(&mut self.message)
+             .unwrap()
+@@ -2269,7 +2382,7 @@
+ }
+ 
+ impl ParamsHook for Params {
+-    fn get(&self) -> ::capnp::Result<any_pointer::Reader> {
++    fn get(&self) -> ::capnp::Result<any_pointer::Reader<'_>> {
+         let root: message::Reader = self.request.get_body()?.get_as()?;
+         let message::Call(call) = root.which()? else {
+             unreachable!()
+@@ -2385,7 +2498,7 @@
+ }
+ 
+ impl<VatId> ResultsHook for Results<VatId> {
+-    fn get(&mut self) -> ::capnp::Result<any_pointer::Builder> {
++    fn get(&mut self) -> ::capnp::Result<any_pointer::Builder<'_>> {
+         use ::capnp::traits::ImbueMut;
+         let Some(ref mut inner) = self.inner else {
+             unreachable!();
+@@ -2642,7 +2755,7 @@
+             inner: self.inner.clone(),
+         })
+     }
+-    fn get(&self) -> ::capnp::Result<any_pointer::Reader> {
++    fn get(&self) -> ::capnp::Result<any_pointer::Reader<'_>> {
+         use ::capnp::traits::Imbue;
+         match *self.inner {
+             ResultsDoneVariant::Rpc(ref message, ref cap_table) => {
+@@ -3265,3 +3378,77 @@
+         }
+     }
+ }
++
++#[cfg(test)]
++mod membrane_audit_tests {
++    use super::*;
++    use core::sync::atomic::{AtomicUsize, Ordering};
++
++    // ---- the leak decision (pure, no connection needed) -------------
++
++    #[test]
++    fn local_caretaker_is_not_a_leak() {
++        // Broker caretaker: platformd-local (brand 0) and self-identifies.
++        assert!(!membrane_export_is_leak(0, true));
++    }
++
++    #[test]
++    fn local_platform_service_is_not_a_leak() {
++        // spawn/schedule/saver/deliver/bootstrap: local (brand 0), no
++        // caretaker id — handed out raw by design.
++        assert!(!membrane_export_is_leak(0, false));
++    }
++
++    #[test]
++    fn foreign_raw_cap_is_a_leak() {
++        // A cap hosted by another grain connection (brand != 0) with no
++        // caretaker beneath it: forwarded raw across the membrane.
++        assert!(membrane_export_is_leak(0x5ad, false));
++    }
++
++    #[test]
++    fn foreign_caretaker_is_not_a_leak() {
++        // Defensive: even if a caretaker ever carried a connection brand,
++        // self-identification keeps it out of the leak set.
++        assert!(!membrane_export_is_leak(0x5ad, true));
++    }
++
++    // ---- the auditor dispatch (notification wiring) -----------------
++    //
++    // The auditor is a process-global OnceLock. This crate has no other
++    // unit tests that drive `audit_membrane_export`, and integration
++    // tests run in separate processes, so installing it here is safe.
++    // We assert on deltas (read-before / read-after) rather than absolute
++    // counts to stay robust.
++
++    static TEST_LEAKS: AtomicUsize = AtomicUsize::new(0);
++
++    fn install_counting_auditor() {
++        set_membrane_auditor(|_ev| {
++            TEST_LEAKS.fetch_add(1, Ordering::SeqCst);
++        });
++    }
++
++    #[test]
++    fn dispatch_fires_only_on_a_leak() {
++        install_counting_auditor();
++
++        // A non-leak export must not notify the auditor.
++        let before = TEST_LEAKS.load(Ordering::SeqCst);
++        audit_membrane_export(0, false, 0x1); // local platform service
++        audit_membrane_export(0, true, 0x2); // local caretaker
++        assert_eq!(
++            TEST_LEAKS.load(Ordering::SeqCst),
++            before,
++            "non-leak exports must not fire the auditor"
++        );
++
++        // A leak export must notify exactly once.
++        audit_membrane_export(0x5ad, false, 0x3);
++        assert_eq!(
++            TEST_LEAKS.load(Ordering::SeqCst),
++            before + 1,
++            "a raw foreign-cap export must fire the auditor once"
++        );
++    }
++}
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/capnp-rpc/src/twoparty.rs b/capnp-rpc/src/twoparty.rs
+--- a/capnp-rpc/src/twoparty.rs
++++ b/capnp-rpc/src/twoparty.rs
+@@ -43,7 +43,7 @@
+ }
+ 
+ impl crate::IncomingMessage for IncomingMessage {
+-    fn get_body(&self) -> ::capnp::Result<::capnp::any_pointer::Reader> {
++    fn get_body(&self) -> ::capnp::Result<::capnp::any_pointer::Reader<'_>> {
+         self.message.get_root()
+     }
+ }
+@@ -54,11 +54,11 @@
+ }
+ 
+ impl crate::OutgoingMessage for OutgoingMessage {
+-    fn get_body(&mut self) -> ::capnp::Result<::capnp::any_pointer::Builder> {
++    fn get_body(&mut self) -> ::capnp::Result<::capnp::any_pointer::Builder<'_>> {
+         self.message.get_root()
+     }
+ 
+-    fn get_body_as_reader(&self) -> ::capnp::Result<::capnp::any_pointer::Reader> {
++    fn get_body_as_reader(&self) -> ::capnp::Result<::capnp::any_pointer::Reader<'_>> {
+         self.message.get_root_as_reader()
+     }
+ 

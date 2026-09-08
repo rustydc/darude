@@ -40,7 +40,14 @@ impl ModelClient for OpenRouterClient {
     fn step<'a>(&'a self, p: StepParams<'a>) -> LocalBoxFuture<'a, Result<ModelTurn>> {
         // No deferred-declaration channel in chat-completions.
         let StepParams {
-            conv, tools, model, temperature, max_output_tokens, reasoning_effort, sink, ..
+            conv,
+            tools,
+            model,
+            temperature,
+            max_output_tokens,
+            reasoning_effort,
+            sink,
+            ..
         } = p;
         Box::pin(async move {
             let model = if model.is_empty() { DEFAULT_MODEL } else { model };
@@ -241,8 +248,7 @@ fn conv_to_openrouter(conv: &[Turn]) -> (Vec<Value>, Vec<ToolDef>) {
                     "tool_call_id": call_id,
                     "content": content,
                 }));
-                pending_blobs
-                    .extend(blobs.iter().filter(|b| !blob_is_blank(b)).map(part_content));
+                pending_blobs.extend(blobs.iter().filter(|b| !blob_is_blank(b)).map(part_content));
             }
         }
     }
@@ -388,7 +394,11 @@ mod tests {
                 content: "r2".into(),
                 blobs: vec![
                     // Forgotten (blanked) blobs are dropped entirely.
-                    Part::Blob { mime_type: "image/png".into(), file_name: "".into(), data: vec![] },
+                    Part::Blob {
+                        mime_type: "image/png".into(),
+                        file_name: "".into(),
+                        data: vec![],
+                    },
                 ],
             },
         ];
@@ -442,7 +452,11 @@ mod tests {
             Turn::user_text("go"),
             Turn::Assistant {
                 text: String::new(),
-                tool_calls: vec![ToolCall { id: "c1".into(), name: "t".into(), args_json: "{}".into() }],
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "t".into(),
+                    args_json: "{}".into(),
+                }],
                 vendor: Some(vendor.clone()),
             },
         ];

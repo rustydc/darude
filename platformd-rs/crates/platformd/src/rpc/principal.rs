@@ -84,9 +84,8 @@ pub fn whoami_info(db: &darude_broker::Db, subject: &str) -> WhoamiInfo {
     });
     if let Some(display) = grain_name {
         let owner = crate::owners::get_owner(db, subject).ok().flatten().unwrap_or_default();
-        let package = super::offer::read_manifest_for_instance(db, subject)
-            .map(|m| m.id)
-            .unwrap_or_default();
+        let package =
+            super::offer::read_manifest_for_instance(db, subject).map(|m| m.id).unwrap_or_default();
         return WhoamiInfo {
             id: subject.to_string(),
             name: display.filter(|s| !s.is_empty()).unwrap_or_else(|| subject.to_string()),
@@ -134,10 +133,8 @@ pub fn granted_edges(
             if !seen.insert(d.cap_id.clone()) {
                 continue;
             }
-            let holder = broker
-                .get_capability(&d.cap_id)?
-                .map(|row| row.subject_id)
-                .unwrap_or_default();
+            let holder =
+                broker.get_capability(&d.cap_id)?.map(|row| row.subject_id).unwrap_or_default();
             if holder == subject {
                 // My own edge (the subtree root is inclusive, and
                 // self-delegations exist) — held(), not granted().

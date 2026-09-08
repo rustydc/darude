@@ -274,10 +274,7 @@ mod tests {
     /// reaches the SessionPool and bubbles its failure.
     #[test]
     fn resolve_errors_when_grain_never_registers() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let starter = Rc::new(CountingStarter { calls: RefCell::new(0) });
@@ -297,10 +294,7 @@ mod tests {
                 Ok(_) => panic!("expected no-registration error, got Ok"),
                 Err(e) => e,
             };
-            assert!(
-                format!("{err:#}").contains("no v2 registration"),
-                "unexpected error: {err:#}"
-            );
+            assert!(format!("{err:#}").contains("no v2 registration"), "unexpected error: {err:#}");
             assert_eq!(*counted.calls.borrow(), 1, "ensure_running fired");
         });
     }

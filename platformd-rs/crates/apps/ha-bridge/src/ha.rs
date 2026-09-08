@@ -101,9 +101,8 @@ impl HaClient {
     pub fn new(cfg: SharedConfig) -> anyhow::Result<Self> {
         // Default client: honors the supervisor-injected proxy env vars,
         // which is the only way out of the netns.
-        let http = reqwest::Client::builder()
-            .timeout(std::time::Duration::from_secs(20))
-            .build()?;
+        let http =
+            reqwest::Client::builder().timeout(std::time::Duration::from_secs(20)).build()?;
         Ok(Self { http, cfg })
     }
 
@@ -151,12 +150,8 @@ impl HaClient {
             .into_iter()
             .filter_map(|d| {
                 let domain = d.get("domain")?.as_str()?.to_string();
-                let mut services: Vec<String> = d
-                    .get("services")?
-                    .as_object()?
-                    .keys()
-                    .cloned()
-                    .collect();
+                let mut services: Vec<String> =
+                    d.get("services")?.as_object()?.keys().cloned().collect();
                 services.sort();
                 Some((domain, services))
             })
@@ -222,12 +217,9 @@ impl HaClient {
             .and_then(|d| d.get("services"))
             .and_then(|s| s.get(service))
             .ok_or_else(|| {
-                capnp::Error::failed(format!(
-                    "homeassistant.v1: no service {domain}.{service}"
-                ))
+                capnp::Error::failed(format!("homeassistant.v1: no service {domain}.{service}"))
             })?;
-        let description =
-            obj.get("description").and_then(Value::as_str).unwrap_or("").to_string();
+        let description = obj.get("description").and_then(Value::as_str).unwrap_or("").to_string();
         // `fields` is the per-argument schema (name/description/required/
         // example/selector); pass it through verbatim so the agent sees
         // exactly what HA documents.
@@ -265,7 +257,9 @@ impl HaClient {
             .send()
             .await
             .and_then(|r| r.error_for_status())
-            .map_err(|e| capnp::Error::failed(format!("home assistant read {kind}/{object_id}: {e}")))?
+            .map_err(|e| {
+                capnp::Error::failed(format!("home assistant read {kind}/{object_id}: {e}"))
+            })?
             .text()
             .await
             .map_err(|e| {
@@ -405,8 +399,7 @@ pub fn parse_history(raw: Vec<Vec<Value>>) -> Vec<HistorySeries> {
             let points = series
                 .into_iter()
                 .map(|p| {
-                    let state =
-                        p.get("state").and_then(Value::as_str).unwrap_or("").to_string();
+                    let state = p.get("state").and_then(Value::as_str).unwrap_or("").to_string();
                     // HA uses last_changed on history points; fall back
                     // to last_updated if a build differs.
                     let at = p
@@ -432,12 +425,9 @@ pub fn parse_history(raw: Vec<Vec<Value>>) -> Vec<HistorySeries> {
 /// Refusing anything else keeps a capnp caller from steering the path
 /// ("light/../..", "automation/config/../secrets").
 fn check_slug(s: &str, what: &str) -> Result<(), capnp::Error> {
-    if s.is_empty()
-        || !s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+    if s.is_empty() || !s.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
     {
-        return Err(capnp::Error::failed(format!(
-            "homeassistant.v1: invalid {what} {s:?}"
-        )));
+        return Err(capnp::Error::failed(format!("homeassistant.v1: invalid {what} {s:?}")));
     }
     Ok(())
 }
@@ -621,10 +611,7 @@ mod tests {
         assert_eq!(parse_rfc3339_millis("1970-01-01T00:00:00+00:00"), 0);
         assert_eq!(parse_rfc3339_millis("1970-01-01T00:00:01.5Z"), 1_500);
         // HA's usual shape: microseconds + explicit UTC offset.
-        assert_eq!(
-            parse_rfc3339_millis("1970-01-02T00:00:00.123456+00:00"),
-            86_400_000 + 123
-        );
+        assert_eq!(parse_rfc3339_millis("1970-01-02T00:00:00.123456+00:00"), 86_400_000 + 123);
         // Non-UTC offset normalizes to UTC.
         assert_eq!(parse_rfc3339_millis("1970-01-01T02:00:00+02:00"), 0);
         assert_eq!(parse_rfc3339_millis("1969-12-31T22:00:00-02:00"), 0);
@@ -780,8 +767,11 @@ mod tests {
         assert!(!wrong_dom.matches(&s));
         let ids = EntityFilter { entity_ids: vec!["light.kitchen".into()], ..Default::default() };
         assert!(ids.matches(&s));
-        let both_wrong_id =
-            EntityFilter { domain: "light".into(), entity_ids: vec!["light.hall".into()], ..Default::default() };
+        let both_wrong_id = EntityFilter {
+            domain: "light".into(),
+            entity_ids: vec!["light.hall".into()],
+            ..Default::default()
+        };
         assert!(!both_wrong_id.matches(&s));
     }
 
@@ -813,7 +803,10 @@ mod tests {
 
     #[test]
     fn base_url_normalizes() {
-        assert_eq!(normalize_base_url("http://192.168.1.10:8123/").unwrap(), "http://192.168.1.10:8123");
+        assert_eq!(
+            normalize_base_url("http://192.168.1.10:8123/").unwrap(),
+            "http://192.168.1.10:8123"
+        );
         assert_eq!(normalize_base_url("https://x.ui.nabu.casa").unwrap(), "https://x.ui.nabu.casa");
         assert_eq!(normalize_base_url("http://ha.lan:8123/api/").unwrap(), "http://ha.lan:8123");
         assert!(normalize_base_url("192.168.1.10:8123").is_err());

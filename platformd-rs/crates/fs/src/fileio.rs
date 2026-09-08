@@ -169,7 +169,10 @@ mod tests {
 
         // Past EOF: empty, offset at EOF, not an error.
         let r = read_lines_range(&path, 9, 5, READ_LINES_BYTE_CAP).unwrap();
-        assert_eq!((r.text.as_str(), r.byte_offset, r.line_count, r.more_lines), ("", 12, 0, false));
+        assert_eq!(
+            (r.text.as_str(), r.byte_offset, r.line_count, r.more_lines),
+            ("", 12, 0, false)
+        );
 
         // The byte cap bounds a page: 5 bytes fits l2\n but not l3\n.
         let r = read_lines_range(&path, 2, 10, 5).unwrap();

@@ -63,12 +63,7 @@ impl Inner {
     fn new(owner: String, repo: String) -> Result<Self> {
         // no_proxy(): loopback calls to Forgejo must never ride HTTPS_PROXY.
         let http = reqwest::Client::builder().no_proxy().build()?;
-        Ok(Self {
-            http,
-            api_base: format!("{FORGEJO_BASE}/api/v1"),
-            owner,
-            repo,
-        })
+        Ok(Self { http, api_base: format!("{FORGEJO_BASE}/api/v1"), owner, repo })
     }
 
     /// URL under the grain repo, e.g. repo_url("/branches").
@@ -91,11 +86,7 @@ fn valid_git_service(service: &str) -> bool {
 }
 
 /// Attach the per-session identity + rights headers Forgejo trusts.
-fn auth(
-    rb: reqwest::RequestBuilder,
-    principal: &str,
-    perms: &str,
-) -> reqwest::RequestBuilder {
+fn auth(rb: reqwest::RequestBuilder, principal: &str, perms: &str) -> reqwest::RequestBuilder {
     rb.header(USER_HEADER, principal).header(PERMS_HEADER, perms)
 }
 
@@ -337,9 +328,7 @@ impl forgejo_v1::Server for ForgejoBridge {
         let (principal, perms) = (self.principal.clone(), self.perms.clone());
         Promise::from_future(async move {
             if sha.is_empty() {
-                return Err(capnp::Error::failed(
-                    "forgejo deleteFile: sha is required".into(),
-                ));
+                return Err(capnp::Error::failed("forgejo deleteFile: sha is required".into()));
             }
             let mut body = serde_json::Map::new();
             body.insert("sha".into(), sha.into());
@@ -424,11 +413,8 @@ impl forgejo_v1::Server for ForgejoBridge {
         let (principal, perms) = (self.principal.clone(), self.perms.clone());
         Promise::from_future(async move {
             // type=issues so PRs (which Forgejo also returns here) are excluded.
-            let mut q = vec![
-                "type=issues".to_string(),
-                format!("page={page}"),
-                format!("limit={limit}"),
-            ];
+            let mut q =
+                vec!["type=issues".to_string(), format!("page={page}"), format!("limit={limit}")];
             if !state.is_empty() {
                 q.push(format!("state={}", q_enc(&state)));
             }
@@ -494,15 +480,16 @@ impl forgejo_v1::Server for ForgejoBridge {
             if !assignees.is_empty() {
                 payload["assignees"] = serde_json::json!(assignees);
             }
-            let is: WireIssue = auth(inner.http.post(inner.repo_url("/issues")), &principal, &perms)
-                .json(&payload)
-                .send()
-                .await
-                .and_then(|r| r.error_for_status())
-                .map_err(|e| capnp::Error::failed(format!("forgejo createIssue: {e}")))?
-                .json()
-                .await
-                .map_err(|e| capnp::Error::failed(format!("forgejo createIssue parse: {e}")))?;
+            let is: WireIssue =
+                auth(inner.http.post(inner.repo_url("/issues")), &principal, &perms)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .and_then(|r| r.error_for_status())
+                    .map_err(|e| capnp::Error::failed(format!("forgejo createIssue: {e}")))?
+                    .json()
+                    .await
+                    .map_err(|e| capnp::Error::failed(format!("forgejo createIssue parse: {e}")))?;
             write_issue(&is, results.get().init_issue());
             Ok(())
         })
@@ -597,7 +584,8 @@ impl forgejo_v1::Server for ForgejoBridge {
             }
             let url = inner.repo_url(&format!("/pulls?{}", q.join("&")));
             let pulls: Vec<WirePull> =
-                ForgejoBridge::get_json(&inner, &principal, &perms, url, "listPullRequests").await?;
+                ForgejoBridge::get_json(&inner, &principal, &perms, url, "listPullRequests")
+                    .await?;
             let mut out = results.get().init_pulls(pulls.len() as u32);
             for (i, pr) in pulls.iter().enumerate() {
                 write_pull(pr, out.reborrow().get(i as u32));
@@ -659,7 +647,9 @@ impl forgejo_v1::Server for ForgejoBridge {
                 .map_err(|e| capnp::Error::failed(format!("forgejo createPullRequest: {e}")))?
                 .json()
                 .await
-                .map_err(|e| capnp::Error::failed(format!("forgejo createPullRequest parse: {e}")))?;
+                .map_err(|e| {
+                    capnp::Error::failed(format!("forgejo createPullRequest parse: {e}"))
+                })?;
             write_pull(&pr, results.get().init_pull());
             Ok(())
         })
@@ -770,10 +760,7 @@ impl forgejo_v1::Server for ForgejoBridge {
         Promise::from_future(async move {
             let url = inner.git_url(&format!("/{service}"));
             let mut rb = auth(inner.http.post(&url), &principal, &perms)
-                .header(
-                    reqwest::header::CONTENT_TYPE,
-                    format!("application/x-{service}-request"),
-                )
+                .header(reqwest::header::CONTENT_TYPE, format!("application/x-{service}-request"))
                 .body(request);
             if !protocol.is_empty() {
                 rb = rb.header("Git-Protocol", &protocol);
@@ -837,10 +824,8 @@ impl forgejo_v1::Server for ForgejoBridge {
         // Probe AS the registering caller: freeze this session's identity +
         // rights into the watch's scope, so the poller sees exactly what the
         // watcher may see.
-        let scope = WatchScope {
-            principal: self.principal.clone(),
-            permissions: self.perms.clone(),
-        };
+        let scope =
+            WatchScope { principal: self.principal.clone(), permissions: self.perms.clone() };
         let watches = self.watches.clone();
         Promise::from_future(async move {
             // register() saves the captured Trigger -> a durable token (the
@@ -885,15 +870,10 @@ impl forgejo_v1::watch::Server for WatchImpl {
 /// newest-first with no time filter of its own, so the bridge fetches the
 /// newest page and re-filters against the cursor client-side.
 fn parse_changes(items: Vec<WireActivity>, since: i64) -> (Vec<WireActivity>, i64) {
-    let mut kept: Vec<WireActivity> = items
-        .into_iter()
-        .filter(|a| parse_rfc3339_millis(&a.created) > since)
-        .collect();
+    let mut kept: Vec<WireActivity> =
+        items.into_iter().filter(|a| parse_rfc3339_millis(&a.created) > since).collect();
     kept.sort_by_key(|a| parse_rfc3339_millis(&a.created));
-    let next = kept
-        .last()
-        .map(|a| parse_rfc3339_millis(&a.created))
-        .unwrap_or(since);
+    let next = kept.last().map(|a| parse_rfc3339_millis(&a.created)).unwrap_or(since);
     (kept, next)
 }
 
@@ -1182,11 +1162,7 @@ fn write_file_content(src: &WireContents, mut dest: forgejo_v1::file_content::Bu
     dest.set_name(&src.name);
     dest.set_sha(&src.sha);
     dest.set_size(src.size);
-    let decoded = src
-        .content
-        .as_deref()
-        .map(decode_b64)
-        .unwrap_or_default();
+    let decoded = src.content.as_deref().map(decode_b64).unwrap_or_default();
     dest.set_content(&decoded);
     dest.set_html_url(&src.html_url);
     dest.set_download_url(src.download_url.as_deref().unwrap_or(""));
@@ -1260,9 +1236,7 @@ fn write_change(src: &WireActivity, mut dest: forgejo_v1::change::Builder) {
 /// newlines) into raw bytes.
 fn decode_b64(s: &str) -> Vec<u8> {
     let cleaned: String = s.chars().filter(|c| !c.is_whitespace()).collect();
-    base64::engine::general_purpose::STANDARD
-        .decode(cleaned.as_bytes())
-        .unwrap_or_default()
+    base64::engine::general_purpose::STANDARD.decode(cleaned.as_bytes()).unwrap_or_default()
 }
 
 /// Parse an RFC3339 timestamp to unix millis. Reads the leading
@@ -1337,9 +1311,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         // Grain-per-repo: this grain is ONE repo, owner/repo below, where
@@ -1409,9 +1381,7 @@ fn main() -> Result<()> {
                     // Re-arm persisted watches: re-derive each saved
                     // token's durable Trigger via Self.restore (the
                     // pushed `restored` re-vend is retired).
-                    if let Some(sc) =
-                        ctx.requires.take::<darude_runtime::self_::Client>("self")
-                    {
+                    if let Some(sc) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
                         watches.rearm_from_self(&sc).await;
                     }
 
@@ -1432,9 +1402,7 @@ fn main() -> Result<()> {
                 })
             })
         };
-        serve_sessions(factory)
-            .await
-            .map_err(|e| anyhow!("serve_sessions: {e}"))?;
+        serve_sessions(factory).await.map_err(|e| anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())

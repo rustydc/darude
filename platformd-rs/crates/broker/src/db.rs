@@ -21,8 +21,8 @@ impl Db {
         std::fs::create_dir_all(data_dir)
             .with_context(|| format!("create data dir {}", data_dir.display()))?;
         let path = data_dir.join("control.sqlite");
-        let conn = Connection::open(&path)
-            .with_context(|| format!("open sqlite {}", path.display()))?;
+        let conn =
+            Connection::open(&path).with_context(|| format!("open sqlite {}", path.display()))?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         // NORMAL is safe under WAL: a commit fsyncs the WAL only at
         // checkpoint, not per-transaction, so the hot path (audit flushes,
@@ -58,7 +58,11 @@ impl Db {
 /// migration ends with `UPDATE schema_meta SET value = 'N' ...`.
 const MIGRATIONS: &[(u32, &str, &str)] = &[
     (1, "0001_init.sql", include_str!("../migrations/0001_init.sql")),
-    (2, "0002_secrets_and_bindings.sql", include_str!("../migrations/0002_secrets_and_bindings.sql")),
+    (
+        2,
+        "0002_secrets_and_bindings.sql",
+        include_str!("../migrations/0002_secrets_and_bindings.sql"),
+    ),
     (3, "0003_users_and_sessions.sql", include_str!("../migrations/0003_users_and_sessions.sql")),
     (4, "0004_display_tags.sql", include_str!("../migrations/0004_display_tags.sql")),
     (5, "0005_share_tokens.sql", include_str!("../migrations/0005_share_tokens.sql")),
@@ -67,25 +71,57 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (8, "0008_route_host.sql", include_str!("../migrations/0008_route_host.sql")),
     (9, "0009_sturdy_refs.sql", include_str!("../migrations/0009_sturdy_refs.sql")),
     (10, "0010_grain_id.sql", include_str!("../migrations/0010_grain_id.sql")),
-    (11, "0011_instance_deleted_at.sql", include_str!("../migrations/0011_instance_deleted_at.sql")),
-    (12, "0012_drop_capabilities_interface.sql", include_str!("../migrations/0012_drop_capabilities_interface.sql")),
+    (
+        11,
+        "0011_instance_deleted_at.sql",
+        include_str!("../migrations/0011_instance_deleted_at.sql"),
+    ),
+    (
+        12,
+        "0012_drop_capabilities_interface.sql",
+        include_str!("../migrations/0012_drop_capabilities_interface.sql"),
+    ),
     (13, "0013_scheduled_triggers.sql", include_str!("../migrations/0013_scheduled_triggers.sql")),
-    (14, "0014_scheduled_trigger_method.sql", include_str!("../migrations/0014_scheduled_trigger_method.sql")),
+    (
+        14,
+        "0014_scheduled_trigger_method.sql",
+        include_str!("../migrations/0014_scheduled_trigger_method.sql"),
+    ),
     (15, "0015_interface_schemas.sql", include_str!("../migrations/0015_interface_schemas.sql")),
     (16, "0016_instance_parent.sql", include_str!("../migrations/0016_instance_cluster.sql")),
-    (17, "0017_interface_schema_key_by_id.sql", include_str!("../migrations/0017_interface_schema_key_by_id.sql")),
+    (
+        17,
+        "0017_interface_schema_key_by_id.sql",
+        include_str!("../migrations/0017_interface_schema_key_by_id.sql"),
+    ),
     (18, "0018_offer_label.sql", include_str!("../migrations/0018_offer_label.sql")),
     (19, "0019_drop_secrets.sql", include_str!("../migrations/0019_drop_secrets.sql")),
-    (20, "0020_drop_audit_model_tokens.sql", include_str!("../migrations/0020_drop_audit_model_tokens.sql")),
+    (
+        20,
+        "0020_drop_audit_model_tokens.sql",
+        include_str!("../migrations/0020_drop_audit_model_tokens.sql"),
+    ),
     (21, "0021_audit_coalesce.sql", include_str!("../migrations/0021_audit_coalesce.sql")),
-    (22, "0022_package_content_digest.sql", include_str!("../migrations/0022_package_content_digest.sql")),
-    (23, "0023_privileged_isolation.sql", include_str!("../migrations/0023_privileged_isolation.sql")),
+    (
+        22,
+        "0022_package_content_digest.sql",
+        include_str!("../migrations/0022_package_content_digest.sql"),
+    ),
+    (
+        23,
+        "0023_privileged_isolation.sql",
+        include_str!("../migrations/0023_privileged_isolation.sql"),
+    ),
     (24, "0024_state_templates.sql", include_str!("../migrations/0024_state_templates.sql")),
     (25, "0025_user_avatars.sql", include_str!("../migrations/0025_user_avatars.sql")),
     (26, "0026_users_in_lattice.sql", include_str!("../migrations/0026_users_in_lattice.sql")),
     (27, "0027_user_kind.sql", include_str!("../migrations/0027_user_kind.sql")),
     (28, "0028_launch_policy.sql", include_str!("../migrations/0028_launch_policy.sql")),
-    (29, "0029_drop_state_templates.sql", include_str!("../migrations/0029_drop_state_templates.sql")),
+    (
+        29,
+        "0029_drop_state_templates.sql",
+        include_str!("../migrations/0029_drop_state_templates.sql"),
+    ),
     (30, "0030_saved_caps.sql", include_str!("../migrations/0030_saved_caps.sql")),
     (31, "0031_shelf_entries.sql", include_str!("../migrations/0031_shelf_entries.sql")),
     (32, "0032_powerbox_requests.sql", include_str!("../migrations/0032_powerbox_requests.sql")),
@@ -104,8 +140,16 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (45, "0045_drop_egress_routes.sql", include_str!("../migrations/0045_drop_egress_routes.sql")),
     (46, "0046_volumes.sql", include_str!("../migrations/0046_volumes.sql")),
     (47, "0047_volume_watches.sql", include_str!("../migrations/0047_volume_watches.sql")),
-    (48, "0048_capability_restore_key.sql", include_str!("../migrations/0048_capability_restore_key.sql")),
-    (49, "0049_interface_schema_provenance.sql", include_str!("../migrations/0049_interface_schema_provenance.sql")),
+    (
+        48,
+        "0048_capability_restore_key.sql",
+        include_str!("../migrations/0048_capability_restore_key.sql"),
+    ),
+    (
+        49,
+        "0049_interface_schema_provenance.sql",
+        include_str!("../migrations/0049_interface_schema_provenance.sql"),
+    ),
     (50, "0050_interface_claims.sql", include_str!("../migrations/0050_interface_claims.sql")),
     (51, "0051_slot_claims.sql", include_str!("../migrations/0051_slot_claims.sql")),
     (52, "0052_principal_profiles.sql", include_str!("../migrations/0052_principal_profiles.sql")),
@@ -145,9 +189,7 @@ fn current_version(conn: &Connection) -> Result<u32> {
         return Ok(0);
     }
     let v: String = conn
-        .query_row("SELECT value FROM schema_meta WHERE key='version'", [], |row| {
-            row.get(0)
-        })
+        .query_row("SELECT value FROM schema_meta WHERE key='version'", [], |row| row.get(0))
         .unwrap_or_else(|_| "0".to_string());
     Ok(v.parse().unwrap_or(0))
 }
@@ -172,12 +214,8 @@ mod tests {
         let _ = Db::open(&dir).unwrap();
         let db = Db::open(&dir).unwrap();
         let table_count: i64 = db.with(|c| {
-            c.query_row(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type='table'",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap()
+            c.query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table'", [], |r| r.get(0))
+                .unwrap()
         });
         assert!(table_count > 5);
     }

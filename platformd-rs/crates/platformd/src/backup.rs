@@ -105,10 +105,8 @@ async fn quiesce(state: &AppState, instance_id: &str) -> Result<QuiesceInfo, Res
 /// successful quiesce — an unreleased hold parks the grain forever.
 fn resume(state: &AppState, instance_id: &str, restart: bool) {
     if let Some(tx) = state.supervisor_tx.as_ref() {
-        let _ = tx.send(SupervisorCmd::ResumeInstance {
-            instance_id: instance_id.to_string(),
-            restart,
-        });
+        let _ = tx
+            .send(SupervisorCmd::ResumeInstance { instance_id: instance_id.to_string(), restart });
     }
 }
 
@@ -120,7 +118,11 @@ fn sanitize_filename(s: &str) -> String {
         .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' })
         .collect();
     let trimmed = cleaned.trim_matches('-');
-    if trimmed.is_empty() { "grain".to_string() } else { trimmed.to_string() }
+    if trimmed.is_empty() {
+        "grain".to_string()
+    } else {
+        trimmed.to_string()
+    }
 }
 
 /// Stream a finished archive to the client and reclaim its staging dir.
@@ -140,10 +142,7 @@ async fn stream_archive(staging: &Path, archive: &Path, filename: &str) -> Respo
     let mut builder = Response::builder()
         .status(StatusCode::OK)
         .header("content-type", "application/gzip")
-        .header(
-            "content-disposition",
-            format!("attachment; filename=\"{filename}\""),
-        );
+        .header("content-disposition", format!("attachment; filename=\"{filename}\""));
     if let Some(len) = len {
         builder = builder.header("content-length", len);
     }
@@ -166,14 +165,8 @@ async fn run_tar(args: &[&std::ffi::OsStr]) -> Result<(), String> {
 /// back. Shared by the standalone package download and the grain
 /// backup's bundled `package.app.tgz` member.
 async fn pack_app_dir(app_dir: &Path, out: &Path) -> Result<(), String> {
-    run_tar(&[
-        "-czf".as_ref(),
-        out.as_os_str(),
-        "-C".as_ref(),
-        app_dir.as_os_str(),
-        ".".as_ref(),
-    ])
-    .await
+    run_tar(&["-czf".as_ref(), out.as_os_str(), "-C".as_ref(), app_dir.as_os_str(), ".".as_ref()])
+        .await
 }
 
 #[derive(Deserialize)]
@@ -263,7 +256,11 @@ pub async fn route_api_instance_backup(
             return err(StatusCode::INTERNAL_SERVER_ERROR, e);
         }
     };
-    let filename = format!("{}-{}.grain.tgz", sanitize_filename(&info.name), &instance_id[..8.min(instance_id.len())]);
+    let filename = format!(
+        "{}-{}.grain.tgz",
+        sanitize_filename(&info.name),
+        &instance_id[..8.min(instance_id.len())]
+    );
     stream_archive(&staging, &archive, &filename).await
 }
 
@@ -281,17 +278,11 @@ async fn pack_grain(
     let state_dir = &info.state_path;
     // A grain that never wrote anything still has the dir from install;
     // recreate defensively so tar never fails on a missing member.
-    tokio::fs::create_dir_all(state_dir)
-        .await
-        .map_err(|e| format!("state dir: {e}"))?;
-    let state_parent = state_dir
-        .parent()
-        .ok_or_else(|| "state dir has no parent".to_string())?
-        .to_path_buf();
-    let state_member = state_dir
-        .file_name()
-        .ok_or_else(|| "state dir has no name".to_string())?
-        .to_os_string();
+    tokio::fs::create_dir_all(state_dir).await.map_err(|e| format!("state dir: {e}"))?;
+    let state_parent =
+        state_dir.parent().ok_or_else(|| "state dir has no parent".to_string())?.to_path_buf();
+    let state_member =
+        state_dir.file_name().ok_or_else(|| "state dir has no name".to_string())?.to_os_string();
 
     let (app, grain) = identity.unzip();
     let meta = serde_json::json!({
@@ -365,9 +356,8 @@ pub async fn route_api_instance_restore(
     let Some(instance_dir) = state_dir.parent().map(Path::to_path_buf) else {
         return err(StatusCode::INTERNAL_SERVER_ERROR, "state dir has no parent");
     };
-    let target_identity = crate::rpc::offer::read_manifest_for_instance(&state.db, &instance_id)
-        .ok()
-        .map(|m| {
+    let target_identity =
+        crate::rpc::offer::read_manifest_for_instance(&state.db, &instance_id).ok().map(|m| {
             let gid = m.grain.id.clone();
             (m, gid)
         });
@@ -510,7 +500,11 @@ pub async fn route_api_instance_restore(
 /// displaced dir as `state.pre-restore` (one-slot undo handle; the
 /// next restore replaces it). Rolls the old dir back if the second
 /// rename fails, so the grain is never left with no state dir at all.
-async fn swap_state_dir(state_dir: &Path, new_state: &Path, instance_dir: &Path) -> Result<(), String> {
+async fn swap_state_dir(
+    state_dir: &Path,
+    new_state: &Path,
+    instance_dir: &Path,
+) -> Result<(), String> {
     let pre = instance_dir.join("state.pre-restore");
     let _ = tokio::fs::remove_dir_all(&pre).await;
     let had_old = state_dir.exists();
@@ -550,9 +544,8 @@ pub async fn route_api_instance_package(
         Ok(d) if d.is_dir() => d,
         _ => return err(StatusCode::NOT_FOUND, "package directory is gone"),
     };
-    let app_id = crate::rpc::offer::read_manifest_for_instance(&state.db, &instance_id)
-        .ok()
-        .map(|m| m.id);
+    let app_id =
+        crate::rpc::offer::read_manifest_for_instance(&state.db, &instance_id).ok().map(|m| m.id);
 
     let staging = state.data_dir.join("backups").join(uuid::Uuid::new_v4().to_string());
     if let Err(e) = tokio::fs::create_dir_all(&staging).await {
@@ -636,8 +629,7 @@ mod tests {
 
     #[test]
     fn backup_meta_rejects_wrong_kind() {
-        let m: BackupMeta =
-            serde_json::from_str(r#"{"kind":"something-else"}"#).unwrap();
+        let m: BackupMeta = serde_json::from_str(r#"{"kind":"something-else"}"#).unwrap();
         assert_ne!(m.kind, BACKUP_KIND);
         let m: BackupMeta = serde_json::from_str(
             r#"{"kind":"darude-grain-backup","format":1,"app":"notes","grain":"main"}"#,

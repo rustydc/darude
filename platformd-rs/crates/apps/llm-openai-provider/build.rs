@@ -33,9 +33,6 @@ fn main() {
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    std::fs::write(
-        std::path::Path::new(&out_dir).join("agent_test.schema.bin"),
-        output.stdout,
-    )
-    .expect("write agent_test.schema.bin");
+    std::fs::write(std::path::Path::new(&out_dir).join("agent_test.schema.bin"), output.stdout)
+        .expect("write agent_test.schema.bin");
 }

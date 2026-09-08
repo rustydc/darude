@@ -21,7 +21,13 @@ cd "$(dirname "$0")/.."
 # shellcheck source=lib-e2e.sh
 source "$(dirname "$0")/lib-e2e.sh"
 
+# DARUDE_E2E_REQUIRE_WAVE=1 (CI's e2e-apps leg, which stages the image)
+# turns the self-skip into a failure: there, a skip means a broken stage.
 if [ ! -f apps/wave/img.tar ]; then
+  if [ "${DARUDE_E2E_REQUIRE_WAVE:-0}" = "1" ]; then
+    echo "FAIL: apps/wave/img.tar not built and DARUDE_E2E_REQUIRE_WAVE=1"
+    exit 1
+  fi
   echo "SKIP: apps/wave/img.tar not built (run apps/wave/fetch.sh)"
   exit 0
 fi

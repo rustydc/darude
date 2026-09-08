@@ -27,10 +27,7 @@ pub enum SupervisorCmd {
     /// supervisor + snapshot, sever its capabilities, delete its
     /// control rows, and remove its on-disk state. Awaits a result so
     /// the HTTP layer can report success/failure.
-    DeleteInstance {
-        instance_id: String,
-        respond: oneshot::Sender<Result<(), String>>,
-    },
+    DeleteInstance { instance_id: String, respond: oneshot::Sender<Result<(), String>> },
     /// Quiesce a grain for state-dir maintenance (backup pack /
     /// restore swap): take the supervisor's maintenance hold, stop the
     /// grain through the graceful hibernation path, and await Stopped.
@@ -52,10 +49,7 @@ pub enum SupervisorCmd {
     /// arrives for a grain whose http.sock is gone, and awaits the
     /// response before forwarding. Idempotent — a Ready instance
     /// resolves immediately.
-    EnsureRunning {
-        instance_id: String,
-        respond: oneshot::Sender<Result<(), String>>,
-    },
+    EnsureRunning { instance_id: String, respond: oneshot::Sender<Result<(), String>> },
     /// Powerbox-offer: introduce `source` to `target` by recording a
     /// durable grant the target pulls through Self (a slot binding or
     /// a stash tool). Runs on the supervisor's LocalSet because the
@@ -135,18 +129,12 @@ pub enum SupervisorCmd {
     /// so a live consumer (a chat's tool list, grist's formula table)
     /// reacts without polling. Rows stay the truth; a missed push
     /// reconciles at the next pull.
-    EvictSessions {
-        instance_id: String,
-        revoked_binding: Option<(String, String)>,
-    },
+    EvictSessions { instance_id: String, revoked_binding: Option<(String, String)> },
     /// Console: list the introspectable methods (with param JSON
     /// schemas) of the interfaces a grain provides. Pure schema work,
     /// but runs on the LocalSet because SchemaCache is !Send. The HTTP
     /// layer awaits the JSON result.
-    ListMethods {
-        grain_id: String,
-        respond: oneshot::Sender<Result<serde_json::Value, String>>,
-    },
+    ListMethods { grain_id: String, respond: oneshot::Sender<Result<serde_json::Value, String>> },
     /// Console: invoke one method on a grain's provided cap with
     /// JSON-encoded params, returning the result as JSON. Resolves the
     /// cap under `principal` (so the call audits as that user), waking
@@ -184,7 +172,6 @@ pub struct AppStateInner {
     /// Host:port the shell answers on (e.g. "localhost:7777").
     pub public_host: String,
     pub public_scheme: String,
-    pub trust_proxy: bool,
     /// Channel to the supervisor task on the LocalSet. None in test
     /// configurations that don't run the supervisor.
     pub supervisor_tx: Option<UnboundedSender<SupervisorCmd>>,

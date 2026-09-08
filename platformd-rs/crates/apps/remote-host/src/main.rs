@@ -36,7 +36,7 @@ use darude_runtime::workspace_v1;
 use std::rc::Rc;
 
 use crate::ssh::RemoteManager;
-use crate::workspace::{exit_hit, Watches, WorkspaceV1Impl, WatchScope, WATCH_POLL_INTERVAL};
+use crate::workspace::{exit_hit, WatchScope, Watches, WorkspaceV1Impl, WATCH_POLL_INTERVAL};
 
 /// The grain instance id, used to tag the enrolled public key
 /// (`darude:<instance>`) so a host admin can identify this grant. Falls
@@ -98,32 +98,33 @@ fn main() -> Result<()> {
         // dispatches an owner's calls under it).
         let mgr_f = mgr.clone();
         let watches_f = watches.clone();
-        let factory: darude_runtime::sessions::SessionFactory = Rc::new(move |mut ctx: SessionContext| {
-            let mgr = mgr_f.clone();
-            let watches = watches_f.clone();
-            let principal = ctx.principal.username.clone();
-            let allow_control = rights::allows(&ctx.rights, "control");
-            Box::pin(async move {
-                // Re-arm persisted watches via Self.restore (the pull-first
-                // re-arm; docs/self-discovery.md).
-                if let Some(sc) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
-                    watches.rearm_from_self(&sc).await;
-                }
-                // The fs.v1 provider face (docs/fs-caps.md): the same remote
-                // tree, mountable. Rights ride the grant — an fs.v1 share
-                // carries read/write; a workspace grant (observe/control)
-                // opens this face with neither, so its ops fail closed. Both
-                // faces ride one session; a consumer only ever holds one
-                // grant, so only its interface's rights are live.
-                let fs_face: darude_runtime::fs_v1::Client =
-                    capnp_rpc::new_client(fs::SftpFsImpl::new(mgr.clone(), &ctx.rights));
-                let ws = WorkspaceV1Impl::new(mgr, principal, allow_control, watches);
-                let cap: workspace_v1::Client = capnp_rpc::new_client(ws);
-                Ok(SessionProvides::new()
-                    .add("workspace.v1", cap.into_client_hook())
-                    .add("fs.v1", fs_face.into_client_hook()))
-            })
-        });
+        let factory: darude_runtime::sessions::SessionFactory =
+            Rc::new(move |mut ctx: SessionContext| {
+                let mgr = mgr_f.clone();
+                let watches = watches_f.clone();
+                let principal = ctx.principal.username.clone();
+                let allow_control = rights::allows(&ctx.rights, "control");
+                Box::pin(async move {
+                    // Re-arm persisted watches via Self.restore (the pull-first
+                    // re-arm; docs/self-discovery.md).
+                    if let Some(sc) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
+                        watches.rearm_from_self(&sc).await;
+                    }
+                    // The fs.v1 provider face (docs/fs-caps.md): the same remote
+                    // tree, mountable. Rights ride the grant — an fs.v1 share
+                    // carries read/write; a workspace grant (observe/control)
+                    // opens this face with neither, so its ops fail closed. Both
+                    // faces ride one session; a consumer only ever holds one
+                    // grant, so only its interface's rights are live.
+                    let fs_face: darude_runtime::fs_v1::Client =
+                        capnp_rpc::new_client(fs::SftpFsImpl::new(mgr.clone(), &ctx.rights));
+                    let ws = WorkspaceV1Impl::new(mgr, principal, allow_control, watches);
+                    let cap: workspace_v1::Client = capnp_rpc::new_client(ws);
+                    Ok(SessionProvides::new()
+                        .add("workspace.v1", cap.into_client_hook())
+                        .add("fs.v1", fs_face.into_client_hook()))
+                })
+            });
         tokio::task::spawn_local(async move {
             if let Err(e) = serve_sessions(factory).await {
                 tracing::warn!("remote-host: serve_sessions ended: {e}");

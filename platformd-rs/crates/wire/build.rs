@@ -92,8 +92,7 @@ fn main() {
             .file_stem()
             .and_then(|s| s.to_str())
             .expect("schema filename has a stem");
-        let dest = std::path::Path::new(&out_dir)
-            .join(format!("{stem}.schema.bin"));
+        let dest = std::path::Path::new(&out_dir).join(format!("{stem}.schema.bin"));
         let output = Command::new("capnp")
             .args(["compile", "-o-"])
             .arg(format!("--src-prefix={}", schemas_dir.display()))
@@ -107,8 +106,8 @@ fn main() {
                 String::from_utf8_lossy(&output.stderr)
             );
         }
-        let injected = darude_schema_docs::inject(&output.stdout, &doc_rows)
-            .expect("inject schema docs");
+        let injected =
+            darude_schema_docs::inject(&output.stdout, &doc_rows).expect("inject schema docs");
         std::fs::write(&dest, injected).expect("write schema bytes");
     }
 }

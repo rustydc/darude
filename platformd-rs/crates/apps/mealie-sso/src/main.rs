@@ -161,31 +161,18 @@ fn identity_from(headers: &HeaderMap) -> Identity {
             .map(str::to_string)
     };
     let handle = get("x-darude-username");
-    let display = get("x-darude-display-name")
-        .or_else(|| handle.clone())
-        .unwrap_or_default();
-    let perms = headers
-        .get("x-darude-permissions")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("");
+    let display = get("x-darude-display-name").or_else(|| handle.clone()).unwrap_or_default();
+    let perms = headers.get("x-darude-permissions").and_then(|v| v.to_str().ok()).unwrap_or("");
     let toks: Vec<&str> = perms.split(',').map(str::trim).collect();
     // The grant vocabulary is the manifest's rights + the `owner` marker
     // (the proxy passes it verbatim). owner/admin -> Mealie admin, the
     // same mapping the memos trust patch uses.
-    let admin = toks
-        .iter()
-        .any(|t| t.eq_ignore_ascii_case("owner") || t.eq_ignore_ascii_case("admin"));
+    let admin =
+        toks.iter().any(|t| t.eq_ignore_ascii_case("owner") || t.eq_ignore_ascii_case("admin"));
     // No identity at all = the household-admin fallback, which keeps full
     // access; a stamped identity writes only if its grant says so.
-    let write = admin
-        || toks.iter().any(|t| t.eq_ignore_ascii_case("write"))
-        || handle.is_none();
-    Identity {
-        handle,
-        display,
-        admin,
-        write,
-    }
+    let write = admin || toks.iter().any(|t| t.eq_ignore_ascii_case("write")) || handle.is_none();
+    Identity { handle, display, admin, write }
 }
 
 /// Deterministic per-accessor password: sha256(secret ‖ 0 ‖ handle) as
@@ -206,13 +193,7 @@ fn derive_email(handle: &str) -> String {
     let mut local: String = handle
         .to_ascii_lowercase()
         .chars()
-        .map(|c| {
-            if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') {
-                c
-            } else {
-                '-'
-            }
-        })
+        .map(|c| if c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') { c } else { '-' })
         .collect();
     local.truncate(40);
     if local.is_empty() {
@@ -271,9 +252,7 @@ async fn login_retry(http: &reqwest::Client, base: &str, user: &str, pass: &str)
         }
         tokio::time::sleep(Duration::from_secs(2)).await;
     }
-    Err(anyhow!(
-        "mealie-sso: could not log in after retries: {last}"
-    ))
+    Err(anyhow!("mealie-sso: could not log in after retries: {last}"))
 }
 
 impl AppState {
@@ -324,9 +303,7 @@ impl AppState {
     /// user list. Mealie's pagination filter DSL isn't worth speaking for
     /// a list this size.
     async fn find_user(&self, handle: &str) -> Result<Option<Value>> {
-        let (status, v) = self
-            .admin_json(Method::GET, "/api/admin/users?perPage=-1", None)
-            .await?;
+        let (status, v) = self.admin_json(Method::GET, "/api/admin/users?perPage=-1", None).await?;
         if !status.is_success() {
             return Err(anyhow!("list users: {status}"));
         }
@@ -369,11 +346,7 @@ async fn account_for(st: &AppState, id: &Identity) -> Result<Arc<Account>> {
     let account = provision_user(st, handle, id).await?;
     st.users.write().await.insert(
         handle.to_string(),
-        UserEntry {
-            account: account.clone(),
-            display: id.display.clone(),
-            admin: id.admin,
-        },
+        UserEntry { account: account.clone(), display: id.display.clone(), admin: id.admin },
     );
     Ok(account)
 }
@@ -400,9 +373,7 @@ async fn provision_user(st: &AppState, handle: &str, id: &Identity) -> Result<Ar
                 "password": pass,
                 "admin": id.admin,
             });
-            let (status, v) = st
-                .admin_json(Method::POST, "/api/admin/users", Some(&body))
-                .await?;
+            let (status, v) = st.admin_json(Method::POST, "/api/admin/users", Some(&body)).await?;
             if status == StatusCode::CREATED {
                 tracing::info!(user = handle, admin = id.admin, "mealie-sso: provisioned user");
             } else {
@@ -436,9 +407,7 @@ async fn reset_password(st: &AppState, handle: &str, pass: &str) -> Result<()> {
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("user {handle} has no email"))?
         .to_string();
-    let _ = st
-        .admin_json(Method::POST, "/api/admin/users/unlock?force=true", None)
-        .await;
+    let _ = st.admin_json(Method::POST, "/api/admin/users/unlock?force=true", None).await;
     let (status, v) = st
         .admin_json(
             Method::POST,
@@ -489,9 +458,8 @@ async fn sync_profile(st: &AppState, handle: &str, id: &Identity) {
             .to_string();
         user["fullName"] = json!(desired_name);
         user["admin"] = json!(id.admin);
-        let (status, v) = st
-            .admin_json(Method::PUT, &format!("/api/admin/users/{uid}"), Some(&user))
-            .await?;
+        let (status, v) =
+            st.admin_json(Method::PUT, &format!("/api/admin/users/{uid}"), Some(&user)).await?;
         if !status.is_success() {
             return Err(anyhow!("update answered {status}: {v}"));
         }
@@ -661,9 +629,7 @@ fn json_error(status: StatusCode, detail: &str) -> Response {
     Response::builder()
         .status(status)
         .header(header::CONTENT_TYPE, "application/json")
-        .body(Body::from(
-            serde_json::to_vec(&json!({ "detail": detail })).unwrap_or_default(),
-        ))
+        .body(Body::from(serde_json::to_vec(&json!({ "detail": detail })).unwrap_or_default()))
         .unwrap_or_else(|_| Response::new(Body::empty()))
 }
 
@@ -770,14 +736,9 @@ async fn proxy_api(
 
     let mut retried = false;
     loop {
-        let upstream = send_upstream(
-            &st.upstream,
-            pq,
-            &parts.method,
-            &out_headers,
-            Body::from(bytes.clone()),
-        )
-        .await?;
+        let upstream =
+            send_upstream(&st.upstream, pq, &parts.method, &out_headers, Body::from(bytes.clone()))
+                .await?;
         // A 401 through our own injected Bearer means the cached token
         // went stale (token lifetime, Mealie restart, healed password):
         // re-resolve the account once and replay.
@@ -799,9 +760,7 @@ async fn proxy_api(
         // Stamp the cookie the SPA reads its token from, so it boots
         // logged-in as this accessor. append (not insert) to coexist
         // with any Set-Cookie Mealie sent.
-        rparts
-            .headers
-            .append(header::SET_COOKIE, account.set_cookie.clone());
+        rparts.headers.append(header::SET_COOKIE, account.set_cookie.clone());
 
         // Belt-and-suspenders for the setup wizard: even if the boot-time
         // email fix could not run (e.g. Mealie hiccuped), never let the
@@ -818,9 +777,7 @@ async fn proxy_api(
             };
             rparts.headers.remove(header::TRANSFER_ENCODING);
             rparts.headers.remove(header::CONTENT_LENGTH);
-            rparts
-                .headers
-                .insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
+            rparts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
             return Ok(Response::from_parts(rparts, Body::from(body)));
         }
 
@@ -848,9 +805,7 @@ async fn proxy_page(
     let (mut rparts, upstream_body) = upstream.into_parts();
     // Stamp the cookie the SPA reads its token from, so it boots logged-in.
     // append (not insert) to coexist with any Set-Cookie Mealie sent.
-    rparts
-        .headers
-        .append(header::SET_COOKIE, account.set_cookie.clone());
+    rparts.headers.append(header::SET_COOKIE, account.set_cookie.clone());
     // NOTE: Mealie's own login Set-Cookie headers are deliberately NOT
     // replayed: its access-token cookie is HttpOnly under the SAME name,
     // and replaying it clobbers the readable copy the localStorage seed
@@ -871,9 +826,7 @@ async fn proxy_page(
         .map(|v| v.contains("text/html"))
         .unwrap_or(false);
     if is_html {
-        let collected = http_body_util::BodyExt::collect(upstream_body)
-            .await?
-            .to_bytes();
+        let collected = http_body_util::BodyExt::collect(upstream_body).await?.to_bytes();
         let html = String::from_utf8_lossy(&collected);
         const SEED: &str = "<script>(function(){\
 var m=document.cookie.match(/(?:^|; )mealie\\.access_token=([^;]+)/);\
@@ -892,9 +845,7 @@ localStorage.setItem('auth._token_expiration.local',String(Date.now()+6*3600*100
         };
         rparts.headers.remove(header::TRANSFER_ENCODING);
         rparts.headers.remove(header::CONTENT_LENGTH);
-        rparts
-            .headers
-            .insert(header::CONTENT_LENGTH, HeaderValue::from(injected.len()));
+        rparts.headers.insert(header::CONTENT_LENGTH, HeaderValue::from(injected.len()));
         return Ok(Response::from_parts(rparts, Body::from(injected)));
     }
     Ok(Response::from_parts(rparts, Body::new(upstream_body)))
@@ -982,10 +933,7 @@ fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
     headers
         .get(header::CONNECTION)
         .and_then(|v| v.to_str().ok())
-        .map(|s| {
-            s.split(',')
-                .any(|t| t.trim().eq_ignore_ascii_case("upgrade"))
-        })
+        .map(|s| s.split(',').any(|t| t.trim().eq_ignore_ascii_case("upgrade")))
         .unwrap_or(false)
 }
 
@@ -1078,10 +1026,7 @@ mod tests {
 
     #[test]
     fn path_matching_ignores_query() {
-        assert!(path_is(
-            "/api/app/about/startup-info?x=1",
-            "/api/app/about/startup-info"
-        ));
+        assert!(path_is("/api/app/about/startup-info?x=1", "/api/app/about/startup-info"));
         assert!(path_is("/api/app/about/startup-info", "/api/app/about/startup-info"));
         assert!(!path_is("/api/app/about/startup-info2", "/api/app/about/startup-info"));
     }

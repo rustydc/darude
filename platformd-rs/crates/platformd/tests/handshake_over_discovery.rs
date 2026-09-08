@@ -27,10 +27,7 @@ fn workspace_root() -> PathBuf {
 
 #[test]
 fn handshake_requires_are_sourced_from_discovery() {
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()
-        .unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async move {
         let tmp = std::env::temp_dir().join(format!("darude-hod-{}", uuid::Uuid::new_v4()));
@@ -131,9 +128,8 @@ fn handshake_requires_are_sourced_from_discovery() {
                 offer_interface: None,
             })
             .unwrap();
-        let sessions = Rc::new(darude_platformd_lib::rpc::session_pool::SessionPool::new(
-            data_dir.clone(),
-        ));
+        let sessions =
+            Rc::new(darude_platformd_lib::rpc::session_pool::SessionPool::new(data_dir.clone()));
         let self_impl = darude_platformd_lib::rpc::self_cap::SelfImpl {
             db: db.clone(),
             broker: broker.clone(),

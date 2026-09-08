@@ -228,12 +228,7 @@ pub fn list_volumes_for_user(broker: &Broker, db: &Db, user_id: &str) -> Result<
     // Re-check liveness through the sever chain per row.
     Ok(rows
         .into_iter()
-        .filter(|v| {
-            volume_grant(broker, db, user_id, &v.id)
-                .ok()
-                .flatten()
-                .is_some()
-        })
+        .filter(|v| volume_grant(broker, db, user_id, &v.id).ok().flatten().is_some())
         .collect())
 }
 
@@ -260,14 +255,13 @@ pub fn volume_grant(
             })?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })?;
-    Ok(caps
-        .into_iter()
-        .find(|(id, _, _)| !broker.is_severed(id))
-        .map(|(cap_id, rights_json, logical)| VolumeGrant {
+    Ok(caps.into_iter().find(|(id, _, _)| !broker.is_severed(id)).map(
+        |(cap_id, rights_json, logical)| VolumeGrant {
             cap_id,
             rights: parse_rights(&rights_json),
             is_owner: logical.as_deref() == Some("owner"),
-        }))
+        },
+    ))
 }
 
 fn effective_rights(requested: &[String], cap: Option<&VolumeGrant>) -> Vec<String> {
@@ -395,7 +389,9 @@ pub fn list_shares(
         })?;
     Ok(rows
         .into_iter()
-        .filter(|(id, _, _, logical, _)| logical.as_deref() != Some("owner") && !broker.is_severed(id))
+        .filter(|(id, _, _, logical, _)| {
+            logical.as_deref() != Some("owner") && !broker.is_severed(id)
+        })
         .map(|(id, subject, rights_json, logical, offerer)| {
             (id, subject, parse_rights(&rights_json), offerer, logical)
         })

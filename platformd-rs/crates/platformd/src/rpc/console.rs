@@ -72,11 +72,7 @@ fn stash_cap(cap: &CapRef, schema_bytes: &'static [u8]) -> String {
     CAP_STASH.with(|s| {
         s.borrow_mut().insert(
             refstr.clone(),
-            StashedCap {
-                hook: cap.add_ref(),
-                interface_id: cap.interface_id(),
-                schema_bytes,
-            },
+            StashedCap { hook: cap.add_ref(), interface_id: cap.interface_id(), schema_bytes },
         );
     });
     STASH_ORDER.with(|o| {
@@ -96,11 +92,8 @@ fn stash_cap(cap: &CapRef, schema_bytes: &'static [u8]) -> String {
 /// Look up a stashed cap by ref, returning a fresh `CapRef` (live hook +
 /// its interface id) for re-binding into a call. None if evicted/unknown.
 fn lookup_stashed(refstr: &str) -> Option<CapRef> {
-    CAP_STASH.with(|s| {
-        s.borrow()
-            .get(refstr)
-            .map(|c| CapRef::new(c.hook.add_ref(), c.interface_id))
-    })
+    CAP_STASH
+        .with(|s| s.borrow().get(refstr).map(|c| CapRef::new(c.hook.add_ref(), c.interface_id)))
 }
 
 /// Look up a stashed cap's schema (CGR bytes for its interface's file),
@@ -335,13 +328,16 @@ pub async fn invoke_method(
     let res_sessions = sessions.clone();
     let res_starter = starter.clone();
     let res_principal = principal.clone();
-    let mut resolver = move |refstr: &str, want_iface_id: u64| -> Result<darude_runtime::introspect::CapRef> {
+    let mut resolver = move |refstr: &str,
+                             want_iface_id: u64|
+          -> Result<darude_runtime::introspect::CapRef> {
         // A `cap-stash://` ref is a cap returned by a PRIOR console call,
         // held live on this LocalSet. Re-bind it directly (no grain
         // lookup); it's already a cap the user obtained through an
         // access-gated call, so no further authorization is needed here.
         if let Some(stashed) = lookup_stashed(refstr) {
-            if want_iface_id != 0 && stashed.interface_id() != 0
+            if want_iface_id != 0
+                && stashed.interface_id() != 0
                 && stashed.interface_id() != want_iface_id
             {
                 bail!(
@@ -376,10 +372,7 @@ pub async fn invoke_method(
         // to the user's access grant (None for owners → a synthetic
         // never-severed id used for attribution).
         let cap_row = CapabilityRow {
-            id: access
-                .cap_id
-                .clone()
-                .unwrap_or_else(|| format!("console-cap:{tgt_grain}")),
+            id: access.cap_id.clone().unwrap_or_else(|| format!("console-cap:{tgt_grain}")),
             subject_id: grain_id.to_string(),
             object_id: tgt_grain.clone(),
             rights_json: "[]".into(),
@@ -394,8 +387,7 @@ pub async fn invoke_method(
             restore_key: None,
             revoked_at: None,
         };
-        let tgt_rights: Vec<String> =
-            serde_json::from_str(&access.rights_json).unwrap_or_default();
+        let tgt_rights: Vec<String> = serde_json::from_str(&access.rights_json).unwrap_or_default();
         let lp = LazyProvider::direct(
             tgt_grain.clone(),
             tgt_iface.clone(),
@@ -406,11 +398,8 @@ pub async fn invoke_method(
         );
         let hook = mint_caretaker(&res_broker, &cap_row, &tgt_iface, grain_id, "console-cap", lp)
             .ok_or_else(|| anyhow!("mint_caretaker returned None for `{tgt_iface}`"))?;
-        let id = want_iface_id.max(
-            darude_wire::schema_for_interface(&tgt_iface)
-                .map(|(tid, _)| tid)
-                .unwrap_or(0),
-        );
+        let id = want_iface_id
+            .max(darude_wire::schema_for_interface(&tgt_iface).map(|(tid, _)| tid).unwrap_or(0));
         Ok(darude_runtime::introspect::CapRef::new(hook, id))
     };
     let mut resolver_opt: Option<darude_runtime::json_value::CapResolver> = Some(&mut resolver);
@@ -504,13 +493,7 @@ pub fn schedule_invoke(
     // 2. Mint a saved-cap token for the grain's MAIN provided interface
     // (object_id None → restore_for_fire resolves it via the session,
     // no restorable.v1 needed). Owner_subject is the target grain.
-    let token = broker.mint_sturdy_ref(
-        grain_id,
-        interface,
-        None,
-        grain_id,
-        parent_cap_id,
-    )?;
+    let token = broker.mint_sturdy_ref(grain_id, interface, None, grain_id, parent_cap_id)?;
 
     // 3. Record the row.
     let (fire_at, repeat_ms) = match when {
@@ -629,10 +612,7 @@ mod tests {
         darude_wire::register_schema("llm.chat.v1", llm_id, llm_bytes.to_vec());
         let out = list_methods(&["cap_echo.v1".into()]).unwrap();
         let methods = out["interfaces"][0]["methods"].as_array().unwrap();
-        let echo = methods
-            .iter()
-            .find(|m| m["name"] == "echo")
-            .expect("echo method");
+        let echo = methods.iter().find(|m| m["name"] == "echo").expect("echo method");
         let llm = &echo["params"]["properties"]["llm"];
         assert_eq!(llm["x-cap-ref"], true);
         assert_eq!(llm["x-cap-interface"], "llm.chat.v1");

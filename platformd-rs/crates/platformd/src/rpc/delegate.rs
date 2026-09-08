@@ -89,7 +89,12 @@ impl delegate::Server for DelegateImpl {
             let broker = self.broker.clone();
             tokio::task::spawn_local(async move {
                 if let Err(e) = super::offer::slot_target_grant(
-                    &grant, &recipient, &ctx.db, &broker, ctx.sessions, ctx.starter,
+                    &grant,
+                    &recipient,
+                    &ctx.db,
+                    &broker,
+                    ctx.sessions,
+                    ctx.starter,
                 )
                 .await
                 {
@@ -126,10 +131,7 @@ mod tests {
     }
 
     fn run<F: std::future::Future>(f: F) -> F::Output {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, f)
     }
@@ -181,9 +183,8 @@ mod tests {
             let b = fresh_broker();
             // A token held by SOMEONE ELSE.
             let other = grant(&b, "other");
-            let foreign = b
-                .mint_sturdy_ref("provider", "foo.v1", Some("o"), "other", Some(&other))
-                .unwrap();
+            let foreign =
+                b.mint_sturdy_ref("provider", "foo.v1", Some("o"), "other", Some(&other)).unwrap();
             b.record_saved_cap("other", &foreign, "immediate", None, "").unwrap();
 
             let auth = grant(&b, "holder");
@@ -210,9 +211,8 @@ mod tests {
         run(async {
             let b = fresh_broker();
             let hold = grant(&b, "holder");
-            let src = b
-                .mint_sturdy_ref("provider", "foo.v1", Some("o"), "holder", Some(&hold))
-                .unwrap();
+            let src =
+                b.mint_sturdy_ref("provider", "foo.v1", Some("o"), "holder", Some(&hold)).unwrap();
             b.record_saved_cap("holder", &src, "immediate", None, "").unwrap();
 
             let auth = grant(&b, "holder");

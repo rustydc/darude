@@ -16,13 +16,13 @@ pub mod discovery;
 pub mod generic_caretaker;
 pub mod grain_v2;
 pub mod lazy_provider;
-pub mod offer;
 pub mod notify;
+pub mod offer;
 pub mod powerbox;
-pub mod session_pool;
-pub mod schedule;
 pub mod principal;
+pub mod schedule;
 pub mod self_cap;
+pub mod session_pool;
 pub mod shelf;
 pub mod spawner;
 pub mod triggers;
@@ -67,25 +67,22 @@ pub fn same_interface(a: &str, b: &str) -> bool {
     if a == b {
         return true;
     }
-    match (
-        darude_wire::schema_for_interface(a),
-        darude_wire::schema_for_interface(b),
-    ) {
+    match (darude_wire::schema_for_interface(a), darude_wire::schema_for_interface(b)) {
         (Some((ia, _)), Some((ib, _))) => ia == ib,
         _ => false,
     }
 }
 
 #[allow(unused_imports)]
-pub use offer::{offer_cap, OfferParams};
+pub use generic_caretaker::mint_caretaker;
 #[allow(unused_imports)]
 pub use lazy_provider::{
     CallGuard, InstanceStarter, LazyProvider, NoopGuard, NoopStarter, SessionBinding,
 };
 #[allow(unused_imports)]
-pub use session_pool::{PrincipalKey, SessionPool};
+pub use offer::{offer_cap, OfferParams};
 #[allow(unused_imports)]
-pub use generic_caretaker::mint_caretaker;
+pub use session_pool::{PrincipalKey, SessionPool};
 
 /// In-process fake v2 grain for unit tests (graveyard stage 3: the
 /// old harness served a real v1 session.sock; the v2 pool holds
@@ -108,8 +105,7 @@ pub(crate) mod test_grain {
     }
 
     /// Builds the provides map for one session — the fake factory.
-    pub type TestSessionFn =
-        Rc<dyn Fn(TestSessionArgs) -> HashMap<String, Box<dyn ClientHook>>>;
+    pub type TestSessionFn = Rc<dyn Fn(TestSessionArgs) -> HashMap<String, Box<dyn ClientHook>>>;
 
     struct TestGrain {
         f: TestSessionFn,
@@ -128,11 +124,8 @@ pub(crate) mod test_grain {
             for r in pry!(p.get_rights()).iter() {
                 rights.push(pry!(pry!(r).to_str()).to_string());
             }
-            let provides = (self.f)(TestSessionArgs {
-                username,
-                rights,
-                is_platform: p.get_is_platform(),
-            });
+            let provides =
+                (self.f)(TestSessionArgs { username, rights, is_platform: p.get_is_platform() });
             let client: session::Client = capnp_rpc::new_client(TestSession { provides });
             results.get().set_session(client);
             Promise::ok(())

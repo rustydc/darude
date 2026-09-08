@@ -43,10 +43,10 @@ use darude_runtime::sessions::{SessionContext, SessionProvides};
 use darude_runtime::tool_names::{interface_label, sanitize_handle, HandleAllocator};
 use darude_runtime::{cap_v1, llm_chat_v1, subagent_mgr, subagent_v1};
 use darude_wire::delegate_v1_capnp::delegate;
-use darude_wire::self_v1_capnp::self_;
 use darude_wire::restorable_capnp::restorable;
-use darude_wire::spawn_capnp::spawn;
 use darude_wire::self_notify_v1_capnp::self_notify;
+use darude_wire::self_v1_capnp::self_;
+use darude_wire::spawn_capnp::spawn;
 use darude_wire::text_writer_capnp::text_writer;
 use darude_wire::user_notify_v1_capnp::user_notify_v1;
 use futures::StreamExt;
@@ -566,7 +566,12 @@ impl AppCtx {
     /// `conv_id` arrives as a `message` event. The subscriber is pruned
     /// when the client disconnects (the next broadcast finds a closed
     /// channel).
-    fn subscribe_events(&self, conv_id: &str, client_id: &str, visible: bool) -> Response<ChatBody> {
+    fn subscribe_events(
+        &self,
+        conv_id: &str,
+        client_id: &str,
+        visible: bool,
+    ) -> Response<ChatBody> {
         // A FOREGROUND viewer just attached: acknowledge any
         // outstanding unattended-turn notification across all devices.
         // A background tab's auto-reconnect is not a viewing — its ack
@@ -860,8 +865,7 @@ impl AppCtx {
                 continue;
             }
             let mut iface_id = d.get_interface_id();
-            let mut schema: Vec<u8> =
-                e.get_schema().map(|b| b.to_vec()).unwrap_or_default();
+            let mut schema: Vec<u8> = e.get_schema().map(|b| b.to_vec()).unwrap_or_default();
             if schema.is_empty() || iface_id == 0 {
                 let Some((cid, cschema)) = darude_wire::compiled_schema_for_interface(interface)
                 else {
@@ -899,13 +903,8 @@ impl AppCtx {
     async fn sync_stash_from_self(&self) {
         // Dedup pulled entries against the platform-pushed labels so a
         // held grant can't shadow e.g. the notify tool.
-        let kept: std::collections::HashSet<String> = self
-            .stash
-            .borrow()
-            .iter()
-            .filter(|s| !s.pulled)
-            .map(|s| s.label.clone())
-            .collect();
+        let kept: std::collections::HashSet<String> =
+            self.stash.borrow().iter().filter(|s| !s.pulled).map(|s| s.label.clone()).collect();
         // Embodied: the same walk sync uses per poke rides
         // Principal.held(); Self is the un-embodied fallback.
         // Cloned out via a plain `let` so the RefCell borrow ends
@@ -920,11 +919,8 @@ impl AppCtx {
         };
         let changed = {
             let mut stash = self.stash.borrow_mut();
-            let before: Vec<(String, u64)> = stash
-                .iter()
-                .filter(|s| s.pulled)
-                .map(|s| (s.label.clone(), s.iface_id))
-                .collect();
+            let before: Vec<(String, u64)> =
+                stash.iter().filter(|s| s.pulled).map(|s| (s.label.clone(), s.iface_id)).collect();
             let after: Vec<(String, u64)> =
                 fresh.iter().map(|s| (s.label.clone(), s.iface_id)).collect();
             stash.retain(|s| !s.pulled);
@@ -939,9 +935,11 @@ impl AppCtx {
 
     /// Re-pull the grain's requires bindings from Self and update the live
     /// caps (migration step 5, RebindRequires — docs/self-discovery.md).
-    /// Fired on a `Self.watch` authority-change poke, so a severed/rebound
-    /// binding is picked up reactively instead of only via the platform's
-    /// evict + re-handshake (which stays live as the fallback). Each slot
+    /// Fired from the registration path (`Self.watch`, its original
+    /// trigger, is graveyard: the platform pushes `slotBound`/`slotRevoked`
+    /// instead), so a severed/rebound binding is picked up reactively
+    /// instead of only via the platform's evict + re-handshake (which
+    /// stays live as the fallback). Each slot
     /// re-pulls independently: `Ok(None)` (positively severed) CLEARS the
     /// binding, `Err(())` (a transient discovery hiccup) leaves it untouched.
     /// Covers every requires slot Self can vend today — `llm` (a grant leaf)
@@ -1178,11 +1176,8 @@ impl AppCtx {
         let expanded = self.expanded_handles(idx_of(conv_id)?);
         // The child may recurse if the platform granted it a spawner
         // of its own (depth-gated in subagent_mgr_tool).
-        let extra: Vec<StashedCap> = self
-            .subagent_mgr_tool()
-            .into_iter()
-            .chain(self.notes_tool())
-            .collect();
+        let extra: Vec<StashedCap> =
+            self.subagent_mgr_tool().into_iter().chain(self.notes_tool()).collect();
         let snapshot = context_snapshot(&self.stash, &extra, &context_msgs, model);
         // Subagent runs keep the provider's default step budget — the
         // parent's own budget rides its own turns, not the child's.
@@ -1252,14 +1247,20 @@ impl AppCtx {
         // The fired turn gets the same extras as a user-driven one —
         // above all self_notify, so the model can re-arm the watch or
         // set a follow-up instead of every subscription being one-shot.
-        let extra_tools = self
-            .agent_extra_tools(&conv_id, &rem.user_id, &rem.user_name)
-            .await;
+        let extra_tools = self.agent_extra_tools(&conv_id, &rem.user_id, &rem.user_name).await;
         let snapshot = context_snapshot(&self.stash, &extra_tools, &context_msgs, &model);
         let expanded = self.expanded_handles(idx);
         let max_steps = self.max_steps(&rem.user_id);
-        match send_agent(&llm, &self.stash, &extra_tools, &context_msgs, &model, &expanded, max_steps)
-            .await
+        match send_agent(
+            &llm,
+            &self.stash,
+            &extra_tools,
+            &context_msgs,
+            &model,
+            &expanded,
+            max_steps,
+        )
+        .await
         {
             Ok((text, reported_model, _inp, _out, steps)) => {
                 let reply = Message::assistant(text.as_str(), reported_model, turn_start);
@@ -1278,11 +1279,7 @@ impl AppCtx {
 
     /// The user's personality prompt (empty if unset).
     fn personality(&self, user_id: &str) -> String {
-        self.prefs
-            .borrow()
-            .get(user_id)
-            .map(|s| s.personality.clone())
-            .unwrap_or_default()
+        self.prefs.borrow().get(user_id).map(|s| s.personality.clone()).unwrap_or_default()
     }
 
     /// Persist a new personality prompt and update the in-memory cache.
@@ -1314,20 +1311,10 @@ impl AppCtx {
             }
         };
         let Ok(r) = resp.get() else { return };
-        let persona = r
-            .get_persona()
-            .ok()
-            .and_then(|t| t.to_str().ok())
-            .unwrap_or("")
-            .trim()
-            .to_string();
-        let notes = r
-            .get_notes()
-            .ok()
-            .and_then(|t| t.to_str().ok())
-            .unwrap_or("")
-            .trim()
-            .to_string();
+        let persona =
+            r.get_persona().ok().and_then(|t| t.to_str().ok()).unwrap_or("").trim().to_string();
+        let notes =
+            r.get_notes().ok().and_then(|t| t.to_str().ok()).unwrap_or("").trim().to_string();
         if !notes.is_empty() {
             msgs.insert(0, Message::text("system", format!("Your pinned notes:\n{notes}"), "", ""));
         }
@@ -1613,13 +1600,15 @@ fn tools_json_from<'a>(caps_in: impl Iterator<Item = &'a StashedCap>) -> serde_j
             tracing::warn!("tools panel: load schema for {} failed: {e}", sc.label);
             continue;
         }
-        let prefix =
-            handles.assign((!sc.label.is_empty()).then_some(sc.label.as_str()), &cache, sc.iface_id);
+        let prefix = handles.assign(
+            (!sc.label.is_empty()).then_some(sc.label.as_str()),
+            &cache,
+            sc.iface_id,
+        );
         let mut tools = Vec::new();
         if let Ok(info) = cache.interface(sc.iface_id) {
             for m in &info.methods {
-                if let Ok(Some(def)) = darude_agent_core::lower_method(&prefix, m, &cache)
-                {
+                if let Ok(Some(def)) = darude_agent_core::lower_method(&prefix, m, &cache) {
                     tools.push(serde_json::json!({
                         "name": def.name,
                         "description": def.description,
@@ -1825,10 +1814,9 @@ async fn fire_done(
         (key.into(), Value::Text(text)),
     ]);
     let mut req = done.trigger_request();
-    if let Err(e) = darude_runtime::trigger::build_trigger_value(
-        req.get().init_payloads(1).get(0),
-        &payload,
-    ) {
+    if let Err(e) =
+        darude_runtime::trigger::build_trigger_value(req.get().init_payloads(1).get(0), &payload)
+    {
         tracing::warn!("subagent start: building the done payload failed: {e}");
         return;
     }
@@ -1979,23 +1967,23 @@ async fn delegate_tool(
     if recipient.trim().is_empty() {
         return Err("delegate: recipient must be a grain instance id".into());
     }
-    let deleg = app
-        .delegate_cap
-        .borrow()
-        .clone()
-        .ok_or_else(|| "delegate: no delegate.v1 cap bound (missing `delegate` require)".to_string())?;
+    let deleg = app.delegate_cap.borrow().clone().ok_or_else(|| {
+        "delegate: no delegate.v1 cap bound (missing `delegate` require)".to_string()
+    })?;
     // Resolve the handle against the stash (exact or sanitized), like
     // spawn's tool selection.
     let cap = {
         let stash = app.stash.borrow();
-        let hit = stash.iter().find(|sc| {
-            sc.label == *tool || sanitize_handle(&sc.label).is_some_and(|h| h == *tool)
-        });
+        let hit = stash
+            .iter()
+            .find(|sc| sc.label == *tool || sanitize_handle(&sc.label).is_some_and(|h| h == *tool));
         match hit {
             Some(sc) => sc.cap.add_ref(),
             None => {
                 let known: Vec<String> = stash.iter().map(|s| s.label.clone()).collect();
-                return Err(format!("delegate: no stashed tool matches {tool:?} (available: {known:?})"));
+                return Err(format!(
+                    "delegate: no stashed tool matches {tool:?} (available: {known:?})"
+                ));
             }
         }
     };
@@ -2024,10 +2012,7 @@ async fn delegate_tool(
             rj.set(i as u32, right.as_str());
         }
     }
-    req.send()
-        .promise
-        .await
-        .map_err(|e| format!("delegate: {e}"))?;
+    req.send().promise.await.map_err(|e| format!("delegate: {e}"))?;
     Ok(())
 }
 
@@ -2045,11 +2030,7 @@ async fn spawn_and_run(
     keep: bool,
     attachments: Vec<Attachment>,
 ) -> Result<(String, String, u32), String> {
-    let spawner = app
-        .spawner
-        .borrow()
-        .clone()
-        .ok_or_else(|| "no spawner bound".to_string())?;
+    let spawner = app.spawner.borrow().clone().ok_or_else(|| "no spawner bound".to_string())?;
     let llm = app.llm.borrow().clone().ok_or_else(|| "llm not bound".to_string())?;
 
     // Per-child budget: spawn a fresh enforcer for the child, wired
@@ -2100,17 +2081,13 @@ async fn spawn_and_run(
         let stash = app.stash.borrow();
         for want in want_tools {
             let hit = stash.iter().find(|sc| {
-                sc.label == *want
-                    || sanitize_handle(&sc.label).is_some_and(|h| h == *want)
+                sc.label == *want || sanitize_handle(&sc.label).is_some_and(|h| h == *want)
             });
             match hit {
                 Some(sc) => picked.push(Picked { cap: sc.cap.add_ref(), label: sc.label.clone() }),
                 None => {
-                    let known: Vec<String> =
-                        stash.iter().map(|s| s.label.clone()).collect();
-                    return Err(format!(
-                        "no stashed tool matches {want:?} (available: {known:?})"
-                    ));
+                    let known: Vec<String> = stash.iter().map(|s| s.label.clone()).collect();
+                    return Err(format!("no stashed tool matches {want:?} (available: {known:?})"));
                 }
             }
         }
@@ -2157,16 +2134,10 @@ async fn spawn_and_run(
     }
     let resp = req.send().promise.await.map_err(|e| format!("spawn: {e}"))?;
     let resp = resp.get().map_err(|e| format!("spawn: {e}"))?;
-    let instance_id = resp
-        .get_instance_id()
-        .ok()
-        .and_then(|t| t.to_str().ok())
-        .unwrap_or("")
-        .to_string();
-    let child: subagent_v1::Client = resp
-        .get_cap()
-        .get_as_capability()
-        .map_err(|e| format!("spawn returned no cap: {e}"))?;
+    let instance_id =
+        resp.get_instance_id().ok().and_then(|t| t.to_str().ok()).unwrap_or("").to_string();
+    let child: subagent_v1::Client =
+        resp.get_cap().get_as_capability().map_err(|e| format!("spawn returned no cap: {e}"))?;
 
     let mut run = child.run_request();
     {
@@ -2181,12 +2152,7 @@ async fn spawn_and_run(
     if !err.is_empty() {
         return Err(format!("subagent: {err}"));
     }
-    let text = out
-        .get_result()
-        .ok()
-        .and_then(|t| t.to_str().ok())
-        .unwrap_or("")
-        .to_string();
+    let text = out.get_result().ok().and_then(|t| t.to_str().ok()).unwrap_or("").to_string();
     Ok((text, instance_id, out.get_steps()))
 }
 
@@ -2349,7 +2315,10 @@ fn text_of(r: ::capnp::Result<::capnp::text::Reader<'_>>) -> String {
 /// Write the conversation's expanded-handle set into an AgentRequest,
 /// so the provider pre-expands those tool sets instead of re-parking
 /// them behind `expand` every turn.
-fn write_expanded_handles(req_b: &mut llm_chat_v1::agent_request::Builder<'_>, expanded: &[String]) {
+fn write_expanded_handles(
+    req_b: &mut llm_chat_v1::agent_request::Builder<'_>,
+    expanded: &[String],
+) {
     if expanded.is_empty() {
         return;
     }
@@ -2601,9 +2570,7 @@ fn validate_attachments(attachments: &mut [Attachment]) -> Result<(), String> {
         // that's oversized, undecodable, or on a non-image.
         if !a.thumb.is_empty() {
             let ok = a.mime_type.starts_with("image/")
-                && BASE64_STANDARD
-                    .decode(&a.thumb)
-                    .is_ok_and(|b| b.len() <= MAX_THUMB_BYTES);
+                && BASE64_STANDARD.decode(&a.thumb).is_ok_and(|b| b.len() <= MAX_THUMB_BYTES);
             if !ok {
                 a.thumb = String::new();
             }
@@ -2958,8 +2925,7 @@ fn start_streaming_send(
                 // Transport-level failure (the agentStream call itself
                 // died). Same treatment: persist the record, then tell
                 // the streaming tab.
-                let reply =
-                    Message::assistant(format!("[error] {e}"), "", turn_start);
+                let reply = Message::assistant(format!("[error] {e}"), "", turn_start);
                 let mi = ctx_done.push_message(idx, reply.clone());
                 ctx_done.record_context(idx, mi, &prompt_snapshot);
                 ctx_done.broadcast_message(&conv_id_done, "", &reply, mi);
@@ -3025,10 +2991,7 @@ async fn llm_for(
 }
 
 fn now_millis() -> u128 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0)
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_millis()).unwrap_or(0)
 }
 
 /// Read a usize from an env var, falling back to `default` if unset or
@@ -3066,9 +3029,7 @@ impl HeaderUser {
     }
 
     fn has_write(&self) -> bool {
-        self.permissions
-            .iter()
-            .any(|p| p == "owner" || p == "edit" || p == "admin")
+        self.permissions.iter().any(|p| p == "owner" || p == "edit" || p == "admin")
     }
 }
 
@@ -3121,12 +3082,8 @@ fn att_api_json(
 /// `att_api_json`). `idx` is the message's absolute index in the
 /// conversation; it addresses the blobs.
 fn message_api_json(conv_id: &str, idx: usize, m: &Message) -> serde_json::Value {
-    let atts: Vec<serde_json::Value> = m
-        .attachments
-        .iter()
-        .enumerate()
-        .map(|(ai, a)| att_api_json(conv_id, idx, ai, a))
-        .collect();
+    let atts: Vec<serde_json::Value> =
+        m.attachments.iter().enumerate().map(|(ai, a)| att_api_json(conv_id, idx, ai, a)).collect();
     serde_json::json!({
         "role": m.role, "content": m.content, "attachments": atts,
         "author": m.author, "authorId": m.author_id, "model": m.model,
@@ -3204,8 +3161,7 @@ fn serve_blob(ctx: &AppCtx, conv_id: &str, spec: &str) -> Response<ChatBody> {
     // Tool-result mimes come from arbitrary providers — anything that
     // can't be a header value falls back to octet-stream rather than
     // panicking the response builder.
-    let mime = if !att.mime_type.is_empty()
-        && att.mime_type.bytes().all(|b| (32..127).contains(&b))
+    let mime = if !att.mime_type.is_empty() && att.mime_type.bytes().all(|b| (32..127).contains(&b))
     {
         att.mime_type.as_str()
     } else {
@@ -3223,11 +3179,8 @@ fn serve_blob(ctx: &AppCtx, conv_id: &str, spec: &str) -> Response<ChatBody> {
     // attachment can't run in the app's origin when opened directly.
     let inline = mime.starts_with("image/") && mime != "image/svg+xml";
     if !inline {
-        let name: String = att
-            .file_name
-            .chars()
-            .filter(|c| !c.is_control() && *c != '"' && *c != '\\')
-            .collect();
+        let name: String =
+            att.file_name.chars().filter(|c| !c.is_control() && *c != '"' && *c != '\\').collect();
         let name = if name.is_empty() { "attachment".to_string() } else { name };
         b = b.header("content-disposition", format!("attachment; filename=\"{name}\""));
     }
@@ -3280,19 +3233,18 @@ async fn handle(
         // platform proxy injects X-Darude-Acts-As(-Name) on every request
         // (dropped the moment the embodiment is severed). The UI wears it
         // on assistant bubbles — name + by-handle avatar.
-        let get = |k: &str| {
-            req.headers()
-                .get(k)
-                .and_then(|v| v.to_str().ok())
-                .map(|s| s.to_string())
-        };
-        return Ok(json_resp(StatusCode::OK, &serde_json::json!({
-            "userId": u.user_id, "username": u.username,
-            "displayName": u.display_name, "permissions": u.permissions,
-            "shareTag": u.share_tag,
-            "actsAs": get("x-darude-acts-as"),
-            "actsAsName": get("x-darude-acts-as-name"),
-        })));
+        let get =
+            |k: &str| req.headers().get(k).and_then(|v| v.to_str().ok()).map(|s| s.to_string());
+        return Ok(json_resp(
+            StatusCode::OK,
+            &serde_json::json!({
+                "userId": u.user_id, "username": u.username,
+                "displayName": u.display_name, "permissions": u.permissions,
+                "shareTag": u.share_tag,
+                "actsAs": get("x-darude-acts-as"),
+                "actsAsName": get("x-darude-acts-as-name"),
+            }),
+        ));
     }
 
     ctx.ensure_room_loaded();
@@ -3325,10 +3277,8 @@ async fn handle(
             #[serde(rename = "maxSteps")]
             max_steps: Option<u32>,
         }
-        let body = serde_json::from_slice::<SettingsBody>(&body_bytes).unwrap_or(SettingsBody {
-            personality: None,
-            max_steps: None,
-        });
+        let body = serde_json::from_slice::<SettingsBody>(&body_bytes)
+            .unwrap_or(SettingsBody { personality: None, max_steps: None });
         let personality = body.personality.unwrap_or_default();
         ctx.set_personality(&u.user_id, &personality);
         // Step budget: 0 (or absent) = provider default, capped so a
@@ -3503,10 +3453,13 @@ async fn handle(
                                 .iter()
                                 .map(|s| step_api_json(id, s))
                                 .collect();
-                            json_resp(StatusCode::OK, &serde_json::json!({
-                                "id": c.id, "title": c.title, "total": total, "start": start,
-                                "messages": messages, "steps": steps,
-                            }))
+                            json_resp(
+                                StatusCode::OK,
+                                &serde_json::json!({
+                                    "id": c.id, "title": c.title, "total": total, "start": start,
+                                    "messages": messages, "steps": steps,
+                                }),
+                            )
                         }
                         None => err_resp(StatusCode::NOT_FOUND, "not found"),
                     });
@@ -3528,11 +3481,14 @@ async fn handle(
                             .collect();
                         let summaries = ctx.store.all_summaries(ROOM_KEY, id).unwrap_or_default();
                         let contexts = ctx.store.all_contexts(ROOM_KEY, id).unwrap_or_default();
-                        json_resp(StatusCode::OK, &serde_json::json!({
-                            "id": c.id, "title": c.title, "createdAt": c.created_at as u64,
-                            "messages": messages, "summaries": summaries,
-                            "steps": steps, "contexts": contexts,
-                        }))
+                        json_resp(
+                            StatusCode::OK,
+                            &serde_json::json!({
+                                "id": c.id, "title": c.title, "createdAt": c.created_at as u64,
+                                "messages": messages, "summaries": summaries,
+                                "steps": steps, "contexts": contexts,
+                            }),
+                        )
                     }
                     None => err_resp(StatusCode::NOT_FOUND, "not found"),
                 });
@@ -3577,16 +3533,10 @@ async fn handle(
                     attachments: Vec<Attachment>,
                 }
                 let body = serde_json::from_slice::<SendBody>(&body_bytes).ok();
-                let content = body
-                    .as_ref()
-                    .and_then(|s| s.content.clone())
-                    .unwrap_or_default();
+                let content = body.as_ref().and_then(|s| s.content.clone()).unwrap_or_default();
                 // Originating browser tab, so we don't echo its own
                 // message back to it over the live stream.
-                let client_id = body
-                    .as_ref()
-                    .and_then(|s| s.client_id.clone())
-                    .unwrap_or_default();
+                let client_id = body.as_ref().and_then(|s| s.client_id.clone()).unwrap_or_default();
                 let mut attachments = body.map(|s| s.attachments).unwrap_or_default();
                 if content.trim().is_empty() && attachments.is_empty() {
                     return Ok(err_resp(StatusCode::BAD_REQUEST, "empty"));
@@ -3639,8 +3589,7 @@ async fn handle(
                 // body was consumed), switch from JSON to SSE. The
                 // chat HTML opts in; e2e doesn't.
                 if wants_stream {
-                    let extra_tools =
-                        ctx.agent_extra_tools(id, &u.user_id, &u.display_name).await;
+                    let extra_tools = ctx.agent_extra_tools(id, &u.user_id, &u.display_name).await;
                     let snapshot =
                         context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model);
                     let expanded = ctx.expanded_handles(idx);
@@ -3667,8 +3616,7 @@ async fn handle(
                 // every handshake, so the plain chat() fallback was
                 // unreachable — it survives only as summarize()'s
                 // deliberate tool-free call.
-                let extra_tools =
-                    ctx.agent_extra_tools(id, &u.user_id, &u.display_name).await;
+                let extra_tools = ctx.agent_extra_tools(id, &u.user_id, &u.display_name).await;
                 let snapshot =
                     context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model);
                 let expanded = ctx.expanded_handles(idx);
@@ -3683,26 +3631,22 @@ async fn handle(
                     max_steps,
                 )
                 .await
-                    {
-                        Ok(r) => r,
-                        Err(msg) => {
-                            // Persist the failed turn through push_message
-                            // (NOT a bare in-memory push: that desyncs
-                            // message indices from the store, and a later
-                            // append can then overwrite a stored row after
-                            // a restart), keep its prompt snapshot for
-                            // diagnostics, and fan it out to watchers.
-                            let reply = Message::assistant(
-                                format!("[error] {msg}"),
-                                "",
-                                turn_start,
-                            );
-                            let mi = ctx.push_message(idx, reply.clone());
-                            ctx.record_context(idx, mi, &snapshot);
-                            ctx.broadcast_message(id, "", &reply, mi);
-                            return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
-                        }
-                    };
+                {
+                    Ok(r) => r,
+                    Err(msg) => {
+                        // Persist the failed turn through push_message
+                        // (NOT a bare in-memory push: that desyncs
+                        // message indices from the store, and a later
+                        // append can then overwrite a stored row after
+                        // a restart), keep its prompt snapshot for
+                        // diagnostics, and fan it out to watchers.
+                        let reply = Message::assistant(format!("[error] {msg}"), "", turn_start);
+                        let mi = ctx.push_message(idx, reply.clone());
+                        ctx.record_context(idx, mi, &snapshot);
+                        ctx.broadcast_message(id, "", &reply, mi);
+                        return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
+                    }
+                };
                 let reply_msg = Message::assistant(text.as_str(), model.as_str(), turn_start);
                 let mi = ctx.push_message(idx, reply_msg.clone());
                 ctx.maybe_title(idx, &content);
@@ -3749,9 +3693,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let socket_path = std::env::var("DARUDE_HTTP_SOCKET")
@@ -3859,8 +3801,9 @@ fn main() -> Result<()> {
                     // code-exec like any stashed cap. Dedup like the
                     // accept path: re-handshakes replace, not stack.
                     if let Some(nc) = requires
-                        .take::<darude_wire::user_notify_v1_capnp::user_notify_v1::Client>("notify")
-                    {
+                        .take::<darude_wire::user_notify_v1_capnp::user_notify_v1::Client>(
+                        "notify",
+                    ) {
                         *ctx_for_factory.notify_cap.borrow_mut() = Some(nc.clone());
                         if let Some((iface_id, schema)) =
                             darude_wire::compiled_schema_for_interface("user-notify.v1")
@@ -4053,7 +3996,9 @@ mod tests {
             mut results: self_::GetResults,
         ) -> capnp::capability::Promise<(), capnp::Error> {
             use capnp::capability::FromClientHook;
-            let label = capnp_rpc::pry!(capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_label()).to_str());
+            let label = capnp_rpc::pry!(
+                capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_label()).to_str()
+            );
             let mut r = results.get();
             if label == "fetch" {
                 let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
@@ -4076,8 +4021,12 @@ mod tests {
             let client: self_::Client = capnp_rpc::new_client(StubSelf);
             let none: std::collections::HashSet<String> = std::collections::HashSet::new();
             let tools = AppCtx::lower_self_tools(&client, &none).await;
-            assert_eq!(tools.len(), 1, "only the web.fetch leaf lowers; got {:?}",
-                tools.iter().map(|t| &t.label).collect::<Vec<_>>());
+            assert_eq!(
+                tools.len(),
+                1,
+                "only the web.fetch leaf lowers; got {:?}",
+                tools.iter().map(|t| &t.label).collect::<Vec<_>>()
+            );
             assert_eq!(tools[0].label, "fetch");
             let (want_id, _) = darude_wire::compiled_schema_for_interface("web.fetch.v1").unwrap();
             assert_eq!(tools[0].iface_id, want_id, "lowered with the tool's real interface id");
@@ -4132,7 +4081,9 @@ mod tests {
             mut results: self_::GetResults,
         ) -> capnp::capability::Promise<(), capnp::Error> {
             use capnp::capability::FromClientHook;
-            let label = capnp_rpc::pry!(capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_label()).to_str());
+            let label = capnp_rpc::pry!(
+                capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_label()).to_str()
+            );
             let mut r = results.get();
             if label == "backend" {
                 let cap: darude_wire::accept_cap_capnp::accept_cap::Client =
@@ -4221,14 +4172,8 @@ mod tests {
         let json = tools_json_from(std::iter::once(&sc));
         let tools = json["caps"][0]["tools"].as_array().expect("tools array");
         let names: Vec<&str> = tools.iter().filter_map(|t| t["name"].as_str()).collect();
-        assert!(
-            names.iter().any(|n| n.ends_with("spawn")),
-            "spawn tool missing: {names:?}"
-        );
-        assert!(
-            names.iter().any(|n| n.ends_with("delegate")),
-            "delegate tool missing: {names:?}"
-        );
+        assert!(names.iter().any(|n| n.ends_with("spawn")), "spawn tool missing: {names:?}");
+        assert!(names.iter().any(|n| n.ends_with("delegate")), "delegate tool missing: {names:?}");
     }
 
     #[test]

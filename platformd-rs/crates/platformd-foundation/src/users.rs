@@ -49,11 +49,7 @@ pub fn create_user(
         return Err(anyhow!("password must be at least 8 characters"));
     }
     let existing: i64 = db.with(|c| {
-        c.query_row(
-            "SELECT COUNT(*) FROM users WHERE handle = ?1",
-            params![handle],
-            |r| r.get(0),
-        )
+        c.query_row("SELECT COUNT(*) FROM users WHERE handle = ?1", params![handle], |r| r.get(0))
     })?;
     if existing > 0 {
         return Err(anyhow!("handle {handle} is taken"));
@@ -352,11 +348,7 @@ pub fn create_service_account(
         return Err(anyhow!("handle must be 2-32 chars of [a-z0-9_-]"));
     }
     let existing: i64 = db.with(|c| {
-        c.query_row(
-            "SELECT COUNT(*) FROM users WHERE handle = ?1",
-            params![handle],
-            |r| r.get(0),
-        )
+        c.query_row("SELECT COUNT(*) FROM users WHERE handle = ?1", params![handle], |r| r.get(0))
     })?;
     if existing > 0 {
         return Err(anyhow!("handle {handle} is taken"));
@@ -432,9 +424,8 @@ pub fn list_service_accounts(
                       AND (?1 IS NULL OR p.subject_id = ?1)
                     ORDER BY u.created_at ASC";
         let mut stmt = c.prepare(sql)?;
-        let rows = stmt.query_map(params![owner_user_id], |r| {
-            Ok((row_to_user(r)?, r.get::<_, String>(7)?))
-        })?;
+        let rows = stmt
+            .query_map(params![owner_user_id], |r| Ok((row_to_user(r)?, r.get::<_, String>(7)?)))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     })
 }
@@ -447,9 +438,8 @@ pub fn suspend_user(broker: &darude_broker::Broker, db: &Db, user_id: &str) -> R
     let root = ensure_user_root_cap(db, user_id)?;
     broker.sever(&root, "account suspended")?;
     let caps: Vec<String> = db.with(|c| -> Result<Vec<String>> {
-        let mut stmt = c.prepare(
-            "SELECT id FROM capabilities WHERE subject_id = ?1 AND revoked_at IS NULL",
-        )?;
+        let mut stmt =
+            c.prepare("SELECT id FROM capabilities WHERE subject_id = ?1 AND revoked_at IS NULL")?;
         let rows = stmt.query_map(params![user_id], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
@@ -570,10 +560,7 @@ pub fn bound_grains_for_agent(
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
-    Ok(rows
-        .into_iter()
-        .filter(|(_, cap_id)| !broker.is_severed(cap_id))
-        .collect())
+    Ok(rows.into_iter().filter(|(_, cap_id)| !broker.is_severed(cap_id)).collect())
 }
 
 /// The agent's live instance-shares: caps where the agent is subject,
@@ -758,9 +745,7 @@ pub fn get_avatar_updated_at(db: &Db, user_id: &str) -> Result<Option<i64>> {
 pub fn avatar_updated_map(db: &Db) -> Result<std::collections::HashMap<String, i64>> {
     db.with(|c| -> Result<std::collections::HashMap<String, i64>> {
         let mut stmt = c.prepare("SELECT user_id, updated_at FROM user_avatars")?;
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
-        })?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
         let mut out = std::collections::HashMap::new();
         for r in rows {
             let (id, ts) = r?;
@@ -786,8 +771,7 @@ fn is_valid_handle(h: &str) -> bool {
     if h.len() < 2 || h.len() > 32 {
         return false;
     }
-    h.chars()
-        .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
+    h.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '-')
 }
 
 #[cfg(test)]
@@ -899,15 +883,12 @@ mod tests {
         let db = Db::memory().unwrap();
         let broker = darude_broker::Broker::new(db.clone()).unwrap();
         let alice = create_user(&db, "alice", "Alice", "hunter2hunter2", false).unwrap();
-        let sa = create_service_account(&broker, &alice.id, "research-agent", "Research Agent")
-            .unwrap();
+        let sa =
+            create_service_account(&broker, &alice.id, "research-agent", "Research Agent").unwrap();
         assert!(sa.is_agent());
 
         // Interior rooting: the agent's root cap is parented to alice's.
-        assert_eq!(
-            service_account_owner(&db, &sa.id).unwrap().as_deref(),
-            Some(alice.id.as_str())
-        );
+        assert_eq!(service_account_owner(&db, &sa.id).unwrap().as_deref(), Some(alice.id.as_str()));
         let listed = list_service_accounts(&db, Some(&alice.id)).unwrap();
         assert_eq!(listed.len(), 1);
         let (listed_sa, sa_root) = &listed[0];
@@ -1041,5 +1022,4 @@ mod tests {
         assert!(broker.is_severed(&granted), "caps granted to the agent die");
         assert!(broker.is_severed(&onward), "its onward delegations die transitively");
     }
-
 }

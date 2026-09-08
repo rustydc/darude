@@ -146,7 +146,11 @@ fn require_write(can_write: bool) -> Result<(), capnp::Error> {
     }
 }
 
-fn write_state(src: &HaState, omit_attributes: bool, mut dest: homeassistant_v1::entity_state::Builder) {
+fn write_state(
+    src: &HaState,
+    omit_attributes: bool,
+    mut dest: homeassistant_v1::entity_state::Builder,
+) {
     dest.set_entity_id(&src.entity_id);
     dest.set_state(&src.state);
     dest.set_friendly_name(src.friendly_name());
@@ -269,11 +273,8 @@ impl homeassistant_v1::Server for HaBridge {
             let entities = registry::fetch_entities(&ws).await?;
             // The area-name resolution needs the area registry — only
             // pay for it when the query filters by area.
-            let areas = if query.area.is_empty() {
-                Vec::new()
-            } else {
-                registry::fetch_areas(&ws).await?
-            };
+            let areas =
+                if query.area.is_empty() { Vec::new() } else { registry::fetch_areas(&ws).await? };
             let entries = registry::filter_entities(entities, &query, &areas)
                 .map_err(|e| capnp::Error::failed(format!("homeassistant.v1: {e}")))?;
             let mut out = results.get().init_entries(entries.len() as u32);
@@ -387,7 +388,11 @@ impl homeassistant_v1::Server for HaBridge {
     ) -> Promise<(), capnp::Error> {
         let (since, limit, filter) = pry!((|| {
             let req = params.get()?.get_req()?;
-            let filter = read_filter(req.get_domain()?, req.get_entity_ids()?, req.get_state_changes_only())?;
+            let filter = read_filter(
+                req.get_domain()?,
+                req.get_entity_ids()?,
+                req.get_state_changes_only(),
+            )?;
             let limit = match req.get_limit() {
                 0 => CHANGES_LIMIT,
                 n => n.min(CHANGES_LIMIT),
@@ -423,7 +428,11 @@ impl homeassistant_v1::Server for HaBridge {
     ) -> Promise<(), capnp::Error> {
         let (since, filter, notify_hook) = pry!((|| {
             let req = params.get()?.get_req()?;
-            let filter = read_filter(req.get_domain()?, req.get_entity_ids()?, req.get_state_changes_only())?;
+            let filter = read_filter(
+                req.get_domain()?,
+                req.get_entity_ids()?,
+                req.get_state_changes_only(),
+            )?;
             let hook = req
                 .get_notify_me()
                 .get_as_capability::<darude_runtime::cap_v1::Client>()?
@@ -525,9 +534,7 @@ impl homeassistant_v1::Server for HaBridge {
         })());
         let client = self.client.clone();
         Promise::from_future(async move {
-            let series = client
-                .history(&entity_ids, start, end, minimal, significant)
-                .await?;
+            let series = client.history(&entity_ids, start, end, minimal, significant).await?;
             let mut list = results.get().init_resp().init_series(series.len() as u32);
             for (i, s) in series.iter().enumerate() {
                 let mut b = list.reborrow().get(i as u32);
@@ -908,7 +915,8 @@ fn invalid_parts(result: &serde_json::Value) -> Vec<String> {
         .filter_map(|key| {
             let part = result.get(key)?;
             if part.get("valid").and_then(serde_json::Value::as_bool) == Some(false) {
-                let msg = part.get("error").and_then(serde_json::Value::as_str).unwrap_or("invalid");
+                let msg =
+                    part.get("error").and_then(serde_json::Value::as_str).unwrap_or("invalid");
                 Some(format!("{key}: {msg}"))
             } else {
                 None
@@ -921,19 +929,19 @@ fn invalid_parts(result: &serde_json::Value) -> Vec<String> {
 /// update commands address by id, not path).
 async fn dashboard_id(ws: &Rc<WsClient>, url_path: &str) -> Result<String, capnp::Error> {
     let raw = ws
-        .command("lovelace/dashboards/list", serde_json::json!({"type": "lovelace/dashboards/list"}))
+        .command(
+            "lovelace/dashboards/list",
+            serde_json::json!({"type": "lovelace/dashboards/list"}),
+        )
         .await?;
     raw.as_array()
         .and_then(|rows| {
-            rows.iter().find(|r| {
-                r.get("url_path").and_then(serde_json::Value::as_str) == Some(url_path)
-            })
+            rows.iter()
+                .find(|r| r.get("url_path").and_then(serde_json::Value::as_str) == Some(url_path))
         })
         .and_then(|r| r.get("id").and_then(serde_json::Value::as_str))
         .map(String::from)
-        .ok_or_else(|| {
-            capnp::Error::failed(format!("homeassistant.v1: no dashboard {url_path:?}"))
-        })
+        .ok_or_else(|| capnp::Error::failed(format!("homeassistant.v1: no dashboard {url_path:?}")))
 }
 
 /// One dashboard, held as a capability — the attenuation seam: this
@@ -959,8 +967,7 @@ impl homeassistant_v1::dashboard::Server for DashboardImpl {
             let config = dash.fetch_required(&url_path).await?;
             let mut out = results.get();
             out.set_hash(dashboards::hash_config(&config));
-            let body =
-                if summary { dashboards::summarize(&config) } else { config };
+            let body = if summary { dashboards::summarize(&config) } else { config };
             out.set_config_json(body.to_string());
             Ok(())
         })
@@ -1272,9 +1279,7 @@ fn state_event_pokes(scopes: &[EntityFilter], ev: &serde_json::Value) -> bool {
         (Some(a), Some(b)) => a != b,
         _ => true,
     };
-    scopes
-        .iter()
-        .any(|s| s.matches_id(entity_id) && (!s.state_changes_only || value_changed))
+    scopes.iter().any(|s| s.matches_id(entity_id) && (!s.state_changes_only || value_changed))
 }
 
 /// Does a lovelace_updated event name a watched dashboard? The event's
@@ -1555,9 +1560,7 @@ fn main() -> Result<()> {
                     // three sets pull from the same handle (tokens are
                     // disjoint). (The pushed `restored` re-vend is
                     // retired.)
-                    if let Some(sc) =
-                        ctx.requires.take::<darude_runtime::self_::Client>("self")
-                    {
+                    if let Some(sc) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
                         watches.rearm_from_self(&sc).await;
                         dash_watches.rearm_from_self(&sc).await;
                         template_watches.rearm_from_self(&sc).await;
@@ -1625,7 +1628,10 @@ mod tests {
         // Unfiltered watch: anything pokes.
         assert!(state_event_pokes(&[all], &ev("sensor.x", "1", "2")));
         // Domain scope: only its domain.
-        assert!(state_event_pokes(std::slice::from_ref(&lights), &ev("light.kitchen", "off", "on")));
+        assert!(state_event_pokes(
+            std::slice::from_ref(&lights),
+            &ev("light.kitchen", "off", "on")
+        ));
         assert!(!state_event_pokes(std::slice::from_ref(&lights), &ev("sensor.x", "1", "2")));
         // stateChangesOnly sleeps through attribute-only churn (same
         // state value on both sides)…

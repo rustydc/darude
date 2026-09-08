@@ -97,8 +97,8 @@ impl VolumeWatchRegistry {
             if sig != st.last_sig {
                 // First fire (never fired) is immediate; after that, at
                 // most once per cooldown window.
-                let ready = st.last_fired_ms == 0
-                    || now_ms >= st.last_fired_ms.saturating_add(cooldown_ms);
+                let ready =
+                    st.last_fired_ms == 0 || now_ms >= st.last_fired_ms.saturating_add(cooldown_ms);
                 if ready {
                     st.last_sig = sig;
                     st.last_fired_ms = now_ms.max(1); // 1 = "has fired"
@@ -222,12 +222,17 @@ pub async fn run_watch_loop(
                     reg.deregister(&token);
                     let t = token.clone();
                     let _ = db.with(|c| -> anyhow::Result<()> {
-                        c.execute("DELETE FROM volume_watches WHERE token = ?1", rusqlite::params![t])?;
+                        c.execute(
+                            "DELETE FROM volume_watches WHERE token = ?1",
+                            rusqlite::params![t],
+                        )?;
                         Ok(())
                     });
                 }
                 Ok(true) => {}
-                Err(e) => tracing::warn!(token = %&token[..token.len().min(8)], "volume watch fire: {e}"),
+                Err(e) => {
+                    tracing::warn!(token = %&token[..token.len().min(8)], "volume watch fire: {e}")
+                }
             }
         }
     }

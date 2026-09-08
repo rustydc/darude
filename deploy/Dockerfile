@@ -27,7 +27,14 @@
 # workspace pins its toolchain in rust-toolchain.toml, so the rustup
 # shim downloads the pinned compiler on the first cargo invocation
 # (the old rust:1.83 base was re-downloading it anyway).
-FROM ubuntu:24.04 AS build
+#
+# Layering, because the Rust workspace is the whole build time: the
+# dependency graph is compiled ONCE into its own layer via cargo-chef
+# (recipe.json changes only when a Cargo.toml/Cargo.lock does), so a
+# source-only commit rebuilds just the first-party crates. Before this,
+# `COPY . .` sat above `cargo build`, and any change anywhere invalidated
+# the compile — a 41-minute cold build on every CI run and every deploy.
+FROM ubuntu:24.04 AS base
 
 ENV DEBIAN_FRONTEND=noninteractive
 # socat: packed into the late-ready e2e fixture image by
@@ -38,37 +45,73 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       openjdk-21-jdk-headless openjdk-8-jre-headless \
     && rm -rf /var/lib/apt/lists/*
 
-# umoci (pack-app-image.sh's OCI unpacker) isn't an apt package —
-# release binary, same fetch as CI's "Install umoci" step.
-RUN curl -fsSL "https://github.com/opencontainers/umoci/releases/latest/download/umoci.linux.amd64" \
-      -o /usr/local/bin/umoci && chmod 0755 /usr/local/bin/umoci
+# umoci (pack-app-image.sh's OCI unpacker) isn't an apt package — the
+# pinned, checksummed release binary, via the same script CI uses.
+COPY scripts/install-umoci.sh /tmp/install-umoci.sh
+RUN SUDO= bash /tmp/install-umoci.sh && rm -f /tmp/install-umoci.sh
 
 RUN curl -fsSL https://sh.rustup.rs | sh -s -- -y --default-toolchain none --profile minimal
 ENV PATH=/root/.cargo/bin:$PATH
-
 WORKDIR /src
+
+# The pinned toolchain (rust-toolchain.toml drives the rustup shim), the
+# musl target the grain packers add at build time, and cargo-chef. None
+# of this depends on source, so it is one cached layer.
+COPY platformd-rs/rust-toolchain.toml platformd-rs/
+RUN cd platformd-rs \
+    && rustup show active-toolchain \
+    && rustup target add x86_64-unknown-linux-musl \
+    && cargo install cargo-chef --locked
+
+# ---- planner: turn the manifests into a dependency recipe ----------------
+FROM base AS planner
+COPY . .
+RUN cd platformd-rs && cargo chef prepare --recipe-path recipe.json
+
+# ---- wave-dl: the upstream bundle download, independent of the Rust tree --
+# Apache Wave's fetch.sh downloads the ~33 MB bundle, patches the web
+# client, builds the (Rust) bridge, and packs the image. Only the download
+# is source-independent; run just that half here (WAVE_DOWNLOAD_ONLY=1)
+# so a Rust change never re-fetches from archive.apache.org. The rest of
+# fetch.sh runs in the build stage, where the download is skipped because
+# dist/ + war/ are already present.
+FROM base AS wave-dl
+COPY apps/wave/fetch.sh apps/wave/fetch.sh
+RUN cd apps/wave && WAVE_DOWNLOAD_ONLY=1 bash ./fetch.sh
+
+# ---- build: cook the dependency layer, then compile the workspace --------
+FROM base AS build
+COPY --from=planner /src/platformd-rs/recipe.json platformd-rs/recipe.json
+# The vendored forks are path dependencies the recipe refers to.
+COPY platformd-rs/vendor platformd-rs/vendor
+# 1. Every dependency, release, host target. Cached until a manifest or
+#    the lockfile changes.
+RUN cd platformd-rs && cargo chef cook --release --workspace --recipe-path recipe.json
+
 COPY . .
 
-# 1. Compile the Rust workspace (platformd + apps + supporting crates).
+# 2. The workspace itself (platformd + apps + supporting crates): only
+#    first-party code compiles here.
 RUN cd platformd-rs && cargo build --release --workspace
 
-# 2. The static musl grain bridge — the in-sandbox entrypoint the
+# 3. The static musl grain bridge — the in-sandbox entrypoint the
 # supervisor mounts into every bridged grain (all tiers). The supervisor
 # resolves it under the workspace target dir; without it every grain
 # start fails with "grain bridge not found".
 RUN bash scripts/build-egress-bridge-static.sh
 
-# 3. First-party grain images: the agent package's per-grain archives
-# (openai.tar/chat.tar/...) and the standalone building blocks' img.tars.
-# CI runs this; the image must too, or the seeded agent/basic-chat
-# packages launch-fail at "stage image rootfs" (manifests shipped, no
-# archives). Needs musl-tools (static-musl grain binaries; sqlite/ring
-# C deps want musl-gcc).
+# 4. First-party grain images: each first-party grain's img.tar. CI runs
+# this; the image must too, or the seeded packages launch-fail at "stage
+# image rootfs" (manifests shipped, no archives). Needs musl-tools
+# (static-musl grain binaries; sqlite/ring C deps want musl-gcc).
 RUN bash scripts/pack-first-party.sh
 
-# 4. Apache Wave: fetch + patch upstream, build the bridge jar, and pack
-# the grain image (fetch.sh ends with pack-app-image.sh, bundling the
-# host JDK 8 JRE tree — which is why the build stage installs it).
+# 5. Apache Wave: patch the web client, build the bridge jar + the Rust
+# bridge, pack the grain image (fetch.sh ends with pack-app-image.sh,
+# bundling the host JDK 8 JRE tree — which is why the base stage installs
+# it). The bundle itself comes from the wave-dl stage above.
+COPY --from=wave-dl /src/apps/wave/dist apps/wave/dist
+COPY --from=wave-dl /src/apps/wave/war apps/wave/war
 RUN cd apps/wave && bash ./fetch.sh
 
 # ---------------------------- runtime stage ----------------------------
@@ -85,21 +128,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
       crun skopeo \
     && rm -rf /var/lib/apt/lists/*
 
-# gVisor (runsc) — the default isolation tier (docs/isolation-tiers.md).
-# Same sha512-verified fetch as CI and scripts/setup-ubuntu.sh.
-RUN set -eux; \
-    ARCH="$(uname -m)"; \
-    URL="https://storage.googleapis.com/gvisor/releases/release/latest/${ARCH}"; \
-    curl -fsSL "${URL}/runsc" -o /tmp/runsc; \
-    curl -fsSL "${URL}/runsc.sha512" -o /tmp/runsc.sha512; \
-    (cd /tmp && sha512sum -c runsc.sha512); \
-    install -m 0755 /tmp/runsc /usr/local/bin/runsc; \
-    rm -f /tmp/runsc /tmp/runsc.sha512; \
-    runsc --version
-
-# umoci isn't an apt package — same release binary as the build stage.
-RUN curl -fsSL "https://github.com/opencontainers/umoci/releases/latest/download/umoci.linux.amd64" \
-      -o /usr/local/bin/umoci && chmod 0755 /usr/local/bin/umoci
+# gVisor (runsc) — the default isolation tier (docs/isolation-tiers.md) —
+# and umoci: the same pinned, checksummed fetches as CI and
+# scripts/setup-ubuntu.sh (one place to bump: the scripts).
+COPY scripts/install-runsc.sh scripts/install-umoci.sh /tmp/
+RUN SUDO= bash /tmp/install-runsc.sh && SUDO= bash /tmp/install-umoci.sh \
+    && rm -f /tmp/install-runsc.sh /tmp/install-umoci.sh
 
 WORKDIR /opt/darude
 # platformd is the only host binary. Every grain rides its packed archive,
@@ -126,6 +160,7 @@ ENV DARUDE_BIND_HOST=0.0.0.0
 #   DARUDE_SHELL_HOST=darude.example.com
 #   DARUDE_PUBLIC_SCHEME=https
 #   DARUDE_PUBLIC_PORT=0       (no port in URL, behind 443)
-#   DARUDE_TRUST_PROXY=1       (honor X-Forwarded-Host/Proto from Caddy)
+# The front proxy must pass the browser's Host header through; Darude
+# routes grains by it and reads no X-Forwarded-* headers.
 EXPOSE 7777
 CMD ["/opt/darude/platformd-rs/target/release/platformd"]

@@ -247,13 +247,17 @@ impl SchemaCache {
                     .get_methods()
                     .map_err(ce)?
                     .iter()
-                    .filter_map(|m| m.get_name().ok().and_then(|t| t.to_str().ok().map(String::from)))
+                    .filter_map(|m| {
+                        m.get_name().ok().and_then(|t| t.to_str().ok().map(String::from))
+                    })
                     .collect(),
                 node::Struct(s) => s
                     .get_fields()
                     .map_err(ce)?
                     .iter()
-                    .filter_map(|f| f.get_name().ok().and_then(|t| t.to_str().ok().map(String::from)))
+                    .filter_map(|f| {
+                        f.get_name().ok().and_then(|t| t.to_str().ok().map(String::from))
+                    })
                     .collect(),
                 _ => continue,
             };
@@ -307,8 +311,7 @@ impl SchemaCache {
     }
 
     pub fn is_loaded(&self, interface_id: u64) -> bool {
-        self.loaded.borrow().contains(&interface_id)
-            || self.loader.get_node(interface_id).is_some()
+        self.loaded.borrow().contains(&interface_id) || self.loader.get_node(interface_id).is_some()
     }
 
     pub fn loader(&self) -> &SchemaLoader {
@@ -333,8 +336,7 @@ impl SchemaCache {
         let mut out = Vec::with_capacity(methods.len() as usize);
         for i in 0..methods.len() {
             let m = methods.get(i);
-            let name =
-                m.get_name().map_err(ce)?.to_str().map_err(|e| anyhow!("{e}"))?.to_string();
+            let name = m.get_name().map_err(ce)?.to_str().map_err(|e| anyhow!("{e}"))?.to_string();
             let doc = self.member_doc(interface_id, &name);
             out.push(MethodInfo {
                 name,
@@ -364,8 +366,11 @@ pub async fn dynamic_call(
     args: &Value,
 ) -> Result<Value> {
     let client = Client::new(hook.add_ref());
-    let mut request =
-        client.new_call::<any_pointer::Owned, any_pointer::Owned>(interface_id, method.ordinal, None);
+    let mut request = client.new_call::<any_pointer::Owned, any_pointer::Owned>(
+        interface_id,
+        method.ordinal,
+        None,
+    );
     {
         let params = request.get();
         let mut builder = params.init_dynamic(param_schema).map_err(ce)?;
@@ -398,7 +403,9 @@ fn set_field(builder: &mut dynamic_struct::Builder, name: &str, v: &Value) -> Re
         TypeVariant::Void => "Void",
         TypeVariant::Bool => "Bool",
         TypeVariant::Int8 | TypeVariant::Int16 | TypeVariant::Int32 | TypeVariant::Int64 => "Int",
-        TypeVariant::UInt8 | TypeVariant::UInt16 | TypeVariant::UInt32 | TypeVariant::UInt64 => "UInt",
+        TypeVariant::UInt8 | TypeVariant::UInt16 | TypeVariant::UInt32 | TypeVariant::UInt64 => {
+            "UInt"
+        }
         TypeVariant::Float32 | TypeVariant::Float64 => "Float",
         TypeVariant::Text => "Text",
         TypeVariant::Data => "Data",
@@ -411,17 +418,39 @@ fn set_field(builder: &mut dynamic_struct::Builder, name: &str, v: &Value) -> Re
     tracing::info!(field = %name, ty = %ty_name, "set_field: enter");
     match ty.which() {
         TypeVariant::Void => Ok(()),
-        TypeVariant::Bool => set_scalar(builder, field, dynamic_value::Reader::Bool(matches!(v, Value::Bool(true)))),
-        TypeVariant::Int8 => set_scalar(builder, field, dynamic_value::Reader::Int8(num_i64(v, name)? as i8)),
-        TypeVariant::Int16 => set_scalar(builder, field, dynamic_value::Reader::Int16(num_i64(v, name)? as i16)),
-        TypeVariant::Int32 => set_scalar(builder, field, dynamic_value::Reader::Int32(num_i64(v, name)? as i32)),
-        TypeVariant::Int64 => set_scalar(builder, field, dynamic_value::Reader::Int64(num_i64(v, name)?)),
-        TypeVariant::UInt8 => set_scalar(builder, field, dynamic_value::Reader::UInt8(num_u64(v, name)? as u8)),
-        TypeVariant::UInt16 => set_scalar(builder, field, dynamic_value::Reader::UInt16(num_u64(v, name)? as u16)),
-        TypeVariant::UInt32 => set_scalar(builder, field, dynamic_value::Reader::UInt32(num_u64(v, name)? as u32)),
-        TypeVariant::UInt64 => set_scalar(builder, field, dynamic_value::Reader::UInt64(num_u64(v, name)?)),
-        TypeVariant::Float32 => set_scalar(builder, field, dynamic_value::Reader::Float32(num_f64(v, name)? as f32)),
-        TypeVariant::Float64 => set_scalar(builder, field, dynamic_value::Reader::Float64(num_f64(v, name)?)),
+        TypeVariant::Bool => {
+            set_scalar(builder, field, dynamic_value::Reader::Bool(matches!(v, Value::Bool(true))))
+        }
+        TypeVariant::Int8 => {
+            set_scalar(builder, field, dynamic_value::Reader::Int8(num_i64(v, name)? as i8))
+        }
+        TypeVariant::Int16 => {
+            set_scalar(builder, field, dynamic_value::Reader::Int16(num_i64(v, name)? as i16))
+        }
+        TypeVariant::Int32 => {
+            set_scalar(builder, field, dynamic_value::Reader::Int32(num_i64(v, name)? as i32))
+        }
+        TypeVariant::Int64 => {
+            set_scalar(builder, field, dynamic_value::Reader::Int64(num_i64(v, name)?))
+        }
+        TypeVariant::UInt8 => {
+            set_scalar(builder, field, dynamic_value::Reader::UInt8(num_u64(v, name)? as u8))
+        }
+        TypeVariant::UInt16 => {
+            set_scalar(builder, field, dynamic_value::Reader::UInt16(num_u64(v, name)? as u16))
+        }
+        TypeVariant::UInt32 => {
+            set_scalar(builder, field, dynamic_value::Reader::UInt32(num_u64(v, name)? as u32))
+        }
+        TypeVariant::UInt64 => {
+            set_scalar(builder, field, dynamic_value::Reader::UInt64(num_u64(v, name)?))
+        }
+        TypeVariant::Float32 => {
+            set_scalar(builder, field, dynamic_value::Reader::Float32(num_f64(v, name)? as f32))
+        }
+        TypeVariant::Float64 => {
+            set_scalar(builder, field, dynamic_value::Reader::Float64(num_f64(v, name)?))
+        }
         TypeVariant::Text => {
             let s = v.as_str().ok_or_else(|| anyhow!("field `{name}` expects text"))?;
             set_scalar(builder, field, dynamic_value::Reader::Text(s.into()))
@@ -436,7 +465,8 @@ fn set_field(builder: &mut dynamic_struct::Builder, name: &str, v: &Value) -> Re
             set_scalar(builder, field, dynamic_value::Enum::new(ev, schema).into())
         }
         TypeVariant::Struct(_) => {
-            let dynamic_value::Builder::Struct(mut sub) = builder.reborrow().init(field).map_err(ce)?
+            let dynamic_value::Builder::Struct(mut sub) =
+                builder.reborrow().init(field).map_err(ce)?
             else {
                 bail!("field `{name}` is not a struct builder");
             };
@@ -515,23 +545,46 @@ fn value_to_list(list: &mut dynamic_list::Builder, items: &[Value]) -> Result<()
     for (i, v) in items.iter().enumerate() {
         let i = i as u32;
         match et.which() {
-            TypeVariant::Bool => list.set(i, dynamic_value::Reader::Bool(matches!(v, Value::Bool(true)))).map_err(ce)?,
-            TypeVariant::Int8 => list.set(i, dynamic_value::Reader::Int8(num_i64(v, "list")? as i8)).map_err(ce)?,
-            TypeVariant::Int16 => list.set(i, dynamic_value::Reader::Int16(num_i64(v, "list")? as i16)).map_err(ce)?,
-            TypeVariant::Int32 => list.set(i, dynamic_value::Reader::Int32(num_i64(v, "list")? as i32)).map_err(ce)?,
-            TypeVariant::Int64 => list.set(i, dynamic_value::Reader::Int64(num_i64(v, "list")?)).map_err(ce)?,
-            TypeVariant::UInt8 => list.set(i, dynamic_value::Reader::UInt8(num_u64(v, "list")? as u8)).map_err(ce)?,
-            TypeVariant::UInt16 => list.set(i, dynamic_value::Reader::UInt16(num_u64(v, "list")? as u16)).map_err(ce)?,
-            TypeVariant::UInt32 => list.set(i, dynamic_value::Reader::UInt32(num_u64(v, "list")? as u32)).map_err(ce)?,
-            TypeVariant::UInt64 => list.set(i, dynamic_value::Reader::UInt64(num_u64(v, "list")?)).map_err(ce)?,
-            TypeVariant::Float32 => list.set(i, dynamic_value::Reader::Float32(num_f64(v, "list")? as f32)).map_err(ce)?,
-            TypeVariant::Float64 => list.set(i, dynamic_value::Reader::Float64(num_f64(v, "list")?)).map_err(ce)?,
+            TypeVariant::Bool => list
+                .set(i, dynamic_value::Reader::Bool(matches!(v, Value::Bool(true))))
+                .map_err(ce)?,
+            TypeVariant::Int8 => {
+                list.set(i, dynamic_value::Reader::Int8(num_i64(v, "list")? as i8)).map_err(ce)?
+            }
+            TypeVariant::Int16 => {
+                list.set(i, dynamic_value::Reader::Int16(num_i64(v, "list")? as i16)).map_err(ce)?
+            }
+            TypeVariant::Int32 => {
+                list.set(i, dynamic_value::Reader::Int32(num_i64(v, "list")? as i32)).map_err(ce)?
+            }
+            TypeVariant::Int64 => {
+                list.set(i, dynamic_value::Reader::Int64(num_i64(v, "list")?)).map_err(ce)?
+            }
+            TypeVariant::UInt8 => {
+                list.set(i, dynamic_value::Reader::UInt8(num_u64(v, "list")? as u8)).map_err(ce)?
+            }
+            TypeVariant::UInt16 => list
+                .set(i, dynamic_value::Reader::UInt16(num_u64(v, "list")? as u16))
+                .map_err(ce)?,
+            TypeVariant::UInt32 => list
+                .set(i, dynamic_value::Reader::UInt32(num_u64(v, "list")? as u32))
+                .map_err(ce)?,
+            TypeVariant::UInt64 => {
+                list.set(i, dynamic_value::Reader::UInt64(num_u64(v, "list")?)).map_err(ce)?
+            }
+            TypeVariant::Float32 => list
+                .set(i, dynamic_value::Reader::Float32(num_f64(v, "list")? as f32))
+                .map_err(ce)?,
+            TypeVariant::Float64 => {
+                list.set(i, dynamic_value::Reader::Float64(num_f64(v, "list")?)).map_err(ce)?
+            }
             TypeVariant::Text => {
                 let s = v.as_str().ok_or_else(|| anyhow!("list element expects text"))?;
                 list.set(i, dynamic_value::Reader::Text(s.into())).map_err(ce)?
             }
             TypeVariant::Struct(_) => {
-                let dynamic_value::Builder::Struct(mut sub) = list.reborrow().get(i).map_err(ce)? else {
+                let dynamic_value::Builder::Struct(mut sub) = list.reborrow().get(i).map_err(ce)?
+                else {
                     bail!("list element is not a struct");
                 };
                 value_to_struct(&mut sub, v)?;
@@ -646,13 +699,7 @@ fn field_interface_id(field: capnp::schema::Field) -> Option<u64> {
 }
 
 fn field_name(field: capnp::schema::Field) -> Result<String> {
-    Ok(field
-        .get_proto()
-        .get_name()
-        .map_err(ce)?
-        .to_str()
-        .map_err(|e| anyhow!("{e}"))?
-        .to_string())
+    Ok(field.get_proto().get_name().map_err(ce)?.to_str().map_err(|e| anyhow!("{e}"))?.to_string())
 }
 
 fn reader_to_value(v: dynamic_value::Reader) -> Result<Value> {
@@ -669,7 +716,9 @@ fn reader_to_value(v: dynamic_value::Reader) -> Result<Value> {
         dynamic_value::Reader::UInt64(x) => Value::UInt(x),
         dynamic_value::Reader::Float32(x) => Value::Float(x as f64),
         dynamic_value::Reader::Float64(x) => Value::Float(x),
-        dynamic_value::Reader::Text(t) => Value::Text(t.to_str().map_err(|e| anyhow!("{e}"))?.to_string()),
+        dynamic_value::Reader::Text(t) => {
+            Value::Text(t.to_str().map_err(|e| anyhow!("{e}"))?.to_string())
+        }
         dynamic_value::Reader::Data(d) => Value::Data(d.to_vec()),
         dynamic_value::Reader::Enum(e) => match e.get_enumerant().map_err(ce)? {
             Some(en) => Value::Enum(field_name_enum(en)?),
@@ -690,13 +739,7 @@ fn reader_to_value(v: dynamic_value::Reader) -> Result<Value> {
 }
 
 fn field_name_enum(en: capnp::schema::Enumerant) -> Result<String> {
-    Ok(en
-        .get_proto()
-        .get_name()
-        .map_err(ce)?
-        .to_str()
-        .map_err(|e| anyhow!("{e}"))?
-        .to_string())
+    Ok(en.get_proto().get_name().map_err(ce)?.to_str().map_err(|e| anyhow!("{e}"))?.to_string())
 }
 
 #[cfg(test)]
@@ -772,10 +815,7 @@ mod tests {
 
     #[test]
     fn dynamic_dispatch_against_real_server() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             // Load web.fetch.v1's schema purely from the wire constant —
@@ -803,10 +843,9 @@ mod tests {
                 ]),
             )]);
 
-            let result =
-                dynamic_call(&*hook, iface_id, fetch, param_schema, result_schema, &args)
-                    .await
-                    .unwrap();
+            let result = dynamic_call(&*hook, iface_id, fetch, param_schema, result_schema, &args)
+                .await
+                .unwrap();
 
             // Results struct is `fetch$Results { resp: FetchResponse }`.
             let resp = result.get("resp").expect("resp field");

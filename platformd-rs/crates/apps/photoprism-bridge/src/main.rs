@@ -33,7 +33,8 @@ pub mod photoprism_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/photoprism_v1_capnp.rs"));
 }
 use photoprism_v1_capnp::photoprism_v1;
-const PHOTOPRISM_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/photoprism-v1.schema.bin"));
+const PHOTOPRISM_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/photoprism-v1.schema.bin"));
 use darude_runtime::rights;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use serde::Deserialize;
@@ -854,7 +855,11 @@ mod tests {
         MockServer { addr, requests }
     }
 
-    fn bridge_against(base: &str, import_dir: &std::path::Path, can_write: bool) -> photoprism_v1::Client {
+    fn bridge_against(
+        base: &str,
+        import_dir: &std::path::Path,
+        can_write: bool,
+    ) -> photoprism_v1::Client {
         let inner = Rc::new(Inner {
             http: reqwest::Client::builder().no_proxy().build().unwrap(),
             base: base.to_string(),
@@ -906,7 +911,11 @@ mod tests {
             assert_eq!(p.get_taken_at(), 1717243200000);
             let reqs = mock.requests.lock().unwrap();
             assert_eq!(reqs.len(), 1);
-            assert!(reqs[0].starts_with("GET /api/v1/photos?count=5&q=label%3Abeach"), "{}", reqs[0]);
+            assert!(
+                reqs[0].starts_with("GET /api/v1/photos?count=5&q=label%3Abeach"),
+                "{}",
+                reqs[0]
+            );
         });
     }
 
@@ -981,12 +990,7 @@ mod tests {
             assert!(line.starts_with("POST /api/v1/import/darude-"), "{line}");
             assert!(line.contains("\"move\":true"), "{line}");
             assert!(line.contains("aqalbum1"), "{line}");
-            let subdir = line
-                .split(' ')
-                .nth(1)
-                .unwrap()
-                .strip_prefix("/api/v1/import/")
-                .unwrap();
+            let subdir = line.split(' ').nth(1).unwrap().strip_prefix("/api/v1/import/").unwrap();
             let on_disk = import.join(subdir).join("IMG_42.jpg");
             assert_eq!(std::fs::read(&on_disk).unwrap(), b"jpegbytes");
         });

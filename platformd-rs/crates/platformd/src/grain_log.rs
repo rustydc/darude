@@ -60,11 +60,7 @@ impl GrainLog {
     pub fn open(instance_dir: &Path, notify: Option<(crate::events::EventBus, String)>) -> Self {
         let path = instance_dir.join("log");
         let size = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-        Self {
-            path,
-            inner: RefCell::new(Inner { file: None, size }),
-            notify,
-        }
+        Self { path, inner: RefCell::new(Inner { file: None, size }), notify }
     }
 
     /// One grain-authored line, tagged with its stream ("out"/"err").
@@ -208,12 +204,7 @@ pub(crate) async fn read_log_chunk(
         }
     }
     let next = start + data.len() as u64;
-    LogChunk {
-        data: String::from_utf8_lossy(&data).into_owned(),
-        next,
-        size,
-        reset,
-    }
+    LogChunk { data: String::from_utf8_lossy(&data).into_owned(), next, size, reset }
 }
 
 /// Where to start reading given the client's offset and the current

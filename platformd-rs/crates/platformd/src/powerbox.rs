@@ -8,9 +8,9 @@
 // rides the ordinary offer machinery (rpc::offer), and the row just
 // records the decision.
 
-use darude_runtime::now_millis;
 use anyhow::{anyhow, Result};
 use darude_broker::Db;
+use darude_runtime::now_millis;
 use rusqlite::params;
 
 #[derive(Debug, Clone)]
@@ -130,9 +130,7 @@ pub fn list_pending(db: &Db, decider_user_id: Option<&str>) -> Result<Vec<Reques
                     "SELECT {COLS} FROM powerbox_requests
                      WHERE status = 'pending' ORDER BY created_at ASC"
                 ))?;
-                let out = stmt
-                    .query_map([], row_from)?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let out = stmt.query_map([], row_from)?.collect::<rusqlite::Result<Vec<_>>>()?;
                 out
             }
         };
@@ -217,7 +215,8 @@ mod tests {
     fn create_is_idempotent_while_pending() {
         let (db, _b) = fresh();
         let a = create_request(&db, "inst", "llm.chat.v1", "why", "brain", "").unwrap();
-        let b = create_request(&db, "inst", "llm.chat.v1", "different reason", "brain", "").unwrap();
+        let b =
+            create_request(&db, "inst", "llm.chat.v1", "different reason", "brain", "").unwrap();
         assert_eq!(a, b, "identical pending request dedupes");
         // Different label = a distinct ask.
         let c = create_request(&db, "inst", "llm.chat.v1", "why", "brain2", "").unwrap();

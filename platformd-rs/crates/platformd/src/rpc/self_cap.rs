@@ -92,9 +92,7 @@ impl SelfImpl {
         if self.rights.iter().any(|r| r == right) {
             Ok(())
         } else {
-            Err(capnp::Error::failed(format!(
-                "self: this handle lacks the `{right}` right"
-            )))
+            Err(capnp::Error::failed(format!("self: this handle lacks the `{right}` right")))
         }
     }
 
@@ -130,7 +128,10 @@ impl SelfImpl {
     /// anything until called — enumerating wakes nothing. None for a
     /// platform-synthesized cap (served by platformd, acquired via requires,
     /// not vendable through Self) or a vend failure.
-    pub(crate) fn vend_entry(&self, entry: &darude_broker::CapDetail) -> Option<Box<dyn ClientHook>> {
+    pub(crate) fn vend_entry(
+        &self,
+        entry: &darude_broker::CapDetail,
+    ) -> Option<Box<dyn ClientHook>> {
         let interface = entry.interface.as_deref()?;
         match entry.source {
             CapSource::Saved => self.vend_saved(entry, interface),
@@ -219,7 +220,11 @@ impl SelfImpl {
         Some(c.into_client_hook())
     }
 
-    fn vend_grant(&self, entry: &darude_broker::CapDetail, interface: &str) -> Option<Box<dyn ClientHook>> {
+    fn vend_grant(
+        &self,
+        entry: &darude_broker::CapDetail,
+        interface: &str,
+    ) -> Option<Box<dyn ClientHook>> {
         let row = self.broker.get_capability(&entry.cap_id).ok().flatten()?;
         // Dial as the offerer for an offered cap, else as the session
         // principal — the requires resolver's exact rule.
@@ -258,7 +263,11 @@ impl SelfImpl {
         mint_caretaker(&self.broker, &row, interface, &self.subject_id, &self.session_id, provider)
     }
 
-    fn vend_saved(&self, entry: &darude_broker::CapDetail, interface: &str) -> Option<Box<dyn ClientHook>> {
+    fn vend_saved(
+        &self,
+        entry: &darude_broker::CapDetail,
+        interface: &str,
+    ) -> Option<Box<dyn ClientHook>> {
         self.vend_token(entry.token.as_deref()?, interface)
     }
 
@@ -332,7 +341,14 @@ impl SelfImpl {
                 Vec::new(),
             ),
         };
-        mint_caretaker(&self.broker, &anchor, interface, &self.subject_id, &self.session_id, provider)
+        mint_caretaker(
+            &self.broker,
+            &anchor,
+            interface,
+            &self.subject_id,
+            &self.session_id,
+            provider,
+        )
     }
 
     /// Vend a PLATFORM-SYNTHESIZED cap (served by platformd, not a provider
@@ -346,7 +362,11 @@ impl SelfImpl {
     /// re-vends) leaves them requires-only (None). `entry.cap_id` is the
     /// grant each impl anchors on; scopes/rights come from that grant row,
     /// exactly as the resolver reads them.
-    fn vend_synth(&self, entry: &darude_broker::CapDetail, interface: &str) -> Option<Box<dyn ClientHook>> {
+    fn vend_synth(
+        &self,
+        entry: &darude_broker::CapDetail,
+        interface: &str,
+    ) -> Option<Box<dyn ClientHook>> {
         let auth = entry.cap_id.clone();
         let hook = match interface {
             "delegate.v1" => {
@@ -534,12 +554,9 @@ impl SelfImpl {
                     .requires
                     .iter()
                     .filter_map(|(logical, req)| match req {
-                        Requirement::Interface { interface, rights, many, .. } => Some((
-                            logical.clone(),
-                            interface.clone(),
-                            rights.clone(),
-                            *many,
-                        )),
+                        Requirement::Interface { interface, rights, many, .. } => {
+                            Some((logical.clone(), interface.clone(), rights.clone(), *many))
+                        }
                         Requirement::Egress { .. } => None,
                     })
                     .collect(),
@@ -563,8 +580,9 @@ impl self_::Server for SelfImpl {
         pry!(self.check_severed());
         // The owner sees its whole shelf; rights-filtering is a query knob on
         // enumerate_held for attenuated sessions (unused here for now).
-        let caps = pry!(super::discovery::enumerate_held(&self.db, &self.broker, &self.subject_id, &[])
-            .map_err(|e| capnp::Error::failed(format!("self.held: {e:#}"))));
+        let caps =
+            pry!(super::discovery::enumerate_held(&self.db, &self.broker, &self.subject_id, &[])
+                .map_err(|e| capnp::Error::failed(format!("self.held: {e:#}"))));
 
         // Partition: a grant whose `logical` names a DECLARED slot is that
         // slot's binding; everything else — offered tools, delegated and
@@ -580,10 +598,7 @@ impl self_::Server for SelfImpl {
             std::collections::BTreeMap::new();
         let mut stash: Vec<&darude_broker::CapDetail> = Vec::new();
         for c in &caps {
-            let slot = c
-                .logical
-                .as_deref()
-                .filter(|l| declared.iter().any(|(name, ..)| name == l));
+            let slot = c.logical.as_deref().filter(|l| declared.iter().any(|(name, ..)| name == l));
             match slot {
                 Some(l) => bindings.entry(l).or_default().push(c),
                 None if c.source == CapSource::Grant
@@ -635,9 +650,11 @@ impl self_::Server for SelfImpl {
     ) -> Promise<(), capnp::Error> {
         pry!(self.check_severed());
         let label = pry!(pry!(pry!(params.get()).get_label()).to_str()).to_string();
-        let caps = pry!(super::discovery::enumerate_held(&self.db, &self.broker, &self.subject_id, &[])
-            .map_err(|e| capnp::Error::failed(format!("self.get: {e:#}"))));
-        let Some(entry) = caps.into_iter().find(|c| c.label.as_deref() == Some(label.as_str())) else {
+        let caps =
+            pry!(super::discovery::enumerate_held(&self.db, &self.broker, &self.subject_id, &[])
+                .map_err(|e| capnp::Error::failed(format!("self.get: {e:#}"))));
+        let Some(entry) = caps.into_iter().find(|c| c.label.as_deref() == Some(label.as_str()))
+        else {
             results.get().set_found(false);
             return Promise::ok(());
         };
@@ -682,8 +699,7 @@ impl self_::Server for SelfImpl {
         // their authority; merely-compiled app interfaces still ship
         // theirs. The live registry still replaces bytes only under
         // the same id (schema evolution on redeploy).
-        let claim_bytes: &[u8] =
-            if darude_wire::platform_seeded(&name) { &[] } else { schema };
+        let claim_bytes: &[u8] = if darude_wire::platform_seeded(&name) { &[] } else { schema };
         pry!(self
             .broker
             .record_interface_claim(&self.subject_id, &name, interface_id, claim_bytes)
@@ -757,8 +773,7 @@ impl self_::Server for SelfImpl {
     ) -> Promise<(), capnp::Error> {
         pry!(self.check_severed());
         pry!(self.require_right("sever"));
-        let target: self_::Client =
-            pry!(pry!(params.get()).get_target().get_as_capability());
+        let target: self_::Client = pry!(pry!(params.get()).get_target().get_as_capability());
         let hook = FromClientHook::into_client_hook(target);
         let cap_id = pry!(self.target_cap_id(&*hook));
         pry!(self
@@ -836,8 +851,8 @@ impl self_::Server for SelfImpl {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use darude_wire::trigger_v1_capnp::trigger;
     use darude_broker::GrantParams;
+    use darude_wire::trigger_v1_capnp::trigger;
 
     fn run<F: std::future::Future>(f: F) -> F::Output {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -895,17 +910,36 @@ mod tests {
         run(async {
             let b = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
             // An offered tool (a leaf cap the agent would lower).
-            let echo = mk(&b, "me", "toolgrain", vec!["use".into()], None, Some("echo"),
-                Some("web.fetch.v1"), Some("alice"));
+            let echo = mk(
+                &b,
+                "me",
+                "toolgrain",
+                vec!["use".into()],
+                None,
+                Some("echo"),
+                Some("web.fetch.v1"),
+                Some("alice"),
+            );
             // Platform-synth grants (one heavy, one simple). With no manifest
             // there's no declared slot to bind them to — and platform
             // machinery never falls into the stash, so held() shows NEITHER.
             // They stay reachable by label through get().
             mk(&b, "me", "me", vec![], Some("spawner"), Some("spawner"), Some("spawn.v1"), None);
-            mk(&b, "me", "me", vec![], Some("delegate"), Some("delegate"), Some("delegate.v1"), None);
+            mk(
+                &b,
+                "me",
+                "me",
+                vec![],
+                Some("delegate"),
+                Some("delegate"),
+                Some("delegate.v1"),
+                None,
+            );
             // A durable saved cap the principal holds.
             let anchor = mk(&b, "me", "provider", vec![], None, None, None, None);
-            let tok = b.mint_sturdy_ref("provider", "trigger.v1", Some("o"), "me", Some(&anchor)).unwrap();
+            let tok = b
+                .mint_sturdy_ref("provider", "trigger.v1", Some("o"), "me", Some(&anchor))
+                .unwrap();
             b.record_saved_cap("me", &tok, "immediate", None, "").unwrap();
 
             let client: self_::Client = capnp_rpc::new_client(self_impl(&b, "me", &echo));
@@ -935,8 +969,14 @@ mod tests {
             }
             assert_eq!(by_label["echo"].0, "web.fetch.v1");
             assert_eq!(by_label["echo"].1, self_::Source::Grant);
-            assert!(!by_label.contains_key("spawner"), "platform-synth grants stay out of the stash");
-            assert!(!by_label.contains_key("delegate"), "platform-synth grants stay out of the stash");
+            assert!(
+                !by_label.contains_key("spawner"),
+                "platform-synth grants stay out of the stash"
+            );
+            assert!(
+                !by_label.contains_key("delegate"),
+                "platform-synth grants stay out of the stash"
+            );
             // The saved cap is labelled by its interface today.
             assert_eq!(by_label["trigger.v1"].1, self_::Source::Saved);
             // The live cap is inline for a grant — no follow-up get() needed.
@@ -985,7 +1025,8 @@ mod tests {
         // requires as SLOTS (with fill state — empty is representable), and
         // everything held outside a slot as stash ENTRIES.
         run(async {
-            let tmp = std::env::temp_dir().join(format!("darude-selfslots-{}", uuid::Uuid::new_v4()));
+            let tmp =
+                std::env::temp_dir().join(format!("darude-selfslots-{}", uuid::Uuid::new_v4()));
             let db = Db::memory().unwrap();
             let b = Arc::new(Broker::new(db.clone()).unwrap());
             let data_dir = tmp.join("data");
@@ -1012,18 +1053,25 @@ mod tests {
                  \x20\x20web: { interface: web.fetch.v1, many: true }\n\
                  \x20\x20spawner: { interface: spawn.v1 }\n",
             );
-            let provider_inst = crate::install::launch_auto_start_grains(&db, &b, &provider_pkg, &data_dir, "owner")
-                .await
-                .unwrap()[0]
+            let provider_inst = crate::install::launch_auto_start_grains(
+                &db,
+                &b,
+                &provider_pkg,
+                &data_dir,
+                "owner",
+            )
+            .await
+            .unwrap()[0]
                 .instance
                 .instance_id
                 .clone();
-            let chat_inst = crate::install::launch_auto_start_grains(&db, &b, &chat_pkg, &data_dir, "owner")
-                .await
-                .unwrap()[0]
-                .instance
-                .instance_id
-                .clone();
+            let chat_inst =
+                crate::install::launch_auto_start_grains(&db, &b, &chat_pkg, &data_dir, "owner")
+                    .await
+                    .unwrap()[0]
+                    .instance
+                    .instance_id
+                    .clone();
             // Wire chat → provider the way the powerbox now does
             // post-launch (launch wiring is gone): a slot-bound grant.
             b.grant_capability(&darude_broker::GrantParams {
@@ -1039,20 +1087,40 @@ mod tests {
             })
             .unwrap();
             // An offered tool, held OUTSIDE any slot — the stash.
-            mk(&b, &chat_inst, "toolgrain", vec!["use".into()], None, Some("echo"),
-                Some("web.search.v1"), Some("alice"));
+            mk(
+                &b,
+                &chat_inst,
+                "toolgrain",
+                vec!["use".into()],
+                None,
+                Some("echo"),
+                Some("web.search.v1"),
+                Some("alice"),
+            );
             // A RUNTIME slot claim (GrainCtl.declareSlot) with a
             // slot-targeted offer bound into it: projects as a slot
             // exactly like a manifest require.
-            b.record_slot_claim(&chat_inst, &darude_broker::SlotClaim {
-                name: "tools".into(),
-                interface: String::new(),
-                rights: Vec::new(),
-                many: true,
-                doc: String::new(),
-            }).unwrap();
-            mk(&b, &chat_inst, "toolgrain", vec!["use".into()], Some("tools"),
-                Some("fetch"), Some("web.fetch.v1"), Some("alice"));
+            b.record_slot_claim(
+                &chat_inst,
+                &darude_broker::SlotClaim {
+                    name: "tools".into(),
+                    interface: String::new(),
+                    rights: Vec::new(),
+                    many: true,
+                    doc: String::new(),
+                },
+            )
+            .unwrap();
+            mk(
+                &b,
+                &chat_inst,
+                "toolgrain",
+                vec!["use".into()],
+                Some("tools"),
+                Some("fetch"),
+                Some("web.fetch.v1"),
+                Some("alice"),
+            );
 
             let auth = mk(&b, &chat_inst, &chat_inst, vec![], None, None, None, None);
             let client: self_::Client = capnp_rpc::new_client(self_impl(&b, &chat_inst, &auth));
@@ -1143,7 +1211,8 @@ mod tests {
     #[test]
     fn named_shelf_share_vends_through_self_and_lists_items() {
         run(async {
-            let tmp = std::env::temp_dir().join(format!("darude-selfshelf-{}", uuid::Uuid::new_v4()));
+            let tmp =
+                std::env::temp_dir().join(format!("darude-selfshelf-{}", uuid::Uuid::new_v4()));
             let db = Db::memory().unwrap();
             let b = Arc::new(Broker::new(db.clone()).unwrap());
             let data_dir = tmp.join("data");
@@ -1169,25 +1238,40 @@ mod tests {
                  runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
                      api: subagent.v1\n",
             );
-            let tool_inst = crate::install::launch_auto_start_grains(&db, &b, &tool_pkg, &data_dir, &alice.id)
-                .await
-                .unwrap()[0]
-                .instance
-                .instance_id
-                .clone();
-            let agent_inst = crate::install::launch_auto_start_grains(&db, &b, &agent_pkg, &data_dir, &alice.id)
-                .await
-                .unwrap()[0]
-                .instance
-                .instance_id
-                .clone();
+            let tool_inst =
+                crate::install::launch_auto_start_grains(&db, &b, &tool_pkg, &data_dir, &alice.id)
+                    .await
+                    .unwrap()[0]
+                    .instance
+                    .instance_id
+                    .clone();
+            let agent_inst =
+                crate::install::launch_auto_start_grains(&db, &b, &agent_pkg, &data_dir, &alice.id)
+                    .await
+                    .unwrap()[0]
+                    .instance
+                    .instance_id
+                    .clone();
 
             // Alice curates a shelf and shares it with her agent grain.
             let shelf = crate::shelves::create_shelf(&b, &db, &alice, "agent tools").unwrap();
-            crate::shelves::add_item(&b, &db, &alice, &shelf.id, &tool_inst, Some("echo tool"), None)
-                .unwrap();
+            crate::shelves::add_item(
+                &b,
+                &db,
+                &alice,
+                &shelf.id,
+                &tool_inst,
+                Some("echo tool"),
+                None,
+            )
+            .unwrap();
             let share_cap = crate::shelves::share_shelf_with_grain(
-                &b, &db, &alice, &shelf, &agent_inst, &["view".to_string()],
+                &b,
+                &db,
+                &alice,
+                &shelf,
+                &agent_inst,
+                &["view".to_string()],
             )
             .unwrap();
 
@@ -1261,7 +1345,9 @@ mod tests {
             let auth = mk(&b, "me", "me", vec![], None, None, None, None);
             // "me" holds a saved trigger; "other" holds a different one.
             let anchor = mk(&b, "me", "provider", vec![], None, None, None, None);
-            let tok = b.mint_sturdy_ref("provider", "trigger.v1", Some("o"), "me", Some(&anchor)).unwrap();
+            let tok = b
+                .mint_sturdy_ref("provider", "trigger.v1", Some("o"), "me", Some(&anchor))
+                .unwrap();
             b.record_saved_cap("me", &tok, "immediate", None, "").unwrap();
             let other_anchor = mk(&b, "other", "provider", vec![], None, None, None, None);
             let other_tok = b
@@ -1321,7 +1407,11 @@ mod tests {
 
     // Build a real caretaker hook for `cap_id` so caretaker_row_id recovers
     // it — the way a grain names an op target by passing a cap it holds.
-    fn caretaker_for(si: &SelfImpl, cap_id: &str, interface: &str) -> Box<dyn capnp::private::capability::ClientHook> {
+    fn caretaker_for(
+        si: &SelfImpl,
+        cap_id: &str,
+        interface: &str,
+    ) -> Box<dyn capnp::private::capability::ClientHook> {
         let row = si.broker.get_capability(cap_id).unwrap().unwrap();
         let provider = LazyProvider::direct(
             row.object_id.clone(),
@@ -1442,8 +1532,7 @@ mod tests {
             params: darude_wire::restorable_capnp::restorable::RestoreParams,
             mut results: darude_wire::restorable_capnp::restorable::RestoreResults,
         ) -> capnp::capability::Promise<(), capnp::Error> {
-            let key =
-                capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_object_id()).to_vec();
+            let key = capnp_rpc::pry!(capnp_rpc::pry!(params.get()).get_object_id()).to_vec();
             if key != b"rebuild:tool" {
                 return capnp::capability::Promise::err(capnp::Error::failed(format!(
                     "unknown recreate key: {key:?}"
@@ -1522,8 +1611,9 @@ mod tests {
                 rights: vec![],
                 synth: None,
             };
-            let caps = super::super::discovery::enumerate_held(&si.db, &si.broker, "code-exec", &[])
-                .unwrap();
+            let caps =
+                super::super::discovery::enumerate_held(&si.db, &si.broker, "code-exec", &[])
+                    .unwrap();
             let entry = caps
                 .iter()
                 .find(|c| c.cap_id == crossing)
@@ -1541,14 +1631,7 @@ mod tests {
                 .await
                 .expect("calling the re-vended cap restores at the host and answers");
             assert_eq!(
-                resp.get()
-                    .unwrap()
-                    .get_resp()
-                    .unwrap()
-                    .get_text()
-                    .unwrap()
-                    .to_str()
-                    .unwrap(),
+                resp.get().unwrap().get_resp().unwrap().get_text().unwrap().to_str().unwrap(),
                 "revived-reply"
             );
         });

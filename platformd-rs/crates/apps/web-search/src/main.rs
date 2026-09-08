@@ -57,8 +57,7 @@ fn parse_brave(json: &serde_json::Value) -> Vec<Hit> {
         .filter_map(|r| {
             let url = r.get("url")?.as_str()?.to_string();
             let title = strip_tags(r.get("title").and_then(|v| v.as_str()).unwrap_or(""));
-            let snippet =
-                strip_tags(r.get("description").and_then(|v| v.as_str()).unwrap_or(""));
+            let snippet = strip_tags(r.get("description").and_then(|v| v.as_str()).unwrap_or(""));
             Some(Hit { title, url, snippet })
         })
         .collect()
@@ -90,11 +89,7 @@ impl web_search_v1::Server for WebSearch {
         let req = pry!(pry!(params.get()).get_req());
         let query = pry!(pry!(req.get_query()).to_str()).to_string();
         let requested = req.get_count();
-        let count = if requested == 0 {
-            DEFAULT_COUNT
-        } else {
-            requested.min(MAX_COUNT)
-        };
+        let count = if requested == 0 { DEFAULT_COUNT } else { requested.min(MAX_COUNT) };
         let this = self.clone();
 
         Promise::from_future(async move {
@@ -180,9 +175,7 @@ fn main() -> Result<()> {
                 .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
         )
         .init();
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
         let api_key = load_brave_key();
@@ -213,9 +206,7 @@ fn main() -> Result<()> {
                 })
             });
         tracing::info!("web-search: ready");
-        serve_sessions(factory)
-            .await
-            .map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
+        serve_sessions(factory).await.map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
@@ -263,10 +254,7 @@ mod tests {
     fn search_round_trips_against_mock_brave() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -333,10 +321,7 @@ mod tests {
     /// No API key → in-band error, not a capnp failure.
     #[test]
     fn missing_key_returns_in_band_error() {
-        let rt = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build()
-            .unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let cap: web_search_v1::Client = capnp_rpc::new_client(WebSearch {
@@ -348,12 +333,7 @@ mod tests {
             req.get().init_req().set_query("anything");
             let resp = req.send().promise.await.unwrap();
             let r = resp.get().unwrap().get_resp().unwrap();
-            assert!(r
-                .get_error()
-                .unwrap()
-                .to_str()
-                .unwrap()
-                .contains("BRAVE_SEARCH_API_KEY"));
+            assert!(r.get_error().unwrap().to_str().unwrap().contains("BRAVE_SEARCH_API_KEY"));
             assert_eq!(r.get_results().unwrap().len(), 0);
         });
     }

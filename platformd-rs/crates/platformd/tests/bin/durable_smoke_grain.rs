@@ -81,10 +81,7 @@ impl restorable::Server for Restorer {
         mut results: restorable::RestoreResults,
     ) -> Promise<(), capnp::Error> {
         let trig: trigger::Client = capnp_rpc::new_client(RecordingTrigger);
-        results
-            .get()
-            .get_cap()
-            .set_as_capability(trig.into_client_hook());
+        results.get().get_cap().set_as_capability(trig.into_client_hook());
         Promise::ok(())
     }
 }
@@ -103,22 +100,17 @@ fn main() -> anyhow::Result<()> {
         .unwrap_or(0);
     append_state("boot.log", &format!("boot pid={} t={stamp}", std::process::id()));
 
-    let rt = tokio::runtime::Builder::new_current_thread()
-        .enable_all()
-        .build()?;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build()?;
     let local = tokio::task::LocalSet::new();
     local.block_on(&rt, async {
-        let factory: darude_runtime::sessions::SessionFactory =
-            Rc::new(|_ctx: SessionContext| {
-                Box::pin(async {
-                    let r: restorable::Client = capnp_rpc::new_client(Restorer);
-                    Ok(SessionProvides::new().add("restorable.v1", r.into_client_hook()))
-                })
-            });
+        let factory: darude_runtime::sessions::SessionFactory = Rc::new(|_ctx: SessionContext| {
+            Box::pin(async {
+                let r: restorable::Client = capnp_rpc::new_client(Restorer);
+                Ok(SessionProvides::new().add("restorable.v1", r.into_client_hook()))
+            })
+        });
         tracing::info!("durable-smoke-grain: ready");
-        serve_sessions(factory)
-            .await
-            .map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
+        serve_sessions(factory).await.map_err(|e| anyhow::anyhow!("serve_sessions: {e}"))?;
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())

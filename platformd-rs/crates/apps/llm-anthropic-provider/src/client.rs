@@ -44,9 +44,7 @@ const TOOL_STREAM_BETA: &str = "mid-conversation-tool-changes-2026-07-01";
 /// inlined flat, ToolsAdded text folded into the system prompt.
 /// Extend as models ship.
 fn supports_tool_stream(model: &str) -> bool {
-    ["claude-opus-5", "claude-fable-5", "claude-mythos-5"]
-        .iter()
-        .any(|p| model.starts_with(p))
+    ["claude-opus-5", "claude-fable-5", "claude-mythos-5"].iter().any(|p| model.starts_with(p))
 }
 
 /// Models on the adaptive-thinking API (the 4.6 generation onward):
@@ -498,21 +496,17 @@ fn parse_response(j: &Value) -> ModelTurn {
     // at this step's breakpoints). The wire contract is the inclusive
     // convention — inputTokens covers the whole prompt, cache counts
     // are portions of it — so fold both back into input_tokens here.
-    let uncached_in =
-        j.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
-    let cache_read = j
-        .pointer("/usage/cache_read_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32;
-    let cache_write = j
-        .pointer("/usage/cache_creation_input_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0) as u32;
+    let uncached_in = j.pointer("/usage/input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let cache_read =
+        j.pointer("/usage/cache_read_input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
+    let cache_write =
+        j.pointer("/usage/cache_creation_input_tokens").and_then(Value::as_u64).unwrap_or(0) as u32;
     ModelTurn {
         text,
         tool_calls,
         input_tokens: uncached_in.saturating_add(cache_read).saturating_add(cache_write),
-        output_tokens: j.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0) as u32,
+        output_tokens: j.pointer("/usage/output_tokens").and_then(Value::as_u64).unwrap_or(0)
+            as u32,
         cache_read_tokens: cache_read,
         cache_write_tokens: cache_write,
         vendor: j.get("content").filter(|c| c.as_array().is_some_and(|a| !a.is_empty())).cloned(),
@@ -722,7 +716,11 @@ mod tests {
     fn user_blobs_render_as_image_and_document_blocks() {
         let conv = vec![Turn::User(vec![
             Part::Text("look at these".into()),
-            Part::Blob { mime_type: "image/png".into(), file_name: "a.png".into(), data: vec![1, 2] },
+            Part::Blob {
+                mime_type: "image/png".into(),
+                file_name: "a.png".into(),
+                data: vec![1, 2],
+            },
             Part::Blob {
                 mime_type: "application/pdf".into(),
                 file_name: "r.pdf".into(),
@@ -745,21 +743,33 @@ mod tests {
             Turn::user_text("go"),
             Turn::Assistant {
                 text: String::new(),
-                tool_calls: vec![ToolCall { id: "a".into(), name: "t".into(), args_json: "{}".into() }],
+                tool_calls: vec![ToolCall {
+                    id: "a".into(),
+                    name: "t".into(),
+                    args_json: "{}".into(),
+                }],
                 vendor: None,
             },
             Turn::Tool {
                 call_id: "a".into(),
                 content: "{\"ok\":true}".into(),
                 blobs: vec![
-                    Part::Blob { mime_type: "image/jpeg".into(), file_name: "".into(), data: vec![9] },
+                    Part::Blob {
+                        mime_type: "image/jpeg".into(),
+                        file_name: "".into(),
+                        data: vec![9],
+                    },
                     Part::Blob {
                         mime_type: "application/pdf".into(),
                         file_name: "x.pdf".into(),
                         data: vec![9],
                     },
                     // Forgotten (blanked) blobs are dropped entirely.
-                    Part::Blob { mime_type: "image/png".into(), file_name: "".into(), data: vec![] },
+                    Part::Blob {
+                        mime_type: "image/png".into(),
+                        file_name: "".into(),
+                        data: vec![],
+                    },
                 ],
             },
         ];

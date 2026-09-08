@@ -78,9 +78,7 @@ fn has_write(req: &Request<Incoming>) -> bool {
         .get("x-darude-permissions")
         .and_then(|v| v.to_str().ok())
         .map(|s| {
-            s.split(',')
-                .map(|p| p.trim())
-                .any(|p| p == "owner" || p == "edit" || p == "admin")
+            s.split(',').map(|p| p.trim()).any(|p| p == "owner" || p == "edit" || p == "admin")
         })
         .unwrap_or(false)
 }
@@ -257,9 +255,9 @@ async fn handle(
             Ok(info) => {
                 let dash_note = match ws.current_user().await {
                     Ok((_, true)) => "dashboards editable (admin token)".to_string(),
-                    Ok((name, false)) => format!(
-                        "dashboards READ-ONLY — token user \"{name}\" is not an HA admin"
-                    ),
+                    Ok((name, false)) => {
+                        format!("dashboards READ-ONLY — token user \"{name}\" is not an HA admin")
+                    }
                     Err(e) => format!("websocket probe failed: {e}"),
                 };
                 resp(

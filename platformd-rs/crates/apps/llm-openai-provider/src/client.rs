@@ -417,7 +417,11 @@ mod tests {
             Turn::user_text("go"),
             Turn::Assistant {
                 text: String::new(),
-                tool_calls: vec![ToolCall { id: "c1".into(), name: "t".into(), args_json: "{}".into() }],
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "t".into(),
+                    args_json: "{}".into(),
+                }],
                 vendor: None,
             },
             Turn::Tool {
@@ -430,7 +434,11 @@ mod tests {
                         data: vec![9],
                     },
                     // Forgotten (blanked) blobs are dropped entirely.
-                    Part::Blob { mime_type: "image/png".into(), file_name: "".into(), data: vec![] },
+                    Part::Blob {
+                        mime_type: "image/png".into(),
+                        file_name: "".into(),
+                        data: vec![],
+                    },
                 ],
             },
         ];
@@ -470,7 +478,11 @@ mod tests {
             Turn::user_text("go"),
             Turn::Assistant {
                 text: String::new(),
-                tool_calls: vec![ToolCall { id: "c1".into(), name: "t".into(), args_json: "{}".into() }],
+                tool_calls: vec![ToolCall {
+                    id: "c1".into(),
+                    name: "t".into(),
+                    args_json: "{}".into(),
+                }],
                 vendor: Some(vendor.clone()),
             },
         ];

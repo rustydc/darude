@@ -1,6 +1,20 @@
 # Grain ABI v2: two subjects, one delivery, five interfaces
 
-Status: design. Written after the scripted-delegation work
+**Status: implemented through §Migration bites 1, 3 and 4, with bite 5's
+additive half.** Interface claims re-keyed per (grain, name) with
+`announce`/`retract` as the only writers (migrations 0049/0050); dial-in
+registration over `platform.sock` (`schemas/grain-v2.capnp`,
+`rpc/grain_v2.rs`, `runtime/sessions.rs`); runtime slots —
+`declareSlot`/`retractSlot`, `slotBound`/`slotRevoked`, `many:` — with
+`scripts/e2e-slot-rs.sh` driving them (migration 0051); and `Principal`
+(`whoami`/`held`/`granted`/`restore`, the `embodied:` manifest flag,
+migration 0052, `rpc/principal.rs`). Still open: bite 2's membrane `Cap`
+surface beyond `describe`/attribution tagging; bite 4's manager rewiring
+(spawner and notify remain `requires:`-only) and the `slots:` manifest
+exit; bite 5's `Principal.sever`/`observe` (declared, answering
+Unimplemented), the shell moving onto the capnp `Principal`, and the
+`Self` retirement plus graveyard sweep; and the §Open questions. Written
+after the scripted-delegation work
 (docs/capscript.md bites one–three) surfaced the same seams from three
 directions — offer provenance, `Self.announce`, and the saved-closure
 attribution wart. This doc is the record of a long design conversation

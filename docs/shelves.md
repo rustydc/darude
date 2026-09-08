@@ -107,9 +107,6 @@ over the existing SSE stream.
 
 * **Nested shelves** (shelf items pointing at shelves) — the walk gets
   a bounded recursion like the instance ancestor loop; flat-only today.
-* **capnp `shelf.v1` face for named shelves** — the schema's Shelf
-  interface anticipates it (`Entry.cap` "could be … another Shelf");
-  today the capnp shelf is the home projection only.
 * **Share-links for shelves** — the grain share-link flow generalizes;
   not wired yet.
 

@@ -22,8 +22,8 @@ use agent_core::ModelClient;
 use anyhow::Result;
 use capnp::capability::{FromClientHook, Promise};
 use capnp_rpc::pry;
-use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::llm_chat_v1;
+use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use serde_json::{json, Value};
 
 pub(crate) const DEFAULT_MODEL: &str = "claude-haiku-4-5";
@@ -41,7 +41,6 @@ struct AnthropicProvider {
     /// back to the curated default without poisoning the cache.
     models: Rc<RefCell<Option<Vec<agent_core::ModelInfo>>>>,
 }
-
 
 impl llm_chat_v1::Server for AnthropicProvider {
     fn chat(
@@ -142,25 +141,24 @@ impl llm_chat_v1::Server for AnthropicProvider {
         let http = self.http.clone();
         let cache = self.models.clone();
         Promise::from_future(async move {
-            let models: Vec<agent_core::ModelInfo> = match anthropic::list_models(&http, &api_key)
-                .await
-            {
-                Ok(pairs) => pairs
-                    .into_iter()
-                    .map(|(id, display_name)| agent_core::ModelInfo {
-                        id,
-                        display_name,
-                        provider: "Anthropic".to_string(),
-                    })
-                    .collect(),
-                Err(e) => {
-                    // Transient failure: serve an empty catalog (uncached)
-                    // so a later call retries rather than poisoning the
-                    // upstream caches with a stale fallback.
-                    tracing::warn!("anthropic: live listModels failed: {e}");
-                    Vec::new()
-                }
-            };
+            let models: Vec<agent_core::ModelInfo> =
+                match anthropic::list_models(&http, &api_key).await {
+                    Ok(pairs) => pairs
+                        .into_iter()
+                        .map(|(id, display_name)| agent_core::ModelInfo {
+                            id,
+                            display_name,
+                            provider: "Anthropic".to_string(),
+                        })
+                        .collect(),
+                    Err(e) => {
+                        // Transient failure: serve an empty catalog (uncached)
+                        // so a later call retries rather than poisoning the
+                        // upstream caches with a stale fallback.
+                        tracing::warn!("anthropic: live listModels failed: {e}");
+                        Vec::new()
+                    }
+                };
             // Cache only a real, non-empty result.
             if !models.is_empty() {
                 *cache.borrow_mut() = Some(models.clone());

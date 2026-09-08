@@ -45,10 +45,7 @@ pub fn require_instance_manager(
     let Some(user) = session_user(state, headers) else {
         return Err(err(StatusCode::UNAUTHORIZED, "not logged in"));
     };
-    let owns = crate::owners::get_owner(&state.db, instance_id)
-        .ok()
-        .flatten()
-        .as_deref()
+    let owns = crate::owners::get_owner(&state.db, instance_id).ok().flatten().as_deref()
         == Some(&user.id);
     if !owns && !user.is_admin {
         return Err(err(StatusCode::FORBIDDEN, "not your instance"));
@@ -125,10 +122,8 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
             // call.
             // Resolve THIS instance's grain within its package. For a
             // multi-grain package the primary grain (the provider) is
-            let mani = crate::rpc::offer::read_manifest_for_instance(
-                &state.db, &e.instance_id,
-            )
-            .ok();
+            let mani =
+                crate::rpc::offer::read_manifest_for_instance(&state.db, &e.instance_id).ok();
             // Which grain template this instance runs — always the
             // package's one grain now. The shell groups grains into an
             // app tree via parent_id and labels each app by its root
@@ -137,10 +132,8 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
             // "provides" in the payload = the grain's exports (api +
             // hook interfaces) — same contents the old provides list
             // carried, so the shell's filters keep working.
-            let provides: Vec<String> = mani
-                .as_ref()
-                .map(|m| m.grain.exports())
-                .unwrap_or_default();
+            let provides: Vec<String> =
+                mani.as_ref().map(|m| m.grain.exports()).unwrap_or_default();
             // interface -> the grain's declared rights, so the powerbox UI
             // can render a checkbox per right for the chosen source. Rights
             // are grain-level, so every provided interface maps to the same
@@ -151,10 +144,7 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
                 .map(|m| {
                     let g = &m.grain;
                     let roles = crate::manifest::grain_declared_roles(g);
-                    g.exports()
-                        .into_iter()
-                        .map(|i| (i, serde_json::json!(roles)))
-                        .collect()
+                    g.exports().into_iter().map(|i| (i, serde_json::json!(roles))).collect()
                 })
                 .unwrap_or_default();
             // Open `many:` requires slots, so the powerbox UI can offer
@@ -225,11 +215,7 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
                   WHERE ai.deleted_at IS NOT NULL",
             )?;
             let mapped = stmt.query_map([], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                ))
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
             })?;
             let mut out = Vec::new();
             for x in mapped {

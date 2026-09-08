@@ -20,9 +20,10 @@ volume) is served by a host-side FUSE bridge in the supervisor
 `volume_binds`) — **read AND write** (create/write/mkdir/remove/
 rename mapped onto fs.v1's whole-file primitives; rw/ro from the
 grant's `write` right), verified end to end over a live FUSE mount.
-Deferred: the shell UI (REST only today), quota ENFORCEMENT (the
-column + `quota()` reporting exist), and remote providers
-(§Deferred/Staging).**
+The shell has a volumes UI (browse, upload, mkdir, rename, delete, the
+quota dialog — `shell/app/main.js`). Deferred: quota ENFORCEMENT (the
+column + `quota()` reporting exist; no write path checks them), remote
+providers (§Deferred/Staging), and an `fs.v1` face on silverbullet.**
 
 Storage is the second verse of the egress song. Egress proved the
 recipe: a capability whose **control plane is the broker** (a grant
@@ -379,7 +380,7 @@ deliberate delegation, stated plainly.
 ## Staging
 
 1. **v1 (this)** — volumes + platform-served `fs.v1` + share-to-
-   grain + bind-mount plane, REST-driven (shell UI deferred). Ships
+   grain + bind-mount plane, REST plus the shell's volumes UI. Ships
    torrent→Jellyfin and agent-browsable volumes.
 2. **v2 (done)** — watch/changesSince on volumes (host-side inotify
    over a poll backstop, §Watch); the FUSE consumer bridge unlocking

@@ -312,9 +312,8 @@ async fn drive_build(sup: &Rc<Supervisor>, row: AppInstanceRow) -> Result<()> {
     // entrypoint; the sweep escalates a wedged grain to SIGKILL after
     // its grace, which fails the build — never seal an unclean stop).
     sup.stop_instance(&id).await;
-    let stopped = sup
-        .await_status(&id, BUILD_STOP_TIMEOUT, |s| matches!(s, InstanceStatus::Stopped))
-        .await;
+    let stopped =
+        sup.await_status(&id, BUILD_STOP_TIMEOUT, |s| matches!(s, InstanceStatus::Stopped)).await;
     let killed = sup.was_sigkilled(&id);
     let clean_exit = sup.last_exit_success(&id);
     sup.discard_instance_state(&id);
@@ -322,7 +321,9 @@ async fn drive_build(sup: &Rc<Supervisor>, row: AppInstanceRow) -> Result<()> {
         return Err(anyhow!("build grain did not stop within {BUILD_STOP_TIMEOUT:?}"));
     }
     if killed {
-        return Err(anyhow!("build grain ignored SIGTERM (SIGKILL escalation) — state not sealable"));
+        return Err(anyhow!(
+            "build grain ignored SIGTERM (SIGKILL escalation) — state not sealable"
+        ));
     }
     // Exit 0 means the entrypoint saw the SIGTERM and shut its
     // datastores down (the `template: true` assertion); death by

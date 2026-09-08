@@ -431,11 +431,7 @@ fn validate_api(
 /// `hooks:`), and not a redundant restatement of the primary `api:`.
 /// A grain declaring `exports:` without any `api:` is fine — a
 /// plumbing grain can still serve an offerable secondary face.
-fn validate_exports(
-    grain_id: &str,
-    exports: &[String],
-    api: Option<&str>,
-) -> Result<Vec<String>> {
+fn validate_exports(grain_id: &str, exports: &[String], api: Option<&str>) -> Result<Vec<String>> {
     let mut out = Vec::new();
     for e in exports {
         let e = e.trim();
@@ -478,10 +474,8 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         ));
     }
 
-    let runtime = raw_m
-        .runtime
-        .clone()
-        .ok_or_else(|| anyhow!("manifest: manifest needs a `runtime`"))?;
+    let runtime =
+        raw_m.runtime.clone().ok_or_else(|| anyhow!("manifest: manifest needs a `runtime`"))?;
     let requires = decode_requires(yaml.get("requires"))?;
     let api = validate_api(&raw_m.id, raw_m.provides.as_ref(), raw_m.api.clone())?;
     let exports = validate_exports(&raw_m.id, &raw_m.exports, api.as_deref())?;
@@ -566,13 +560,10 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
         return Ok(out);
     };
     for (k, v) in map {
-        let logical = k
-            .as_str()
-            .ok_or_else(|| anyhow!("manifest: requires key not a string"))?
-            .to_string();
-        let entry = v
-            .as_mapping()
-            .ok_or_else(|| anyhow!("manifest: requires.{logical} not a map"))?;
+        let logical =
+            k.as_str().ok_or_else(|| anyhow!("manifest: requires key not a string"))?.to_string();
+        let entry =
+            v.as_mapping().ok_or_else(|| anyhow!("manifest: requires.{logical} not a map"))?;
         if logical == "net" || entry.iter().any(|(k, _)| k.as_str() == Some("egress")) {
             // `egress` accepts two shapes:
             //   egress: true            → any host (still proxied/audited)
@@ -599,11 +590,7 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
             let rights = entry
                 .get(Yaml::String("rights".into()))
                 .and_then(|v| v.as_sequence())
-                .map(|s| {
-                    s.iter()
-                        .filter_map(|x| x.as_str().map(|s| s.to_string()))
-                        .collect()
-                })
+                .map(|s| s.iter().filter_map(|x| x.as_str().map(|s| s.to_string())).collect())
                 .unwrap_or_default();
             // `from:` (install-time sibling wiring) died with
             // multi-grain packages — wire post-launch (powerbox offers)
@@ -615,10 +602,8 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
                      via the powerbox"
                 ));
             }
-            let many = entry
-                .get(Yaml::String("many".into()))
-                .and_then(|v| v.as_bool())
-                .unwrap_or(false);
+            let many =
+                entry.get(Yaml::String("many".into())).and_then(|v| v.as_bool()).unwrap_or(false);
             let mount = entry
                 .get(Yaml::String("mount".into()))
                 .and_then(|v| v.as_str())
@@ -641,10 +626,7 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
             // The platform-synthesized interfaces are singletons by
             // construction — a multi-binding slot of them is meaningless.
             if many
-                && matches!(
-                    iface.as_str(),
-                    "spawn.v1" | "schedule.v1" | "saver.v1" | "deliver.v1"
-                )
+                && matches!(iface.as_str(), "spawn.v1" | "schedule.v1" | "saver.v1" | "deliver.v1")
             {
                 return Err(anyhow!(
                     "manifest: requires.{logical}: `many: true` is not supported for \
@@ -695,9 +677,7 @@ pub fn grain_needs_rpc(g: &GrainConfig) -> bool {
     if g.api.is_some() || !g.exports.is_empty() || g.hooks.restore {
         return true;
     }
-    g.requires
-        .values()
-        .any(|r| matches!(r, Requirement::Interface { .. }))
+    g.requires.values().any(|r| matches!(r, Requirement::Interface { .. }))
 }
 
 pub fn grain_has_http(g: &GrainConfig) -> bool {
@@ -875,7 +855,7 @@ requires:
         // Auto-promoted to a single grain.
         let g = &m.grain;
         assert_eq!(g.id, DEFAULT_GRAIN_ID);
-                match &g.runtime {
+        match &g.runtime {
             RuntimeSpec::Image { command, image, .. } => {
                 assert_eq!(command, &["/basic-chat"]);
                 assert_eq!(image, "darude.local/basic-chat");
@@ -1205,10 +1185,7 @@ caps: [{caps}]
         // The privilege-drop essentials parse — including CAP_KILL (a
         // supervisor of a uid-dropping child; pid-ns-confined on both tiers).
         let m = parse(&with_caps("CAP_SETUID, CAP_SETGID, CAP_CHOWN, CAP_KILL")).unwrap();
-        assert_eq!(
-            m.grain.caps,
-            vec!["CAP_SETUID", "CAP_SETGID", "CAP_CHOWN", "CAP_KILL"]
-        );
+        assert_eq!(m.grain.caps, vec!["CAP_SETUID", "CAP_SETGID", "CAP_CHOWN", "CAP_KILL"]);
         // Anything broader is refused at parse — not self-service.
         let err = parse(&with_caps("CAP_SYS_ADMIN")).unwrap_err().to_string();
         assert!(err.contains("CAP_SYS_ADMIN"), "got: {err}");
@@ -1285,9 +1262,8 @@ caps: [{caps}]
             .to_string();
         assert!(err.contains("platform mechanism"), "{err}");
         // Restating the primary api in exports is an error (it's already offerable).
-        let err = parse(&format!("{base}api: wave.v1\nexports: [wave.v1]\n"))
-            .unwrap_err()
-            .to_string();
+        let err =
+            parse(&format!("{base}api: wave.v1\nexports: [wave.v1]\n")).unwrap_err().to_string();
         assert!(err.contains("already"), "{err}");
         // A plumbing grain with no api but a secondary export is fine.
         let g = &parse(&format!("{base}exports: [fs.v1]\n")).unwrap().grain;

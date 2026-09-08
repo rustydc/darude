@@ -300,11 +300,9 @@ impl Store {
     pub fn get_max_steps(&self, user_id: &str) -> rusqlite::Result<u32> {
         self.conn
             .borrow()
-            .query_row(
-                "SELECT max_steps FROM settings WHERE user_id = ?1",
-                params![user_id],
-                |r| r.get(0),
-            )
+            .query_row("SELECT max_steps FROM settings WHERE user_id = ?1", params![user_id], |r| {
+                r.get(0)
+            })
             .optional()
             .map(|o| o.unwrap_or_default())
     }
@@ -533,8 +531,7 @@ impl Store {
             let data: String = r.get(1)?;
             Ok(ContextRow {
                 message_idx: r.get(0)?,
-                data: serde_json::from_str(&data)
-                    .unwrap_or(serde_json::Value::String(data)),
+                data: serde_json::from_str(&data).unwrap_or(serde_json::Value::String(data)),
                 created_at: r.get(2)?,
             })
         })?;
@@ -586,25 +583,22 @@ impl Store {
                AND message_idx >= ?3 AND message_idx < ?4
              ORDER BY message_idx ASC, step_idx ASC",
         )?;
-        let rows = stmt.query_map(
-            params![user_id, conv_id, start as i64, end as i64],
-            |r| {
-                let blobs: String = r.get(8)?;
-                Ok(StepRow {
-                    message_idx: r.get(0)?,
-                    step_idx: r.get(1)?,
-                    kind: r.get(2)?,
-                    tool_name: r.get(3)?,
-                    tool_args: r.get(4)?,
-                    content: r.get(5)?,
-                    input_tokens: r.get(6)?,
-                    output_tokens: r.get(7)?,
-                    cache_read_tokens: r.get(9)?,
-                    cache_write_tokens: r.get(10)?,
-                    blobs: serde_json::from_str(&blobs).unwrap_or_default(),
-                })
-            },
-        )?;
+        let rows = stmt.query_map(params![user_id, conv_id, start as i64, end as i64], |r| {
+            let blobs: String = r.get(8)?;
+            Ok(StepRow {
+                message_idx: r.get(0)?,
+                step_idx: r.get(1)?,
+                kind: r.get(2)?,
+                tool_name: r.get(3)?,
+                tool_args: r.get(4)?,
+                content: r.get(5)?,
+                input_tokens: r.get(6)?,
+                output_tokens: r.get(7)?,
+                cache_read_tokens: r.get(9)?,
+                cache_write_tokens: r.get(10)?,
+                blobs: serde_json::from_str(&blobs).unwrap_or_default(),
+            })
+        })?;
         rows.collect()
     }
 
@@ -620,7 +614,12 @@ impl Store {
                (memo_id, memo, wake, conversation_id, user_id, user_name, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
             params![
-                r.memo_id, r.memo, r.wake, r.conversation_id, r.user_id, r.user_name,
+                r.memo_id,
+                r.memo,
+                r.wake,
+                r.conversation_id,
+                r.user_id,
+                r.user_name,
                 r.created_at
             ],
         )?;
@@ -644,9 +643,7 @@ impl Store {
     /// Not wired to any caller yet — kept for the stop/forget path.
     #[allow(dead_code)]
     pub fn delete_reminder(&self, memo_id: &str) -> rusqlite::Result<()> {
-        self.conn
-            .borrow()
-            .execute("DELETE FROM reminders WHERE memo_id = ?1", params![memo_id])?;
+        self.conn.borrow().execute("DELETE FROM reminders WHERE memo_id = ?1", params![memo_id])?;
         Ok(())
     }
 
@@ -727,12 +724,7 @@ fn latest_summary(
         "SELECT covered, content FROM summaries
          WHERE user_id = ?1 AND conversation_id = ?2 ORDER BY seq DESC LIMIT 1",
         params![user_id, conv_id],
-        |r| {
-            Ok(SummaryState {
-                covered: r.get::<_, i64>(0)? as usize,
-                content: r.get(1)?,
-            })
-        },
+        |r| Ok(SummaryState { covered: r.get::<_, i64>(0)? as usize, content: r.get(1)? }),
     )
     .optional()
 }
@@ -979,7 +971,8 @@ mod tests {
     fn step_blobs_round_trip() {
         let store = Store::open(None).unwrap();
         store.insert_conversation("u1", &conv("c1", "t")).unwrap();
-        let mut s = step("toolResult", "photoprism_getThumbnail", "{}", "{\"blob\":\"<blob://1>\"}");
+        let mut s =
+            step("toolResult", "photoprism_getThumbnail", "{}", "{\"blob\":\"<blob://1>\"}");
         s.blobs.push(Attachment {
             mime_type: "image/jpeg".into(),
             file_name: "cat.jpg".into(),
