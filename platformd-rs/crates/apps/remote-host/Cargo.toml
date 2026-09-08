@@ -42,11 +42,12 @@ http-body-util = "0.1"
 # The SSH transport + SFTP file exchange. russh's ring backend builds
 # static-musl (the toolchain already carries ring for rustls/sqlite);
 # russh-sftp is the high-level client for readFile/writeFile.
-russh = "0.54"
+russh = "0.63"
 russh-sftp = "2"
-# Keypair minting (ed25519, generated in-grain) uses rand's OsRng, which
-# implements the rand_core 0.6 traits russh's ssh-key fork wants.
-rand.workspace = true
+# Keypair minting (ed25519, generated in-grain) needs a CryptoRng in the
+# rand_core generation russh's ssh-key speaks (0.10) — not the workspace's
+# rand 0.8. `rand::rng()` (ThreadRng: ChaCha12, OS-seeded) is that.
+rand = "0.10"
 # searchOutput scans a process's output for a pattern (workspace.v1's
 # spool regex) in-grain, over bytes paged from the local spool or the
 # remote logfile.

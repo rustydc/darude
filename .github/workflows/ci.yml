@@ -51,8 +51,9 @@ name: ci
 #
 #   supply-chain — `cargo audit` (RustSec advisories) over Cargo.lock,
 #          including the vendored capnp/capnp-rpc/geiserx_ts_* forks.
-#          Advisory-only (continue-on-error) until the forks are triaged;
-#          tighten to a hard gate once the baseline is clean.
+#          A hard gate: the baseline is clean, and the advisories that
+#          have no upgrade path from this tree are listed, each with its
+#          reason, in platformd-rs/.cargo/audit.toml.
 
 on:
   pull_request:
@@ -437,14 +438,14 @@ jobs:
           echo "ok: $f ($(du -h "$f" | cut -f1))"
 
   # cargo audit — RustSec advisory scan over Cargo.lock, including the
-  # vendored capnp/capnp-rpc and geiserx_ts_* forks. Advisory-only for now
-  # (continue-on-error): it SURFACES advisories in the CI log without gating
-  # merges, because the vendored forks haven't been triaged against the DB.
-  # Once the baseline is clean (or known advisories are pinned in an
-  # audit.toml ignore list), drop continue-on-error to make this a hard gate.
+  # vendored capnp/capnp-rpc and geiserx_ts_* forks. A hard gate: a new
+  # advisory against a dependency fails the run. The advisories that
+  # cannot be upgraded away from this tree (an unpatched crate, a lockfile
+  # entry nothing here compiles) live in platformd-rs/.cargo/audit.toml,
+  # each with the reason it is safe to carry — add there, with a reason,
+  # never here with continue-on-error.
   supply-chain:
     runs-on: ubuntu-latest
-    continue-on-error: true
     steps:
       - uses: actions/checkout@v4
 

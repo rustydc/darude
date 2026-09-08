@@ -82,7 +82,7 @@ notify = "6"
 # (docs/fs-caps.md): libfuse off → mount(2) syscall path (platformd runs
 # privileged in the deploy). The FUSE session runs on its own worker
 # thread and bridges to the LocalSet via a channel.
-fuser = { version = "0.14", default-features = false }
+fuser = { version = "0.16", default-features = false }
 thiserror.workspace = true
 uuid.workspace = true
 rand.workspace = true
