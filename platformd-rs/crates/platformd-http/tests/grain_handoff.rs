@@ -77,7 +77,6 @@ fn seed_state() -> (AppState, String, String) {
         server_salt: SALT.into(),
         public_host: "localhost:7777".into(),
         public_scheme: "http".into(),
-        trust_proxy: false,
         supervisor_tx: None,
         events: Default::default(),
     });

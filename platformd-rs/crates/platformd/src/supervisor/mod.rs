@@ -101,6 +101,7 @@ mod sweeps;
 #[cfg(test)]
 mod tests;
 
+pub use launch::{cgroup_decision, log_cgroup_enforcement_at_boot, CgroupDecision, CgroupSource};
 pub use order::topological_order;
 pub use resolvers::{SupervisorRequiresResolver, SupervisorStarter};
 pub use row::AppInstanceRow;

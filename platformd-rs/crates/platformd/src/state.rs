@@ -172,7 +172,6 @@ pub struct AppStateInner {
     /// Host:port the shell answers on (e.g. "localhost:7777").
     pub public_host: String,
     pub public_scheme: String,
-    pub trust_proxy: bool,
     /// Channel to the supervisor task on the LocalSet. None in test
     /// configurations that don't run the supervisor.
     pub supervisor_tx: Option<UnboundedSender<SupervisorCmd>>,

@@ -169,6 +169,7 @@ ENV DARUDE_BIND_HOST=0.0.0.0
 #   DARUDE_SHELL_HOST=darude.example.com
 #   DARUDE_PUBLIC_SCHEME=https
 #   DARUDE_PUBLIC_PORT=0       (no port in URL, behind 443)
-#   DARUDE_TRUST_PROXY=1       (honor X-Forwarded-Host/Proto from Caddy)
+# The front proxy must pass the browser's Host header through; Darude
+# routes grains by it and reads no X-Forwarded-* headers.
 EXPOSE 7777
 CMD ["/opt/darude/platformd-rs/target/release/platformd"]

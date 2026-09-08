@@ -404,6 +404,10 @@ fn grain_cookie_attrs(state: &AppState) -> &'static str {
         || host.ends_with(".localhost");
     if localhost_ctx {
         "SameSite=None; Secure; Partitioned"
+    } else if state.public_scheme == "https" {
+        // A seven-day bearer for the grain: on a real https deploy it must
+        // never ride plaintext. (The shell session cookie already does this.)
+        "SameSite=Lax; Secure"
     } else {
         "SameSite=Lax"
     }
@@ -482,6 +486,46 @@ fn sanitize_user(u: &UserRow, avatar_updated_at: Option<i64>) -> serde_json::Val
         "created_at": u.created_at,
         "avatar_updated_at": avatar_updated_at,
     })
+}
+
+/// The CSRF gate for state-changing shell requests (see `route_by_host`).
+/// `public_host` is the shell's `host[:port]`; `origin` and `sfs` are the
+/// request's `Origin` and `Sec-Fetch-Site` headers.
+///
+/// Allowed: an `Origin` whose host is the shell (loopback spellings of a
+/// loopback shell host count as the same); no `Origin` and either no
+/// `Sec-Fetch-Site` (not a browser) or one of `same-origin` / `none`
+/// (user-initiated navigation). Refused: any other origin — a grain
+/// subdomain (same-site, so `Sec-Fetch-Site: same-site`), or anything
+/// cross-site.
+fn same_origin_request(public_host: &str, origin: Option<&str>, sfs: Option<&str>) -> bool {
+    fn host_of(url_or_host: &str) -> (String, Option<u16>) {
+        let hp = url_or_host.split("://").nth(1).unwrap_or(url_or_host);
+        let hp = hp.split('/').next().unwrap_or(hp).to_ascii_lowercase();
+        let (h, p) = match hp.rfind(':') {
+            // `[::1]:7777` / `host:7777`; a bare v6 literal has no port here.
+            Some(i) if !hp.ends_with(']') => (hp[..i].to_string(), hp[i + 1..].parse().ok()),
+            _ => (hp.clone(), None),
+        };
+        let h = match h.as_str() {
+            "127.0.0.1" | "[::1]" | "::1" => "localhost".to_string(),
+            _ => h,
+        };
+        (h, p)
+    }
+    match origin {
+        Some(o) if o != "null" => {
+            let (oh, op) = host_of(o);
+            let (sh, sp) = host_of(public_host);
+            let default = |scheme: &str| if scheme == "https" { 443 } else { 80 };
+            let oscheme = o.split("://").next().unwrap_or("http");
+            oh == sh && op.unwrap_or(default(oscheme)) == sp.unwrap_or(default(oscheme))
+        }
+        // `Origin: null` is an opaque origin (a sandboxed frame, a data: URL):
+        // never the shell.
+        Some(_) => false,
+        None => matches!(sfs, None | Some("same-origin") | Some("none")),
+    }
 }
 
 fn sanitize_next_path(s: Option<&str>) -> Option<String> {
@@ -1133,6 +1177,14 @@ fn serve_grain_avatar(state: &AppState, _instance_id: &str, seg: &str) -> Respon
     }
 }
 
+/// What an unauthenticated avatar fetch gets: a neutral "?" tile seeded
+/// only on the text the requester supplied. No lookup happens, so the
+/// response is identical for a real id, a stale one, and a guess.
+fn avatar_placeholder_response(seg: &str) -> Response {
+    let key = seg.split('.').next().unwrap_or("");
+    avatar_svg_response(initials_avatar_svg("?", key))
+}
+
 /// The uploaded avatar for `user_id`, else a generated initials SVG from
 /// `name`. The initials background color is seeded on the real `user_id` so a
 /// user has one consistent color across every grain and the shell (the shell's
@@ -1229,9 +1281,13 @@ async fn route_app_proxy(
     // request into that namespace; the per-app servlet defends in
     // depth, but blocking here keeps the surface unambiguous.
     // ...except the avatar endpoint, which the platform serves itself (the
-    // grain never sees the bytes — see serve_grain_avatar). No auth: the
-    // opaque id in the URL is an unguessable per-instance capability.
+    // grain never sees the bytes — see serve_grain_avatar). Gated on the
+    // shell session like everything else on this origin; without one the
+    // neutral placeholder, never a real avatar or a lookup.
     if let Some(seg) = rest.strip_prefix("_darude/avatar/") {
+        if session_user(&state, &headers).is_none() {
+            return avatar_placeholder_response(seg);
+        }
         return serve_grain_avatar(&state, &instance_id, seg);
     }
     if rest.starts_with("_darude/") || rest == "_darude" {
@@ -4407,6 +4463,14 @@ async fn route_shared_redeem(
                     .ok()
                     .flatten();
             if let Some(row) = &token_row {
+                // Validate BEFORE minting anything: a revoked, expired, or
+                // exhausted anonymous-enabled link used to create a user row,
+                // an objects row, a root cap, and a session on every hit —
+                // unauthenticated, unbounded — and only then refuse.
+                let status = darude_platformd_lib::share_links::status_for_token(Some(row));
+                if status != darude_platformd_lib::share_links::TokenStatus::Ok {
+                    return err(StatusCode::BAD_REQUEST, format!("share-link {}", status.as_str()));
+                }
                 if row.allow_anonymous {
                     let anon = match darude_platformd_lib::users::create_anonymous_user(&state.db) {
                         Ok(u) => u,
@@ -5663,10 +5727,23 @@ async fn route_grain_subdomain(
         );
         return err(StatusCode::NOT_FOUND, "no such grain");
     };
-    // Avatar served by the platform — no grain cookie required (the opaque id
-    // is an unguessable per-instance capability), and the grain process never
-    // receives the request.
+    // Avatar served by the platform; the grain process never receives the
+    // request. It is keyed on the global user id or login handle (the old
+    // per-instance opaque id is gone), so it is gated on the same grain
+    // cookie as the page that embeds it: the browser sends that cookie
+    // with the <img> fetch. Without one, a neutral placeholder — the same
+    // bytes whether or not the id exists — so an unauthenticated probe of
+    // a grain host learns nothing about who has an account, and an
+    // uploaded avatar is never served to a stranger.
     if let Some(seg) = avatar_seg {
+        let cookies = parse_cookies(headers.get("cookie").and_then(|v| v.to_str().ok()));
+        let authed = cookies
+            .get(darude_platformd_lib::handoff::GRAIN_COOKIE_NAME)
+            .and_then(|c| darude_platformd_lib::handoff::verify_grain_cookie(&state.server_salt, c))
+            .is_some_and(|p| p.grain_id == entry.instance_id);
+        if !authed {
+            return avatar_placeholder_response(&seg);
+        }
         return serve_grain_avatar(&state, &entry.instance_id, &seg);
     }
     // Declared service-worker script: served as an anonymous GET, BEFORE
@@ -5892,6 +5969,22 @@ async fn route_by_host(
         None => false,
     };
     if !is_grain {
+        // Shell-origin request. A state-changing one must come from the
+        // shell's own origin: grain hosts are `<slug>.<shell-host>`, which
+        // is SAME-SITE with the shell on a real domain, so SameSite=Lax on
+        // the session cookie does not stop a grain page from POSTing to
+        // /api/* with the user's session (a bodyless POST needs no
+        // preflight). Browsers always send Origin on cross-origin
+        // non-GET requests, and Sec-Fetch-Site on every request; a client
+        // sending neither (curl, the e2e scripts) is not a browser and
+        // carries no ambient session to ride.
+        if !req.method().is_safe() {
+            let origin = req.headers().get("origin").and_then(|v| v.to_str().ok());
+            let sfs = req.headers().get("sec-fetch-site").and_then(|v| v.to_str().ok());
+            if !same_origin_request(&state.public_host, origin, sfs) {
+                return err(StatusCode::FORBIDDEN, "cross-origin request refused");
+            }
+        }
         return next.run(req).await;
     }
     let path = req.uri().path().to_string();
@@ -6873,6 +6966,33 @@ mod tests {
     }
 
     #[test]
+    fn same_origin_request_admits_the_shell_and_refuses_grains_and_strangers() {
+        let ok = |o: Option<&str>, s: Option<&str>| same_origin_request("darude.example.com", o, s);
+        // The shell's own origin, with the implicit https port.
+        assert!(ok(Some("https://darude.example.com"), None));
+        assert!(ok(Some("https://darude.example.com:443"), Some("same-origin")));
+        // A grain subdomain is same-SITE but not same-origin: refused.
+        assert!(!ok(Some("https://chat-abc.darude.example.com"), Some("same-site")));
+        // Cross-site, opaque, and wrong-port origins: refused.
+        assert!(!ok(Some("https://evil.example"), Some("cross-site")));
+        assert!(!ok(Some("null"), None));
+        assert!(!ok(Some("https://darude.example.com:8443"), None));
+        // No Origin: a non-browser (no Sec-Fetch-Site) or a user-initiated
+        // navigation passes; a browser reporting another site does not.
+        assert!(ok(None, None));
+        assert!(ok(None, Some("same-origin")));
+        assert!(ok(None, Some("none")));
+        assert!(!ok(None, Some("same-site")));
+        assert!(!ok(None, Some("cross-site")));
+        // Loopback dev: 127.0.0.1 and localhost are one origin, port-matched.
+        let dev = |o: &str| same_origin_request("localhost:7777", Some(o), None);
+        assert!(dev("http://localhost:7777"));
+        assert!(dev("http://127.0.0.1:7777"));
+        assert!(!dev("http://localhost:7778"));
+        assert!(!dev("http://chat-abc.localhost:7777"));
+    }
+
+    #[test]
     fn audit_read_scope_filters_by_caretaker() {
         // The pull-story read scope (docs/audit.md): unscoped for admin,
         // caretaker-subtree-filtered for a principal, empty-set fails closed.
@@ -7020,7 +7140,6 @@ mod tests {
             server_salt: "salt".into(),
             public_host: "localhost:7777".into(),
             public_scheme: "http".into(),
-            trust_proxy: false,
             supervisor_tx: None,
             events: Default::default(),
         })
@@ -7155,7 +7274,6 @@ mod tests {
             server_salt: "salt".into(),
             public_host: host.into(),
             public_scheme: scheme.into(),
-            trust_proxy: false,
             supervisor_tx: None,
             events: Default::default(),
         })
@@ -7179,7 +7297,12 @@ mod tests {
         // Partitioned it also rides service-worker script fetches (Chrome
         // withholds CHIPS cookies from those, which 302-bounced PWA grains'
         // SW registration into /_handoff).
-        assert_eq!(grain_cookie_attrs(&state_for("https", "darude.example.com")), "SameSite=Lax");
+        // ...and Secure whenever the deploy is https: the grain cookie is a
+        // seven-day bearer.
+        assert_eq!(
+            grain_cookie_attrs(&state_for("https", "darude.example.com")),
+            "SameSite=Lax; Secure"
+        );
         assert_eq!(grain_cookie_attrs(&state_for("http", "darude.example.com")), "SameSite=Lax");
     }
 

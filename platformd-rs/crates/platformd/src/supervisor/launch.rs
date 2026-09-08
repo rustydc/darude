@@ -1089,21 +1089,12 @@ impl Supervisor {
         // there isn't, --ignore-cgroups so the launch degrades to limit-less
         // rather than hard-failing (legacy v1 hosts, rootless w/o delegation).
         // `DARUDE_RUNSC_IGNORE_CGROUPS` (1/0) forces either way.
-        let detected = cgroup2_enforceable(
-            std::path::Path::new("/sys/fs/cgroup"),
-            &std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(),
-        );
-        let (ignore_cgroups, cgroup_base) =
-            match std::env::var("DARUDE_RUNSC_IGNORE_CGROUPS").ok().as_deref() {
-                Some("1") | Some("true") => (true, None),
-                Some("0") | Some("false") => (false, detected),
-                _ => (detected.is_none(), detected),
-            };
+        let decision = cgroup_decision();
+        decision.warn_if_advisory(&row.id);
+        let ignore_cgroups = decision.ignore_cgroups();
         // See the crun path: app id, not the sandbox implementation.
         spec.hostname = Some(sanitize_hostname(&row.name));
-        spec.cgroups_path = cgroup_base
-            .filter(|_| !ignore_cgroups)
-            .map(|b| format!("{}/grain-{}", b.trim_end_matches('/'), row.id));
+        spec.cgroups_path = decision.grain_cgroup(&row.id);
         tracing::info!(
             instance = %row.id, %platform, rootless, ignore_cgroups,
             cgroups_path = ?spec.cgroups_path, "gvisor: runsc launch"
@@ -1322,21 +1313,14 @@ impl Supervisor {
         // runsc detection; without a writable delegated cgroup-v2 subtree, run
         // crun with its cgroup manager disabled (limit-less, like the bwrap
         // binary tier) rather than hard-failing.
-        let detected = cgroup2_enforceable(
-            std::path::Path::new("/sys/fs/cgroup"),
-            &std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(),
-        );
-        let enforce = match std::env::var("DARUDE_RUNSC_IGNORE_CGROUPS").ok().as_deref() {
-            Some("1") | Some("true") => None,
-            Some("0") | Some("false") => detected.clone(),
-            _ => detected.clone(),
-        };
+        let decision = cgroup_decision();
+        decision.warn_if_advisory(&row.id);
+        let enforce = decision.enforce_under.clone();
         // Hostname = the app id, so a shell prompt inside the grain reads
         // `root@workspace` instead of leaking the sandbox implementation
         // (`root@runsc`).
         spec.hostname = Some(sanitize_hostname(&row.name));
-        spec.cgroups_path =
-            enforce.as_ref().map(|b| format!("{}/grain-{}", b.trim_end_matches('/'), row.id));
+        spec.cgroups_path = decision.grain_cgroup(&row.id);
 
         // Rootless: when platformd is non-root, crun needs a user namespace +
         // single-uid map (container root → our uid) to create the other
@@ -1660,12 +1644,17 @@ pub(super) fn gvisor_oci_spec_image(
         // Run from the grain's persistent state (also HOME); the image's own
         // WORKDIR isn't read yet.
         cwd: "/darude/state".into(),
-        limits: OciResourceLimits {
-            // Heavier than a binary grain: an image bundles a dev toolchain
-            // (compilers, language servers) that builds and runs code.
-            memory_bytes: Some(2 * 1024 * 1024 * 1024),
-            pids: Some(2048),
-            ..Default::default()
+        limits: {
+            let (cpu_quota_us, cpu_period_us) =
+                cpu_bandwidth(std::env::var("DARUDE_GRAIN_CPUS").ok().as_deref());
+            OciResourceLimits {
+                // Heavier than a binary grain: an image bundles a dev toolchain
+                // (compilers, language servers) that builds and runs code.
+                memory_bytes: Some(2 * 1024 * 1024 * 1024),
+                pids: Some(2048),
+                cpu_quota_us,
+                cpu_period_us,
+            }
         },
         cgroups_path: None,
         caps: caps.to_vec(),
@@ -1813,6 +1802,155 @@ pub(super) fn read_oci_index_digest(layout_dir: &std::path::Path) -> Result<Stri
         .and_then(|d| d.as_str())
         .map(|s| s.to_string())
         .ok_or_else(|| anyhow!("no manifest digest in {}", index.display()))
+}
+
+/// CPU bandwidth for one grain from `DARUDE_GRAIN_CPUS` (a number of
+/// CPUs, fractional allowed; default 2; `0` means unlimited), as the
+/// OCI `(quota, period)` pair over a 100 ms period. Memory and pids
+/// already default to hard caps; without a CPU cap one grain spinning
+/// every core starves the platform process and every other grain on the
+/// box, which a hostile or merely runaway grain will do.
+pub(super) fn cpu_bandwidth(cpus: Option<&str>) -> (Option<i64>, Option<u64>) {
+    const PERIOD_US: u64 = 100_000;
+    let cpus = match cpus.map(str::trim) {
+        None | Some("") => 2.0,
+        Some(raw) => match raw.parse::<f64>() {
+            Ok(v) if v.is_finite() && v >= 0.0 => v,
+            _ => {
+                tracing::warn!("DARUDE_GRAIN_CPUS={raw:?} is not a CPU count; using 2");
+                2.0
+            }
+        },
+    };
+    if cpus == 0.0 {
+        return (None, None);
+    }
+    // At least 1 ms of quota, so a tiny fraction never rounds to "none".
+    let quota = ((cpus * PERIOD_US as f64).round() as i64).max(1_000);
+    (Some(quota), Some(PERIOD_US))
+}
+
+/// How this launch treats the OCI resource limits: enforced under a
+/// writable cgroup-v2 subtree, or advisory (written into the spec but
+/// binding nothing). Shared by the runsc and crun paths so both log the
+/// same way and honour `DARUDE_RUNSC_IGNORE_CGROUPS` identically.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CgroupDecision {
+    /// The delegated subtree the grain's cgroup nests under; `None` means
+    /// the limits are advisory.
+    pub enforce_under: Option<String>,
+    /// What decided it: the operator's override, or the host probe.
+    pub source: CgroupSource,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CgroupSource {
+    /// `DARUDE_RUNSC_IGNORE_CGROUPS=1`: limits off by operator choice.
+    ForcedOff,
+    /// `DARUDE_RUNSC_IGNORE_CGROUPS=0`: enforce even if the probe found
+    /// nothing (the launch then fails at runsc/crun rather than silently
+    /// running unlimited).
+    ForcedOn,
+    /// Unset: whatever the probe found.
+    Probed,
+}
+
+impl CgroupDecision {
+    /// Whether runsc gets `--ignore-cgroups`. Only a probe that found
+    /// nothing (or an explicit off) ignores; forced-on never does, so a
+    /// host that cannot deliver the limits fails the launch loudly.
+    pub fn ignore_cgroups(&self) -> bool {
+        match self.source {
+            CgroupSource::ForcedOff => true,
+            CgroupSource::ForcedOn => false,
+            CgroupSource::Probed => self.enforce_under.is_none(),
+        }
+    }
+
+    /// The grain's own cgroup path under the delegated subtree, when enforcing.
+    pub fn grain_cgroup(&self, instance_id: &str) -> Option<String> {
+        self.enforce_under
+            .as_ref()
+            .filter(|_| !self.ignore_cgroups())
+            .map(|b| format!("{}/grain-{instance_id}", b.trim_end_matches('/')))
+    }
+
+    /// Fail loud, not silent: an operator reading the log must be able to
+    /// tell that a grain's memory/pid/CPU caps are not binding.
+    pub fn warn_if_advisory(&self, instance_id: &str) {
+        match (self.source, self.enforce_under.is_some()) {
+            (_, true) => {}
+            (CgroupSource::ForcedOff, false) => tracing::warn!(
+                instance = %instance_id,
+                "cgroup limits are ADVISORY for this grain: disabled by \
+                 DARUDE_RUNSC_IGNORE_CGROUPS=1 (memory/pid/CPU caps do not bind)"
+            ),
+            (CgroupSource::ForcedOn, false) => tracing::error!(
+                instance = %instance_id,
+                "DARUDE_RUNSC_IGNORE_CGROUPS=0 but no writable delegated cgroup-v2 \
+                 subtree was found; the launch will fail rather than run unlimited"
+            ),
+            (CgroupSource::Probed, false) => tracing::warn!(
+                instance = %instance_id,
+                "cgroup limits are ADVISORY for this grain: no writable delegated \
+                 cgroup-v2 subtree (run platformd under a systemd unit with \
+                 Delegate=yes, or as root on a cgroup-v2 host); memory/pid/CPU \
+                 caps do not bind"
+            ),
+        }
+    }
+}
+
+/// The decision for this host and environment. Pure over its inputs via
+/// `cgroup_decision_from`; this reads the real probe and env.
+pub fn cgroup_decision() -> CgroupDecision {
+    let detected = cgroup2_enforceable(
+        std::path::Path::new("/sys/fs/cgroup"),
+        &std::fs::read_to_string("/proc/self/cgroup").unwrap_or_default(),
+    );
+    cgroup_decision_from(detected, std::env::var("DARUDE_RUNSC_IGNORE_CGROUPS").ok().as_deref())
+}
+
+pub(super) fn cgroup_decision_from(
+    detected: Option<String>,
+    override_var: Option<&str>,
+) -> CgroupDecision {
+    match override_var {
+        Some("1") | Some("true") => {
+            CgroupDecision { enforce_under: None, source: CgroupSource::ForcedOff }
+        }
+        Some("0") | Some("false") => {
+            CgroupDecision { enforce_under: detected, source: CgroupSource::ForcedOn }
+        }
+        _ => CgroupDecision { enforce_under: detected, source: CgroupSource::Probed },
+    }
+}
+
+/// Boot-time version of `warn_if_advisory`: one line at startup saying
+/// whether grain resource limits will bind on this host at all, so the
+/// operator does not have to wait for the first launch to find out.
+pub fn log_cgroup_enforcement_at_boot() {
+    let d = cgroup_decision();
+    match (&d.enforce_under, d.source) {
+        (Some(base), _) => {
+            tracing::info!(cgroup_base = %base, "grain resource limits: enforced (cgroup v2)")
+        }
+        (None, CgroupSource::ForcedOff) => tracing::warn!(
+            "grain resource limits are ADVISORY: DARUDE_RUNSC_IGNORE_CGROUPS=1 (every \
+             grain's memory/pid/CPU caps are written but not enforced)"
+        ),
+        (None, CgroupSource::ForcedOn) => tracing::error!(
+            "DARUDE_RUNSC_IGNORE_CGROUPS=0 but no writable delegated cgroup-v2 subtree \
+             was found; every grain launch will fail until one is delegated"
+        ),
+        (None, CgroupSource::Probed) => tracing::warn!(
+            "grain resource limits are ADVISORY: no writable delegated cgroup-v2 subtree \
+             (run platformd under a systemd unit with Delegate=yes, or as root on a \
+             cgroup-v2 host). Every grain's memory/pid/CPU caps are written but not \
+             enforced. Set DARUDE_RUNSC_IGNORE_CGROUPS=1 to acknowledge, or =0 to \
+             refuse launches instead."
+        ),
+    }
 }
 
 /// Decide whether the gVisor tier can *enforce* the OCI resource limits, and

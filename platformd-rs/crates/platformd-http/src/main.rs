@@ -76,9 +76,6 @@ async fn run() -> Result<()> {
     let public_scheme = std::env::var("DARUDE_PUBLIC_SCHEME").unwrap_or_else(|_| "http".into());
     let public_host =
         std::env::var("DARUDE_SHELL_HOST").unwrap_or_else(|_| format!("localhost:{port}"));
-    let trust_proxy = std::env::var("DARUDE_TRUST_PROXY")
-        .map(|s| s == "1" || s.eq_ignore_ascii_case("true"))
-        .unwrap_or(false);
     // Audit retention in days; 0 disables pruning. Rows older than this
     // are swept hourly.
     let audit_retention_days: i64 = std::env::var("DARUDE_AUDIT_RETENTION_DAYS")
@@ -134,6 +131,9 @@ async fn run() -> Result<()> {
         public_host.clone(),
     ));
     supervisor.install_requires_resolver();
+    // Say up front whether grain memory/pid/CPU caps will bind on this
+    // host; a silent "advisory" is the failure mode this guards against.
+    supervisor::log_cgroup_enforcement_at_boot();
 
     // First-run seed: install the provider singleton + register the
     // enforcer and basic-chat as available packages. Users launch
@@ -507,7 +507,6 @@ async fn run() -> Result<()> {
         server_salt,
         public_host,
         public_scheme,
-        trust_proxy,
         supervisor_tx: Some(tx),
         events: events_bus,
     });

@@ -394,9 +394,13 @@ All optional; sensible defaults shown.
 | `DARUDE_BIND_HOST` | `127.0.0.1` | Listen address |
 | `DARUDE_SHELL_HOST` | `localhost:<port>` | Public host for cookies/links |
 | `DARUDE_PUBLIC_SCHEME` | `http` | `https` behind a TLS terminator |
-| `DARUDE_TRUST_PROXY` | `0` | Honor `X-Forwarded-*` from a front proxy |
 | `DARUDE_WORKSPACE` | cwd | Repo root used to resolve app dirs + binaries |
 | `DARUDE_HIBERNATE_IDLE_SECS` | `3600` | Default idle threshold before a grain hibernates (manifest `hibernate.idle_secs` overrides; `0` in either place means never) |
+| `DARUDE_GRAIN_CPUS` | `2` | CPU cap per grain (fractional allowed; `0` = unlimited), alongside the built-in 2 GiB memory / 2048 pid caps. Binds only where cgroup v2 is delegated (see `DARUDE_RUNSC_IGNORE_CGROUPS`) |
+| `DARUDE_RUNSC_IGNORE_CGROUPS` | auto | Unset: probe for a writable delegated cgroup-v2 subtree and enforce grain limits under it, else run limit-less **with a warning at boot and per launch**. `1` acknowledges limit-less; `0` refuses to launch without enforcement |
+| `DARUDE_EGRESS_CONNECT_SECS` | `10` | Upper bound on one upstream TCP dial from a grain's egress proxy |
+| `DARUDE_EGRESS_IDLE_SECS` | `1800` | A grain's proxied tunnel with no bytes either way for this long is closed (`0` = never) |
+| `DARUDE_EGRESS_MAX_CONNS` | `256` | Concurrent connections one grain may hold through its egress proxy; extra ones get a `503` |
 
 ## How the membrane works
 

@@ -94,6 +94,7 @@
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::sync::Arc;
+use std::time::Duration;
 
 use darude_broker::{
     AuditInput, AuditStatus, Broker, EgressContact, EgressDomainState, EgressScope,
@@ -150,6 +151,7 @@ enum Deny {
     IpLiteralNotAllowlisted,
     BlockedAddress,
     Unresolvable,
+    ConnectFailed,
     DomainBlocked,
     ApprovalPending,
     UdpPromptIpLiteral,
@@ -170,6 +172,7 @@ impl Deny {
                  one rooted at a transport that reaches it"
             }
             Deny::Unresolvable => "host did not resolve",
+            Deny::ConnectFailed => "host resolved but the connection failed or timed out",
             Deny::DomainBlocked => "host blocked for this grain (egress domain ledger)",
             Deny::ApprovalPending => "host awaiting owner egress approval (prompt mode)",
             Deny::UdpPromptIpLiteral => {
@@ -201,6 +204,9 @@ impl Deny {
             Deny::ApprovalPending => {
                 b"HTTP/1.1 403 Egress Approval Pending\r\nContent-Length: 0\r\n\r\n"
             }
+            // Not a policy refusal: the platform tried and the network said
+            // no, which a client should retry, not re-request approval for.
+            Deny::ConnectFailed => b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\n\r\n",
             _ => b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n",
         }
     }
@@ -361,6 +367,69 @@ fn resolve_egress(
     Some((policy, reach))
 }
 
+/// Resource ceilings for one grain's proxy. A grain is untrusted code
+/// with a socket into the platform process: without these, one grain
+/// could pin the platform's file descriptors open forever (a connect to
+/// a black-holed address, a tunnel neither side ever closes) or exhaust
+/// them outright by opening connections in a loop.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// Upper bound on a single upstream TCP dial (`DARUDE_EGRESS_CONNECT_SECS`).
+    pub connect_timeout: Duration,
+    /// A spliced tunnel with no bytes in either direction for this long
+    /// is closed (`DARUDE_EGRESS_IDLE_SECS`; `0` means never).
+    pub idle_timeout: Option<Duration>,
+    /// Concurrent connections one grain may hold open through its proxy
+    /// (`DARUDE_EGRESS_MAX_CONNS`); the rest get a 503 at accept.
+    pub max_conns: usize,
+}
+
+impl Default for Limits {
+    fn default() -> Self {
+        Limits {
+            connect_timeout: Duration::from_secs(10),
+            idle_timeout: Some(Duration::from_secs(30 * 60)),
+            max_conns: 256,
+        }
+    }
+}
+
+impl Limits {
+    /// The process-wide limits, read from the environment once. Bad
+    /// values fall back to the default for that field (logged).
+    pub fn from_env() -> Limits {
+        static CACHED: std::sync::OnceLock<Limits> = std::sync::OnceLock::new();
+        *CACHED.get_or_init(|| {
+            let d = Limits::default();
+            let secs = |var: &str| -> Option<u64> {
+                let raw = std::env::var(var).ok()?;
+                match raw.trim().parse::<u64>() {
+                    Ok(v) => Some(v),
+                    Err(_) => {
+                        tracing::warn!("{var}={raw:?} is not a whole number of seconds; ignoring");
+                        None
+                    }
+                }
+            };
+            Limits {
+                connect_timeout: secs("DARUDE_EGRESS_CONNECT_SECS")
+                    .filter(|s| *s > 0)
+                    .map(Duration::from_secs)
+                    .unwrap_or(d.connect_timeout),
+                idle_timeout: match secs("DARUDE_EGRESS_IDLE_SECS") {
+                    Some(0) => None,
+                    Some(s) => Some(Duration::from_secs(s)),
+                    None => d.idle_timeout,
+                },
+                max_conns: secs("DARUDE_EGRESS_MAX_CONNS")
+                    .filter(|n| *n > 0)
+                    .map(|n| n as usize)
+                    .unwrap_or(d.max_conns),
+            }
+        })
+    }
+}
+
 /// Spawn the proxy task for one grain. `listener` is already bound to
 /// the grain's egress UDS (bound synchronously by the caller so the
 /// grain never races a not-yet-ready socket). Runs on the current
@@ -378,25 +447,68 @@ pub fn start(
     subject_id: String,
     data_dir: std::path::PathBuf,
 ) {
+    start_with_limits(listener, broker, subject_id, data_dir, Limits::from_env())
+}
+
+/// `start` with explicit ceilings (tests; `start` reads them from the
+/// environment).
+pub fn start_with_limits(
+    listener: UnixListener,
+    broker: Arc<Broker>,
+    subject_id: String,
+    data_dir: std::path::PathBuf,
+    limits: Limits,
+) {
     tokio::task::spawn_local(async move {
+        // Live connections through THIS grain's proxy. Everything runs on
+        // one LocalSet thread, so a plain Cell is the whole bookkeeping.
+        let live = std::rc::Rc::new(std::cell::Cell::new(0usize));
         loop {
-            let (stream, _) = match listener.accept().await {
+            let (mut stream, _) = match listener.accept().await {
                 Ok(s) => s,
                 Err(e) => {
                     tracing::warn!(subject = %subject_id, "egress: accept failed: {e}");
                     break;
                 }
             };
+            if live.get() >= limits.max_conns {
+                tracing::warn!(
+                    subject = %subject_id,
+                    max = limits.max_conns,
+                    "egress: connection cap reached; refusing"
+                );
+                tokio::task::spawn_local(async move {
+                    let _ = stream
+                        .write_all(
+                            b"HTTP/1.1 503 Egress Connection Cap\r\nContent-Length: 0\r\n\r\n",
+                        )
+                        .await;
+                });
+                continue;
+            }
+            live.set(live.get() + 1);
+            let guard = LiveGuard(live.clone());
             let broker = broker.clone();
             let subject = subject_id.clone();
             let data_dir = data_dir.clone();
             tokio::task::spawn_local(async move {
-                if let Err(e) = handle_conn(stream, broker, subject, data_dir).await {
+                let _guard = guard;
+                if let Err(e) = handle_conn(stream, broker, subject, data_dir, limits).await {
                     tracing::debug!("egress: connection ended: {e}");
                 }
             });
         }
     });
+}
+
+/// Decrements the grain's live-connection count however the connection
+/// task ends (return, `?`, panic unwind).
+struct LiveGuard(std::rc::Rc<std::cell::Cell<usize>>);
+
+impl Drop for LiveGuard {
+    fn drop(&mut self) {
+        self.0.set(self.0.get().saturating_sub(1));
+    }
 }
 
 const MAX_HEADER_BYTES: usize = 64 * 1024;
@@ -406,6 +518,7 @@ async fn handle_conn(
     broker: Arc<Broker>,
     subject: String,
     data_dir: std::path::PathBuf,
+    limits: Limits,
 ) -> std::io::Result<()> {
     // Read the request head (everything up to and including the blank
     // line). Anything after it is the start of the body / tunnel and is
@@ -479,7 +592,7 @@ async fn handle_conn(
     if method.eq_ignore_ascii_case("CONNECT") {
         // target = host:port
         let (host, port) = split_host_port(target, 443);
-        let result = resolve_checked(&host, port, &policy, &states, prompt, &reach).await;
+        let result = resolve_checked(&host, port, &policy, &states, prompt, &reach, &limits).await;
         // TOFU ledger: remember every host this grain asked for —
         // allowed (stamping the auto/manifest approval), denied, or
         // parked pending the owner. 'all' mode skips the allowed rows.
@@ -500,7 +613,7 @@ async fn handle_conn(
                 client.write_all(b"HTTP/1.1 200 Connection established\r\n\r\n").await?;
                 // CONNECT clients send nothing before the 200, so `rest`
                 // is normally empty; forward it anyway for safety.
-                splice_upstream(&mut client, upstream, &rest).await?;
+                splice_upstream(&mut client, upstream, &rest, limits.idle_timeout).await?;
                 Ok(())
             }
             Err(d) => {
@@ -521,7 +634,7 @@ async fn handle_conn(
         let authority = &after[..slash];
         let path = if slash < after.len() { &after[slash..] } else { "/" };
         let (host, port) = split_host_port(authority, 80);
-        let result = resolve_checked(&host, port, &policy, &states, prompt, &reach).await;
+        let result = resolve_checked(&host, port, &policy, &states, prompt, &reach, &limits).await;
         if should_record(quiet, result.is_ok()) {
             let _ = broker.record_egress_contact(&subject, &host, contact_of(&result));
         }
@@ -542,7 +655,7 @@ async fn handle_conn(
                 let rewritten = format!("{method} {path} HTTP/1.1{rest_of_head}");
                 let mut preamble = rewritten.into_bytes();
                 preamble.extend_from_slice(&rest);
-                splice_upstream(&mut client, upstream, &preamble).await?;
+                splice_upstream(&mut client, upstream, &preamble, limits.idle_timeout).await?;
                 Ok(())
             }
             Err(d) => {
@@ -1137,24 +1250,38 @@ fn admit(
 /// connecting to the *resolved* `SocketAddr` without re-resolving is what
 /// closes the DNS-rebinding window: there is no gap between the address
 /// we checked and the address we dial.
-async fn reach_direct(host: &str, port: u16, allow_private: bool) -> Result<TcpStream, Deny> {
+async fn reach_direct(
+    host: &str,
+    port: u16,
+    allow_private: bool,
+    connect_timeout: Duration,
+) -> Result<TcpStream, Deny> {
     let addrs: Vec<std::net::SocketAddr> =
         tokio::net::lookup_host((host, port)).await.map_err(|_| Deny::Unresolvable)?.collect();
     if addrs.is_empty() {
         return Err(Deny::Unresolvable);
     }
     let mut saw_blocked = false;
+    let mut tried = false;
     for addr in addrs {
         if ip_is_blocked(addr.ip(), allow_private) {
             saw_blocked = true;
             continue;
         }
-        if let Ok(s) = TcpStream::connect(addr).await {
-            return Ok(s);
+        tried = true;
+        // Bounded dial: a black-holed address (firewalled, or a host that
+        // simply never answers the SYN) must not hold this connection —
+        // and its slot under the grain's cap — for the kernel's minutes-
+        // long default. On timeout fall through to the next address.
+        match tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await {
+            Ok(Ok(s)) => return Ok(s),
+            Ok(Err(_)) | Err(_) => continue,
         }
     }
     if saw_blocked {
         Err(Deny::BlockedAddress)
+    } else if tried {
+        Err(Deny::ConnectFailed)
     } else {
         Err(Deny::Unresolvable)
     }
@@ -1227,10 +1354,13 @@ async fn resolve_checked(
     states: &[EgressDomainState],
     prompt: bool,
     reach: &Reach,
+    limits: &Limits,
 ) -> Result<(Upstream, &'static str), Deny> {
     let adm = admit(host, policy, states, prompt, Proto::Tcp)?;
     let up = match reach {
-        Reach::Platform => Upstream::Direct(reach_direct(host, port, false).await?),
+        Reach::Platform => {
+            Upstream::Direct(reach_direct(host, port, false, limits.connect_timeout).await?)
+        }
         // LAN reach unlocks the private ranges ONLY for an IP literal.
         // `check_host` has already established that a literal is named
         // explicitly by the scope (an any-host scope refuses bare literals
@@ -1241,7 +1371,9 @@ async fn resolve_checked(
         // and the resolve-side check must keep refusing it. The old
         // `private_egress` design got this right by only ever granting
         // literals; moving the decision to the reach must not lose it.
-        Reach::Lan => Upstream::Direct(reach_direct(host, port, is_ip_literal(host)).await?),
+        Reach::Lan => Upstream::Direct(
+            reach_direct(host, port, is_ip_literal(host), limits.connect_timeout).await?,
+        ),
         Reach::Transport(sock) => Upstream::Transport(reach_transport(sock, host, port).await?),
     };
     Ok((up, adm.via))
@@ -1254,19 +1386,75 @@ async fn splice_upstream(
     client: &mut UnixStream,
     upstream: Upstream,
     preamble: &[u8],
+    idle: Option<Duration>,
 ) -> std::io::Result<()> {
     match upstream {
         Upstream::Direct(mut up) => {
             if !preamble.is_empty() {
                 up.write_all(preamble).await?;
             }
-            tokio::io::copy_bidirectional(client, &mut up).await.ok();
+            relay(client, &mut up, idle).await.ok();
         }
         Upstream::Transport(mut up) => {
             if !preamble.is_empty() {
                 up.write_all(preamble).await?;
             }
-            tokio::io::copy_bidirectional(client, &mut up).await.ok();
+            relay(client, &mut up, idle).await.ok();
+        }
+    }
+    Ok(())
+}
+
+/// `tokio::io::copy_bidirectional` with an idle clock: bytes in either
+/// direction reset it, and a tunnel that stays silent for `idle` is
+/// closed from both ends. Half-close is honoured like the tokio
+/// version's (EOF on one side shuts down the other side's write half
+/// and the surviving direction keeps flowing until it too ends).
+///
+/// `None` means no idle limit at all.
+async fn relay<A, B>(a: &mut A, b: &mut B, idle: Option<Duration>) -> std::io::Result<()>
+where
+    A: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+    B: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin,
+{
+    let (mut ar, mut aw) = tokio::io::split(a);
+    let (mut br, mut bw) = tokio::io::split(b);
+    let mut abuf = vec![0u8; 16 * 1024];
+    let mut bbuf = vec![0u8; 16 * 1024];
+    let (mut a_open, mut b_open) = (true, true);
+    // "Never" is a year: long past any real session, and well inside the
+    // range `Instant` arithmetic supports.
+    let idle = idle.unwrap_or(Duration::from_secs(365 * 24 * 3600));
+    let timer = tokio::time::sleep(idle);
+    tokio::pin!(timer);
+    while a_open || b_open {
+        tokio::select! {
+            r = ar.read(&mut abuf), if a_open => match r? {
+                0 => {
+                    a_open = false;
+                    let _ = bw.shutdown().await;
+                }
+                n => {
+                    bw.write_all(&abuf[..n]).await?;
+                    timer.as_mut().reset(tokio::time::Instant::now() + idle);
+                }
+            },
+            r = br.read(&mut bbuf), if b_open => match r? {
+                0 => {
+                    b_open = false;
+                    let _ = aw.shutdown().await;
+                }
+                n => {
+                    aw.write_all(&bbuf[..n]).await?;
+                    timer.as_mut().reset(tokio::time::Instant::now() + idle);
+                }
+            },
+            _ = &mut timer => {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    "egress tunnel idle timeout",
+                ));
+            }
         }
     }
     Ok(())
@@ -2685,5 +2873,131 @@ mod tests {
             })
             .await;
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn relay_passes_bytes_both_ways_and_honours_half_close() {
+        // client <-> (relay) <-> upstream, all in memory.
+        let (mut client, mut client_side) = tokio::io::duplex(4096);
+        let (mut upstream, mut upstream_side) = tokio::io::duplex(4096);
+        let relay_task = tokio::spawn(async move {
+            relay(&mut client_side, &mut upstream_side, Some(Duration::from_secs(5))).await
+        });
+        client.write_all(b"ping").await.unwrap();
+        let mut buf = [0u8; 4];
+        upstream.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"ping");
+        upstream.write_all(b"pong").await.unwrap();
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"pong");
+        // Client closes its write side: upstream sees EOF, its reply still
+        // gets through, and the relay ends cleanly once both sides are done.
+        client.shutdown().await.unwrap();
+        assert_eq!(upstream.read(&mut buf).await.unwrap(), 0);
+        upstream.write_all(b"last").await.unwrap();
+        upstream.shutdown().await.unwrap();
+        client.read_exact(&mut buf).await.unwrap();
+        assert_eq!(&buf, b"last");
+        assert_eq!(client.read(&mut buf).await.unwrap(), 0);
+        relay_task.await.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    async fn relay_closes_a_silent_tunnel_after_the_idle_limit() {
+        let (mut client, mut client_side) = tokio::io::duplex(4096);
+        let (mut upstream, mut upstream_side) = tokio::io::duplex(4096);
+        let relay_task = tokio::spawn(async move {
+            relay(&mut client_side, &mut upstream_side, Some(Duration::from_millis(150))).await
+        });
+        // Traffic keeps it alive past the first window...
+        for _ in 0..3 {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            client.write_all(b"x").await.unwrap();
+            let mut b = [0u8; 1];
+            upstream.read_exact(&mut b).await.unwrap();
+        }
+        // ...then silence ends it: the relay returns TimedOut and both
+        // in-memory peers observe EOF because the halves were dropped.
+        let err = relay_task.await.unwrap().unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        let mut b = [0u8; 1];
+        assert_eq!(client.read(&mut b).await.unwrap(), 0);
+        assert_eq!(upstream.read(&mut b).await.unwrap(), 0);
+    }
+
+    #[tokio::test]
+    async fn relay_without_an_idle_limit_stays_open() {
+        let (mut client, mut client_side) = tokio::io::duplex(64);
+        let (_upstream, mut upstream_side) = tokio::io::duplex(64);
+        let relay_task =
+            tokio::spawn(async move { relay(&mut client_side, &mut upstream_side, None).await });
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!relay_task.is_finished(), "an unlimited relay must not time out");
+        client.shutdown().await.unwrap();
+        drop(client);
+        drop(_upstream);
+        let _ = relay_task.await;
+    }
+
+    #[tokio::test]
+    async fn connections_past_the_grain_cap_get_503() {
+        // Cap of one: the first connection (a half-sent request head, so it
+        // stays open) occupies the slot; the second is refused at accept
+        // without touching policy; once the first ends the slot frees up.
+        let sock = temp_sock("cap");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                seed_egress_cap(&broker, "inst-test", &[]);
+                let limits = Limits { max_conns: 1, ..Limits::default() };
+                start_with_limits(
+                    listener,
+                    broker,
+                    "inst-test".into(),
+                    std::path::PathBuf::from("/tmp"),
+                    limits,
+                );
+                let mut first = UnixStream::connect(&sock).await.unwrap();
+                first.write_all(b"CONNECT example.com:443 HTTP/1.1\r\n").await.unwrap();
+                // Let the accept loop register the first connection.
+                tokio::task::yield_now().await;
+                let resp =
+                    connect_and_get_status(&sock, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+                assert!(resp.starts_with("HTTP/1.1 503"), "expected 503, got: {resp:?}");
+                drop(first);
+                // The freed slot admits the next connection, which then
+                // fails on its own merits (400: not a proxy request).
+                for _ in 0..20 {
+                    tokio::task::yield_now().await;
+                }
+                let resp =
+                    connect_and_get_status(&sock, b"GET / HTTP/1.1\r\nHost: x\r\n\r\n").await;
+                assert!(resp.starts_with("HTTP/1.1 400"), "expected 400, got: {resp:?}");
+            })
+            .await;
+        let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn direct_dial_times_out_instead_of_hanging() {
+        // 203.0.113.1 is TEST-NET-3: not private (so the floor lets it
+        // through), never routed (so the SYN is black-holed). The bounded
+        // dial must give up in about the configured time, as ConnectFailed.
+        let started = std::time::Instant::now();
+        let r = reach_direct("203.0.113.1", 443, false, Duration::from_millis(200)).await;
+        // Some sandboxes refuse the route outright, which is also a fast,
+        // non-hanging ConnectFailed; either way it must not be Unresolvable.
+        assert!(matches!(r, Err(Deny::ConnectFailed)), "got {:?}", r.err());
+        assert!(started.elapsed() < Duration::from_secs(5), "dial did not time out");
+    }
+
+    #[test]
+    fn limits_default_to_sane_ceilings() {
+        let d = Limits::default();
+        assert_eq!(d.connect_timeout, Duration::from_secs(10));
+        assert_eq!(d.idle_timeout, Some(Duration::from_secs(1800)));
+        assert_eq!(d.max_conns, 256);
     }
 }

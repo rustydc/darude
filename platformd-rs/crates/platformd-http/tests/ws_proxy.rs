@@ -102,7 +102,6 @@ async fn websocket_upgrade_round_trips_through_grain_proxy() {
         server_salt: salt.clone(),
         public_host: "localhost:0".into(),
         public_scheme: "http".into(),
-        trust_proxy: false,
         supervisor_tx: None,
         events: Default::default(),
     });

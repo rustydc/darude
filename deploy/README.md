@@ -264,9 +264,11 @@ curl -X POST -H 'content-type: application/json' \
   routes grain subdomains.
 
 - **(Option B) 502 from nginx, Darude container healthy** —
-  confirm `DARUDE_TRUST_PROXY=1` is set (otherwise Darude won't
-  honor `X-Forwarded-Host` and routing will fail on the wrong
-  hostname).
+  confirm the vhost passes the browser's Host header through
+  (`proxy_set_header Host $host`): Darude routes grains by Host, and
+  a proxy that rewrites it to `127.0.0.1:7777` breaks every grain
+  subdomain. (There is no trust-the-proxy switch; `X-Forwarded-*` are
+  not read.)
 
 ## Security caveat for a public-facing demo
 

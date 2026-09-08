@@ -1152,3 +1152,43 @@ fn delete_instance_survives_a_parent_cycle() {
     assert!(is_deleted(&db, "a"));
     assert!(is_deleted(&db, "b"));
 }
+
+#[test]
+fn cgroup_decision_honours_the_override_and_the_probe() {
+    let found = Some("/sys/fs/cgroup/u.slice/p.scope".to_string());
+    // Probed: whatever the host offers.
+    let d = cgroup_decision_from(found.clone(), None);
+    assert_eq!(d.source, CgroupSource::Probed);
+    assert!(!d.ignore_cgroups());
+    assert_eq!(d.grain_cgroup("i1").as_deref(), Some("/sys/fs/cgroup/u.slice/p.scope/grain-i1"));
+    let d = cgroup_decision_from(None, None);
+    assert!(d.ignore_cgroups());
+    assert_eq!(d.grain_cgroup("i1"), None);
+    // Forced off: ignored even when the host could enforce.
+    let d = cgroup_decision_from(found.clone(), Some("1"));
+    assert_eq!(d.source, CgroupSource::ForcedOff);
+    assert!(d.ignore_cgroups());
+    assert_eq!(d.grain_cgroup("i1"), None);
+    // Forced on: never --ignore-cgroups, even with nothing detected (the
+    // launch is allowed to fail rather than run unlimited).
+    let d = cgroup_decision_from(None, Some("0"));
+    assert_eq!(d.source, CgroupSource::ForcedOn);
+    assert!(!d.ignore_cgroups());
+    assert_eq!(d.grain_cgroup("i1"), None);
+    let d = cgroup_decision_from(found, Some("false"));
+    assert_eq!(d.grain_cgroup("i1").as_deref(), Some("/sys/fs/cgroup/u.slice/p.scope/grain-i1"));
+}
+
+#[test]
+fn cpu_bandwidth_defaults_to_two_cpus_and_parses_overrides() {
+    assert_eq!(cpu_bandwidth(None), (Some(200_000), Some(100_000)));
+    assert_eq!(cpu_bandwidth(Some("")), (Some(200_000), Some(100_000)));
+    assert_eq!(cpu_bandwidth(Some("0.5")), (Some(50_000), Some(100_000)));
+    assert_eq!(cpu_bandwidth(Some(" 4 ")), (Some(400_000), Some(100_000)));
+    // Zero = unlimited; garbage = the default, not "unlimited".
+    assert_eq!(cpu_bandwidth(Some("0")), (None, None));
+    assert_eq!(cpu_bandwidth(Some("lots")), (Some(200_000), Some(100_000)));
+    assert_eq!(cpu_bandwidth(Some("-1")), (Some(200_000), Some(100_000)));
+    // A sliver still gets a real quota.
+    assert_eq!(cpu_bandwidth(Some("0.001")), (Some(1_000), Some(100_000)));
+}

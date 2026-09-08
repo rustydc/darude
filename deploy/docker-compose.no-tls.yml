@@ -18,7 +18,6 @@ services:
       DARUDE_SHELL_HOST: ${DARUDE_SHELL_HOST}
       DARUDE_PUBLIC_SCHEME: https
       DARUDE_PUBLIC_PORT: "0"        # 443 implicit (TLS terminated upstream)
-      DARUDE_TRUST_PROXY: "1"        # honor X-Forwarded-Host / -Proto
       # LLM keys are entered per-provider-grain via its own web UI after
       # launch (grain-private; the platform never holds them). Key-free
       # demo: launch a grain wired to llm-fake.

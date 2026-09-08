@@ -27,9 +27,9 @@
 	}
 
 	reverse_proxy darude:7777 {
-		# Pass the original Host so the platform routes by it and apps
-		# generate correct redirect URLs. X-Forwarded-* are honored by
-		# the platform when DARUDE_TRUST_PROXY=1.
+		# Pass the original Host: the platform routes grains by it and
+		# builds redirect URLs from DARUDE_SHELL_HOST/DARUDE_PUBLIC_SCHEME.
+		# (X-Forwarded-* are forwarded to grains but not read by Darude.)
 		header_up Host {host}
 		header_up X-Forwarded-Host {host}
 		header_up X-Forwarded-Proto {scheme}

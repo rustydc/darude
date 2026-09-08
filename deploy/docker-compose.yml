@@ -36,7 +36,6 @@ services:
       DARUDE_SHELL_HOST: ${DARUDE_SHELL_HOST}
       DARUDE_PUBLIC_SCHEME: https
       DARUDE_PUBLIC_PORT: "0"        # 443 is implicit
-      DARUDE_TRUST_PROXY: "1"
     volumes:
       - darude_data:/opt/darude/data
     # Internal-only listener; Caddy proxies in.
