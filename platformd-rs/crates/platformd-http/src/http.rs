@@ -1961,6 +1961,12 @@ async fn route_api_shelf_items_post(
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
+    // Same gate as the other curation routes, so a viewer gets the
+    // 403 they get everywhere else (add_item re-checks; this is the
+    // status code, not the authority).
+    if let Err(r) = require_shelf(&state, &user, &shelf_id, shelves::RIGHT_EDIT, false) {
+        return r;
+    }
     match shelves::add_item(
         &state.broker,
         &state.db,
