@@ -68,6 +68,7 @@ third-party apps.
 | HTTP server, shell UI, per-grain reverse proxy | `crates/platformd/src/http.rs`, `crates/platformd/src/shell/` |
 | Powerbox offer, spawn, scheduled triggers | `crates/platformd/src/rpc/{offer,spawner,schedule}.rs` |
 | Runtime schema reflection (OpaqueCap ↔ dynamic capnp ↔ LLM tools / Python) | `crates/runtime/src/introspect.rs` |
+| Filesystem caps (`fs.v1` over platform volumes, the FUSE bridge for grain-served mounts) | `crates/fs`, `crates/platformd/src/rpc/volume.rs`, `crates/platformd/src/supervisor/fs_bridge.rs` |
 
 ### App catalog
 
@@ -189,6 +190,18 @@ by a small Rust `*-bridge`):
   poll, discovery, and favicon fetch rides the per-grain forward proxy
   (host allowlist, SSRF block, `net.egress` audit) — `egress: true` is
   the whole wiring. Bundles its own Postgres inside the grain.
+- **mealie** — recipe manager + shared grocery list, one Mealie
+  household per grain (upstream OCI image, unpatched, behind a small
+  `mealie-bridge`). Sharing the grain is the household ACL; `mealie.v1`
+  lets a bound agent read recipes and edit the shopping list, so "add
+  milk" from chat lands on the same list everyone else sees
+  (`apps/mealie/README.md`).
+- **outline** — team wiki, one multi-user workspace per grain, with
+  bundled PostgreSQL (the miniflux pattern) and an `outline.v1` surface.
+  **Spike status**: the bridge compiles and the datastore/auth design is
+  settled, but the heavy upstream build has not been run end to end
+  (`apps/outline/README.md`).
+
 Workspace grains (`apps/`, single `runtime: image` grains that run under
 the gVisor tier and receive their authority as bound caps):
 
@@ -223,9 +236,15 @@ the gVisor tier and receive their authority as bound caps):
   it's for convenience against your own tailnet, not sensitive traffic
   ([`docs/tailnet-egress.md`](docs/tailnet-egress.md)).
 
-> A **target artifact**: live execution awaits the runsc/skopeo
-> image-tier rollout that [`docs/isolation-tiers.md`](docs/isolation-tiers.md)
-> tracks.
+Storage follows the same recipe as egress: a **platform volume** is a
+broker object whose owner cap is chained under the user's root, served
+as `fs.v1` by the platform, shareable to a grain or an agent, and bound
+into a sandbox as a `mount:` slot with ro/rw taken from the grant's
+rights. A slot bound to *another grain's* `fs.v1` is served through a
+host-side FUSE bridge instead, so a grain can be a filesystem provider
+the way one can be an egress provider
+([`docs/fs-caps.md`](docs/fs-caps.md); shell UI and quota enforcement
+are still REST-only / reporting-only).
 
 ## Multi-user model (Sandstorm-style)
 
@@ -489,6 +508,79 @@ gVisor is *not* VM-grade isolation, and:
 
 See `docs/plan.md` for the full deferred-work list and threat model.
 
+## Documentation
+
+Everything under `docs/` is either a description of shipped behavior or
+a design proposal; each proposal says so in its first line.
+
+**Shipped — how the platform works**
+
+- [`plan.md`](docs/plan.md) — the engineering plan: thesis, authority
+  model, threat model, deferred list.
+- [`cap-lifecycle.md`](docs/cap-lifecycle.md) — life of a capability:
+  mint → delivery → caretaker → replay → sever.
+- [`membrane-completion.md`](docs/membrane-completion.md) — every wire
+  cap is a durable row; sever-time subtree expansion; restore-and-retry.
+- [`grain-abi-v2.md`](docs/grain-abi-v2.md) — the grain contract: two
+  subjects, one delivery, five interfaces.
+- [`grain-authoring.md`](docs/grain-authoring.md) — authoring a grain:
+  the contract, the traps, the ship checklist.
+- [`grain-templates.md`](docs/grain-templates.md) — state templates:
+  skip first-boot init by cloning a sealed state dir.
+- [`isolation-tiers.md`](docs/isolation-tiers.md) — gVisor by default,
+  host kernel by admin grant.
+- [`tool-calling-conventions.md`](docs/tool-calling-conventions.md) —
+  one cap, lowered to every surface (LLM tools, Python, console).
+- [`agent-call-flow.md`](docs/agent-call-flow.md) — an agent → rustpad
+  call, end to end.
+- [`agent-tool-stability.md`](docs/agent-tool-stability.md) — keeping
+  the agent's prompt prefix byte-stable for caching.
+- [`user-keys.md`](docs/user-keys.md) — user-supplied LLM keys as
+  grain-owned config.
+
+**Shipped — capabilities and sharing**
+
+- [`shelf.md`](docs/shelf.md) — the user's home as a projection of the
+  lattice; factories; spawn-through-a-cap.
+- [`shelves.md`](docs/shelves.md) — named, shareable collections of grains.
+- [`spawn-policy.md`](docs/spawn-policy.md) — the owner's catalog,
+  derived live.
+- [`subagents.md`](docs/subagents.md) — attenuated subagents: spawn-time
+  birth authority, budgets, long-lived children.
+- [`powerbox.md`](docs/powerbox.md) — asking for a capability.
+- [`audit.md`](docs/audit.md) — observation as a capability: authority-
+  scoped audit reads, `observer.v1` fire / capture / gate.
+- [`egress-caps.md`](docs/egress-caps.md),
+  [`egress-ledger.md`](docs/egress-ledger.md),
+  [`egress-providers.md`](docs/egress-providers.md),
+  [`private-egress.md`](docs/private-egress.md),
+  [`tailnet-egress.md`](docs/tailnet-egress.md) — egress as a held
+  capability: the ledger, LAN caps, provider grains, tailnets.
+- [`fs-caps.md`](docs/fs-caps.md) — filesystem capabilities: `fs.v1`,
+  platform volumes, the FUSE mount plane.
+- [`remote-host.md`](docs/remote-host.md) — a workspace-shaped grain
+  over SSH; SSH access as a capability.
+
+**Shipped — specific apps**
+
+- [`grist-tool-surface.md`](docs/grist-tool-surface.md) — Grist as a
+  tool surface: capability-mediated formulas and automations.
+- [`ha-dashboards.md`](docs/ha-dashboards.md) — agent-editable Home
+  Assistant dashboards over WebSocket.
+- [`demo-video.md`](docs/demo-video.md) — the "Mine, Ours, Everyone's"
+  demo script.
+
+**Design proposals — not implemented**
+
+- [`capscript.md`](docs/capscript.md) — scripted delegation and
+  user-authored grains.
+- [`self-discovery.md`](docs/self-discovery.md) — the authority shelf and
+  a unified self/metacap surface. Overlaps with capscript on how an
+  agent acquires authority; one of the two should be chosen before
+  either is built.
+- [`multi-node.md`](docs/multi-node.md) — a distributed membrane over a
+  trusted platformd mesh.
+
 ## Topology
 
 ```
@@ -539,10 +631,7 @@ platformd-rs/
 apps/              bridged third-party apps + the workspace grain (wave,
                    rustpad, hedgedoc, grist, forgejo, nodered, workspace, …)
 deploy/            EC2 + Docker Compose + Caddy/nginx wildcard-TLS recipe
-docs/              plan.md (design), cap-lifecycle.md (life of a capability:
-                   mint → delivery → caretaker → replay → sever),
-                   isolation-tiers.md (gVisor/host-kernel tiers),
-                   multi-node.md (distributed-membrane proposal),
-                   tool-calling / agent-flow notes
+docs/              design notes and proposals — indexed under
+                   "Documentation" above
 scripts/           e2e-*.sh end-to-end scenarios, setup-ubuntu.sh
 ```
