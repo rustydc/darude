@@ -39,7 +39,8 @@ cleanup(){
 trap cleanup EXIT
 for _ in $(seq 1 40); do mountpoint -q "$HMNT" && break; sleep 0.25; done
 if ! mountpoint -q "$HMNT"; then echo "FAIL: host FUSE mount never came up"; cat "$WORK/server.log"; exit 1; fi
-echo "host FUSE mount up: $(ls -la "$HMNT" | grep -c big.bin) big.bin present"
+n=0; for f in "$HMNT"/*big.bin*; do [ -e "$f" ] && n=$((n + 1)); done
+echo "host FUSE mount up: $n big.bin present"
 
 log "assemble rootfs + bundle (bind-mount the HOST FUSE path -> /data)"
 cp "$CONS" "$ROOTFS/gofer-mmap"

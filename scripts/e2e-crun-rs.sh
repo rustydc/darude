@@ -160,7 +160,17 @@ for _ in $(seq 1 60); do
     | python3 -c "import sys,json;a=json.load(sys.stdin);print(','.join(f\"{i['name']}={i['status']}\" for i in a))")
   if echo "$ST" | grep -q 'itest-crun=ready'; then READY=1; echo "statuses: $ST"; break; fi
 done
-[ "$READY" = 1 ] || { echo "FAIL: crun image grain never reached ready"; tail -40 "$LOG"; exit 1; }
+if [ "$READY" != 1 ]; then
+  echo "FAIL: crun image grain never reached ready"
+  tail -40 "$LOG"
+  # The child's stdout/stderr (crun's own error included) go to the grain
+  # log, not platformd's; without it a launch failure is just "exited 1".
+  for f in "$DATA_DIR"/instances/*/log; do
+    [ -f "$f" ] || continue
+    echo "--- grain log: $f"; tail -40 "$f"
+  done
+  exit 1
+fi
 echo "PASS: image grain reached ready on the host kernel"
 
 loggrep() { sed -r 's/\x1b\[[0-9;]*m//g' "$LOG" | grep -qE "$1"; }
