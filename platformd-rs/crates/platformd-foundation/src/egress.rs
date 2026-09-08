@@ -1269,13 +1269,8 @@ async fn reach_direct(
             continue;
         }
         tried = true;
-        // Bounded dial: a black-holed address (firewalled, or a host that
-        // simply never answers the SYN) must not hold this connection —
-        // and its slot under the grain's cap — for the kernel's minutes-
-        // long default. On timeout fall through to the next address.
-        match tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await {
-            Ok(Ok(s)) => return Ok(s),
-            Ok(Err(_)) | Err(_) => continue,
+        if let Ok(s) = timed_connect(addr, connect_timeout).await {
+            return Ok(s);
         }
     }
     if saw_blocked {
@@ -1284,6 +1279,24 @@ async fn reach_direct(
         Err(Deny::ConnectFailed)
     } else {
         Err(Deny::Unresolvable)
+    }
+}
+
+/// One bounded TCP dial. A black-holed address (firewalled, or a host
+/// that simply never answers the SYN) must not hold a connection — and
+/// its slot under the grain's cap — for the kernel's minutes-long
+/// default; the timeout is reported as an ordinary connect error so the
+/// caller falls through to the next address.
+async fn timed_connect(
+    addr: std::net::SocketAddr,
+    connect_timeout: Duration,
+) -> std::io::Result<TcpStream> {
+    match tokio::time::timeout(connect_timeout, TcpStream::connect(addr)).await {
+        Ok(r) => r,
+        Err(_) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("connect {addr}: timed out after {connect_timeout:?}"),
+        )),
     }
 }
 
@@ -2982,15 +2995,35 @@ mod tests {
 
     #[tokio::test]
     async fn direct_dial_times_out_instead_of_hanging() {
-        // 203.0.113.1 is TEST-NET-3: not private (so the floor lets it
-        // through), never routed (so the SYN is black-holed). The bounded
-        // dial must give up in about the configured time, as ConnectFailed.
+        // Hermetic black hole: a listener whose accept queue is already
+        // full. Linux drops the SYN of any further connection (with the
+        // default tcp_abort_on_overflow=0) instead of refusing it, so the
+        // dial neither completes nor fails — exactly the case the bound
+        // exists for. Nothing here leaves the host.
+        use socket2::{Domain, Protocol, Socket, Type};
+        let listener = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+        listener.bind(&"127.0.0.1:0".parse::<std::net::SocketAddr>().unwrap().into()).unwrap();
+        listener.listen(0).unwrap();
+        let addr: std::net::SocketAddr = listener.local_addr().unwrap().as_socket().unwrap();
+        // Fill the queue with connections nobody accepts (non-blocking,
+        // so a dropped SYN among these stalls nothing).
+        let fillers: Vec<Socket> = (0..16)
+            .map(|_| {
+                let s = Socket::new(Domain::IPV4, Type::STREAM, Some(Protocol::TCP)).unwrap();
+                s.set_nonblocking(true).unwrap();
+                let _ = s.connect(&addr.into());
+                s
+            })
+            .collect();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+
         let started = std::time::Instant::now();
-        let r = reach_direct("203.0.113.1", 443, false, Duration::from_millis(200)).await;
-        // Some sandboxes refuse the route outright, which is also a fast,
-        // non-hanging ConnectFailed; either way it must not be Unresolvable.
-        assert!(matches!(r, Err(Deny::ConnectFailed)), "got {:?}", r.err());
+        let r = timed_connect(addr, Duration::from_millis(300)).await;
+        let err = r.expect_err("the dial must not complete against a full backlog");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut, "{err}");
         assert!(started.elapsed() < Duration::from_secs(5), "dial did not time out");
+        drop(fillers);
+        drop(listener);
     }
 
     #[test]
