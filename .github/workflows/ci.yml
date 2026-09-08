@@ -15,9 +15,10 @@ name: ci
 #
 #   e2e  — the sandbox end-to-end scenarios that need runsc (the gVisor
 #          isolation tier; the core grain chain runs on it too). Skips the
-#          wave scenario (heavy: OpenJDK 8 + a large fetch). Each gVisor
-#          assertion self-skips if the runner can't execute runsc, so a
-#          restricted runner degrades gracefully rather than failing.
+#          wave scenario (heavy: OpenJDK 8 + a large fetch). The gVisor
+#          e2e runs with DARUDE_E2E_REQUIRE_GVISOR=1: runsc is installed
+#          here, and a skip would leave the shipped isolation tier
+#          untested while the job stays green, so a skip is a failure.
 #          Also runs scripts/pack-first-party.sh, which is itself an
 #          image build (the first-party grains, `FROM scratch` via pack-oci).
 #
@@ -204,7 +205,15 @@ jobs:
       # additionally needs OpenJDK 8 + a large fetch.
       - name: e2e — MVP chain (membrane + sever)
         run: bash scripts/e2e-mvp-rs.sh
+      # The gVisor tier is the shipped default, so a skip here is a red
+      # job, not a green one: the script self-skips on dev boxes without
+      # runsc, but the gate has runsc installed above and must exercise it.
+      # (The e2e used to skip on every hosted run because its probe ran
+      # runsc without --rootless as the non-root runner user; the probe now
+      # mirrors the supervisor's rootless choice.)
       - name: e2e — gVisor isolation tier
+        env:
+          DARUDE_E2E_REQUIRE_GVISOR: "1"
         run: bash scripts/e2e-gvisor-rs.sh
       - name: e2e — host-kernel image tier (crun)
         run: bash scripts/e2e-crun-rs.sh
