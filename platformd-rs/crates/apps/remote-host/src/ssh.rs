@@ -846,12 +846,27 @@ impl RemoteManager {
 
     async fn open_sftp(&self) -> Result<russh_sftp::client::SftpSession, SftpUnavailable> {
         let handle = self.connection().await.map_err(|e| SftpUnavailable::Io(e.to_string()))?;
-        let ch = handle
+        let mut ch = handle
             .channel_open_session()
             .await
             .map_err(|e| SftpUnavailable::Io(format!("open channel: {e}")))?;
         if ch.request_subsystem(true, "sftp").await.is_err() {
             return Err(SftpUnavailable::NoSubsystem);
+        }
+        // `request_subsystem` only SENDS the request. With want_reply the
+        // server answers CHANNEL_SUCCESS/FAILURE before any subsystem
+        // bytes, so read that here: a host without SFTP then fails over
+        // to the exec path immediately instead of waiting out the SFTP
+        // INIT timeout (10 s) on every read_file/write_file.
+        loop {
+            match ch.wait().await {
+                Some(ChannelMsg::Success) => break,
+                Some(ChannelMsg::Failure) | Some(ChannelMsg::Close) | Some(ChannelMsg::Eof) => {
+                    return Err(SftpUnavailable::NoSubsystem)
+                }
+                None => return Err(SftpUnavailable::NoSubsystem),
+                Some(_) => continue,
+            }
         }
         russh_sftp::client::SftpSession::new(ch.into_stream())
             .await
@@ -1251,6 +1266,10 @@ fn now_epoch() -> String {
         .unwrap_or(0);
     format!("{now}")
 }
+
+#[cfg(test)]
+#[path = "ssh_loopback.rs"]
+mod loopback;
 
 #[cfg(test)]
 mod tests {
