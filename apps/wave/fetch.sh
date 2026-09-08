@@ -30,6 +30,15 @@ else
   echo "wave: bundle already present, skipping download"
 fi
 
+# deploy/Dockerfile runs the download half alone in its own layer (it has
+# no dependency on the Rust tree, unlike the bridge build below), then
+# reruns this script after the workspace build, where the check above
+# skips the download.
+if [ "${WAVE_DOWNLOAD_ONLY:-0}" = "1" ]; then
+  echo "wave: WAVE_DOWNLOAD_ONLY=1 — stopping after the bundle download"
+  exit 0
+fi
+
 # Patch the GWT webclient bundle with a keyIdentifier polyfill.
 #
 # Wave 0.4 reads event.keyIdentifier on every keystroke; modern

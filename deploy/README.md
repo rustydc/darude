@@ -161,7 +161,10 @@ cd ~/darude/deploy
 cp .env.example .env
 $EDITOR .env   # fill in DARUDE_SHELL_HOST, AWS creds, ACME email
                # (LLM keys are entered per-grain via the web UI after launch)
-sudo docker compose build     # ~5 min (downloads Wave bundle in build)
+sudo docker compose build     # ~40 min cold (the Rust workspace); a few
+                              # minutes on rebuilds — dependencies are a
+                              # cached layer (cargo-chef), as is the Wave
+                              # bundle download
 sudo docker compose up -d
 ```
 
