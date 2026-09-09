@@ -234,7 +234,7 @@ impl outline_v1::Server for OutlineBridge {
                     write_document(d, docs.reborrow().get(i as u32));
                 }
             }
-            out.set_next_page_token(&next_page_token(resp.data.len(), page_size, offset));
+            out.set_next_page_token(next_page_token(resp.data.len(), page_size, offset));
             Ok(())
         })
     }
