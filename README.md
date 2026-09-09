@@ -104,14 +104,19 @@ First-party grains (`platformd-rs/crates/apps/`):
 - **llm-enforcer** — no secret, no egress; *provides and consumes*
   `llm.chat.v1`; tracks tokens / enforces a token budget (a hard
   ceiling, read per-instance from `init.dat` or `DARUDE_BUDGET_TOKENS`).
-  A transparent proxy the chat can't tell from a raw provider — which
-  is what lets a parent chat spawn a *fresh* enforcer per subagent so a
-  runaway child is capped at its own allowance (`docs/subagents.md`).
-  **Not in the agent package's default wiring**: the ledger is
-  in-memory (resets on restart/hibernation), so until that design
-  settles it ships only as a standalone building-block package —
-  powerbox one between any chat and its llm to use it; the
-  subagent-budget e2e fixture keeps the per-child mechanism covered.
+  The ledger is **durable**: every booked call is written through to a
+  one-row SQLite table in the grain's private state, so a restart or a
+  hibernation wake resumes from the last recorded spend and an
+  exhausted budget stays exhausted (a pre-call refusal says `refusing
+  before the call`, which is how a carried-over ledger is told apart
+  from one that just counted the call). A transparent proxy the chat
+  can't tell from a raw provider — which is what lets a parent chat
+  spawn a *fresh* enforcer per subagent so a runaway child is capped at
+  its own allowance (`docs/subagents.md`). Ships as a standalone
+  building-block package rather than in the agent recipe's default
+  wiring: powerbox one between any chat and its llm (`chat → enforcer →
+  router`) to use it; the subagent-budget e2e covers the per-child
+  mechanism and the ledger surviving the enforcer's hibernation.
 - **llm-router** — fans `llm.chat.v1` across providers with a model
   catalog and a UI picker.
 - **llm-fake** — deterministic, network-free `llm.chat.v1` stand-in for
@@ -201,10 +206,14 @@ by a small Rust `*-bridge`):
   milk" from chat lands on the same list everyone else sees
   (`apps/mealie/README.md`).
 - **outline** — team wiki, one multi-user workspace per grain, with
-  bundled PostgreSQL (the miniflux pattern) and an `outline.v1` surface.
-  **Spike status**: the bridge compiles and the datastore/auth design is
-  settled, but the heavy upstream build has not been run end to end
-  (`apps/outline/README.md`).
+  bundled PostgreSQL (the miniflux pattern; the migrated cluster ships
+  as a sealed state template). Every darude principal is auto-provisioned
+  as their own Outline user by a trusted-header auth plugin, with the
+  share's rights reconciled onto Outline roles, so there is no login
+  page. `outline.v1` gives agents collections, documents, search,
+  create/update (write-gated at the cap) and durable change watches
+  (`apps/outline/README.md`; driven end to end by
+  `scripts/e2e-outline-rs.sh`).
 
 Workspace grains (`apps/`, single `runtime: image` grains that run under
 the gVisor tier and receive their authority as bound caps):

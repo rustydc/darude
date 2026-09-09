@@ -1,17 +1,22 @@
-# Outline grain (spike)
+# Outline grain
 
 [Outline](https://github.com/outline/outline) — team knowledge base / wiki —
 packaged as a **single multi-user workspace grain**.
 
-> **Status: spike.** Datastore + auth + the `outline.v1` capnp surface (with a
-> state template) are designed and implemented; the `outline-bridge` crate
-> compiles. The heavy `fetch.sh` build (a full yarn build of Outline + the
-> template seal) has not been run end-to-end. **Postgres = bundled PostgreSQL**
-> (the miniflux pattern). The originally-planned PGlite-over-`pglite-socket`
-> approach was empirically **ruled out** — PGlite holds Outline's schema fine,
-> but the `pglite-socket` wire bridge can't serve Sequelize's pooled,
-> transactional workload (see [Spike results](#spike-results); minimal repro in
-> `pglite-socket-repro.mjs`).
+> **Status: shipped.** `fetch.sh` builds the image (Outline's yarn build, the
+> `outline-bridge` sidecar, a bundled PostgreSQL) and seals the migrated
+> cluster as a state template; CI builds the image on every PR
+> (`grain-images`) and drives the grain end to end under gVisor
+> (`scripts/e2e-outline-rs.sh` in `e2e-apps`: install, trusted-header
+> auto-login, `outline.v1` create/get/search/changes through the console, the
+> view-only rights gate). `apps/outline/test.sh` (the `app-patches` matrix)
+> guards the auto-login injector, the proxy plugin and the bridge's unit tests
+> against upstream drift. **Postgres = bundled PostgreSQL** (the miniflux
+> pattern). The originally-planned PGlite-over-`pglite-socket` approach was
+> empirically **ruled out** — PGlite holds Outline's schema fine, but the
+> `pglite-socket` wire bridge can't serve Sequelize's pooled, transactional
+> workload (see [Why bundled Postgres](#why-bundled-postgres-spike-results);
+> minimal repro in `pglite-socket-repro.mjs`).
 
 ## Grain scope: per-workspace, multi-user
 
@@ -23,7 +28,7 @@ team, many users. Each darude principal is auto-provisioned as its own Outline
 user on first sight. This is the grist/forgejo forward-auth pattern lifted from
 per-doc/per-repo to workspace granularity.
 
-## Datastore: the point of the spike
+## Datastore
 
 Outline normally requires **PostgreSQL + Redis + S3**. Here:
 
@@ -36,9 +41,15 @@ Outline normally requires **PostgreSQL + Redis + S3**. Here:
 ### `state/` vs `run/`
 - **`state/`** (persistent): `pgdata/` (the Postgres cluster — schema +
   migrations + content), `uploads/`.
-- **`run/`** (per-instance): `SECRET_KEY` / `UTILS_SECRET`.
+- **`run/`** (per-instance): `SECRET_KEY` / `UTILS_SECRET`, the redis socket.
 
-No state template yet — see [follow-ups](#known-follow-ups).
+The migrated Postgres cluster is sealed as a **state template** at
+package-build time (`fetch.sh` → `platformd build-state-template`; readiness
+is the bridge's `registerGrain`, made last, so the seal captures a fully
+migrated cluster). Instances clone it and skip the 291-migration chain; the
+`run/` secrets are minted per instance and never sealed
+(`docs/grain-templates.md`). Without a template an instance cold-boots the
+migrations, which is what the e2e budgets for.
 
 ## Auth: trusted-header, no SSO
 
@@ -73,12 +84,16 @@ A Rust sidecar — `platformd-rs/crates/apps/outline-bridge`, launched last by
 `start.sh` — registers `outline.v1` over the grain's `platform.sock`. Methods:
 
 - **read** (`read` right): `listCollections`, `listDocuments`, `getDocument`,
-  `search`.
+  `search`, `changesSince` (a cursor-paged view of Outline's event log, in
+  unix millis), and `watch` — a durable change subscription that fires a
+  platform Trigger and survives hibernation on both ends
+  (`notify-design.md`).
 - **write** (`write` right; rejected on a read-only cap before any REST call):
   `createDocument`, `updateDocument` (`append=true` to add to a body).
 
 Document bodies are Markdown; timestamps are unix millis. The bridge maps onto
-Outline's REST 1:1 (`collections.list`, `documents.{list,info,search,create,update}`).
+Outline's REST 1:1 (`collections.list`, `documents.{list,info,search,create,update}`,
+`events.list`).
 
 **Auth — reuses the proxy plugin.** Per session the bridge `GET`s the grain's own
 `/auth/proxy` with the principal's `X-Darude-*` headers (it's on loopback, so a
@@ -87,10 +102,32 @@ Bearer <token>` on every `/api/*` call (re-minting once on a 401). So the bridge
 and the browser provision + authenticate the **same** Outline user through one
 path — no admin token, no API-key bookkeeping (cf. the memos pattern).
 
-Deferred from v1: `subscribe()` (change events), `createCollection`,
-`deleteDocument`.
+Deferred from v1: `createCollection`, `deleteDocument`.
 
-## Spike results
+## Testing
+
+Three layers, cheapest first:
+
+- **`apps/outline/test.sh`** (CI: the `app-patches` matrix) — applies the
+  auto-login injector to upstream's *real* `server/routes/index.ts` at the
+  pinned version (anchor still present, inserted once, idempotent, fails
+  loudly on a foreign file), parses the proxy plugin as TypeScript, and runs
+  the bridge's unit tests. No yarn build.
+- **`outline-bridge` unit tests** (`cargo test -p darude-outline-bridge`) —
+  the auth path against a scripted loopback Outline (cookie extraction, the
+  identity headers, the one-shot 401 re-mint, no re-mint on a 500), the write
+  gate, paging defaults/clamps/next-token, document mapping, the change-feed
+  filter/cursor, watch-scope persistence.
+- **`scripts/e2e-outline-rs.sh`** (CI: `e2e-apps`, after `grain-images`
+  builds the image and the job seals the template) — the real grain under
+  gVisor: install by appDir, readiness from the bridge, alice's first
+  navigation auto-logged in with no login page, `outline.v1` through the
+  console as alice (`listCollections`, `createDocument`, `getDocument`,
+  `search`, `changesSince`), then bob on a view-only share reading but refused
+  on `createDocument`. Self-skips without `img.tar`;
+  `DARUDE_E2E_REQUIRE_OUTLINE=1` makes a skip a failure.
+
+## Why bundled Postgres (spike results)
 
 Outline **v1.8.1**, Node 22, Yarn 4.11, 291 migrations (`NODE_ENV=production-ssl-disabled`).
 
@@ -138,15 +175,12 @@ socket, `setpriv` privilege drop under gVisor). Heavier per grain than the PGlit
 dream, but proven. Reconsider PGlite-over-socket only if `pglite-socket` ships
 transaction-aware multiplexing upstream.
 
-## Known follow-ups (out of spike scope)
+## Known follow-ups
 
-1. **End-to-end build not run** (`fetch.sh`): the yarn build of Outline + the
-   `cargo build` of the bridge + the `build-state-template` seal. In the spike
-   env the yarn install kept getting connections reset by the egress proxy, and
-   the cargo workspace can't fully resolve (a sibling crate has a git dep the
-   proxy blocks) — both unrelated to this design. The `outline-bridge` crate
-   itself compiles (`cargo build -p darude-outline-bridge`).
-2. **`outline.v1` scope** is the core read+write set; `subscribe()` (change
-   events), `createCollection`, and `deleteDocument` are deferred.
-3. **Role reconcile is login-time only.** A permission change on an existing
+1. **`outline.v1` scope** is the core read+write set plus the change feed;
+   `createCollection` and `deleteDocument` are deferred.
+2. **Role reconcile is login-time only.** A permission change on an existing
    share takes effect on the user's next login, not live.
+3. **Redis is ephemeral by design**, so a hibernation wake drops in-flight
+   background jobs (never content). If a queued job class ever matters,
+   persist `run/redis` or move that job to Postgres.

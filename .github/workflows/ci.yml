@@ -32,11 +32,12 @@ name: ci
 #          the platformd build + those images as an artifact for e2e-apps.
 #
 #   e2e-apps — the scenarios that need a THIRD-PARTY grain image: the
-#          workspace-agent story (forgejo + workspace). Downloads the
-#          platformd build from e2e and the images from images/grain-images,
-#          seals forgejo's state template under runsc (the step fetch.sh
-#          skips in the pack-only grain-images legs), and runs with the
-#          require flag set — this scenario used to sit in the e2e job,
+#          workspace-agent story (forgejo + workspace), Apache Wave, and
+#          Outline. Downloads the platformd build from e2e and the images
+#          from images/grain-images, seals the forgejo and outline state
+#          templates under runsc (the step fetch.sh skips in the pack-only
+#          grain-images legs), and runs each with its require flag set —
+#          the workspace-agent scenario used to sit in the e2e job,
 #          self-skipping in 0 seconds and reporting green on every run.
 #
 #   images — the two third-party grain images that ship as staged OCI
@@ -70,9 +71,11 @@ name: ci
 #          (apps/<x>/test.sh): apply the darude patches to a pinned upstream
 #          checkout and build/vet the touched packages (forgejo, miniflux),
 #          exercise the Node-RED settings strategy (nodered), build the
-#          mealie bridge. These are the guards against silent patch drift on
-#          an upstream bump; they existed but were wired to nothing. grist's
-#          equivalent runs in grist-tool-surface.yml. Non-required.
+#          mealie bridge, apply the auto-login injector to upstream's real
+#          routes file and run the bridge's unit tests (outline). These are
+#          the guards against silent patch drift on an upstream bump; they
+#          existed but were wired to nothing. grist's equivalent runs in
+#          grist-tool-surface.yml. Non-required.
 #
 #   supply-chain — `cargo audit` (RustSec advisories) over Cargo.lock,
 #          including the vendored capnp/capnp-rpc/geiserx_ts_* forks.
@@ -427,11 +430,16 @@ jobs:
         with:
           name: img-wave
           path: apps/wave
+      - name: Download outline image
+        uses: actions/download-artifact@v4
+        with:
+          name: img-outline
+          path: apps/outline
       - name: Restore executable bits
         run: |
           chmod +x platformd-rs/target/release/platformd \
             platformd-rs/target/x86_64-unknown-linux-musl/release/darude-egress-bridge
-          ls -la apps/forgejo/img.tar apps/workspace/img.tar apps/wave/img.tar
+          ls -la apps/forgejo/img.tar apps/workspace/img.tar apps/wave/img.tar apps/outline/img.tar
 
       # The state-template seal fetch.sh skips in the pack-only grain-images
       # leg (docs/grain-templates.md): boot forgejo once under runsc, run its
@@ -461,6 +469,24 @@ jobs:
         env:
           DARUDE_E2E_REQUIRE_WAVE: "1"
         run: bash scripts/e2e-wave-rs.sh
+
+      # Outline: a grain bundling its own PostgreSQL. Seal its state
+      # template first (initdb + the 291-migration chain, once, under
+      # runsc — the step the pack-only grain-images leg skips), so the e2e
+      # clones a migrated cluster the way a deployment does; the e2e itself
+      # still budgets for a cold boot. Trusted-header auto-login, outline.v1
+      # through the console (create/get/search/changes), the view-only
+      # rights gate.
+      - name: Seal outline state template
+        run: |
+          set -euo pipefail
+          DARUDE_WORKSPACE="$PWD" DARUDE_DEFAULT_ISOLATION=gvisor DARUDE_RUNSC_IGNORE_CGROUPS=1 \
+            platformd-rs/target/release/platformd build-state-template apps/outline
+          du -sh apps/outline/template
+      - name: e2e — Outline (bundled-Postgres image grain, outline.v1)
+        env:
+          DARUDE_E2E_REQUIRE_OUTLINE: "1"
+        run: bash scripts/e2e-outline-rs.sh
 
   # Build the all-in-one deploy container (deploy/Dockerfile). Heavy — it
   # compiles the full Rust workspace plus the Java apps inside the image — so
@@ -559,14 +585,16 @@ jobs:
   # The bridged apps' own patch/integration validators. Each test.sh clones
   # a pinned upstream, applies apps/<x>/patches, and builds/vets the touched
   # packages (or, for nodered, drives the settings strategy under node;
-  # for mealie, builds the bridge). One leg per app; the toolchain script
-  # provides go/node/rust. Not a required check, like grain-images.
+  # for mealie, builds the bridge; for outline, applies the auto-login
+  # injector to upstream's real routes file and runs the bridge's unit
+  # tests). One leg per app; the toolchain script provides go/node/rust.
+  # Not a required check, like grain-images.
   app-patches:
     runs-on: ubuntu-latest
     strategy:
       fail-fast: false
       matrix:
-        app: [forgejo, miniflux, nodered, mealie]
+        app: [forgejo, miniflux, nodered, mealie, outline]
     steps:
       - uses: actions/checkout@v4
 

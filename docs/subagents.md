@@ -123,6 +123,13 @@ child chat → child enforcer (budget) → parent enforcer → provider
   `budget exhausted (used 34/5)`, while a generous-budget child runs
   the identical turn to completion — and the parent keeps working
   either way.
+- The child enforcer's ledger is **durable** (a one-row SQLite table in
+  its own state dir, written through on every booked call), so its
+  spend survives hibernation and restarts: an exhausted child stays
+  exhausted, refused *before* the call (`budget exhausted (used 34/5);
+  refusing before the call`). The e2e keeps a budgeted child
+  (`keep: true`), stops its enforcer, and re-drives the child through
+  the woken enforcer to prove it.
 - `budgetTokens: 0` keeps the shared-enforcer behavior (no child
   enforcer spawned).
 

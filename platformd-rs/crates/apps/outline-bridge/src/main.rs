@@ -62,10 +62,18 @@ struct WatchScope {
 
 struct Inner {
     http: reqwest::Client,
+    /// Outline's loopback base URL. `OUTLINE_BASE_URL` overrides the
+    /// default (the unit tests point it at a scripted server).
+    base: String,
 }
 
 impl Inner {
     fn new() -> Result<Self> {
+        let base = std::env::var("OUTLINE_BASE_URL").unwrap_or_else(|_| OUTLINE_BASE.to_string());
+        Self::with_base(base)
+    }
+
+    fn with_base(base: String) -> Result<Self> {
         // No redirect-following: signIn returns a 302 whose Set-Cookie carries
         // the accessToken; following it would drop the cookie. /api calls don't
         // redirect, so this is safe for them too.
@@ -73,7 +81,7 @@ impl Inner {
             .no_proxy()
             .redirect(reqwest::redirect::Policy::none())
             .build()?;
-        Ok(Self { http })
+        Ok(Self { http, base })
     }
 }
 
@@ -120,7 +128,7 @@ async fn mint_token(inner: &Inner, principal: &str, display: &str) -> Result<Str
     }
     let resp = inner
         .http
-        .get(format!("{OUTLINE_BASE}/auth/proxy"))
+        .get(format!("{}/auth/proxy", inner.base))
         .header("X-Darude-Username", principal)
         .header("X-Darude-Display-Name", display)
         .header("X-Darude-User-Id", principal)
@@ -150,7 +158,7 @@ async fn api_post<T: DeserializeOwned>(
         let tok = token.borrow().clone();
         let resp = inner
             .http
-            .post(format!("{OUTLINE_BASE}{path}"))
+            .post(format!("{}{path}", inner.base))
             .header("Authorization", format!("Bearer {tok}"))
             .json(&body)
             .send()
@@ -208,10 +216,7 @@ impl outline_v1::Server for OutlineBridge {
     ) -> Promise<(), capnp::Error> {
         let req = pry!(pry!(params.get()).get_req());
         let collection_id = pry!(pry!(req.get_collection_id()).to_str()).to_string();
-        let page_size = match req.get_page_size() {
-            0 => DEFAULT_PAGE_SIZE,
-            n => n.min(HARD_PAGE_CAP),
-        };
+        let page_size = effective_page_size(req.get_page_size());
         let page_token = pry!(pry!(req.get_page_token()).to_str()).to_string();
         let offset: u32 = page_token.parse().unwrap_or(0);
         let (inner, principal, display, token) = self.read_ctx();
@@ -229,13 +234,7 @@ impl outline_v1::Server for OutlineBridge {
                     write_document(d, docs.reborrow().get(i as u32));
                 }
             }
-            // Offset paging: a full page implies there may be more.
-            let next = if resp.data.len() as u32 == page_size {
-                (offset + page_size).to_string()
-            } else {
-                String::new()
-            };
-            out.set_next_page_token(&next);
+            out.set_next_page_token(&next_page_token(resp.data.len(), page_size, offset));
             Ok(())
         })
     }
@@ -269,10 +268,7 @@ impl outline_v1::Server for OutlineBridge {
     ) -> Promise<(), capnp::Error> {
         let req = pry!(pry!(params.get()).get_req());
         let query = pry!(pry!(req.get_query()).to_str()).to_string();
-        let page_size = match req.get_page_size() {
-            0 => DEFAULT_PAGE_SIZE,
-            n => n.min(HARD_PAGE_CAP),
-        };
+        let page_size = effective_page_size(req.get_page_size());
         let (inner, principal, display, token) = self.read_ctx();
         Promise::from_future(async move {
             let resp: DataEnvelope<Vec<WireSearchResult>> = api_post(
@@ -301,9 +297,7 @@ impl outline_v1::Server for OutlineBridge {
         params: outline_v1::CreateDocumentParams,
         mut results: outline_v1::CreateDocumentResults,
     ) -> Promise<(), capnp::Error> {
-        if !self.can_write {
-            return Promise::err(read_only_err("createDocument"));
-        }
+        pry!(write_gate(self.can_write, "createDocument"));
         let req = pry!(pry!(params.get()).get_req());
         let collection_id = pry!(pry!(req.get_collection_id()).to_str()).to_string();
         let title = pry!(pry!(req.get_title()).to_str()).to_string();
@@ -335,9 +329,7 @@ impl outline_v1::Server for OutlineBridge {
         params: outline_v1::UpdateDocumentParams,
         mut results: outline_v1::UpdateDocumentResults,
     ) -> Promise<(), capnp::Error> {
-        if !self.can_write {
-            return Promise::err(read_only_err("updateDocument"));
-        }
+        pry!(write_gate(self.can_write, "updateDocument"));
         let req = pry!(pry!(params.get()).get_req());
         let id = pry!(pry!(req.get_id()).to_str()).to_string();
         let title = pry!(pry!(req.get_title()).to_str()).to_string();
@@ -465,10 +457,36 @@ impl OutlineBridge {
     }
 }
 
-fn read_only_err(method: &str) -> capnp::Error {
-    capnp::Error::failed(format!(
-        "outline.v1 {method}: this capability is read-only (no `write` right)"
-    ))
+/// The write gate: a cap without the `write` right refuses a mutating
+/// method here, before any REST call, whatever the principal's Outline
+/// role happens to be.
+fn write_gate(can_write: bool, method: &str) -> Result<(), capnp::Error> {
+    if can_write {
+        Ok(())
+    } else {
+        Err(capnp::Error::failed(format!(
+            "outline.v1 {method}: this capability is read-only (no `write` right)"
+        )))
+    }
+}
+
+/// The page size a request asked for: 0 means the default; anything
+/// above the hard cap is clamped, never refused.
+fn effective_page_size(requested: u32) -> u32 {
+    match requested {
+        0 => DEFAULT_PAGE_SIZE,
+        n => n.min(HARD_PAGE_CAP),
+    }
+}
+
+/// Offset paging: a full page implies there may be more; a short page
+/// ends the walk (empty token).
+fn next_page_token(got: usize, page_size: u32, offset: u32) -> String {
+    if got as u32 == page_size {
+        (offset + page_size).to_string()
+    } else {
+        String::new()
+    }
 }
 
 #[derive(Deserialize, Default)]
@@ -837,4 +855,300 @@ mod tests {
 
     // Watch persistence + the fired {kind, nextCursor, extras} payload are
     // the shared helper's now — covered by darude_runtime::watch's tests.
+
+    #[test]
+    fn parse_rfc3339_millis_known_epochs() {
+        assert_eq!(parse_rfc3339_millis("2000-03-01T00:00:00Z"), 951_868_800_000);
+        // A leap day, mid-day.
+        assert_eq!(parse_rfc3339_millis("2024-02-29T12:34:56Z"), 1_709_210_096_000);
+        // The sub-second fraction is ignored, not mis-parsed.
+        assert_eq!(parse_rfc3339_millis("2024-02-29T12:34:56.789Z"), 1_709_210_096_000);
+        assert_eq!(parse_rfc3339_millis(""), 0);
+    }
+
+    #[test]
+    fn has_right_is_case_insensitive() {
+        assert!(has_right(&["Write".into()], "write"));
+        assert!(has_right(&["read".into(), "OWNER".into()], "owner"));
+        assert!(!has_right(&["read".into()], "write"));
+        assert!(!has_right(&[], "read"));
+    }
+
+    #[test]
+    fn write_gate_refuses_without_the_write_right() {
+        assert!(write_gate(true, "createDocument").is_ok());
+        let e = write_gate(false, "updateDocument").unwrap_err().to_string();
+        assert!(e.contains("updateDocument") && e.contains("read-only"), "{e}");
+    }
+
+    #[test]
+    fn page_size_defaults_and_clamps() {
+        assert_eq!(effective_page_size(0), DEFAULT_PAGE_SIZE);
+        assert_eq!(effective_page_size(7), 7);
+        assert_eq!(effective_page_size(HARD_PAGE_CAP), HARD_PAGE_CAP);
+        assert_eq!(effective_page_size(10_000), HARD_PAGE_CAP);
+    }
+
+    #[test]
+    fn next_page_token_only_on_a_full_page() {
+        assert_eq!(next_page_token(25, 25, 0), "25");
+        assert_eq!(next_page_token(25, 25, 50), "75");
+        assert_eq!(next_page_token(3, 25, 0), "");
+        assert_eq!(next_page_token(0, 25, 75), "");
+    }
+
+    #[test]
+    fn write_document_defaults_a_missing_collection_and_parses_the_timestamp() {
+        let src = WireDocument {
+            id: "d1".into(),
+            title: "T".into(),
+            text: "body".into(),
+            collection_id: None,
+            updated_at: "2024-02-29T12:34:56.000Z".into(),
+            url: "/doc/t-abc".into(),
+        };
+        let mut msg = capnp::message::Builder::new_default();
+        write_document(&src, msg.init_root::<outline_v1::document::Builder>());
+        let r = msg.get_root_as_reader::<outline_v1::document::Reader>().unwrap();
+        assert_eq!(r.get_id().unwrap().to_str().unwrap(), "d1");
+        assert_eq!(r.get_collection_id().unwrap().to_str().unwrap(), "");
+        assert_eq!(r.get_url().unwrap().to_str().unwrap(), "/doc/t-abc");
+        assert_eq!(r.get_updated_at(), 1_709_210_096_000);
+    }
+
+    // --- the auth path, against a scripted loopback Outline ---------
+
+    use std::collections::VecDeque;
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// One scripted HTTP response.
+    struct Scripted {
+        status: u16,
+        headers: Vec<(&'static str, String)>,
+        body: String,
+    }
+
+    fn scripted(status: u16, headers: &[(&'static str, &str)], body: &str) -> Scripted {
+        Scripted {
+            status,
+            headers: headers.iter().map(|(k, v)| (*k, v.to_string())).collect(),
+            body: body.to_string(),
+        }
+    }
+
+    fn head_end(buf: &[u8]) -> Option<usize> {
+        buf.windows(4).position(|w| w == b"\r\n\r\n")
+    }
+
+    fn content_length(head: &str) -> usize {
+        head.lines()
+            .find_map(|l| {
+                let (k, v) = l.split_once(':')?;
+                k.trim().eq_ignore_ascii_case("content-length").then(|| v.trim().parse().ok())?
+            })
+            .unwrap_or(0)
+    }
+
+    /// A loopback HTTP/1.1 server that answers each connection with the
+    /// next scripted response (closing the connection after it, so every
+    /// request is its own accept) and keeps each request it saw, head
+    /// and body, in arrival order. Returns an `Inner` pointed at it.
+    async fn scripted_outline(script: Vec<Scripted>) -> (Inner, Arc<Mutex<Vec<String>>>) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let queue = Arc::new(Mutex::new(VecDeque::from(script)));
+        let seen2 = seen.clone();
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { break };
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    let n = match sock.read(&mut tmp).await {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => n,
+                    };
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(end) = head_end(&buf) {
+                        let want = content_length(&String::from_utf8_lossy(&buf[..end]));
+                        if buf.len() >= end + 4 + want {
+                            break;
+                        }
+                    }
+                }
+                seen2.lock().unwrap().push(String::from_utf8_lossy(&buf).to_string());
+                let next = queue.lock().unwrap().pop_front();
+                let Some(r) = next else {
+                    let _ = sock.shutdown().await;
+                    continue;
+                };
+                let mut out = format!(
+                    "HTTP/1.1 {} Scripted\r\nContent-Length: {}\r\nConnection: close\r\n",
+                    r.status,
+                    r.body.len()
+                );
+                for (k, v) in &r.headers {
+                    out.push_str(&format!("{k}: {v}\r\n"));
+                }
+                out.push_str("\r\n");
+                out.push_str(&r.body);
+                let _ = sock.write_all(out.as_bytes()).await;
+                let _ = sock.shutdown().await;
+            }
+        });
+        (Inner::with_base(base).unwrap(), seen)
+    }
+
+    fn lower(s: &str) -> String {
+        s.to_ascii_lowercase()
+    }
+
+    /// The error text of a call that must fail (the wire types carry no
+    /// Debug, so `unwrap_err` is not available).
+    fn err_text<T>(r: Result<T, capnp::Error>) -> String {
+        match r {
+            Ok(_) => panic!("expected an error"),
+            Err(e) => e.to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn mint_token_extracts_the_access_token_cookie_and_sends_the_identity() {
+        let (inner, seen) = scripted_outline(vec![scripted(
+            302,
+            &[
+                ("Location", "/home"),
+                ("Set-Cookie", "other=1; Path=/"),
+                ("Set-Cookie", "accessToken=tok-1; Path=/; HttpOnly"),
+            ],
+            "",
+        )])
+        .await;
+        assert_eq!(mint_token(&inner, "alice", "Alice A").await.unwrap(), "tok-1");
+        let head = lower(&seen.lock().unwrap()[0]);
+        assert!(head.starts_with("get /auth/proxy "), "{head}");
+        assert!(head.contains("x-darude-username: alice"), "{head}");
+        assert!(head.contains("x-darude-display-name: alice a"), "{head}");
+        assert!(head.contains("x-darude-user-id: alice"), "{head}");
+    }
+
+    #[tokio::test]
+    async fn mint_token_refuses_an_empty_principal_without_dialing() {
+        // The platform channel's cap has no principal; the guard answers
+        // with the reason instead of chasing the plugin's notice redirect.
+        let (inner, seen) = scripted_outline(vec![]).await;
+        let e = mint_token(&inner, "", "").await.unwrap_err().to_string();
+        assert!(e.contains("no principal"), "{e}");
+        assert!(seen.lock().unwrap().is_empty(), "nothing should have been dialed");
+    }
+
+    #[tokio::test]
+    async fn mint_token_reports_a_missing_cookie_with_the_status() {
+        let (inner, _) =
+            scripted_outline(vec![scripted(302, &[("Location", "/?notice=auth-error")], "")]).await;
+        let e = mint_token(&inner, "alice", "Alice").await.unwrap_err().to_string();
+        assert!(e.contains("no accessToken (status 302"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn api_post_re_mints_once_on_401_and_retries_with_the_fresh_token() {
+        let (inner, seen) = scripted_outline(vec![
+            scripted(401, &[], "{}"),
+            scripted(302, &[("Set-Cookie", "accessToken=fresh; Path=/")], ""),
+            scripted(
+                200,
+                &[("Content-Type", "application/json")],
+                r#"{"data":{"id":"d1","title":"T","collectionId":null}}"#,
+            ),
+        ])
+        .await;
+        let token = Rc::new(RefCell::new("stale".to_string()));
+        let doc: DataEnvelope<WireDocument> = api_post(
+            &inner,
+            "alice",
+            "Alice",
+            &token,
+            "/api/documents.info",
+            serde_json::json!({ "id": "d1" }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(doc.data.id, "d1");
+        assert_eq!(doc.data.collection_id, None);
+        assert_eq!(*token.borrow(), "fresh", "the fresh token is cached for the next call");
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        let first = lower(&seen[0]);
+        assert!(first.starts_with("post /api/documents.info "), "{first}");
+        assert!(first.contains("authorization: bearer stale"), "{first}");
+        assert!(first.ends_with(r#"{"id":"d1"}"#), "{first}");
+        assert!(lower(&seen[1]).starts_with("get /auth/proxy "), "{}", seen[1]);
+        let third = lower(&seen[2]);
+        assert!(third.contains("authorization: bearer fresh"), "{third}");
+        assert!(third.ends_with(r#"{"id":"d1"}"#), "the retry carries the same body: {third}");
+    }
+
+    #[tokio::test]
+    async fn api_post_does_not_re_mint_twice() {
+        let (inner, seen) = scripted_outline(vec![
+            scripted(401, &[], "{}"),
+            scripted(302, &[("Set-Cookie", "accessToken=fresh")], ""),
+            scripted(401, &[], "{}"),
+        ])
+        .await;
+        let token = Rc::new(RefCell::new("stale".to_string()));
+        let e = err_text(
+            api_post::<DataEnvelope<WireDocument>>(
+                &inner,
+                "alice",
+                "Alice",
+                &token,
+                "/api/documents.info",
+                serde_json::json!({}),
+            )
+            .await,
+        );
+        assert!(e.contains("401"), "{e}");
+        assert_eq!(seen.lock().unwrap().len(), 3, "one re-mint, one retry, then give up");
+    }
+
+    #[tokio::test]
+    async fn api_post_surfaces_a_server_error_without_re_minting() {
+        let (inner, seen) = scripted_outline(vec![scripted(500, &[], "boom")]).await;
+        let token = Rc::new(RefCell::new("t".to_string()));
+        let e = err_text(
+            api_post::<DataEnvelope<WireDocument>>(
+                &inner,
+                "alice",
+                "Alice",
+                &token,
+                "/api/collections.list",
+                serde_json::json!({}),
+            )
+            .await,
+        );
+        assert!(e.contains("500"), "{e}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "a 500 is not an auth problem");
+        assert_eq!(*token.borrow(), "t", "the token is left alone");
+    }
+
+    #[tokio::test]
+    async fn api_post_rejects_a_non_json_success_body() {
+        let (inner, _) = scripted_outline(vec![scripted(200, &[], "<html>login</html>")]).await;
+        let token = Rc::new(RefCell::new("t".to_string()));
+        let e = err_text(
+            api_post::<DataEnvelope<WireDocument>>(
+                &inner,
+                "alice",
+                "Alice",
+                &token,
+                "/api/collections.list",
+                serde_json::json!({}),
+            )
+            .await,
+        );
+        assert!(e.contains("parse"), "{e}");
+    }
 }

@@ -27,6 +27,9 @@
 #     after a child exhausts (independence)
 #   - budgetTokens=0 shares the parent's enforcer (no child enforcer
 #     spawned) — the pre-existing behavior is preserved
+#   - the enforcer's ledger is DURABLE: a kept (re-drivable) child whose
+#     enforcer has exhausted its budget is still refused — before the
+#     call — after that enforcer is stopped and woken by the next call
 
 set -euo pipefail
 cd "$(dirname "$0")/.."
@@ -143,6 +146,53 @@ AFTER=$(api "http://localhost:$PORT/api/instances" \
 [ "$AFTER" = "$BEFORE" ] \
   || { echo "FAIL: budget=0 spawned an enforcer ($BEFORE → $AFTER)"; exit 1; }
 echo "PASS: budgetTokens=0 shares the parent's enforcer (no child enforcer spawned)"
+
+# --- 6. the ledger is durable: an exhausted enforcer stays exhausted --
+# A budgeted child kept as a re-drivable tool (`keep`), so the SAME child
+# — and so the same per-child enforcer — can be driven again after that
+# enforcer has been stopped and woken. The first turn is refused AFTER
+# the call (the 34 tokens are booked, then capped: "used 34/5"); every
+# later turn is refused BEFORE the call ("refusing before the call").
+# Without a durable ledger the woken enforcer would start from zero, let
+# the 34-token turn through to the model, and only then refuse it — the
+# post-call message again. With one it never makes the call.
+DUR=$(send "spawn
+!tool subagent_spawn $(python3 -c "import json,sys;print(json.dumps({'task':sys.argv[1],'tools':['echo'],'name':'durable','budgetTokens':5,'keep':True}))" "$CTASK")")
+echo "$DUR" | grep -q 'budget exhausted (used 34/5)' \
+  || { echo "FAIL: kept child not capped by its own budget: $DUR"; tail -40 "$LOG"; exit 1; }
+echo "$DUR" | grep -q 'refusing before the call' \
+  && { echo "FAIL: the first turn should be refused AFTER the call, not before: $DUR"; exit 1; }
+RUN_ARGS=$(python3 -c "import json,sys;print(json.dumps({'task':sys.argv[1]}))" "$CTASK")
+AGAIN=$(send "drive it again
+!tool durable_run $RUN_ARGS")
+echo "$AGAIN" | grep -q 'budget exhausted (used 34/5); refusing before the call' \
+  || { echo "FAIL: re-drive should be refused before the call: $AGAIN"; tail -40 "$LOG"; exit 1; }
+echo "PASS: kept child exhausted at 34/5; its re-drive is refused before the call"
+
+DENF=$(api "http://localhost:$PORT/api/instances" \
+  | python3 -c "import sys,json;a=json.load(sys.stdin);m=[i for i in a if i['name']=='durable (budget)'];print(m[0]['id'] if m else '')")
+[ -n "$DENF" ] || { echo "FAIL: no 'durable (budget)' enforcer instance"; exit 1; }
+api -X POST "http://localhost:$PORT/api/instances/$DENF/stop" >/dev/null
+ST=unknown
+for _ in $(seq 1 30); do
+  ST=$(api "http://localhost:$PORT/api/instances" \
+    | python3 -c "import sys,json;a=json.load(sys.stdin);print([i['status'] for i in a if i['id']=='$DENF'][0])" 2>/dev/null || echo unknown)
+  [ "$ST" = "stopped" ] && break
+  sleep 1
+done
+[ "$ST" = "stopped" ] || { echo "FAIL: durable (budget) enforcer did not stop (status=$ST)"; tail -40 "$LOG"; exit 1; }
+echo "PASS: the kept child's enforcer is stopped (hibernated)"
+
+# The next re-drive wakes the enforcer through the child's caretaker; a
+# fresh process, the same state dir — the ledger must come back with it.
+WOKEN=$(send "drive it after its enforcer slept
+!tool durable_run $RUN_ARGS")
+echo "$WOKEN" | grep -q 'budget exhausted (used 34/5); refusing before the call' \
+  || { echo "FAIL: the ledger did not survive the enforcer's hibernation: $WOKEN"; tail -60 "$LOG"; exit 1; }
+ST=$(api "http://localhost:$PORT/api/instances" \
+  | python3 -c "import sys,json;a=json.load(sys.stdin);print([i['status'] for i in a if i['id']=='$DENF'][0])" 2>/dev/null || echo unknown)
+[ "$ST" = "ready" ] || { echo "FAIL: the woken enforcer should be ready again (status=$ST)"; exit 1; }
+echo "PASS: the woken enforcer reloaded its ledger — still exhausted, refused before the call"
 
 echo
 echo "ALL PASS: per-child subagent budget e2e"

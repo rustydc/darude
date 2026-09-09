@@ -15,10 +15,12 @@ rights: [read, write]
 # first sight. This is the grist/forgejo forward-auth pattern lifted to
 # workspace granularity.
 #
-# STATUS: spike. Serves the HTTP UI plus the outline.v1 capnp surface (the
-# outline-bridge sidecar). The build steps in fetch.sh (a full yarn build of
-# Outline + a cargo build of the bridge + the state-template seal) have not been
-# run end-to-end yet; the bridge crate compiles.
+# STATUS: shipped. Serves the HTTP UI plus the outline.v1 capnp surface (the
+# outline-bridge sidecar). fetch.sh builds the image (a full yarn build of
+# Outline + a cargo build of the bridge) and seals the state template; CI
+# builds the image on every PR (grain-images) and drives the grain end to end
+# (scripts/e2e-outline-rs.sh in e2e-apps); apps/outline/test.sh guards the
+# injector + plugin + bridge against upstream drift.
 #
 # Datastore shape:
 #   - Postgres: a BUNDLED PostgreSQL server (the miniflux pattern: in-grain

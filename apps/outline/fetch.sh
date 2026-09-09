@@ -4,11 +4,10 @@
 # bundles a whole PostgreSQL server (the miniflux pattern), node, Outline's built
 # tree, and an ephemeral redis.
 #
-# SPIKE NOTE: Outline is a large yarn/TypeScript app. The build steps (4) are
-# heavy and were not run end-to-end in the constrained spike environment (the
-# yarn install repeatedly got connections reset by the egress proxy); the
-# datastore + auth design is what the spike validated. Run this where npm/yarn
-# egress is reliable.
+# Outline is a large yarn/TypeScript app, so step 3 is heavy (minutes; CI's
+# grain-images leg runs it on every PR). Behind a flaky egress proxy the yarn
+# network knobs below (concurrency / retries / timeout) keep the install from
+# stalling — run this where npm/yarn egress is reliable.
 
 set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -38,7 +37,7 @@ cp -r plugin/proxy "$SRC/plugins/proxy"
 echo "outline: injecting auto-login redirect..."
 node patches/0001-proxy-autologin.mjs "$SRC/server/routes/index.ts"
 
-# --- 3. build [heavy; see SPIKE NOTE] ----------------------------------------
+# --- 3. build [heavy] --------------------------------------------------------
 export COREPACK_NPM_REGISTRY="${COREPACK_NPM_REGISTRY:-https://registry.npmjs.org}"
 # Throttle network concurrency — the default storm gets connections reset behind
 # an egress proxy. Fail-fast per socket + many retries beats a long per-hang stall.

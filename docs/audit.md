@@ -45,7 +45,7 @@ four things make it a hook rather than a solution:
    so per-call timeline, latency, and interleaving are gone. The effects a
    principal actually cares about — which egress host, how many tokens,
    what was written — live in *separate* side-ledgers (the egress ledger,
-   the enforcer's in-memory token ledger). Three logs, none of which is the
+   the enforcer's own token ledger). Three logs, none of which is the
    causal record.
 
 4. **It is addressed to nobody.** The only reader is the admin, reading a

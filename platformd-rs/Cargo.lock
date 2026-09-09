@@ -1301,6 +1301,7 @@ dependencies = [
  "capnp-rpc",
  "darude-runtime",
  "darude-wire",
+ "rusqlite",
  "serde_json",
  "tokio",
  "tracing",
