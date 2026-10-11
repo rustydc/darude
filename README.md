@@ -157,6 +157,20 @@ First-party grains (`platformd-rs/crates/apps/`):
   gate read vs write at the bridge. Change watches ride
   ETag-revalidated Events API polling (a quiet repo costs no rate
   limit), with GitHub event names in `opType`.
+- **rms** ("Music Server") — bridge to a *remote*
+  [RMS](https://github.com/rustydc/rms) (Rusty Music Server) or Lyrion
+  Music Server: the whole-house audio the user already runs. The
+  home-assistant shape again — the server stays next to the library and
+  the Squeezebox/squeezelite/WiiM players it discovers by broadcast, the
+  grain holds the server URL + optional HTTP credentials in private
+  state, and every call is an audited egress hop to the server's
+  JSON-RPC API. `rms.v1` gives agents players and now-playing, library
+  search/browse and favorites (`read`); playback, queue, volume, power
+  and sync control (`write`); and an owner-only raw-command escape
+  hatch. Durable watches fire on track/mode/volume/power/queue/sync
+  changes (status-fingerprint polling; elapsed time never fires). A LAN
+  server needs a `reach: lan` egress cap scoped to its IP, like a LAN
+  Home Assistant.
 Bridged third-party apps (`apps/`, fetched/patched on the host, fronted
 by a small Rust `*-bridge`):
 

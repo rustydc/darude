@@ -1,0 +1,38 @@
+[package]
+name = "darude-rms-bridge"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "rms-bridge"
+path = "src/main.rs"
+
+[dependencies]
+darude-runtime = { path = "../../runtime" }
+darude-wire = { path = "../../wire" }
+capnp.workspace = true
+capnp-rpc.workspace = true
+tokio.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util = "0.1"
+futures.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+# rustls-tls because the configured server URL may be https (a reverse
+# proxy in front of RMS). Plain-http LAN servers ride the egress proxy's
+# absolute-form path; both use the injected proxy env vars, so no
+# .no_proxy() here — the ha-bridge arrangement.
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+
+[build-dependencies]
+darude-schema-docs = { path = "../../schema-docs" }
+capnpc.workspace = true
