@@ -86,10 +86,7 @@ impl LmsClient {
         let cmd: Vec<&str> = command.iter().map(AsRef::as_ref).collect();
         let what = cmd.first().copied().unwrap_or("");
         let body = json!({"id": 1, "method": "slim.request", "params": [player, cmd]});
-        let mut req = self.http.post(format!("{}/jsonrpc.js", cfg.base_url)).json(&body);
-        if !cfg.username.is_empty() || !cfg.password.is_empty() {
-            req = req.basic_auth(&cfg.username, Some(&cfg.password));
-        }
+        let req = self.post(&cfg, "/jsonrpc.js").json(&body);
         let resp = req.send().await.map_err(|e| fail(format!("music server: {what}: {e}")))?;
         let status = resp.status();
         if status == reqwest::StatusCode::UNAUTHORIZED {
@@ -118,6 +115,41 @@ impl LmsClient {
         let v: Value = serde_json::from_slice(&bytes)
             .map_err(|e| fail(format!("music server: {what}: bad JSON: {e}")))?;
         Ok(v.get("result").cloned().unwrap_or(Value::Object(Default::default())))
+    }
+
+    /// A POST to `path` on the configured server, with Basic auth when
+    /// credentials are set.
+    fn post(&self, cfg: &Config, path: &str) -> reqwest::RequestBuilder {
+        let req = self.http.post(format!("{}{path}", cfg.base_url));
+        if cfg.username.is_empty() && cfg.password.is_empty() {
+            req
+        } else {
+            req.basic_auth(&cfg.username, Some(&cfg.password))
+        }
+    }
+
+    /// One Bayeux round trip to `/cometd`: a batch of messages in, the
+    /// server's message array out. `timeout` must outlast a long-poll.
+    pub async fn cometd(
+        &self,
+        messages: &Value,
+        timeout: std::time::Duration,
+    ) -> Result<Vec<Value>, String> {
+        let cfg = self.cfg.borrow().clone();
+        if !cfg.configured() {
+            return Err("not configured".into());
+        }
+        let resp = self
+            .post(&cfg, "/cometd")
+            .json(messages)
+            .timeout(timeout)
+            .send()
+            .await
+            .map_err(|e| e.to_string())?;
+        if !resp.status().is_success() {
+            return Err(format!("HTTP {}", resp.status()));
+        }
+        resp.json().await.map_err(|e| format!("bad JSON: {e}"))
     }
 }
 

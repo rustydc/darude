@@ -16,11 +16,13 @@
 //   controls playback, `owner` alone gets the raw `request` escape
 //   hatch (server prefs — the password among them — rescans, restarts);
 //
-//   run the durable player watches: poll each watched player's status,
+//   run the durable player watches: re-read each watched player's status,
 //   fingerprint what a listener cares about (track, mode, volume, power,
 //   queue, sync — never the elapsed-time tick) and fire on a change. The
 //   current state is the drain, so there is no changesSince: the payload
-//   names the changed players and the Sink calls `status`.
+//   names the changed players and the Sink calls `status`. While a watch
+//   exists, a Cometd push session (push.rs) triggers that check within
+//   about a second of a server notification; a slow poll backs it up.
 
 use anyhow::{anyhow, Result};
 use capnp::capability::{FromClientHook, Promise};
@@ -43,13 +45,15 @@ use std::time::Duration;
 
 mod config_ui;
 mod lms;
+mod push;
 
 use lms::{Item, Kind, LmsClient};
 
-/// How often the watch poller probes watched players. Each probe is one
-/// `players` call plus one `status` per watched player, so this is the
-/// knob between latency and audit-log volume.
-const POLL_INTERVAL: Duration = Duration::from_secs(10);
+/// How often the watch poller probes watched players without a push.
+/// Push (push.rs) carries latency; this only catches what a dropped
+/// push session missed. Each probe is one `players` call plus one
+/// `status` per watched player.
+const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const DEFAULT_SEARCH_LIMIT: u32 = 10;
 const MAX_SEARCH_LIMIT: u32 = 100;
 const DEFAULT_BROWSE_LIMIT: u32 = 50;
@@ -694,16 +698,19 @@ fn main() -> Result<()> {
 
         // Durable watches: persisted rows reload cap-less; each is
         // re-armed via Self.restore at the next handshake. The poller
-        // re-fingerprints each watch's players and fires on a change.
+        // re-fingerprints each watch's players and fires on a change;
+        // the push session pokes it on server notifications.
         // Unconfigured/unreachable probes just log and retry — the
         // subscription outlives a server outage.
         let watches: Watches =
             WatchSet::load("rms.players.changed", darude_runtime::watch::default_run_dir());
+        let poke = Rc::new(tokio::sync::Notify::new());
         {
             let client = client.clone();
             let cfg = cfg.clone();
-            tokio::task::spawn_local(watches.clone().poll_loop(
+            tokio::task::spawn_local(watches.clone().poll_loop_poked(
                 POLL_INTERVAL,
+                poke.clone(),
                 move |scope: WatchScope, _cursor| {
                     let client = client.clone();
                     let cfg = cfg.clone();
@@ -723,6 +730,16 @@ fn main() -> Result<()> {
                         Ok(Some(hit))
                     }
                 },
+            ));
+        }
+
+        {
+            let watches = watches.clone();
+            tokio::task::spawn_local(push::run(
+                client.clone(),
+                cfg.clone(),
+                move || !watches.is_empty(),
+                poke,
             ));
         }
 

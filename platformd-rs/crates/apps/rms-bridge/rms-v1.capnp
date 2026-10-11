@@ -7,8 +7,8 @@
 # ambient LAN authority a darude sandbox exists to deny. This grain is
 # the trust terminus for reaching it (the home-assistant shape): the
 # base URL and optional HTTP credentials live in this grain's private
-# state, and every call rides the per-grain egress proxy as an audited
-# connection to the server's JSON-RPC endpoint (/jsonrpc.js). RMS speaks
+# state, and all traffic to the server's JSON-RPC endpoint (/jsonrpc.js)
+# rides the per-grain egress proxy, which audits each connection. RMS speaks
 # Lyrion's API byte-for-byte, so a stock Lyrion server works too.
 #
 # Rights, frozen from the grant at handshake: `read` lists players,
@@ -113,8 +113,9 @@ interface RmsV1 {
   #
   # Durable subscription (docs/durable-held-caps.md): `notifyMe` is a
   # persistable Trigger the caller owns; the bridge save()s it and fires
-  # it on each change it observes by polling the server, waking a
-  # hibernated Sink per its wakeup policy. The payload carries
+  # it on each change, waking a hibernated Sink per its wakeup policy.
+  # Changes are noticed within about a second via the server's Cometd
+  # notifications, with a 60 s poll as the backstop. The payload carries
   # `playerIds` (comma-separated); call `status` for the details — the
   # current state is the drain. Elapsed-time ticks never fire.
   watch @14 (req :WatchRequest) -> (watch :Watch);

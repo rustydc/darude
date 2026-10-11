@@ -11,8 +11,8 @@ rights: [read, write]
 # grain is the trust terminus for reaching it (the home-assistant
 # shape): the server URL and optional username/password are entered via
 # the grain's own web UI, live only in this grain's private state, and
-# every call rides the per-grain egress proxy as a `net.egress` audit
-# row.
+# all traffic rides the per-grain egress proxy, which writes a
+# `net.egress` audit row per connection.
 #
 # One grain = one music server. Rights (enforced in the bridge):
 #   read  — list players, read what's playing, search and browse the
