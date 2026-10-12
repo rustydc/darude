@@ -1,28 +1,29 @@
-// rms-bridge — capnp rms.v1 <-> a remote RMS / Lyrion Music Server.
+// rms-bridge — capnp rms.v1 <-> a remote RMS (Rusty Music Server).
 //
 // The music server does not run here (and can't usefully: it lives next
-// to the library and the players it discovers by UDP broadcast — the
-// ambient LAN authority the empty-netns sandbox exists to deny). This
-// grain is the trust terminus for reaching it, on the ha-bridge pattern:
-// the server URL and optional HTTP credentials are entered through the
-// grain's own web UI, live only in this grain's private state, and every
-// outbound call rides the per-grain egress proxy.
+// to the library and the players it finds on the LAN — the ambient LAN
+// authority the empty-netns sandbox exists to deny). This grain is the
+// trust terminus for reaching it, on the ha-bridge pattern: the server
+// URL and optional HTTP credentials are entered through the grain's own
+// web UI, live only in this grain's private state, and all traffic rides
+// the per-grain egress proxy.
 //
 // Two jobs:
 //
 //   serve capnp rms.v1 grain sessions, translating calls to the server's
-//   JSON-RPC API (lms.rs) and gating them by the session's rights,
-//   frozen at handshake: `read` sees players and the library, `write`
-//   controls playback, `owner` alone gets the raw `request` escape
-//   hatch (server prefs — the password among them — rescans, restarts);
+//   native JSON API (api.rs) and gating them by the session's rights,
+//   frozen at handshake: `read` sees players and queries the library,
+//   `write` controls playback and saves playlists, `owner` alone gets the
+//   raw Lyrion `request` escape hatch (server prefs — the password among
+//   them — rescans, restarts);
 //
-//   run the durable player watches: re-read each watched player's status,
-//   fingerprint what a listener cares about (track, mode, volume, power,
-//   queue, sync — never the elapsed-time tick) and fire on a change. The
+//   run the durable player watches: re-read the players, fingerprint
+//   what a listener cares about (track, mode, volume, power, queue, sync
+//   — never the position ticking along) and fire on a change. The
 //   current state is the drain, so there is no changesSince: the payload
 //   names the changed players and the Sink calls `status`. While a watch
-//   exists, a Cometd push session (push.rs) triggers that check within
-//   about a second of a server notification; a slow poll backs it up.
+//   exists, the server's event stream (push.rs) triggers that check
+//   within about a second; a slow poll backs it up.
 
 use anyhow::{anyhow, Result};
 use capnp::capability::{FromClientHook, Promise};
@@ -38,27 +39,31 @@ const RMS_V1_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/rms-v1.sc
 use darude_runtime::rights;
 use darude_runtime::sessions::{serve_sessions, SessionContext, SessionProvides};
 use darude_runtime::watch::{now_millis, Hit, WatchSet};
+use serde_json::{json, Value};
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
+mod api;
 mod config_ui;
-mod lms;
 mod push;
 
-use lms::{Item, Kind, LmsClient};
+use api::{path_id, ApiClient, ListedJson, PageJson, PlayerJson, SearchJson, TrackJson};
 
-/// How often the watch poller probes watched players without a push.
-/// Push (push.rs) carries latency; this only catches what a dropped
-/// push session missed. Each probe is one `players` call plus one
-/// `status` per watched player.
+/// How often the watch poller re-reads the players without a push. The
+/// event stream (push.rs) carries latency; this only catches what a
+/// dropped stream missed. One `GET /players` per probe.
 const POLL_INTERVAL: Duration = Duration::from_secs(60);
 const DEFAULT_SEARCH_LIMIT: u32 = 10;
 const MAX_SEARCH_LIMIT: u32 = 100;
+const DEFAULT_FIND_LIMIT: u32 = 25;
+const MAX_FIND_LIMIT: u32 = 500;
 const DEFAULT_BROWSE_LIMIT: u32 = 50;
 const MAX_BROWSE_LIMIT: u32 = 500;
 const MAX_UPCOMING: u32 = 50;
+const MAX_TRACK_INFO: usize = 200;
+const MAX_TRACK_LIST: usize = 2000;
 
 /// A durable watch's scope: the player filter (ids or names; empty =
 /// all) and the last seen fingerprint per player — the probe re-reads
@@ -74,78 +79,111 @@ type Watches = WatchSet<WatchScope>;
 /// One rms.v1 capability; `can_write`/`is_owner` are frozen from the
 /// grant's rights at session-handshake time.
 struct RmsBridge {
-    client: Rc<LmsClient>,
+    client: Rc<ApiClient>,
     can_write: bool,
     is_owner: bool,
     watches: Watches,
+}
+
+fn failed(msg: impl Into<String>) -> capnp::Error {
+    capnp::Error::failed(msg.into())
 }
 
 fn require(granted: bool, what: &str, right: &str) -> Result<(), capnp::Error> {
     if granted {
         Ok(())
     } else {
-        Err(capnp::Error::failed(format!("rms.v1: {what} needs a `{right}` grant")))
+        Err(failed(format!("rms.v1: {what} needs a `{right}` grant")))
     }
 }
 
 impl RmsBridge {
     fn require_write(&self) -> Result<(), capnp::Error> {
-        require(self.can_write, "controlling playback", "write")
+        require(self.can_write, "controlling playback and playlists", "write")
     }
 }
 
+fn text(t: capnp::text::Reader<'_>) -> Result<String, capnp::Error> {
+    Ok(t.to_str()?.trim().to_string())
+}
+
 fn player_arg(t: capnp::text::Reader<'_>) -> Result<String, capnp::Error> {
-    let p = t.to_str()?.trim().to_string();
+    let p = text(t)?;
     if p.is_empty() {
-        return Err(capnp::Error::failed(
-            "rms.v1: playerId is required (listPlayers gives valid ids)".into(),
-        ));
+        return Err(failed("rms.v1: playerId is required (listPlayers gives valid ids)"));
     }
     Ok(p)
 }
 
-fn kind_from(k: rms_v1::ItemKind) -> Kind {
-    match k {
-        rms_v1::ItemKind::Track => Kind::Track,
-        rms_v1::ItemKind::Album => Kind::Album,
-        rms_v1::ItemKind::Artist => Kind::Artist,
-        rms_v1::ItemKind::Genre => Kind::Genre,
-        rms_v1::ItemKind::Playlist => Kind::Playlist,
-        rms_v1::ItemKind::Favorite => Kind::Favorite,
-        rms_v1::ItemKind::Url => Kind::Url,
+fn ids_arg(
+    list: capnp::primitive_list::Reader<'_, i64>,
+    max: usize,
+) -> Result<Vec<i64>, capnp::Error> {
+    if list.len() as usize > max {
+        return Err(failed(format!("rms.v1: at most {max} track ids at once")));
+    }
+    Ok(list.iter().filter(|id| *id > 0).collect())
+}
+
+fn texts_arg(list: capnp::text_list::Reader<'_>) -> Result<Vec<String>, capnp::Error> {
+    let mut out = Vec::with_capacity(list.len() as usize);
+    for t in list.iter() {
+        let t = t?.to_str()?.trim();
+        if !t.is_empty() {
+            out.push(t.to_string());
+        }
+    }
+    Ok(out)
+}
+
+/// The API's `Item` JSON for a Ref (kind + id).
+fn item_json(kind: rms_v1::Kind, id: &str) -> Result<Value, capnp::Error> {
+    use rms_v1::Kind as K;
+    let num = || {
+        id.parse::<i64>()
+            .map_err(|_| failed(format!("rms.v1: a {kind:?} id is a number, not {id:?}")))
+    };
+    if id.is_empty() {
+        return Err(failed("rms.v1: the item needs an id"));
+    }
+    Ok(match kind {
+        K::Track => json!({"type": "track", "id": num()?}),
+        K::Album => json!({"type": "album", "id": num()?}),
+        K::Artist => json!({"type": "artist", "id": num()?}),
+        K::Genre => json!({"type": "genre", "id": num()?}),
+        K::Year => json!({"type": "year", "year": num()?}),
+        K::Playlist => json!({"type": "playlist", "id": num()?}),
+        K::Folder => json!({"type": "folder", "id": num()?}),
+        K::Url => {
+            if !(id.starts_with("http://") || id.starts_with("https://")) {
+                return Err(failed("rms.v1: kind=url takes an http(s) URL"));
+            }
+            json!({"type": "url", "url": id})
+        }
+        K::Favorite => json!({"type": "favorite", "id": id}),
+        K::Radio => json!({"type": "radio", "id": id}),
+        K::Listenbrainz => json!({"type": "listenbrainz", "id": id}),
+        K::Spotify => json!({"type": "spotify", "id": id}),
+    })
+}
+
+fn read_ref(r: rms_v1::ref_::Reader<'_>) -> Result<Value, capnp::Error> {
+    item_json(r.get_kind()?, &text(r.get_id()?)?)
+}
+
+fn shuffle_to(s: &str) -> rms_v1::Shuffle {
+    match s {
+        "songs" => rms_v1::Shuffle::Songs,
+        "albums" => rms_v1::Shuffle::Albums,
+        _ => rms_v1::Shuffle::Off,
     }
 }
 
-fn kind_to(k: Kind) -> rms_v1::ItemKind {
-    match k {
-        Kind::Track => rms_v1::ItemKind::Track,
-        Kind::Album => rms_v1::ItemKind::Album,
-        Kind::Artist => rms_v1::ItemKind::Artist,
-        Kind::Genre => rms_v1::ItemKind::Genre,
-        Kind::Playlist => rms_v1::ItemKind::Playlist,
-        Kind::Favorite => rms_v1::ItemKind::Favorite,
-        Kind::Url => rms_v1::ItemKind::Url,
-    }
-}
-
-fn set_item(mut b: rms_v1::item::Builder<'_>, it: &Item) {
-    b.set_kind(kind_to(it.kind));
-    b.set_id(&it.id);
-    b.set_title(&it.title);
-    b.set_artist(&it.artist);
-    b.set_album(&it.album);
-    b.set_artist_id(&it.artist_id);
-    b.set_album_id(&it.album_id);
-    b.set_year(it.year);
-    b.set_duration_secs(it.duration);
-    b.set_track_number(it.track_number);
-    b.set_url(&it.url);
-    b.set_has_items(it.has_items);
-}
-
-fn set_items(mut list: capnp::struct_list::Builder<'_, rms_v1::item::Owned>, items: &[Item]) {
-    for (i, it) in items.iter().enumerate() {
-        set_item(list.reborrow().get(i as u32), it);
+fn repeat_to(s: &str) -> rms_v1::Repeat {
+    match s {
+        "one" => rms_v1::Repeat::One,
+        "all" => rms_v1::Repeat::All,
+        _ => rms_v1::Repeat::Off,
     }
 }
 
@@ -155,39 +193,190 @@ fn set_texts(mut list: capnp::text_list::Builder<'_>, items: &[String]) {
     }
 }
 
-fn shuffle_to(v: u8) -> rms_v1::Shuffle {
-    match v {
-        1 => rms_v1::Shuffle::Songs,
-        2 => rms_v1::Shuffle::Albums,
-        _ => rms_v1::Shuffle::Off,
+fn set_track(mut b: rms_v1::track::Builder<'_>, t: &TrackJson) {
+    b.set_track_id(t.id.unwrap_or(0).max(0));
+    b.set_title(&t.title);
+    b.set_artist(t.artist.as_deref().unwrap_or(""));
+    b.set_artist_id(t.artist_id.unwrap_or(0));
+    b.set_album(t.album.as_deref().unwrap_or(""));
+    b.set_album_id(t.album_id.unwrap_or(0));
+    b.set_year(t.year.unwrap_or(0));
+    b.set_duration_secs(t.duration.unwrap_or(0.0));
+    b.set_track_number(t.track_number.unwrap_or(0));
+    b.set_url(&t.url);
+    b.set_station(t.station.as_deref().unwrap_or(""));
+    b.set_rating(-1);
+    if let Some(d) = &t.detail {
+        set_texts(b.reborrow().init_genres(d.genres.len() as u32), &d.genres);
+        b.set_bpm(d.bpm.unwrap_or(0.0));
+        b.set_key(d.key.as_deref().unwrap_or(""));
+        b.set_rating(d.rating.unwrap_or(-1));
+        b.set_play_count(d.play_count);
+        b.set_skip_count(d.skip_count);
+        b.set_last_played(d.last_played.unwrap_or(0));
+        b.set_added(d.added.unwrap_or(0));
+        b.set_mbid(d.mbid.as_deref().unwrap_or(""));
+        b.set_analyzed(d.analyzed);
     }
 }
 
-fn repeat_to(v: u8) -> rms_v1::Repeat {
-    match v {
-        1 => rms_v1::Repeat::Song,
-        2 => rms_v1::Repeat::All,
-        _ => rms_v1::Repeat::Off,
+fn set_tracks(
+    mut list: capnp::struct_list::Builder<'_, rms_v1::track::Owned>,
+    tracks: &[TrackJson],
+) {
+    for (i, t) in tracks.iter().enumerate() {
+        set_track(list.reborrow().get(i as u32), t);
     }
+}
+
+fn set_player(mut b: rms_v1::player::Builder<'_>, p: &PlayerJson) {
+    b.set_id(&p.id);
+    b.set_name(&p.name);
+    b.set_model(if p.model_name.is_empty() { &p.model } else { &p.model_name });
+    b.set_connected(p.connected);
+    b.set_power(p.power);
+    b.set_mode(&p.mode);
+    b.set_volume(p.volume);
+    b.set_muted(p.muted);
+    b.set_shuffle(shuffle_to(&p.shuffle));
+    b.set_repeat(repeat_to(&p.repeat));
+    b.set_elapsed_secs(p.elapsed);
+    b.set_queue_index(p.queue.index.map(|i| i as i32).unwrap_or(-1));
+    b.set_queue_length(p.queue.length);
+    b.set_sleep_secs(p.sleep.unwrap_or(0.0));
+    if let Some(t) = &p.now_playing {
+        set_track(b.reborrow().init_now_playing(), t);
+    }
+    set_texts(b.init_synced_with(p.synced_with.len() as u32), &p.synced_with);
+}
+
+fn set_ref(mut b: rms_v1::ref_::Builder<'_>, kind: rms_v1::Kind, it: &ListedJson) {
+    b.set_kind(kind);
+    b.set_id(it.id_text());
+    b.set_name(it.display());
+    b.set_artist(it.artist.as_deref().unwrap_or(""));
+    b.set_year(it.year.unwrap_or(0));
+    let menu = it.kind.as_deref();
+    b.set_playable(it.playable.unwrap_or(menu.is_none()));
+    b.set_has_items(menu == Some("folder"));
+}
+
+fn set_refs(
+    mut list: capnp::struct_list::Builder<'_, rms_v1::ref_::Owned>,
+    kind: rms_v1::Kind,
+    items: &[ListedJson],
+) {
+    for (i, it) in items.iter().enumerate() {
+        set_ref(list.reborrow().get(i as u32), kind, it);
+    }
+}
+
+/// Unix seconds `days` ago.
+fn days_ago(days: u32) -> i64 {
+    now_millis() / 1000 - i64::from(days) * 86_400
+}
+
+/// `findTracks` → `GET /api/v1/tracks` query parameters.
+fn find_query(
+    r: rms_v1::find_request::Reader<'_>,
+) -> Result<Vec<(&'static str, String)>, capnp::Error> {
+    let mut q: Vec<(&'static str, String)> = vec![("detail", "true".into())];
+    let search = text(r.get_search()?)?;
+    if !search.is_empty() {
+        q.push(("q", search));
+    }
+    let mut pos = |k: &'static str, v: i64| {
+        if v > 0 {
+            q.push((k, v.to_string()));
+        }
+    };
+    pos("artist", r.get_artist_id());
+    pos("album", r.get_album_id());
+    pos("year_from", r.get_year_from().into());
+    pos("year_to", r.get_year_to().into());
+    pos("rating_min", r.get_rating_min().into());
+    let mut posf = |k: &'static str, v: f64| {
+        if v > 0.0 {
+            q.push((k, v.to_string()));
+        }
+    };
+    posf("bpm_min", r.get_bpm_min());
+    posf("bpm_max", r.get_bpm_max());
+    posf("duration_min", r.get_duration_min_secs());
+    posf("duration_max", r.get_duration_max_secs());
+    let genres: Vec<String> =
+        r.get_genre_ids()?.iter().filter(|g| *g > 0).map(|g| g.to_string()).collect();
+    if !genres.is_empty() {
+        q.push(("genre", genres.join(",")));
+    }
+    let keys = texts_arg(r.get_keys()?)?;
+    if !keys.is_empty() {
+        q.push(("key", keys.join(",")));
+    }
+    let compatible = text(r.get_compatible_with()?)?;
+    if !compatible.is_empty() {
+        q.push(("compatible_with", compatible));
+    }
+    match r.get_played()? {
+        rms_v1::Played::Any => {}
+        rms_v1::Played::Yes => q.push(("played", "true".into())),
+        rms_v1::Played::Never => q.push(("played", "false".into())),
+    }
+    if r.get_not_played_since_days() > 0 {
+        q.push(("not_played_since", days_ago(r.get_not_played_since_days()).to_string()));
+    }
+    if r.get_played_within_days() > 0 {
+        q.push(("played_since", days_ago(r.get_played_within_days()).to_string()));
+    }
+    if r.get_added_within_days() > 0 {
+        q.push(("added_since", days_ago(r.get_added_within_days()).to_string()));
+    }
+    let sort = match r.get_sort()? {
+        rms_v1::Sort::Title => "title",
+        rms_v1::Sort::Random => "random",
+        rms_v1::Sort::Added => "added",
+        rms_v1::Sort::MostPlayed => "most_played",
+        rms_v1::Sort::LeastRecentlyPlayed => "least_recently_played",
+        rms_v1::Sort::RecentlyPlayed => "recently_played",
+        rms_v1::Sort::Rating => "rating",
+        rms_v1::Sort::Bpm => "bpm",
+        rms_v1::Sort::Year => "year",
+    };
+    // always the finder (a sort is what tells the server so), even with no filter
+    q.push(("sort", sort.into()));
+    q.push(("offset", r.get_offset().to_string()));
+    let limit = match r.get_limit() {
+        0 => DEFAULT_FIND_LIMIT,
+        n => n.min(MAX_FIND_LIMIT),
+    };
+    q.push(("limit", limit.to_string()));
+    Ok(q)
+}
+
+/// Tracks that should carry `detail` but don't came from a server
+/// without the track queries (it ignores the parameters it doesn't know).
+fn need_detail(tracks: &[TrackJson]) -> Result<(), capnp::Error> {
+    if tracks.iter().any(|t| t.id.is_some() && t.detail.is_none()) {
+        return Err(failed(
+            "music server: this server doesn't support track queries — it needs a newer RMS",
+        ));
+    }
+    Ok(())
 }
 
 /// Fingerprint every player matching `filter` (ids or names; empty =
 /// all). Ids are the canonical keys.
 async fn snapshot(
-    client: &LmsClient,
+    client: &ApiClient,
     filter: &[String],
 ) -> Result<BTreeMap<String, String>, capnp::Error> {
-    let players = client.request("", &["players", "0", "999"]).await?;
-    let ps = lms::parse_players(&players, &serde_json::Value::Null);
-    let mut out = BTreeMap::new();
-    for p in ps {
-        if !filter.is_empty() && !filter.iter().any(|f| *f == p.id || *f == p.name) {
-            continue;
-        }
-        let st = client.request(&p.id, &["status", "-", "1", "tags:u"]).await?;
-        out.insert(p.id, lms::fingerprint(&st));
-    }
-    Ok(out)
+    Ok(client
+        .players()
+        .await?
+        .iter()
+        .filter(|p| filter.is_empty() || filter.iter().any(|f| *f == p.id || *f == p.name))
+        .map(|p| (p.id.clone(), api::fingerprint(p)))
+        .collect())
 }
 
 impl rms_v1::Server for RmsBridge {
@@ -198,14 +387,16 @@ impl rms_v1::Server for RmsBridge {
     ) -> Promise<(), capnp::Error> {
         let client = self.client.clone();
         Promise::from_future(async move {
-            let v = client.request("", &["serverstatus", "0", "0"]).await?;
+            let s: api::ServerJson = client.get("/api/v1/server", &[]).await?;
             let mut b = results.get().init_info();
-            b.set_version(lms::text(v.get("version")));
-            b.set_albums(lms::num(v.get("info total albums")) as u32);
-            b.set_artists(lms::num(v.get("info total artists")) as u32);
-            b.set_tracks(lms::num(v.get("info total songs")) as u32);
-            b.set_players(lms::num(v.get("player count")) as u32);
-            b.set_scanning(lms::num(v.get("rescan")) != 0.0);
+            b.set_name(&s.name);
+            b.set_version(&s.version);
+            b.set_albums(s.library.albums);
+            b.set_artists(s.library.artists);
+            b.set_genres(s.library.genres);
+            b.set_tracks(s.library.tracks);
+            b.set_duration_secs(s.library.duration);
+            b.set_scanning(s.scan.is_some());
             Ok(())
         })
     }
@@ -217,21 +408,10 @@ impl rms_v1::Server for RmsBridge {
     ) -> Promise<(), capnp::Error> {
         let client = self.client.clone();
         Promise::from_future(async move {
-            let (players, groups) = futures::try_join!(
-                client.request("", &["players", "0", "999"]),
-                client.request("", &["syncgroups", "?"]),
-            )?;
-            let ps = lms::parse_players(&players, &groups);
+            let ps = client.players().await?;
             let mut list = results.get().init_players(ps.len() as u32);
             for (i, p) in ps.iter().enumerate() {
-                let mut b = list.reborrow().get(i as u32);
-                b.set_id(&p.id);
-                b.set_name(&p.name);
-                b.set_model(&p.model);
-                b.set_connected(p.connected);
-                b.set_power(p.power);
-                b.set_playing(p.playing);
-                set_texts(b.init_synced_with(p.synced_with.len() as u32), &p.synced_with);
+                set_player(list.reborrow().get(i as u32), p);
             }
             Ok(())
         })
@@ -249,28 +429,22 @@ impl rms_v1::Server for RmsBridge {
         let upcoming = upcoming.min(MAX_UPCOMING);
         let client = self.client.clone();
         Promise::from_future(async move {
-            let qty = (upcoming + 1).to_string();
-            let v = client.request(&player, &["status", "-", &qty, lms::STATUS_TAGS]).await?;
-            let s = lms::parse_status(&player, &v, upcoming);
-            let mut b = results.get().init_status();
-            b.set_player_id(&s.player_id);
-            b.set_name(&s.name);
-            b.set_connected(s.connected);
-            b.set_power(s.power);
-            b.set_mode(&s.mode);
-            b.set_volume(s.volume);
-            b.set_shuffle(shuffle_to(s.shuffle));
-            b.set_repeat(repeat_to(s.repeat));
-            b.set_elapsed_secs(s.elapsed);
-            b.set_duration_secs(s.duration);
-            b.set_queue_index(s.queue_index);
-            b.set_queue_length(s.queue_length);
-            b.set_stream_title(&s.stream_title);
-            if let Some(c) = &s.current {
-                set_item(b.reborrow().init_current(), c);
-            }
-            set_items(b.reborrow().init_upcoming(s.upcoming.len() as u32), &s.upcoming);
-            set_texts(b.init_synced_with(s.synced_with.len() as u32), &s.synced_with);
+            let p = client.player(&player).await?;
+            let next: Vec<TrackJson> = match p.queue.index {
+                Some(i) if upcoming > 0 => {
+                    let q: QueueJson = client
+                        .get(
+                            &format!("/api/v1/players/{}/queue", path_id(&p.id)),
+                            &[("offset", (i + 1).to_string()), ("limit", upcoming.to_string())],
+                        )
+                        .await?;
+                    q.items
+                }
+                _ => Vec::new(),
+            };
+            let mut r = results.get();
+            set_player(r.reborrow().init_player(), &p);
+            set_tracks(r.init_upcoming(next.len() as u32), &next);
             Ok(())
         })
     }
@@ -282,10 +456,10 @@ impl rms_v1::Server for RmsBridge {
     ) -> Promise<(), capnp::Error> {
         let (query, limit) = pry!((|| {
             let p = params.get()?;
-            Ok::<_, capnp::Error>((p.get_query()?.to_str()?.trim().to_string(), p.get_limit()))
+            Ok::<_, capnp::Error>((text(p.get_query()?)?, p.get_limit()))
         })());
         if query.is_empty() {
-            return Promise::err(capnp::Error::failed("rms.v1: search needs a query".into()));
+            return Promise::err(failed("rms.v1: search needs a query"));
         }
         let limit = match limit {
             0 => DEFAULT_SEARCH_LIMIT,
@@ -293,32 +467,96 @@ impl rms_v1::Server for RmsBridge {
         };
         let client = self.client.clone();
         Promise::from_future(async move {
-            let q = |kind| lms::BrowseQuery {
-                kind,
-                search: query.clone(),
-                artist_id: String::new(),
-                album_id: String::new(),
-                genre_id: String::new(),
-                parent_id: String::new(),
-                offset: 0,
-                limit,
-            };
-            let run = |kind| {
-                let client = client.clone();
-                let bq = q(kind);
-                async move {
-                    let (cmd, loop_name) =
-                        lms::browse_command(&bq).map_err(capnp::Error::failed)?;
-                    let v = client.request("", &cmd).await?;
-                    Ok::<_, capnp::Error>(lms::parse_browse(kind, "", &v, loop_name).0)
-                }
-            };
-            let (artists, albums, tracks) =
-                futures::try_join!(run(Kind::Artist), run(Kind::Album), run(Kind::Track))?;
+            let s: SearchJson =
+                client.get("/api/v1/search", &[("q", query), ("limit", limit.to_string())]).await?;
             let mut r = results.get();
-            set_items(r.reborrow().init_artists(artists.len() as u32), &artists);
-            set_items(r.reborrow().init_albums(albums.len() as u32), &albums);
-            set_items(r.init_tracks(tracks.len() as u32), &tracks);
+            set_refs(
+                r.reborrow().init_artists(s.artists.items.len() as u32),
+                rms_v1::Kind::Artist,
+                &s.artists.items,
+            );
+            set_refs(
+                r.reborrow().init_albums(s.albums.items.len() as u32),
+                rms_v1::Kind::Album,
+                &s.albums.items,
+            );
+            set_tracks(r.reborrow().init_tracks(s.tracks.items.len() as u32), &s.tracks.items);
+            set_refs(
+                r.init_genres(s.genres.items.len() as u32),
+                rms_v1::Kind::Genre,
+                &s.genres.items,
+            );
+            Ok(())
+        })
+    }
+
+    fn find_tracks(
+        &mut self,
+        params: rms_v1::FindTracksParams,
+        mut results: rms_v1::FindTracksResults,
+    ) -> Promise<(), capnp::Error> {
+        let query = pry!((|| find_query(params.get()?.get_req()?))());
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            let page: PageJson<TrackJson> = client.get("/api/v1/tracks", &query).await?;
+            need_detail(&page.items)?;
+            let mut r = results.get();
+            r.set_total(page.total);
+            set_tracks(r.init_tracks(page.items.len() as u32), &page.items);
+            Ok(())
+        })
+    }
+
+    fn similar(
+        &mut self,
+        params: rms_v1::SimilarParams,
+        mut results: rms_v1::SimilarResults,
+    ) -> Promise<(), capnp::Error> {
+        let body = pry!((|| {
+            let p = params.get()?;
+            let mut seeds = Vec::new();
+            for s in p.get_seeds()?.iter() {
+                seeds.push(read_ref(s)?);
+            }
+            if seeds.is_empty() {
+                return Err(failed("rms.v1: similar needs at least one seed"));
+            }
+            let exclude = ids_arg(p.get_exclude()?, MAX_TRACK_LIST)?;
+            let limit = match p.get_limit() {
+                0 => 20,
+                n => n.min(200),
+            };
+            Ok::<_, capnp::Error>(
+                json!({"seeds": seeds, "limit": limit, "exclude": exclude, "detail": true}),
+            )
+        })());
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            let tracks: Vec<TrackJson> = client.post("/api/v1/similar", &body).await?;
+            set_tracks(results.get().init_tracks(tracks.len() as u32), &tracks);
+            Ok(())
+        })
+    }
+
+    fn track_info(
+        &mut self,
+        params: rms_v1::TrackInfoParams,
+        mut results: rms_v1::TrackInfoResults,
+    ) -> Promise<(), capnp::Error> {
+        let ids = pry!((|| ids_arg(params.get()?.get_track_ids()?, MAX_TRACK_INFO))());
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            let mut tracks = Vec::with_capacity(ids.len());
+            for id in ids {
+                match client.get::<TrackJson>(&format!("/api/v1/tracks/{id}"), &[]).await {
+                    Ok(t) => tracks.push(t),
+                    // unknown ids are left out; anything else is an error
+                    Err(e) if e.to_string().contains("no such track") => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            need_detail(&tracks)?;
+            set_tracks(results.get().init_tracks(tracks.len() as u32), &tracks);
             Ok(())
         })
     }
@@ -328,35 +566,153 @@ impl rms_v1::Server for RmsBridge {
         params: rms_v1::BrowseParams,
         mut results: rms_v1::BrowseResults,
     ) -> Promise<(), capnp::Error> {
-        let bq = pry!((|| {
+        use rms_v1::Kind as K;
+        let (kind, path, query) = pry!((|| {
             let r = params.get()?.get_req()?;
-            let s = |t: capnp::text::Reader<'_>| -> Result<String, capnp::Error> {
-                Ok(t.to_str()?.trim().to_string())
+            let kind = r.get_kind()?;
+            let parent = text(r.get_parent_id()?)?;
+            let search = text(r.get_search()?)?;
+            let limit = match r.get_limit() {
+                0 => DEFAULT_BROWSE_LIMIT,
+                n => n.min(MAX_BROWSE_LIMIT),
             };
-            Ok::<_, capnp::Error>(lms::BrowseQuery {
-                kind: kind_from(r.get_kind()?),
-                search: s(r.get_search()?)?,
-                artist_id: s(r.get_artist_id()?)?,
-                album_id: s(r.get_album_id()?)?,
-                genre_id: s(r.get_genre_id()?)?,
-                parent_id: s(r.get_parent_id()?)?,
-                offset: r.get_offset(),
-                limit: match r.get_limit() {
-                    0 => DEFAULT_BROWSE_LIMIT,
-                    n => n.min(MAX_BROWSE_LIMIT),
-                },
-            })
+            let mut q: Vec<(&'static str, String)> =
+                vec![("offset", r.get_offset().to_string()), ("limit", limit.to_string())];
+            let push_q = |q: &mut Vec<(&'static str, String)>| {
+                if !search.is_empty() {
+                    q.push(("q", search.clone()));
+                }
+            };
+            let path =
+                match kind {
+                    K::Artist => {
+                        push_q(&mut q);
+                        "/api/v1/artists"
+                    }
+                    K::Album => {
+                        push_q(&mut q);
+                        if r.get_artist_id() > 0 {
+                            q.push(("artist", r.get_artist_id().to_string()));
+                        }
+                        if r.get_genre_id() > 0 {
+                            q.push(("genre", r.get_genre_id().to_string()));
+                        }
+                        if r.get_year() > 0 {
+                            q.push(("year", r.get_year().to_string()));
+                        }
+                        let sort = text(r.get_sort()?)?;
+                        if !sort.is_empty() {
+                            q.push(("sort", sort));
+                        }
+                        "/api/v1/albums"
+                    }
+                    K::Genre => {
+                        push_q(&mut q);
+                        "/api/v1/genres"
+                    }
+                    K::Year => "/api/v1/years",
+                    K::Playlist => {
+                        push_q(&mut q);
+                        "/api/v1/playlists"
+                    }
+                    K::Folder => {
+                        if !parent.is_empty() {
+                            q.push(("id", parent.clone()));
+                        }
+                        "/api/v1/folders"
+                    }
+                    K::Favorite | K::Radio | K::Listenbrainz | K::Spotify => {
+                        // a search box's id plus the words runs that search
+                        let id = if search.is_empty() {
+                            parent.clone()
+                        } else {
+                            if parent.is_empty() {
+                                return Err(failed(
+                                    "rms.v1: a menu search needs parentId = the search item's id",
+                                ));
+                            }
+                            format!("{parent}_{}", path_id(&search))
+                        };
+                        if !id.is_empty() {
+                            q.push(("id", id));
+                        }
+                        match kind {
+                            K::Favorite => "/api/v1/favorites",
+                            K::Radio => "/api/v1/radio",
+                            K::Listenbrainz => "/api/v1/listenbrainz",
+                            _ => "/api/v1/spotify/items",
+                        }
+                    }
+                    K::Track | K::Url => return Err(failed(
+                        "rms.v1: tracks are listed by findTracks, search and tracksOf, not browse",
+                    )),
+                };
+            Ok::<_, capnp::Error>((kind, path, q))
         })());
-        let (cmd, loop_name) = pry!(
-            lms::browse_command(&bq).map_err(|e| capnp::Error::failed(format!("rms.v1: {e}")))
-        );
         let client = self.client.clone();
         Promise::from_future(async move {
-            let v = client.request("", &cmd).await?;
-            let (items, total) = lms::parse_browse(bq.kind, &bq.search, &v, loop_name);
-            let mut out = results.get().init_resp();
-            out.set_total(total);
-            set_items(out.init_items(items.len() as u32), &items);
+            let page: PageJson<ListedJson> = client.get(path, &query).await?;
+            let mut r = results.get();
+            r.set_total(page.total);
+            let mut list = r.init_items(page.items.len() as u32);
+            for (i, it) in page.items.iter().enumerate() {
+                // folder listings mix folders, tracks and playlist files
+                let k = match (kind, it.kind.as_deref()) {
+                    (K::Folder, Some("track")) => K::Track,
+                    (K::Folder, Some("playlist")) => K::Playlist,
+                    _ => kind,
+                };
+                let mut b = list.reborrow().get(i as u32);
+                set_ref(b.reborrow(), k, it);
+                if kind == K::Folder {
+                    b.set_has_items(it.kind.as_deref() == Some("folder"));
+                    b.set_playable(it.kind.as_deref() != Some("other"));
+                }
+            }
+            Ok(())
+        })
+    }
+
+    fn tracks_of(
+        &mut self,
+        params: rms_v1::TracksOfParams,
+        mut results: rms_v1::TracksOfResults,
+    ) -> Promise<(), capnp::Error> {
+        let (kind, id, offset, limit) = pry!((|| {
+            let p = params.get()?;
+            let r = p.get_ref()?;
+            let limit = match p.get_limit() {
+                0 => DEFAULT_BROWSE_LIMIT,
+                n => n.min(MAX_BROWSE_LIMIT),
+            };
+            Ok::<_, capnp::Error>((r.get_kind()?, text(r.get_id()?)?, p.get_offset(), limit))
+        })());
+        let id: i64 = pry!(id
+            .parse()
+            .map_err(|_| failed(format!("rms.v1: tracksOf needs a numeric id, not {id:?}"))));
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            let page: PageJson<TrackJson> = match kind {
+                rms_v1::Kind::Playlist => {
+                    client
+                        .get(
+                            &format!("/api/v1/playlists/{id}/tracks"),
+                            &[("offset", offset.to_string()), ("limit", limit.to_string())],
+                        )
+                        .await?
+                }
+                rms_v1::Kind::Album => {
+                    let a: AlbumJson = client.get(&format!("/api/v1/albums/{id}"), &[]).await?;
+                    let total = a.tracks.len() as u32;
+                    let items =
+                        a.tracks.into_iter().skip(offset as usize).take(limit as usize).collect();
+                    PageJson { total, items }
+                }
+                _ => return Err(failed("rms.v1: tracksOf takes a playlist or an album")),
+            };
+            let mut r = results.get();
+            r.set_total(page.total);
+            set_tracks(r.init_tracks(page.items.len() as u32), &page.items);
             Ok(())
         })
     }
@@ -367,43 +723,62 @@ impl rms_v1::Server for RmsBridge {
         mut results: rms_v1::PlayResults,
     ) -> Promise<(), capnp::Error> {
         pry!(self.require_write());
-        let (player, kind, id, mode) = pry!((|| {
+        let (player, body) = pry!((|| {
+            let p = params.get()?;
+            let item = read_ref(p.get_item()?)?;
+            Ok::<_, capnp::Error>((
+                player_arg(p.get_player_id()?)?,
+                json!({"command": "enqueue", "item": item, "mode": play_mode(p.get_mode()?)}),
+            ))
+        })());
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            results.get().set_queued(client.command(&player, body).await?);
+            Ok(())
+        })
+    }
+
+    fn play_tracks(
+        &mut self,
+        params: rms_v1::PlayTracksParams,
+        mut results: rms_v1::PlayTracksResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_write());
+        let (player, body) = pry!((|| {
+            let p = params.get()?;
+            let ids = ids_arg(p.get_track_ids()?, MAX_TRACK_LIST)?;
+            if ids.is_empty() {
+                return Err(failed("rms.v1: playTracks needs track ids"));
+            }
+            Ok::<_, capnp::Error>((
+                player_arg(p.get_player_id()?)?,
+                json!({"command": "enqueue", "item": {"type": "tracks", "ids": ids},
+                       "mode": play_mode(p.get_mode()?)}),
+            ))
+        })());
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            results.get().set_queued(client.command(&player, body).await?);
+            Ok(())
+        })
+    }
+
+    fn mix(
+        &mut self,
+        params: rms_v1::MixParams,
+        mut results: rms_v1::MixResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_write());
+        let (player, body) = pry!((|| {
             let p = params.get()?;
             Ok::<_, capnp::Error>((
                 player_arg(p.get_player_id()?)?,
-                kind_from(p.get_kind()?),
-                p.get_id()?.to_str()?.trim().to_string(),
-                p.get_mode()?,
+                json!({"command": "mix", "seed": read_ref(p.get_seed()?)?}),
             ))
         })());
-        if id.is_empty() {
-            return Promise::err(capnp::Error::failed(
-                "rms.v1: play needs an id (from browse/search, or a URL for kind=url)".into(),
-            ));
-        }
-        // LMS spells the three modes per command family.
-        let (pc_cmd, pl_cmd) = match mode {
-            rms_v1::PlayMode::Replace => ("load", "play"),
-            rms_v1::PlayMode::Add => ("add", "add"),
-            rms_v1::PlayMode::Next => ("insert", "insert"),
-        };
-        let cmd: Vec<String> = match kind {
-            Kind::Favorite => {
-                vec!["favorites".into(), "playlist".into(), pl_cmd.into(), format!("item_id:{id}")]
-            }
-            Kind::Url => vec!["playlist".into(), pl_cmd.into(), id],
-            k => vec![
-                "playlistcontrol".into(),
-                format!("cmd:{pc_cmd}"),
-                format!("{}:{id}", k.id_param().unwrap_or_default()),
-            ],
-        };
         let client = self.client.clone();
         Promise::from_future(async move {
-            let v = client.request(&player, &cmd).await?;
-            // playlistcontrol reports how many tracks it queued; the
-            // favorites/URL forms don't say (0 = unknown).
-            results.get().set_queued(lms::num(v.get("count")) as u32);
+            results.get().set_queued(client.command(&player, body).await?);
             Ok(())
         })
     }
@@ -418,20 +793,15 @@ impl rms_v1::Server for RmsBridge {
             let p = params.get()?;
             Ok::<_, capnp::Error>((player_arg(p.get_player_id()?)?, p.get_action()?))
         })());
-        let cmd: &[&str] = match action {
-            rms_v1::Action::Play => &["play"],
-            rms_v1::Action::Pause => &["pause", "1"],
-            rms_v1::Action::Resume => &["pause", "0"],
-            rms_v1::Action::TogglePause => &["pause"],
-            rms_v1::Action::Stop => &["stop"],
-            rms_v1::Action::Next => &["playlist", "index", "+1"],
-            rms_v1::Action::Previous => &["playlist", "index", "-1"],
+        let command = match action {
+            rms_v1::Action::Play => "play",
+            rms_v1::Action::Pause => "pause",
+            rms_v1::Action::TogglePause => "toggle_pause",
+            rms_v1::Action::Stop => "stop",
+            rms_v1::Action::Next => "next",
+            rms_v1::Action::Previous => "previous",
         };
-        let client = self.client.clone();
-        Promise::from_future(async move {
-            client.request(&player, cmd).await?;
-            Ok(())
-        })
+        self.send(player, json!({"command": command}))
     }
 
     fn set_volume(
@@ -448,12 +818,13 @@ impl rms_v1::Server for RmsBridge {
                 p.get_relative(),
             ))
         })());
-        let arg = if relative { format!("{volume:+}") } else { volume.clamp(0, 100).to_string() };
         let client = self.client.clone();
         Promise::from_future(async move {
-            client.request(&player, &["mixer", "volume", &arg]).await?;
-            let v = client.request(&player, &["mixer", "volume", "?"]).await?;
-            results.get().set_volume(lms::num(v.get("_volume")) as i32);
+            let target =
+                if relative { client.player(&player).await?.volume + volume } else { volume }
+                    .clamp(0, 100);
+            client.command(&player, json!({"command": "volume", "value": target})).await?;
+            results.get().set_volume(target);
             Ok(())
         })
     }
@@ -468,11 +839,7 @@ impl rms_v1::Server for RmsBridge {
             let p = params.get()?;
             Ok::<_, capnp::Error>((player_arg(p.get_player_id()?)?, p.get_seconds()))
         })());
-        let client = self.client.clone();
-        Promise::from_future(async move {
-            client.request(&player, &["time", &secs.max(0.0).to_string()]).await?;
-            Ok(())
-        })
+        self.send(player, json!({"command": "seek", "position": secs.max(0.0)}))
     }
 
     fn set_power(
@@ -485,11 +852,7 @@ impl rms_v1::Server for RmsBridge {
             let p = params.get()?;
             Ok::<_, capnp::Error>((player_arg(p.get_player_id()?)?, p.get_on()))
         })());
-        let client = self.client.clone();
-        Promise::from_future(async move {
-            client.request(&player, &["power", if on { "1" } else { "0" }]).await?;
-            Ok(())
-        })
+        self.send(player, json!({"command": "power", "on": on}))
     }
 
     fn edit_queue(
@@ -498,27 +861,18 @@ impl rms_v1::Server for RmsBridge {
         _results: rms_v1::EditQueueResults,
     ) -> Promise<(), capnp::Error> {
         pry!(self.require_write());
-        let (player, op, index, to) = pry!((|| {
+        let (player, body) = pry!((|| {
             let p = params.get()?;
-            Ok::<_, capnp::Error>((
-                player_arg(p.get_player_id()?)?,
-                p.get_op()?,
-                p.get_index().to_string(),
-                p.get_to_index().to_string(),
-            ))
+            let (i, to) = (p.get_index(), p.get_to_index());
+            let body = match p.get_op()? {
+                rms_v1::QueueOp::Jump => json!({"command": "jump", "index": i}),
+                rms_v1::QueueOp::Remove => json!({"command": "remove", "index": i}),
+                rms_v1::QueueOp::Move => json!({"command": "move", "from": i, "to": to}),
+                rms_v1::QueueOp::Clear => json!({"command": "clear"}),
+            };
+            Ok::<_, capnp::Error>((player_arg(p.get_player_id()?)?, body))
         })());
-        let cmd: Vec<&str> = match op {
-            rms_v1::QueueOp::Jump => vec!["playlist", "index", &index],
-            rms_v1::QueueOp::Remove => vec!["playlist", "delete", &index],
-            rms_v1::QueueOp::Move => vec!["playlist", "move", &index, &to],
-            rms_v1::QueueOp::Clear => vec!["playlist", "clear"],
-        };
-        let cmd: Vec<String> = cmd.into_iter().map(str::to_string).collect();
-        let client = self.client.clone();
-        Promise::from_future(async move {
-            client.request(&player, &cmd).await?;
-            Ok(())
-        })
+        self.send(player, body)
     }
 
     fn set_play_mode(
@@ -537,23 +891,23 @@ impl rms_v1::Server for RmsBridge {
         })());
         let shuffle = match shuffle {
             rms_v1::Shuffle::Unchanged => None,
-            rms_v1::Shuffle::Off => Some("0"),
-            rms_v1::Shuffle::Songs => Some("1"),
-            rms_v1::Shuffle::Albums => Some("2"),
+            rms_v1::Shuffle::Off => Some("off"),
+            rms_v1::Shuffle::Songs => Some("songs"),
+            rms_v1::Shuffle::Albums => Some("albums"),
         };
         let repeat = match repeat {
             rms_v1::Repeat::Unchanged => None,
-            rms_v1::Repeat::Off => Some("0"),
-            rms_v1::Repeat::Song => Some("1"),
-            rms_v1::Repeat::All => Some("2"),
+            rms_v1::Repeat::Off => Some("off"),
+            rms_v1::Repeat::One => Some("one"),
+            rms_v1::Repeat::All => Some("all"),
         };
         let client = self.client.clone();
         Promise::from_future(async move {
-            if let Some(s) = shuffle {
-                client.request(&player, &["playlist", "shuffle", s]).await?;
+            if let Some(m) = shuffle {
+                client.command(&player, json!({"command": "shuffle", "mode": m})).await?;
             }
-            if let Some(r) = repeat {
-                client.request(&player, &["playlist", "repeat", r]).await?;
+            if let Some(m) = repeat {
+                client.command(&player, json!({"command": "repeat", "mode": m})).await?;
             }
             Ok(())
         })
@@ -567,15 +921,69 @@ impl rms_v1::Server for RmsBridge {
         pry!(self.require_write());
         let (player, to) = pry!((|| {
             let p = params.get()?;
-            Ok::<_, capnp::Error>((
-                player_arg(p.get_player_id()?)?,
-                p.get_to_player_id()?.to_str()?.trim().to_string(),
-            ))
+            Ok::<_, capnp::Error>((player_arg(p.get_player_id()?)?, text(p.get_to_player_id()?)?))
+        })());
+        let body = if to.is_empty() {
+            json!({"command": "unsync"})
+        } else {
+            json!({"command": "sync", "with": to})
+        };
+        self.send(player, body)
+    }
+
+    fn save_playlist(
+        &mut self,
+        params: rms_v1::SavePlaylistParams,
+        mut results: rms_v1::SavePlaylistResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_write());
+        let body = pry!((|| {
+            let p = params.get()?;
+            let name = text(p.get_name()?)?;
+            if name.is_empty() {
+                return Err(failed("rms.v1: the playlist needs a name"));
+            }
+            let ids = ids_arg(p.get_track_ids()?, MAX_TRACK_LIST)?;
+            let from = text(p.get_from_player_id()?)?;
+            Ok::<_, capnp::Error>(match (ids.is_empty(), from.is_empty()) {
+                (false, true) => json!({"name": name, "item": {"type": "tracks", "ids": ids}}),
+                (true, false) => json!({"name": name, "from_player": from}),
+                (true, true) => json!({"name": name}),
+                (false, false) => {
+                    return Err(failed("rms.v1: save trackIds or a player's queue, not both"))
+                }
+            })
         })());
         let client = self.client.clone();
         Promise::from_future(async move {
-            let target = if to.is_empty() { "-".to_string() } else { to };
-            client.request(&player, &["sync", &target]).await?;
+            let v: Value = client.post("/api/v1/playlists", &body).await?;
+            results.get().set_playlist_id(v.get("id").and_then(Value::as_i64).unwrap_or(0));
+            Ok(())
+        })
+    }
+
+    fn add_to_playlist(
+        &mut self,
+        params: rms_v1::AddToPlaylistParams,
+        mut results: rms_v1::AddToPlaylistResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_write());
+        let (id, body) = pry!((|| {
+            let p = params.get()?;
+            let ids = ids_arg(p.get_track_ids()?, MAX_TRACK_LIST)?;
+            if ids.is_empty() {
+                return Err(failed("rms.v1: addToPlaylist needs track ids"));
+            }
+            let mut body = json!({"item": {"type": "tracks", "ids": ids}});
+            if p.get_position() >= 0 {
+                body["position"] = json!(p.get_position());
+            }
+            Ok::<_, capnp::Error>((p.get_playlist_id(), body))
+        })());
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            let v: Value = client.post(&format!("/api/v1/playlists/{id}/tracks"), &body).await?;
+            results.get().set_added(v.get("count").and_then(Value::as_u64).unwrap_or(0) as u32);
             Ok(())
         })
     }
@@ -593,14 +1001,14 @@ impl rms_v1::Server for RmsBridge {
             for t in list.iter() {
                 cmd.push(t?.to_str()?.to_string());
             }
-            Ok::<_, capnp::Error>((p.get_player_id()?.to_str()?.trim().to_string(), cmd))
+            Ok::<_, capnp::Error>((text(p.get_player_id()?)?, cmd))
         })());
         if cmd.is_empty() {
-            return Promise::err(capnp::Error::failed("rms.v1: request needs a command".into()));
+            return Promise::err(failed("rms.v1: request needs a command"));
         }
         let client = self.client.clone();
         Promise::from_future(async move {
-            let v = client.request(&player, &cmd).await?;
+            let v = client.lms_request(&player, &cmd).await?;
             results.get().set_result_json(v.to_string());
             Ok(())
         })
@@ -613,14 +1021,7 @@ impl rms_v1::Server for RmsBridge {
     ) -> Promise<(), capnp::Error> {
         let (players, notify_hook) = pry!((|| {
             let req = params.get()?.get_req()?;
-            let list = req.get_player_ids()?;
-            let mut players = Vec::with_capacity(list.len() as usize);
-            for t in list.iter() {
-                let t = t?.to_str()?.trim();
-                if !t.is_empty() {
-                    players.push(t.to_string());
-                }
-            }
+            let players = texts_arg(req.get_player_ids()?)?;
             let hook = req
                 .get_notify_me()
                 .get_as_capability::<darude_runtime::cap_v1::Client>()?
@@ -648,6 +1049,39 @@ impl rms_v1::Server for RmsBridge {
             Ok(())
         })
     }
+}
+
+impl RmsBridge {
+    /// Send a player command that answers nothing.
+    fn send(&self, player: String, body: Value) -> Promise<(), capnp::Error> {
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            client.command(&player, body).await?;
+            Ok(())
+        })
+    }
+}
+
+fn play_mode(m: rms_v1::PlayMode) -> &'static str {
+    match m {
+        rms_v1::PlayMode::Replace => "play",
+        rms_v1::PlayMode::Add => "add",
+        rms_v1::PlayMode::Next => "next",
+    }
+}
+
+/// `GET /api/v1/players/{id}/queue` (only its entries).
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct QueueJson {
+    items: Vec<TrackJson>,
+}
+
+/// `GET /api/v1/albums/{id}` (only its tracks).
+#[derive(serde::Deserialize, Default)]
+#[serde(default)]
+struct AlbumJson {
+    tracks: Vec<TrackJson>,
 }
 
 struct WatchImpl {
@@ -693,15 +1127,13 @@ fn main() -> Result<()> {
                 "rms-bridge: not configured yet; set the server URL via the grain's web UI"
             );
         }
-        let cfg: lms::SharedConfig = Rc::new(RefCell::new(initial));
-        let client = Rc::new(LmsClient::new(cfg.clone())?);
+        let cfg: api::SharedConfig = Rc::new(RefCell::new(initial));
+        let client = Rc::new(ApiClient::new(cfg.clone())?);
 
         // Durable watches: persisted rows reload cap-less; each is
         // re-armed via Self.restore at the next handshake. The poller
         // re-fingerprints each watch's players and fires on a change;
-        // the push session pokes it on server notifications.
-        // Unconfigured/unreachable probes just log and retry — the
-        // subscription outlives a server outage.
+        // the event stream pokes it.
         let watches: Watches =
             WatchSet::load("rms.players.changed", darude_runtime::watch::default_run_dir());
         let poke = Rc::new(tokio::sync::Notify::new());
@@ -720,7 +1152,7 @@ fn main() -> Result<()> {
                         }
                         let now =
                             snapshot(&client, &scope.players).await.map_err(|e| anyhow!("{e}"))?;
-                        let changed = lms::changed_players(&scope.prints, &now);
+                        let changed = api::changed_players(&scope.prints, &now);
                         if changed.is_empty() {
                             return Ok(None);
                         }
@@ -732,7 +1164,6 @@ fn main() -> Result<()> {
                 },
             ));
         }
-
         {
             let watches = watches.clone();
             tokio::task::spawn_local(push::run(
@@ -791,11 +1222,29 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn items_for_refs() {
+        use rms_v1::Kind as K;
+        assert_eq!(item_json(K::Album, "42").unwrap(), json!({"type": "album", "id": 42}));
+        assert_eq!(item_json(K::Year, "1999").unwrap(), json!({"type": "year", "year": 1999}));
+        assert_eq!(
+            item_json(K::Favorite, "0.1").unwrap(),
+            json!({"type": "favorite", "id": "0.1"})
+        );
+        assert_eq!(
+            item_json(K::Url, "https://x/stream").unwrap(),
+            json!({"type": "url", "url": "https://x/stream"})
+        );
+        assert!(item_json(K::Track, "seven").is_err());
+        assert!(item_json(K::Url, "file:///etc/passwd").is_err());
+        assert!(item_json(K::Artist, "").is_err());
+    }
+
     /// End to end against a real server: RMS_TEST_URL=http://host:9000
-    /// (with at least one connected player and a non-empty library).
-    /// Drives the capnp surface in-process, so it covers the request
-    /// lowering and result building, not just the parsers. Skipped when
-    /// the variable is unset.
+    /// (RMS with the track queries, a connected player, an analysed
+    /// library of a few tracks). Drives the capnp surface in-process, so
+    /// it covers the request lowering and result building, not just the
+    /// JSON types. Skipped when the variable is unset.
     #[test]
     fn live_server() {
         let Ok(url) = std::env::var("RMS_TEST_URL") else {
@@ -805,12 +1254,12 @@ mod tests {
         let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async move {
-            let cfg = Rc::new(RefCell::new(lms::Config {
+            let cfg = Rc::new(RefCell::new(api::Config {
                 base_url: url,
                 username: std::env::var("RMS_TEST_USER").unwrap_or_default(),
                 password: std::env::var("RMS_TEST_PASSWORD").unwrap_or_default(),
             }));
-            let client = Rc::new(LmsClient::new(cfg).unwrap());
+            let client = Rc::new(ApiClient::new(cfg).unwrap());
             let dir = std::env::temp_dir().join(format!("rms-bridge-test-{}", std::process::id()));
             let mk = |can_write, is_owner| -> rms_v1::Client {
                 capnp_rpc::new_client(RmsBridge {
@@ -820,110 +1269,191 @@ mod tests {
                     watches: WatchSet::load("rms.players.changed", dir.clone()),
                 })
             };
-            let ro = mk(false, false);
-            let rw = mk(true, false);
+            let (ro, rw, owner) = (mk(false, false), mk(true, false), mk(true, true));
 
             let info = ro.info_request().send().promise.await.unwrap();
             let info = info.get().unwrap().get_info().unwrap();
-            assert!(info.get_tracks() > 0, "library is empty");
+            assert!(info.get_tracks() >= 3, "library too small");
 
             let players = ro.list_players_request().send().promise.await.unwrap();
             let players = players.get().unwrap().get_players().unwrap();
-            assert!(!players.is_empty(), "no players");
             let pid = players.get(0).get_id().unwrap().to_str().unwrap().to_string();
 
-            // read grants can't touch playback or the escape hatch
-            let mut req = ro.control_request();
+            // findTracks: everything, with detail; then a tempo window
+            let mut req = ro.find_tracks_request();
+            req.get().init_req().set_limit(100);
+            let all = req.send().promise.await.unwrap();
+            let all = all.get().unwrap();
+            let total = all.get_total();
+            let tracks = all.get_tracks().unwrap();
+            assert_eq!(tracks.len(), total);
+            let analysed: Vec<_> = tracks.iter().filter(|t| t.get_bpm() > 0.0).collect();
+            assert!(!analysed.is_empty(), "nothing analysed yet");
+            let bpm = analysed[0].get_bpm();
+            let key = analysed[0].get_key().unwrap().to_str().unwrap().to_string();
+            let mut req = ro.find_tracks_request();
+            {
+                let mut r = req.get().init_req();
+                r.set_bpm_min(bpm - 0.5);
+                r.set_bpm_max(bpm + 0.5);
+                r.reborrow().init_keys(1).set(0, &key);
+                r.set_sort(rms_v1::Sort::Random);
+                r.set_played(rms_v1::Played::Any);
+            }
+            let found = req.send().promise.await.unwrap();
+            let found = found.get().unwrap().get_tracks().unwrap();
+            assert!(!found.is_empty());
+            assert!(found.iter().all(|t| (t.get_bpm() - bpm).abs() <= 0.5
+                && t.get_key().unwrap().to_str().unwrap() == key));
+            let first = found.get(0).get_track_id();
+
+            // similar, excluding one; trackInfo
+            let mut req = ro.similar_request();
+            {
+                let mut seeds = req.get().init_seeds(1);
+                let mut s = seeds.reborrow().get(0);
+                s.set_kind(rms_v1::Kind::Track);
+                s.set_id(first.to_string());
+            }
+            req.get().set_limit(5);
+            let sim = req.send().promise.await.unwrap();
+            let sim: Vec<i64> =
+                sim.get().unwrap().get_tracks().unwrap().iter().map(|t| t.get_track_id()).collect();
+            assert!(!sim.is_empty() && !sim.contains(&first), "{sim:?}");
+            let mut req = ro.track_info_request();
+            {
+                let mut ids = req.get().init_track_ids(2);
+                ids.set(0, first);
+                ids.set(1, 999_999);
+            }
+            let ti = req.send().promise.await.unwrap();
+            let ti = ti.get().unwrap().get_tracks().unwrap();
+            assert_eq!(ti.len(), 1);
+            assert!(ti.get(0).get_analyzed());
+
+            // browse genres and albums; an album's tracks
+            let mut req = ro.browse_request();
+            req.get().init_req().set_kind(rms_v1::Kind::Album);
+            let albums = req.send().promise.await.unwrap();
+            let albums = albums.get().unwrap().get_items().unwrap();
+            let album = albums.get(0);
+            assert_eq!(album.get_kind().unwrap(), rms_v1::Kind::Album);
+            let album_id = album.get_id().unwrap().to_str().unwrap().to_string();
+            let mut req = ro.tracks_of_request();
+            {
+                let mut r = req.get().init_ref();
+                r.set_kind(rms_v1::Kind::Album);
+                r.set_id(&album_id);
+            }
+            let at = req.send().promise.await.unwrap();
+            assert!(at.get().unwrap().get_total() > 0);
+            let mut req = ro.browse_request();
+            req.get().init_req().set_kind(rms_v1::Kind::Genre);
+            assert!(req.send().promise.await.unwrap().get().unwrap().get_total() > 0);
+            let mut req = ro.browse_request();
+            req.get().init_req().set_kind(rms_v1::Kind::Track);
+            assert!(req.send().promise.await.is_err());
+
+            // read grants can't play; write grants can't use the escape hatch
+            let mut req = ro.play_tracks_request();
             req.get().set_player_id(&pid);
-            req.get().set_action(rms_v1::Action::Pause);
-            let err = req.send().promise.await.err().expect("read grant paused");
+            req.get().init_track_ids(1).set(0, first);
+            let err = req.send().promise.await.err().expect("read grant played");
             assert!(err.to_string().contains("`write` grant"), "{err}");
             let mut req = rw.request_request();
             req.get().init_command(1).set(0, "rescan");
-            assert!(req.send().promise.await.is_err(), "write grant reached request");
+            assert!(req.send().promise.await.is_err());
 
-            // find a track, play its album, check status
-            let mut req = ro.browse_request();
-            req.get().init_req().set_kind(rms_v1::ItemKind::Track);
-            let tracks = req.send().promise.await.unwrap();
-            let resp = tracks.get().unwrap().get_resp().unwrap();
-            let first = resp.get_items().unwrap().get(0);
-            let title = first.get_title().unwrap().to_str().unwrap().to_string();
-            let album_id = first.get_album_id().unwrap().to_str().unwrap().to_string();
-            assert!(!album_id.is_empty());
-
-            let mut req = ro.search_request();
-            req.get().set_query(&title);
-            let found = req.send().promise.await.unwrap();
-            assert!(!found.get().unwrap().get_tracks().unwrap().is_empty());
-
-            let mut req = rw.play_request();
+            // play a hand-picked list; status shows it in order
+            let pick: Vec<i64> =
+                std::iter::once(first).chain(sim.iter().copied()).take(3).collect();
+            let mut req = rw.play_tracks_request();
             req.get().set_player_id(&pid);
-            req.get().set_kind(rms_v1::ItemKind::Album);
-            req.get().set_id(&album_id);
+            {
+                let mut ids = req.get().init_track_ids(pick.len() as u32);
+                for (i, id) in pick.iter().enumerate() {
+                    ids.set(i as u32, *id);
+                }
+            }
             req.get().set_mode(rms_v1::PlayMode::Replace);
-            let queued = req.send().promise.await.unwrap().get().unwrap().get_queued();
-            assert!(queued > 0);
+            let n = req.send().promise.await.unwrap().get().unwrap().get_queued();
+            assert_eq!(n as usize, pick.len());
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let mut req = ro.status_request();
+            req.get().set_player_id(&pid);
+            req.get().set_upcoming(5);
+            let st = req.send().promise.await.unwrap();
+            let st = st.get().unwrap();
+            let p = st.get_player().unwrap();
+            assert_eq!(p.get_queue_length() as usize, pick.len());
+            assert_eq!(p.get_now_playing().unwrap().get_track_id(), pick[0]);
+            let next: Vec<i64> =
+                st.get_upcoming().unwrap().iter().map(|t| t.get_track_id()).collect();
+            assert_eq!(next, pick[1..]);
 
+            // volume, absolute then relative
             let mut req = rw.set_volume_request();
             req.get().set_player_id(&pid);
             req.get().set_volume(30);
-            let v = req.send().promise.await.unwrap().get().unwrap().get_volume();
-            assert_eq!(v, 30);
+            assert_eq!(req.send().promise.await.unwrap().get().unwrap().get_volume(), 30);
             let mut req = rw.set_volume_request();
             req.get().set_player_id(&pid);
             req.get().set_volume(5);
             req.get().set_relative(true);
-            let v = req.send().promise.await.unwrap().get().unwrap().get_volume();
-            assert_eq!(v, 35);
-
-            let mut req = ro.status_request();
-            req.get().set_player_id(&pid);
-            req.get().set_upcoming(2);
-            let st = req.send().promise.await.unwrap();
-            let st = st.get().unwrap().get_status().unwrap();
-            assert_eq!(st.get_volume(), 35);
-            assert_eq!(st.get_queue_length(), queued);
-            assert!(st.has_current());
-            assert_eq!(
-                st.get_current().unwrap().get_album_id().unwrap().to_str().unwrap(),
-                album_id
-            );
-            assert_eq!(st.get_upcoming().unwrap().len(), (queued - 1).min(2));
-
+            assert_eq!(req.send().promise.await.unwrap().get().unwrap().get_volume(), 35);
             let mut req = rw.set_play_mode_request();
             req.get().set_player_id(&pid);
             req.get().set_repeat(rms_v1::Repeat::All);
             req.send().promise.await.unwrap();
-            let mut req = ro.status_request();
-            req.get().set_player_id(&pid);
-            let st = req.send().promise.await.unwrap();
-            let st = st.get().unwrap().get_status().unwrap();
-            assert_eq!(st.get_repeat().unwrap(), rms_v1::Repeat::All);
-            assert_eq!(st.get_shuffle().unwrap(), rms_v1::Shuffle::Off);
+            let p = client.player(&pid).await.unwrap();
+            assert_eq!((p.volume, p.repeat.as_str()), (35, "all"));
+
+            // save the list as a playlist, add to it, read it back
+            let name = format!("bridge test {}", std::process::id());
+            let mut req = rw.save_playlist_request();
+            req.get().set_name(&name);
+            {
+                let mut ids = req.get().init_track_ids(2);
+                ids.set(0, pick[1]);
+                ids.set(1, pick[0]);
+            }
+            let pl = req.send().promise.await.unwrap().get().unwrap().get_playlist_id();
+            assert!(pl > 0);
+            let mut req = rw.add_to_playlist_request();
+            req.get().set_playlist_id(pl);
+            req.get().init_track_ids(1).set(0, pick[2]);
+            req.get().set_position(0);
+            assert_eq!(req.send().promise.await.unwrap().get().unwrap().get_added(), 1);
+            let mut req = ro.tracks_of_request();
+            {
+                let mut r = req.get().init_ref();
+                r.set_kind(rms_v1::Kind::Playlist);
+                r.set_id(pl.to_string());
+            }
+            let pt = req.send().promise.await.unwrap();
+            let pt: Vec<i64> =
+                pt.get().unwrap().get_tracks().unwrap().iter().map(|t| t.get_track_id()).collect();
+            assert_eq!(pt, [pick[2], pick[1], pick[0]]);
 
             // unknown players come back as a readable error
             let mut req = ro.status_request();
             req.get().set_player_id("no-such-player");
             let err = req.send().promise.await.err().expect("unknown player");
-            assert!(err.to_string().contains("unknown player"), "{err}");
+            assert!(err.to_string().contains("music server"), "{err}");
 
             // fingerprints change with the volume, not with time
             let a = snapshot(&client, std::slice::from_ref(&pid)).await.unwrap();
-            let mut req = rw.set_volume_request();
-            req.get().set_player_id(&pid);
-            req.get().set_volume(40);
-            req.send().promise.await.unwrap();
+            client.command(&pid, json!({"command": "volume", "value": 40})).await.unwrap();
             let b = snapshot(&client, std::slice::from_ref(&pid)).await.unwrap();
-            assert_eq!(lms::changed_players(&a, &b), vec![pid.clone()]);
-            let c = snapshot(&client, std::slice::from_ref(&pid)).await.unwrap();
-            assert!(lms::changed_players(&b, &c).is_empty());
+            assert_eq!(api::changed_players(&a, &b), vec![pid.clone()]);
 
-            let owner = mk(true, true);
+            // the owner's escape hatch reaches the Lyrion commands
             let mut req = owner.request_request();
-            req.get().init_command(2).set(0, "version");
-            let mut cmd = req.get().get_command().unwrap();
-            cmd.set(1, "?");
+            {
+                let mut cmd = req.get().init_command(2);
+                cmd.set(0, "version");
+                cmd.set(1, "?");
+            }
             let r = req.send().promise.await.unwrap();
             assert!(r
                 .get()

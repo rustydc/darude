@@ -22,7 +22,7 @@ use hyper::service::service_fn;
 use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 
-use crate::lms::{self, Config, LmsClient, SharedConfig};
+use crate::api::{self, ApiClient, Config, SharedConfig};
 
 const URL_FILE: &str = "rms_base_url";
 const USER_FILE: &str = "rms_username";
@@ -58,7 +58,7 @@ pub fn seed_from_init(state_dir: &Path) {
             .filter(|s| !s.is_empty())
             .map(str::to_string)
     };
-    if let Some(url) = get("baseUrl").and_then(|u| lms::normalize_base_url(&u).ok()) {
+    if let Some(url) = get("baseUrl").and_then(|u| api::normalize_base_url(&u).ok()) {
         let _ = std::fs::write(state_dir.join(URL_FILE), &url);
     }
     if let Some(user) = get("username") {
@@ -115,8 +115,8 @@ fn page(cfg: &Config) -> String {
 <body>
   <h1>Music server connection</h1>
   {status}
-  <p class="muted">Point this at an RMS or Lyrion Music Server (the address
-  you open its web UI at, usually port 9000). The credentials live only in
+  <p class="muted">Point this at your RMS server (the address you open its
+  web UI at, usually port 9000). The credentials live only in
   this grain's private state; other grains reach the server only through
   this grain's <code>rms.v1</code> capability — every call is audited, and
   a <code>read</code> grant can see what's playing but not change it.</p>
@@ -199,7 +199,7 @@ fn persist(state_dir: &Path, name: &str, value: &str) -> std::io::Result<()> {
 
 async fn handle(
     cfg: SharedConfig,
-    client: Rc<LmsClient>,
+    client: Rc<ApiClient>,
     state_dir: PathBuf,
     req: Request<Incoming>,
 ) -> Result<Response<Full<Bytes>>, std::convert::Infallible> {
@@ -243,7 +243,7 @@ async fn handle(
             return Ok(resp(StatusCode::BAD_REQUEST, "bad json"));
         };
         let get = |k: &str| v.get(k).and_then(|x| x.as_str()).unwrap_or("").trim().to_string();
-        let base_url = match lms::normalize_base_url(&get("baseUrl")) {
+        let base_url = match api::normalize_base_url(&get("baseUrl")) {
             Ok(u) => u,
             Err(e) => return Ok(resp(StatusCode::BAD_REQUEST, &e)),
         };
@@ -278,14 +278,12 @@ async fn handle(
     if method == Method::POST && path == "/api/test" {
         // Reveals only reachability + server metadata, using the stored
         // credentials — never the password.
-        return Ok(match client.request("", &["serverstatus", "0", "0"]).await {
+        return Ok(match client.get::<api::ServerJson>("/api/v1/server", &[]).await {
             Ok(v) => resp(
                 StatusCode::OK,
                 &format!(
-                    "Connected: server version {}, {} players, {} tracks",
-                    lms::text(v.get("version")),
-                    lms::num(v.get("player count")),
-                    lms::num(v.get("info total songs")),
+                    "Connected: \"{}\", RMS {}, {} tracks",
+                    v.name, v.version, v.library.tracks
                 ),
             ),
             Err(e) => resp(StatusCode::BAD_GATEWAY, &format!("Connection failed: {e}")),
@@ -300,7 +298,7 @@ async fn handle(
 pub async fn serve(
     socket_path: String,
     cfg: SharedConfig,
-    client: Rc<LmsClient>,
+    client: Rc<ApiClient>,
     state_dir: PathBuf,
 ) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&socket_path);

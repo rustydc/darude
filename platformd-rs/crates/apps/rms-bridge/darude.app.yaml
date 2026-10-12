@@ -3,22 +3,22 @@ name: Music Server
 version: 0.1.0
 rights: [read, write]
 
-# Bridge to a REMOTE RMS (Rusty Music Server) or Lyrion Music Server —
-# the whole-house audio the user already runs. The music server itself
-# doesn't run here: it lives next to the library and the Squeezebox /
-# squeezelite / WiiM players it finds by UDP broadcast, which is
-# exactly the ambient LAN authority the sandbox exists to deny. This
-# grain is the trust terminus for reaching it (the home-assistant
-# shape): the server URL and optional username/password are entered via
-# the grain's own web UI, live only in this grain's private state, and
-# all traffic rides the per-grain egress proxy, which writes a
-# `net.egress` audit row per connection.
+# Bridge to a REMOTE RMS (Rusty Music Server) — the whole-house audio
+# the user already runs. The music server itself doesn't run here: it
+# lives next to the library and the Squeezebox / squeezelite / WiiM /
+# Chromecast / AirPlay players it finds on the LAN, which is exactly the
+# ambient LAN authority the sandbox exists to deny. This grain is the
+# trust terminus for reaching it (the home-assistant shape): the server
+# URL and optional username/password are entered via the grain's own
+# web UI, live only in this grain's private state, and all traffic rides
+# the per-grain egress proxy, which writes a `net.egress` audit row per
+# connection. Needs an RMS with the native API's track queries.
 #
 # One grain = one music server. Rights (enforced in the bridge):
-#   read  — list players, read what's playing, search and browse the
-#           library and favorites.
-#   write — also control playback: play/queue music, pause/skip, volume,
-#           power, shuffle/repeat, sync players.
+#   read  — list players and what they play; search, browse and query
+#           the library (tempo, key, genre, history, similar songs).
+#   write — also play music and mixes, control playback, volume, power,
+#           shuffle/repeat, the queue and sync, and save playlists.
 #   owner — also the raw-command escape hatch (`request`), which reaches
 #           server prefs, rescans and restarts.
 # So "tell me what's playing in the kitchen" can be a read grant that

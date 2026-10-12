@@ -1,70 +1,80 @@
-// Cometd push: wake the watch poller when the server says something
+// Event-stream push: wake the watch poller when the server says a player
 // changed.
 //
-// While any watch exists, hold a Bayeux long-polling session on the
-// server's /cometd (the transport Squeezer and Material use: same port,
-// same Basic auth and same egress capability as JSON-RPC) with a plain
-// notification subscription to the verbs that move a fingerprint. Each
-// notification just pokes the poller, which re-fingerprints the watched
-// players: the poll stays the source of truth, push only cuts latency
-// from the steady interval to about a second. (The ha-bridge split.)
+// While any watch exists, hold the server's Server-Sent Events stream
+// (GET /api/v1/events: same port, Basic auth and egress cap as every
+// other call). RMS sends a `snapshot` first, then a `player` event with
+// the complete player whenever anything about it changes (never for the
+// position ticking along), `player_removed` when one is forgotten, and a
+// keep-alive comment every 15 s. Each player event just pokes the
+// poller, which re-fingerprints the watched players: the poll stays the
+// source of truth, push only cuts latency from the steady interval to
+// about a second. (The ha-bridge split.)
 //
-// A notification sent while the session is down is lost, so every
-// (re)subscribe pokes once to catch up. Long-polling rather than
-// streaming: each poll returns within LONG_POLL, far inside the egress
-// proxy's idle cutoff, and reconnecting is the normal path rather than
-// a special case.
+// The stream's own first `snapshot` is the catch-up after a reconnect —
+// anything that changed while it was down gets compared then. Silence
+// longer than STALL (the server keeps-alive every 15 s) means a dead
+// connection: drop it and reconnect.
 
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
+
+use tokio::sync::Notify;
 use tokio::time::Instant;
 
-use serde_json::{json, Value};
-use tokio::sync::Notify;
+use crate::api::{ApiClient, Config, SharedConfig};
 
-use crate::lms::{Config, LmsClient, SharedConfig};
-
-/// Notification verbs that can change a player fingerprint: playlist
-/// (play/pause/stop/newsong/jump/queue edits/shuffle/repeat), mixer
-/// (volume, muting), power, client (connect/disconnect/forget), sync,
-/// name. Elapsed time never produces a notification.
-const VERBS: &[&str] = &["playlist", "mixer", "power", "client", "sync", "name"];
-/// How long the server may hold a long-poll (its own default too).
-const LONG_POLL: Duration = Duration::from_secs(60);
 /// Pokes closer together than this coalesce into one trailing poke, so a
 /// volume-slider drag costs a probe round a second, not one per step.
 const POKE_THROTTLE: Duration = Duration::from_secs(1);
+/// No bytes for this long (three missed keep-alives): the stream is dead.
+const STALL: Duration = Duration::from_secs(45);
 /// How often to re-check whether a session is wanted (watches exist,
-/// server configured).
+/// server configured) and whether the config changed under it.
 const IDLE_CHECK: Duration = Duration::from_secs(3);
 const BACKOFF_MIN: Duration = Duration::from_secs(2);
-const BACKOFF_MAX: Duration = Duration::from_secs(60);
+const BACKOFF_MAX: Duration = Duration::from_secs(30);
 
-/// What one `/meta/connect` reply means for the session.
-#[derive(Debug, PartialEq)]
-pub enum Reply {
-    /// Healthy; this many notifications arrived.
-    Events(usize),
-    /// The server forgot us (restart, or the client expired):
-    /// handshake again.
-    Rehandshake,
+/// Incremental Server-Sent Events parser: feed it bytes, get back the
+/// names of the events completed so far (comments and data ignored —
+/// the bridge only needs to know *that* something happened).
+#[derive(Default)]
+pub struct SseParser {
+    buf: String,
 }
 
-/// Classify a long-poll reply. Notifications arrive on our own response
-/// channel, `/<clientId>/notify`.
-pub fn classify(reply: &[Value], channel: &str) -> Reply {
-    let mut events = 0;
-    for m in reply {
-        if m.get("channel").and_then(Value::as_str) == Some(channel) {
-            events += 1;
-        } else if m.get("successful") == Some(&json!(false))
-            || m.pointer("/advice/reconnect").and_then(Value::as_str) == Some("handshake")
-        {
-            return Reply::Rehandshake;
+impl SseParser {
+    pub fn feed(&mut self, chunk: &[u8]) -> Vec<String> {
+        self.buf.push_str(&String::from_utf8_lossy(chunk));
+        // normalize line endings so events split on one blank-line form
+        if self.buf.contains('\r') {
+            self.buf = self.buf.replace("\r\n", "\n").replace('\r', "\n");
         }
+        let mut out = Vec::new();
+        while let Some(end) = self.buf.find("\n\n") {
+            let block: String = self.buf.drain(..end + 2).collect();
+            let mut name: Option<String> = None;
+            let mut has_data = false;
+            for line in block.lines() {
+                if let Some(v) = line.strip_prefix("event:") {
+                    name = Some(v.trim().to_string());
+                } else if line.starts_with("data:") {
+                    has_data = true;
+                }
+            }
+            // a block of only comments (keep-alives) is no event
+            if name.is_some() || has_data {
+                out.push(name.unwrap_or_else(|| "message".into()));
+            }
+        }
+        out
     }
-    Reply::Events(events)
+}
+
+/// Events that can change a player fingerprint.
+fn pokes(event: &str) -> bool {
+    matches!(event, "snapshot" | "player" | "player_removed")
 }
 
 /// Pokes at most once per POKE_THROTTLE, with a trailing poke for
@@ -105,14 +115,10 @@ impl Throttle {
     }
 }
 
-fn same_server(a: &Config, b: &Config) -> bool {
-    a.base_url == b.base_url && a.username == b.username && a.password == b.password
-}
-
-/// Run forever: hold a push session whenever `wanted()` (some watch
+/// Run forever: hold the event stream whenever `wanted()` (some watch
 /// exists) and the server is configured; back off on failures.
 pub async fn run(
-    client: Rc<LmsClient>,
+    client: Rc<ApiClient>,
     cfg: SharedConfig,
     wanted: impl Fn() -> bool,
     poke: Rc<Notify>,
@@ -127,7 +133,7 @@ pub async fn run(
         match session(&client, &cfg, &wanted, &throttle).await {
             Ok(()) => backoff = BACKOFF_MIN,
             Err(e) => {
-                tracing::warn!("rms-bridge: push session: {e}; retrying in {backoff:?}");
+                tracing::warn!("rms-bridge: event stream: {e}; retrying in {backoff:?}");
                 tokio::time::sleep(backoff).await;
                 backoff = (backoff * 2).min(BACKOFF_MAX);
             }
@@ -135,69 +141,49 @@ pub async fn run(
     }
 }
 
-/// One Bayeux session, from handshake until it is no longer wanted, the
-/// config changes, or the server asks for a new handshake (Ok), or a
-/// transport error (Err).
+/// One stream, from connect until it is no longer wanted or the config
+/// changes (Ok), or it fails or stalls (Err).
 async fn session(
-    client: &LmsClient,
+    client: &ApiClient,
     cfg: &SharedConfig,
     wanted: &impl Fn() -> bool,
     throttle: &Throttle,
 ) -> Result<(), String> {
-    let started_with = cfg.borrow().clone();
-    let quick = Duration::from_secs(20);
-    let hs = client
-        .cometd(
-            &json!([{"channel": "/meta/handshake", "version": "1.0",
-                     "supportedConnectionTypes": ["long-polling"]}]),
-            quick,
-        )
-        .await?;
-    let id = hs
-        .iter()
-        .find(|m| m.get("channel").and_then(Value::as_str) == Some("/meta/handshake"))
-        .filter(|m| m.get("successful") == Some(&json!(true)))
-        .and_then(|m| m.get("clientId").and_then(Value::as_str))
-        .ok_or("handshake refused")?
-        .to_string();
-    let channel = format!("/{id}/notify");
-    let connect = |timeout_ms: u64| {
-        json!({"channel": "/meta/connect", "clientId": id,
-               "connectionType": "long-polling", "advice": {"timeout": timeout_ms}})
-    };
-    // Subscribe, with a zero-timeout connect so the reply is immediate.
-    let sub = client
-        .cometd(
-            &json!([connect(0), {"channel": "/slim/subscribe", "clientId": id, "id": 1,
-                                 "data": {"request": ["", VERBS], "response": channel}}]),
-            quick,
-        )
-        .await?;
-    if !sub.iter().any(|m| {
-        m.get("channel").and_then(Value::as_str) == Some("/slim/subscribe")
-            && m.get("successful") == Some(&json!(true))
-    }) {
-        return Err("subscribe refused".into());
+    let started_with: Config = cfg.borrow().clone();
+    let mut resp = client
+        .builder(reqwest::Method::GET, "/api/v1/events")
+        .map_err(|e| e.to_string())?
+        .header("accept", "text/event-stream")
+        .send()
+        .await
+        .map_err(|e| e.to_string())?;
+    if !resp.status().is_success() {
+        return Err(match resp.status().as_u16() {
+            401 => "the server refused the credentials".into(),
+            404 => "the server has no event stream (it needs a newer RMS)".into(),
+            s => format!("HTTP {s}"),
+        });
     }
-    tracing::info!("rms-bridge: push session up");
-    // Anything that changed while we weren't listening.
-    throttle.fire();
+    tracing::info!("rms-bridge: event stream up");
+    let mut parser = SseParser::default();
+    let mut last_bytes = Instant::now();
     loop {
-        if !wanted() || !same_server(&started_with, &cfg.borrow()) {
-            let _ = client
-                .cometd(&json!([{"channel": "/meta/disconnect", "clientId": id}]), quick)
-                .await;
+        if !wanted() || *cfg.borrow() != started_with {
             return Ok(());
         }
-        let reply = client
-            .cometd(&json!([connect(LONG_POLL.as_millis() as u64)]), LONG_POLL + quick)
-            .await?;
-        match classify(&reply, &channel) {
-            Reply::Events(0) => {}
-            Reply::Events(_) => throttle.fire(),
-            Reply::Rehandshake => {
-                tracing::info!("rms-bridge: push session expired; re-handshaking");
-                return Ok(());
+        match tokio::time::timeout(IDLE_CHECK, resp.chunk()).await {
+            Err(_) => {
+                if last_bytes.elapsed() > STALL {
+                    return Err("stalled (no keep-alive)".into());
+                }
+            }
+            Ok(Err(e)) => return Err(e.to_string()),
+            Ok(Ok(None)) => return Err("closed by the server".into()),
+            Ok(Ok(Some(bytes))) => {
+                last_bytes = Instant::now();
+                if parser.feed(&bytes).iter().any(|e| pokes(e)) {
+                    throttle.fire();
+                }
             }
         }
     }
@@ -207,23 +193,20 @@ async fn session(
 mod tests {
     use super::*;
 
-    // Replies captured from RMS.
     #[test]
-    fn classify_replies() {
-        let ch = "/14c889f9/notify";
-        let quiet = json!([{"id": "", "channel": "/meta/connect", "clientId": "14c889f9",
-                            "successful": true, "advice": {"interval": 0}}]);
-        assert_eq!(classify(quiet.as_array().unwrap(), ch), Reply::Events(0));
-        let ev = json!([
-            {"id": "", "channel": "/meta/connect", "clientId": "14c889f9", "successful": true},
-            {"channel": "/14c889f9/notify", "id": 1, "data": ["mixer", "volume", "33"]},
-            {"channel": "/14c889f9/notify", "id": 1, "data": ["playlist", "newsong", "x", "0"]}
-        ]);
-        assert_eq!(classify(ev.as_array().unwrap(), ch), Reply::Events(2));
-        let gone = json!([{"id": "", "channel": "/meta/connect", "clientId": null,
-                           "successful": false, "error": "invalid clientId",
-                           "advice": {"reconnect": "handshake", "interval": 0}}]);
-        assert_eq!(classify(gone.as_array().unwrap(), ch), Reply::Rehandshake);
+    fn sse_events() {
+        let mut p = SseParser::default();
+        // a snapshot split across chunks, then a keep-alive, then two events
+        assert!(p.feed(b"event: snapshot\ndata: {\"server\":").is_empty());
+        assert_eq!(p.feed(b"{}}\n\n"), ["snapshot"]);
+        assert!(p.feed(b":\n\n").is_empty());
+        assert_eq!(
+            p.feed(b"event: player\ndata: {}\n\nevent: server\r\ndata: {}\r\n\r\n"),
+            ["player", "server"]
+        );
+        assert_eq!(p.feed(b"data: x\n\n"), ["message"]);
+        assert!(pokes("player") && pokes("snapshot") && pokes("player_removed"));
+        assert!(!pokes("server"));
     }
 
     #[test]
@@ -266,8 +249,9 @@ mod live {
     use super::*;
     use std::cell::RefCell;
 
-    /// Against a real server (RMS_TEST_URL, with a connected player): a
-    /// volume change pokes within a couple of seconds. Skipped when unset.
+    /// Against a real server (RMS_TEST_URL, with a connected player): the
+    /// stream's snapshot pokes, then a volume change pokes within a couple
+    /// of seconds. Skipped when unset.
     #[test]
     fn live_push() {
         let Ok(url) = std::env::var("RMS_TEST_URL") else {
@@ -281,19 +265,21 @@ mod live {
                 username: std::env::var("RMS_TEST_USER").unwrap_or_default(),
                 password: std::env::var("RMS_TEST_PASSWORD").unwrap_or_default(),
             }));
-            let client = Rc::new(LmsClient::new(cfg.clone()).unwrap());
+            let client = Rc::new(ApiClient::new(cfg.clone()).unwrap());
             let poke = Rc::new(Notify::new());
             tokio::task::spawn_local(run(client.clone(), cfg, || true, poke.clone()));
-            // the catch-up poke when the session comes up
             tokio::time::timeout(Duration::from_secs(10), poke.notified())
                 .await
-                .expect("no catch-up poke: session never came up");
-            let players = client.request("", &["players", "0", "1"]).await.unwrap();
-            let pid = players["players_loop"][0]["playerid"].as_str().unwrap().to_string();
-            // let the session settle into its long-poll, then change something
+                .expect("no snapshot poke: the stream never came up");
+            let players = client.players().await.unwrap();
+            let pid = players.first().expect("no players").id.clone();
             tokio::time::sleep(Duration::from_millis(1500)).await;
             let started = Instant::now();
-            client.request(&pid, &["mixer", "volume", "+1"]).await.unwrap();
+            let v = (players[0].volume + 1).min(100);
+            client
+                .command(&pid, serde_json::json!({"command": "volume", "value": v}))
+                .await
+                .unwrap();
             tokio::time::timeout(Duration::from_secs(3), poke.notified())
                 .await
                 .expect("volume change did not poke");

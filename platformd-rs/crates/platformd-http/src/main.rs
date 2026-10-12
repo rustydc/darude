@@ -667,7 +667,7 @@ fn maybe_seed_defaults(
         // fine-grained PAT entered via the grain's own UI; egress
         // pinned to api.github.com + github.com).
         "platformd-rs/crates/apps/github-bridge",
-        // Music Server — bridge to a remote RMS / Lyrion Music Server
+        // Music Server — bridge to a remote RMS (Rusty Music Server)
         // (server URL + optional HTTP credentials entered via the
         // grain's own UI; a LAN server needs a `reach: lan` egress cap).
         "platformd-rs/crates/apps/rms-bridge",

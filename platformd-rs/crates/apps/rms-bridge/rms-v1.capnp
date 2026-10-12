@@ -1,95 +1,139 @@
 @0xd3a1c8f04b6e9a27;
-# rms.v1 — capnp bridge to a REMOTE RMS (Rusty Music Server) or Lyrion
-# Music Server.
+# rms.v1 — capnp bridge to a REMOTE RMS (Rusty Music Server).
 #
 # The music server stays on the user's own box, next to the library and
-# the Squeezebox/squeezelite/WiiM players it discovers by UDP broadcast —
-# ambient LAN authority a darude sandbox exists to deny. This grain is
-# the trust terminus for reaching it (the home-assistant shape): the
-# base URL and optional HTTP credentials live in this grain's private
-# state, and all traffic to the server's JSON-RPC endpoint (/jsonrpc.js)
-# rides the per-grain egress proxy, which audits each connection. RMS speaks
-# Lyrion's API byte-for-byte, so a stock Lyrion server works too.
+# the Squeezebox/squeezelite/WiiM/Chromecast/AirPlay players it finds on
+# the LAN — ambient LAN authority a darude sandbox exists to deny. This
+# grain is the trust terminus for reaching it (the home-assistant shape):
+# the server URL and optional HTTP credentials live in this grain's
+# private state, and all traffic to the server's native JSON API
+# (/api/v1) rides the per-grain egress proxy, which audits each
+# connection.
 #
-# Rights, frozen from the grant at handshake: `read` lists players,
-# reads now-playing and browses the library; `write` also controls
-# playback (play/pause, volume, queue, power, sync); `owner` also gets
-# `request`, the raw command escape hatch — it reaches server prefs
-# (including the server password), rescans and restarts, so it never
-# rides a delegated grant.
+# Rights, frozen from the grant at handshake: `read` lists players and
+# what they play, searches, browses and queries the library (tempo, key,
+# genre, history, similar songs); `write` also controls playback and the
+# queue and saves playlists; `owner` also gets `request`, the raw Lyrion
+# command escape hatch — it reaches server prefs (the password among
+# them), rescans and restarts, so it never rides a delegated grant.
 #
-# Ids: players are addressed by MAC-style id ("00:04:20:12:34:56") or
-# name, as listPlayers reports them. Library items are addressed by
-# (kind, id) pairs that browse/search return and play accepts.
+# Ids: players are MAC-style ids ("00:04:20:12:34:56") from listPlayers;
+# library tracks, albums, artists, genres and playlists are numeric ids
+# (as text in Ref, as Int64 in track lists); favorites, radio,
+# ListenBrainz and Spotify menu items are the browse ids their menus give.
 
 interface RmsV1 {
   # === Reads ===
 
-  # Server version, library size and scan state. Doubles as the
+  # Server name, version, library size and scan state. Doubles as the
   # connection test: errors if unconfigured or unreachable.
   info @0 () -> (info :ServerInfo);
 
-  # Every player the server knows, with power/playing/connection state
-  # and sync group. Call first to learn player ids.
+  # Every player the server knows, with what it is playing. Call first to
+  # learn player ids.
   listPlayers @1 () -> (players :List(Player));
 
-  # What one player is doing: mode, volume, position, the current track
-  # and the next few queued tracks.
+  # One player's state plus the next few queued tracks.
   #
   # `upcoming` = how many queued tracks after the current one to include
-  # (0 = none, capped at 50) — keep it small, the whole queue can be
-  # thousands of tracks.
-  status @2 (playerId :Text, upcoming :UInt32) -> (status :PlayerStatus);
+  # (0 = none, capped at 50) — keep it small, a queue can be thousands of
+  # tracks.
+  status @2 (playerId :Text, upcoming :UInt32) -> (player :Player, upcoming :List(Track));
 
-  # Search the library for artists, albums and tracks matching free text
-  # (substring, case-insensitive). The fastest way to find something to
-  # play.
+  # Search artists, albums, tracks and genres by name. The quickest way to
+  # resolve "play some Miles Davis" to ids.
   #
-  # `limit` caps each kind separately (0 = 10, max 100).
-  search @3 (query :Text, limit :UInt32) -> (artists :List(Item), albums :List(Item), tracks :List(Item));
+  # Each word must start a word of the name, title, album or artist.
+  # `limit` caps each kind (0 = 10, max 100).
+  search @3 (query :Text, limit :UInt32) -> (artists :List(Ref), albums :List(Ref), tracks :List(Track), genres :List(Ref));
 
-  # Page through one kind of library item, optionally filtered — e.g.
-  # an artist's albums (kind=albums, artistId) or an album's tracks
-  # (kind=tracks, albumId).
-  browse @4 (req :BrowseRequest) -> (resp :BrowseResponse);
+  # Find library tracks by tempo, key, genre, year, rating and listening
+  # history — the playlist-building query. Every filter given must hold;
+  # tracks come with their detail (bpm, key, plays, …).
+  #
+  # Tempo and key come from the server's audio analysis (else the BPM
+  # tag), so freshly added tracks may lack them until analysed. Typical
+  # use: findTracks(genreIds, bpmMin/Max, notPlayedSinceDays,
+  # sort=random) for candidates, then similar() to extend around the ones
+  # you like.
+  findTracks @4 (req :FindRequest) -> (tracks :List(Track), total :UInt32);
+
+  # Library songs similar to seeds — by how they sound (audio analysis),
+  # shared genres/artists and listening history — without playing
+  # anything. Use to grow a playlist around tracks you picked.
+  #
+  # Seeds are tracks, albums, artists, genres or years. At most one track
+  # per album and two per artist; never a duplicate recording. `exclude`
+  # leaves out tracks already chosen. `limit` 0 = 20, max 200.
+  similar @5 (seeds :List(Ref), limit :UInt32, exclude :List(Int64)) -> (tracks :List(Track));
+
+  # Full detail for specific library tracks (genres, tempo, key, rating,
+  # plays, MusicBrainz id, …). Unknown ids are left out.
+  trackInfo @6 (trackIds :List(Int64)) -> (tracks :List(Track));
+
+  # List artists, albums, genres, years or saved playlists, or open a menu
+  # (favorites, radio, ListenBrainz recommendations, Spotify) — `parentId`
+  # opens a folder from a previous browse.
+  #
+  # Filters apply where they make sense: albums by artistId/genreId/year
+  # and `sort` (title, artist, year, added). `search` filters by name;
+  # for radio and Spotify menus, a `search`-type item's id plus the words
+  # runs that search. Menu items with `playable` go to play(); folders
+  # (`hasItems`) go back to browse as parentId.
+  browse @7 (req :BrowseRequest) -> (items :List(Ref), total :UInt32);
+
+  # The tracks of a saved playlist, or of an album, in order.
+  tracksOf @8 (ref :Ref, offset :UInt32, limit :UInt32) -> (tracks :List(Track), total :UInt32);
 
   # === Writes ===
 
-  # Play library items, a favorite or a URL on a player: replace the
-  # queue and start (`replace`), append (`add`), or queue as next
-  # (`next`).
+  # Play or queue one thing on a player: replace the queue and play
+  # (`replace`), append (`add`), or queue after the current track (`next`).
   #
-  # `kind`/`id` are what browse/search return. kind=url plays an
-  # http(s) stream or a playlist URL directly; kind=favorite takes a
-  # favorites item id (browse kind=favorites). Synced players share one
-  # queue, so playing on any member plays on the whole group.
-  play @5 (playerId :Text, kind :ItemKind, id :Text, mode :PlayMode) -> (queued :UInt32);
+  # Any Ref from search/browse/findTracks: a track, album, artist, genre,
+  # year, playlist, folder, favorite, radio station, ListenBrainz item,
+  # Spotify item, or kind=url with an http(s) stream in `id`. Synced
+  # players share one queue.
+  play @9 (playerId :Text, item :Ref, mode :PlayMode) -> (queued :UInt32);
 
-  # Transport control: play, pause, resume, toggle pause, stop, next or
-  # previous track.
-  control @6 (playerId :Text, action :Action) -> ();
+  # Play or queue a hand-picked list of library tracks, in this order —
+  # how a playlist built with findTracks/similar gets played.
+  playTracks @10 (playerId :Text, trackIds :List(Int64), mode :PlayMode) -> (queued :UInt32);
 
-  # Set the volume 0-100, or change it by a signed step when `relative`
-  # is true (+5 / -10).
-  setVolume @7 (playerId :Text, volume :Int32, relative :Bool) -> (volume :Int32);
+  # Replace the queue with ~20 songs similar to a seed and play them (the
+  # server's Create Mix, which also mixes in ListenBrainz discoveries when
+  # the server has that on).
+  mix @11 (playerId :Text, seed :Ref) -> (queued :UInt32);
 
-  # Seek within the current track to an absolute position in seconds.
-  seek @8 (playerId :Text, seconds :Float64) -> ();
+  # Transport control: play, pause, toggle pause, stop, next or previous.
+  control @12 (playerId :Text, action :Action) -> ();
+
+  # Set the volume 0-100, or change it by a signed step when `relative`.
+  setVolume @13 (playerId :Text, volume :Int32, relative :Bool) -> (volume :Int32);
+
+  # Seek within the current track to a position in seconds.
+  seek @14 (playerId :Text, seconds :Float64) -> ();
 
   # Turn a player on or off (off = standby; playback stops).
-  setPower @9 (playerId :Text, on :Bool) -> ();
+  setPower @15 (playerId :Text, on :Bool) -> ();
 
-  # Change the queue: jump to an index, remove one, move one to
-  # `toIndex`, or clear it. Indexes are 0-based, as status reports them.
-  editQueue @10 (playerId :Text, op :QueueOp, index :UInt32, toIndex :UInt32) -> ();
+  # Change the queue: jump to an index, remove one, move one to `toIndex`,
+  # or clear it. Indexes are 0-based.
+  editQueue @16 (playerId :Text, op :QueueOp, index :UInt32, toIndex :UInt32) -> ();
 
-  # Set shuffle and/or repeat; `unchanged` leaves that setting alone.
-  setPlayMode @11 (playerId :Text, shuffle :Shuffle, repeat :Repeat) -> ();
+  # Set shuffle and/or repeat; `unchanged` leaves that one alone.
+  setPlayMode @17 (playerId :Text, shuffle :Shuffle, repeat :Repeat) -> ();
 
   # Join `playerId` to the sync group of `toPlayerId` (it adopts that
-  # group's queue), or take it out of its group when `toPlayerId` is
-  # empty.
-  sync @12 (playerId :Text, toPlayerId :Text) -> ();
+  # group's queue), or take it out of its group when `toPlayerId` is empty.
+  sync @18 (playerId :Text, toPlayerId :Text) -> ();
+
+  # Save a list of library tracks as a new named playlist (or a player's
+  # current queue, when `fromPlayerId` is set). Returns the playlist id.
+  savePlaylist @19 (name :Text, trackIds :List(Int64), fromPlayerId :Text) -> (playlistId :Int64);
+
+  # Add library tracks to a saved playlist, at `position` (-1 = the end).
+  addToPlaylist @20 (playlistId :Int64, trackIds :List(Int64), position :Int32 = -1) -> (added :UInt32);
 
   # === Owner only ===
 
@@ -97,135 +141,187 @@ interface RmsV1 {
   # return the JSON result. Owner-only escape hatch for anything the
   # typed methods don't cover.
   #
-  # `playerId` may be empty for server-level commands. The command
-  # tokens are exactly what the Lyrion CLI / JSON-RPC take
-  # (https://lyrion.org/reference/cli/). Owner-only because the command
-  # set includes server prefs (the password among them), rescans,
-  # stopserver and wipecache.
-  request @13 (playerId :Text, command :List(Text)) -> (resultJson :Text);
+  # `playerId` may be empty for server-level commands. The tokens are what
+  # the Lyrion CLI / JSON-RPC take (https://lyrion.org/reference/cli/).
+  # Owner-only because the command set includes server prefs (the password
+  # among them), rescans, stopserver and wipecache.
+  request @21 (playerId :Text, command :List(Text)) -> (resultJson :Text);
 
   # === Change notification ===
 
   # Subscribe durably to player changes (track, play/pause/stop, volume,
   # power, queue, sync, connect/disconnect) — fires the caller's Trigger
-  # with the changed `playerIds`, surviving hibernation. Returns a
-  # `Watch` to stop.
+  # with the changed `playerIds`, surviving hibernation. Returns a `Watch`
+  # to stop.
   #
   # Durable subscription (docs/durable-held-caps.md): `notifyMe` is a
   # persistable Trigger the caller owns; the bridge save()s it and fires
   # it on each change, waking a hibernated Sink per its wakeup policy.
-  # Changes are noticed within about a second via the server's Cometd
-  # notifications, with a 60 s poll as the backstop. The payload carries
-  # `playerIds` (comma-separated); call `status` for the details — the
-  # current state is the drain. Elapsed-time ticks never fire.
-  watch @14 (req :WatchRequest) -> (watch :Watch);
+  # Changes arrive within about a second over the server's event stream,
+  # with a 60 s poll as the backstop. The payload carries `playerIds`
+  # (comma-separated); call `status` for the details — the current state
+  # is the drain. Playback position ticks never fire.
+  watch @22 (req :WatchRequest) -> (watch :Watch);
 
   interface Watch {
     stop @0 ();
   }
 
   struct ServerInfo {
-    version @0 :Text;        # the Lyrion API version, e.g. "9.2.0"
-    albums @1 :UInt32;
-    artists @2 :UInt32;
-    tracks @3 :UInt32;
-    players @4 :UInt32;
-    scanning @5 :Bool;       # a library rescan is in progress
+    name @0 :Text;
+    version @1 :Text;
+    albums @2 :UInt32;
+    artists @3 :UInt32;
+    genres @4 :UInt32;
+    tracks @5 :UInt32;
+    durationSecs @6 :Float64; # the whole library
+    scanning @7 :Bool;        # a library scan is in progress
   }
 
   struct Player {
-    id @0 :Text;             # "00:04:20:12:34:56" — pass as playerId
-    name @1 :Text;           # "Kitchen"
-    model @2 :Text;          # "squeezelite", "baby", "WiiM Player", …
+    id @0 :Text;              # "00:04:20:12:34:56" — pass as playerId
+    name @1 :Text;            # "Kitchen"
+    model @2 :Text;           # "SqueezeLite", "WiiM Player", "Chromecast", …
     connected @3 :Bool;
     power @4 :Bool;
-    playing @5 :Bool;
-    syncedWith @6 :List(Text); # ids of the other members of its sync group
-  }
-
-  struct PlayerStatus {
-    playerId @0 :Text;
-    name @1 :Text;
-    connected @2 :Bool;
-    power @3 :Bool;
-    mode @4 :Text;            # "play", "pause" or "stop"
-    volume @5 :Int32;         # 0-100 (negative = muted at that level)
-    shuffle @6 :Shuffle;
-    repeat @7 :Repeat;
-    elapsedSecs @8 :Float64;
-    durationSecs @9 :Float64; # 0 for live streams
-    queueIndex @10 :UInt32;   # 0-based index of the current track
-    queueLength @11 :UInt32;
-    current @12 :Item;        # absent when the queue is empty
-    upcoming @13 :List(Item);
+    mode @5 :Text;            # "play", "pause" or "stop"
+    volume @6 :Int32;         # 0-100
+    muted @7 :Bool;
+    shuffle @8 :Shuffle;
+    repeat @9 :Repeat;
+    elapsedSecs @10 :Float64; # position when read; grows while playing
+    queueIndex @11 :Int32;    # 0-based current entry; -1 when empty
+    queueLength @12 :UInt32;
+    nowPlaying @13 :Track;    # absent when nothing is loaded
     syncedWith @14 :List(Text);
-    streamTitle @15 :Text;    # live radio's now-playing text, else ""
+    sleepSecs @15 :Float64;   # sleep timer left; 0 when none
   }
 
-  # A library item, favorite or queue entry. Only the fields that apply
-  # to its kind are set.
-  struct Item {
-    kind @0 :ItemKind;
-    id @1 :Text;             # pass to play / browse filters
-    title @2 :Text;          # track/album title, artist/genre/playlist name
-    artist @3 :Text;
+  # A track: library (trackId > 0) or a stream / service track (0).
+  # Detail fields are filled by findTracks, similar and trackInfo.
+  struct Track {
+    trackId @0 :Int64;        # library id; 0 for streams
+    title @1 :Text;
+    artist @2 :Text;
+    artistId @3 :Int64;
     album @4 :Text;
-    artistId @5 :Text;
-    albumId @6 :Text;
-    year @7 :UInt32;
-    durationSecs @8 :Float64;
-    trackNumber @9 :UInt32;
-    url @10 :Text;           # tracks/favorites: the playable URL
-    hasItems @11 :Bool;      # favorites: a folder — browse it with parentId
+    albumId @5 :Int64;
+    year @6 :UInt32;
+    durationSecs @7 :Float64;
+    trackNumber @8 :UInt32;
+    url @9 :Text;
+    station @10 :Text;        # radio: the station; title/artist are the song
+    genres @11 :List(Text);
+    bpm @12 :Float64;         # 0 when unknown
+    key @13 :Text;            # Camelot ("8A" = A minor, "8B" = C major); "" when unknown
+    rating @14 :Int32;        # 0-100; -1 when unrated
+    playCount @15 :UInt32;
+    skipCount @16 :UInt32;    # left within 30 seconds
+    lastPlayed @17 :Int64;    # unix seconds; 0 = never
+    added @18 :Int64;         # unix seconds
+    mbid @19 :Text;           # MusicBrainz recording id
+    analyzed @20 :Bool;       # its sound is analysed (similar() can use it)
   }
 
-  enum ItemKind {
+  # Something to play, browse or seed with: a kind plus its id.
+  struct Ref {
+    kind @0 :Kind;
+    id @1 :Text;              # library id as text, menu id, or a URL for kind=url
+    name @2 :Text;            # display name (title for albums/tracks)
+    artist @3 :Text;          # albums: the album artist
+    year @4 :UInt32;
+    playable @5 :Bool;        # menu items: can go to play()
+    hasItems @6 :Bool;        # menu folders: browse again with parentId = id
+  }
+
+  enum Kind {
     track @0;
     album @1;
     artist @2;
     genre @3;
-    playlist @4;
-    favorite @5;
-    url @6;
+    year @4;
+    playlist @5;
+    folder @6;
+    url @7;
+    favorite @8;
+    radio @9;
+    listenbrainz @10;
+    spotify @11;
+  }
+
+  struct FindRequest {
+    search @0 :Text;            # name words; "" = any
+    artistId @1 :Int64;         # 0 = any
+    albumId @2 :Int64;
+    genreIds @3 :List(Int64);   # any of them
+    yearFrom @4 :UInt32;        # 0 = open
+    yearTo @5 :UInt32;
+    bpmMin @6 :Float64;         # 0 = open; tracks of unknown tempo drop out of a range
+    bpmMax @7 :Float64;
+    keys @8 :List(Text);        # Camelot codes, any of them
+    compatibleWith @9 :Text;    # a Camelot code: keys that mix with it
+    ratingMin @10 :Int32;       # 0 = any
+    played @11 :Played;
+    notPlayedSinceDays @12 :UInt32; # 0 = any; never played counts
+    playedWithinDays @13 :UInt32;
+    addedWithinDays @14 :UInt32;
+    durationMinSecs @15 :Float64;
+    durationMaxSecs @16 :Float64;
+    sort @17 :Sort;
+    offset @18 :UInt32;
+    limit @19 :UInt32;          # 0 = 25, max 500
+  }
+
+  enum Played {
+    any @0;
+    yes @1;                     # played at least once
+    never @2;
+  }
+
+  enum Sort {
+    title @0;
+    random @1;
+    added @2;                   # newest first
+    mostPlayed @3;
+    leastRecentlyPlayed @4;     # never played first
+    recentlyPlayed @5;
+    rating @6;
+    bpm @7;                     # slowest first
+    year @8;                    # oldest first
   }
 
   struct BrowseRequest {
-    kind @0 :ItemKind;       # what to list (url is not browsable)
-    search @1 :Text;         # substring filter on the name/title
-    artistId @2 :Text;       # albums/tracks of one artist
-    albumId @3 :Text;        # tracks of one album
-    genreId @4 :Text;        # artists/albums/tracks of one genre
-    parentId @5 :Text;       # favorites: the folder to list ("" = top)
-    offset @6 :UInt32;
-    limit @7 :UInt32;        # 0 = 50, max 500
-  }
-
-  struct BrowseResponse {
-    items @0 :List(Item);
-    total @1 :UInt32;        # matches before paging
+    kind @0 :Kind;              # artist, album, genre, year, playlist, favorite, radio, listenbrainz, spotify
+    parentId @1 :Text;          # menus: the folder to open ("" = top)
+    search @2 :Text;
+    artistId @3 :Int64;         # albums of an artist
+    genreId @4 :Int64;          # albums of a genre
+    year @5 :UInt32;            # albums of a year
+    sort @6 :Text;              # albums: title, artist, year, added
+    offset @7 :UInt32;
+    limit @8 :UInt32;           # 0 = 50, max 500
   }
 
   enum PlayMode {
-    replace @0;              # clear the queue and play these now
-    add @1;                  # append to the queue
-    next @2;                 # insert after the current track
+    replace @0;                 # clear the queue and play these now
+    add @1;                     # append
+    next @2;                    # after the current track
   }
 
   enum Action {
-    play @0;
+    play @0;                    # or resume when paused
     pause @1;
-    resume @2;
-    togglePause @3;
-    stop @4;
-    next @5;
-    previous @6;
+    togglePause @2;
+    stop @3;
+    next @4;
+    previous @5;
   }
 
   enum QueueOp {
-    jump @0;                 # play the track at `index`
-    remove @1;               # delete the track at `index`
-    move @2;                 # move `index` to `toIndex`
-    clear @3;                # empty the queue (stops playback)
+    jump @0;
+    remove @1;
+    move @2;
+    clear @3;
   }
 
   enum Shuffle {
@@ -238,12 +334,12 @@ interface RmsV1 {
   enum Repeat {
     unchanged @0;
     off @1;
-    song @2;
+    one @2;
     all @3;
   }
 
   struct WatchRequest {
     notifyMe @0 :Capability;
-    playerIds @1 :List(Text); # only these players (empty = all)
+    playerIds @1 :List(Text);   # only these players (empty = all)
   }
 }

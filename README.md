@@ -158,21 +158,23 @@ First-party grains (`platformd-rs/crates/apps/`):
   ETag-revalidated Events API polling (a quiet repo costs no rate
   limit), with GitHub event names in `opType`.
 - **rms** ("Music Server") — bridge to a *remote*
-  [RMS](https://github.com/rustydc/rms) (Rusty Music Server) or Lyrion
-  Music Server: the whole-house audio the user already runs. The
-  home-assistant shape again — the server stays next to the library and
-  the Squeezebox/squeezelite/WiiM players it discovers by broadcast, the
-  grain holds the server URL + optional HTTP credentials in private
-  state, and all traffic to the server's JSON-RPC API rides the
-  audited egress proxy. `rms.v1` gives agents players and now-playing, library
-  search/browse and favorites (`read`); playback, queue, volume, power
-  and sync control (`write`); and an owner-only raw-command escape
-  hatch. Durable watches fire on track/mode/volume/power/queue/sync
-  changes within about a second (the server's Cometd notifications
-  trigger a status-fingerprint check, with a 60 s poll as the backstop;
-  elapsed time never fires). A LAN
-  server needs a `reach: lan` egress cap scoped to its IP, like a LAN
-  Home Assistant.
+  [RMS](https://github.com/rustydc/rms) (Rusty Music Server): the
+  whole-house audio the user already runs. The home-assistant shape
+  again — the server stays next to the library and the players it finds
+  on the LAN, the grain holds the server URL + optional HTTP credentials
+  in private state, and all traffic to the server's native JSON API
+  rides the audited egress proxy. `rms.v1` is built for an agent picking
+  music: `read` lists players and what they play, and queries the
+  library by tempo, musical key (Camelot), genre, year, rating and
+  listening history, with similar-song lookup (the server's audio
+  analysis) to grow a playlist around picks; `write` plays a
+  hand-picked track list, runs the server's mixes, controls playback and
+  the queue, and saves playlists; an owner-only raw-command escape hatch
+  covers the rest. Durable watches fire on track/mode/volume/power/
+  queue/sync changes within about a second (the server's event stream
+  triggers a fingerprint check, with a 60 s poll as the backstop;
+  playback position never fires). A LAN server needs a `reach: lan`
+  egress cap scoped to its IP, like a LAN Home Assistant.
 Bridged third-party apps (`apps/`, fetched/patched on the host, fronted
 by a small Rust `*-bridge`):
 
