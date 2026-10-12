@@ -170,7 +170,10 @@ First-party grains (`platformd-rs/crates/apps/`):
   analysis) to grow a playlist around picks; `write` plays a
   hand-picked track list, runs the server's mixes, controls playback and
   the queue, and saves playlists; an owner-only raw-command escape hatch
-  covers the rest. Durable watches fire on track/mode/volume/power/
+  covers the rest. A separate `announce` right plays a clip (a `Blob`: a
+  doorbell, a spoken message) on a player and then carries on where it
+  was — so a doorbell automation can make itself heard without being
+  able to change the music. Durable watches fire on track/mode/volume/power/
   queue/sync changes within about a second (the server's event stream
   triggers a fingerprint check, with a 60 s poll as the backstop;
   playback position never fires). A LAN server needs a `reach: lan`

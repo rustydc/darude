@@ -162,6 +162,26 @@ impl ApiClient {
         self.send(path, req).await
     }
 
+    /// `POST /api/v1/players/{id}/announce`: the clip as the body.
+    pub async fn announce(
+        &self,
+        player: &str,
+        clip: Vec<u8>,
+        mime: &str,
+        volume: Option<i32>,
+    ) -> Result<(), capnp::Error> {
+        let path = format!("/api/v1/players/{}/announce", path_id(player));
+        let query: Vec<(&str, String)> =
+            volume.map(|v| ("volume", v.to_string())).into_iter().collect();
+        let req = self
+            .builder(reqwest::Method::POST, &path)?
+            .query(&query)
+            .header(reqwest::header::CONTENT_TYPE, mime)
+            .body(clip);
+        let _: Value = self.send("announce", req).await?;
+        Ok(())
+    }
+
     /// `POST /api/v1/players/{id}/command`; the `count` it reports, if any.
     pub async fn command(&self, player: &str, body: Value) -> Result<u32, capnp::Error> {
         let what = body.get("command").and_then(Value::as_str).unwrap_or("command").to_string();

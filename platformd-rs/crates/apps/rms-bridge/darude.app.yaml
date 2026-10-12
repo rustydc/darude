@@ -1,7 +1,7 @@
 id: rms
 name: Music Server
 version: 0.1.0
-rights: [read, write]
+rights: [read, write, announce]
 
 # Bridge to a REMOTE RMS (Rusty Music Server) — the whole-house audio
 # the user already runs. The music server itself doesn't run here: it
@@ -15,12 +15,17 @@ rights: [read, write]
 # connection. Needs an RMS with the native API's track queries.
 #
 # One grain = one music server. Rights (enforced in the bridge):
-#   read  — list players and what they play; search, browse and query
-#           the library (tempo, key, genre, history, similar songs).
-#   write — also play music and mixes, control playback, volume, power,
-#           shuffle/repeat, the queue and sync, and save playlists.
-#   owner — also the raw-command escape hatch (`request`), which reaches
-#           server prefs, rescans and restarts.
+#   read     — list players and what they play; search, browse and
+#              query the library (tempo, key, genre, history, similar
+#              songs). Every grant can do this.
+#   announce — also interrupt a player to play a short clip (a doorbell,
+#              a spoken message), after which it carries on. Nothing
+#              else: a doorbell automation can't change the music.
+#   write    — also announce, play music and mixes, control playback,
+#              volume, power, shuffle/repeat, the queue and sync, and
+#              save playlists.
+#   owner    — also the raw-command escape hatch (`request`), which
+#              reaches server prefs, rescans and restarts.
 # So "tell me what's playing in the kitchen" can be a read grant that
 # can't turn the music up at 3am.
 

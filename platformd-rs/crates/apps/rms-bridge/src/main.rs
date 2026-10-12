@@ -64,6 +64,8 @@ const MAX_BROWSE_LIMIT: u32 = 500;
 const MAX_UPCOMING: u32 = 50;
 const MAX_TRACK_INFO: usize = 200;
 const MAX_TRACK_LIST: usize = 2000;
+/// Largest announcement clip (the server's own limit).
+const MAX_CLIP_BYTES: usize = 20 * 1024 * 1024;
 
 /// A durable watch's scope: the player filter (ids or names; empty =
 /// all) and the last seen fingerprint per player — the probe re-reads
@@ -81,6 +83,7 @@ type Watches = WatchSet<WatchScope>;
 struct RmsBridge {
     client: Rc<ApiClient>,
     can_write: bool,
+    can_announce: bool,
     is_owner: bool,
     watches: Watches,
 }
@@ -988,6 +991,42 @@ impl rms_v1::Server for RmsBridge {
         })
     }
 
+    fn announce(
+        &mut self,
+        params: rms_v1::AnnounceParams,
+        _results: rms_v1::AnnounceResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(require(self.can_announce, "announcing", "announce"));
+        let (player, clip, mime, volume) = pry!((|| {
+            let p = params.get()?;
+            let blob = p.get_clip()?;
+            let data = blob.get_data()?;
+            if data.is_empty() {
+                return Err(failed("rms.v1: the clip is empty"));
+            }
+            if data.len() > MAX_CLIP_BYTES {
+                return Err(failed(format!(
+                    "rms.v1: the clip is larger than {} MB",
+                    MAX_CLIP_BYTES >> 20
+                )));
+            }
+            let mime = text(blob.get_mime_type()?)?;
+            if !mime.to_ascii_lowercase().starts_with("audio/") && mime != "application/ogg" {
+                return Err(failed(format!(
+                    "rms.v1: the clip must be audio (its mimeType is {mime:?})"
+                )));
+            }
+            let volume = match p.get_volume() {
+                v if v < 0 => None,
+                v if v <= 100 => Some(v),
+                _ => return Err(failed("rms.v1: volume is 0-100, or -1 for the players' own")),
+            };
+            Ok::<_, capnp::Error>((player_arg(p.get_player_id()?)?, data.to_vec(), mime, volume))
+        })());
+        let client = self.client.clone();
+        Promise::from_future(async move { client.announce(&player, clip, &mime, volume).await })
+    }
+
     fn request(
         &mut self,
         params: rms_v1::RequestParams,
@@ -1182,13 +1221,15 @@ fn main() -> Result<()> {
                 let watches = watches.clone();
                 Box::pin(async move {
                     let can_write = rights::allow_write(&ctx.rights);
+                    // `write` can do everything `announce` can
+                    let can_announce = can_write || rights::allows(&ctx.rights, "announce");
                     let is_owner = rights::owner(&ctx.rights);
                     // Re-arm persisted watches: re-derive each saved
                     // token's durable Trigger via Self.restore.
                     if let Some(sc) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
                         watches.rearm_from_self(&sc).await;
                     }
-                    let bridge = RmsBridge { client, can_write, is_owner, watches };
+                    let bridge = RmsBridge { client, can_write, can_announce, is_owner, watches };
                     let cap: rms_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new().add_with_schema(
                         "rms.v1",
@@ -1265,6 +1306,7 @@ mod tests {
                 capnp_rpc::new_client(RmsBridge {
                     client: client.clone(),
                     can_write,
+                    can_announce: can_write,
                     is_owner,
                     watches: WatchSet::load("rms.players.changed", dir.clone()),
                 })
@@ -1463,6 +1505,96 @@ mod tests {
                 .to_str()
                 .unwrap()
                 .contains("_version"));
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// Announcements against a real server (RMS_TEST_URL, RMS with
+    /// announcements, a connected player): who may announce, what the
+    /// server is handed, one at a time per group. Skipped when unset.
+    #[test]
+    fn live_announce() {
+        let Ok(url) = std::env::var("RMS_TEST_URL") else {
+            eprintln!("RMS_TEST_URL unset; skipping");
+            return;
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async move {
+            let cfg = Rc::new(RefCell::new(api::Config {
+                base_url: url,
+                username: std::env::var("RMS_TEST_USER").unwrap_or_default(),
+                password: std::env::var("RMS_TEST_PASSWORD").unwrap_or_default(),
+            }));
+            let client = Rc::new(ApiClient::new(cfg).unwrap());
+            let dir =
+                std::env::temp_dir().join(format!("rms-announce-test-{}", std::process::id()));
+            let mk = |can_write, can_announce| -> rms_v1::Client {
+                capnp_rpc::new_client(RmsBridge {
+                    client: client.clone(),
+                    can_write,
+                    can_announce,
+                    is_owner: false,
+                    watches: WatchSet::load("rms.players.changed", dir.clone()),
+                })
+            };
+            let (read, doorbell) = (mk(false, false), mk(false, true));
+            let pid = client.players().await.unwrap()[0].id.clone();
+            let wav = {
+                let data = vec![0u8; 16_000];
+                let mut w = b"RIFF".to_vec();
+                w.extend_from_slice(&(36 + data.len() as u32).to_le_bytes());
+                w.extend_from_slice(b"WAVEfmt ");
+                w.extend_from_slice(&16u32.to_le_bytes());
+                for v in [1u16, 1] {
+                    w.extend_from_slice(&v.to_le_bytes());
+                }
+                for v in [8000u32, 16_000] {
+                    w.extend_from_slice(&v.to_le_bytes());
+                }
+                for v in [2u16, 16] {
+                    w.extend_from_slice(&v.to_le_bytes());
+                }
+                w.extend_from_slice(b"data");
+                w.extend_from_slice(&(data.len() as u32).to_le_bytes());
+                w.extend_from_slice(&data);
+                w
+            };
+            let announce = |cap: &rms_v1::Client, mime: &str, volume: i32| {
+                let mut req = cap.announce_request();
+                req.get().set_player_id(&pid);
+                req.get().set_volume(volume);
+                let mut b = req.get().init_clip();
+                b.set_mime_type(mime);
+                b.set_file_name("chime.wav");
+                b.set_data(&wav);
+                req.send().promise
+            };
+
+            // a read grant may not make a sound; an announce grant may not play music
+            let err = announce(&read, "audio/wav", -1).await.err().expect("read announced");
+            assert!(err.to_string().contains("`announce` grant"), "{err}");
+            let mut req = doorbell.play_tracks_request();
+            req.get().set_player_id(&pid);
+            req.get().init_track_ids(1).set(0, 1);
+            assert!(req.send().promise.await.is_err(), "announce grant played music");
+            // not audio: refused in the bridge
+            assert!(announce(&doorbell, "image/png", -1).await.is_err());
+
+            let before = client.player(&pid).await.unwrap();
+            announce(&doorbell, "audio/wav", 55).await.unwrap();
+            let during = client.player(&pid).await.unwrap();
+            assert_eq!(during.queue.length, 1, "the clip alone is queued");
+            assert_eq!(during.volume, 55);
+            // one at a time per group
+            let err =
+                announce(&doorbell, "audio/wav", -1).await.err().expect("second announcement");
+            assert!(err.to_string().contains("already playing"), "{err}");
+            // put something back by hand: the announcement then restores nothing
+            client.command(&pid, json!({"command": "clear"})).await.unwrap();
+            client
+                .command(&pid, json!({"command": "volume", "value": before.volume}))
+                .await
+                .unwrap();
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

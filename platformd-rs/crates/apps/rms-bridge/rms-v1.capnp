@@ -10,17 +10,21 @@
 # (/api/v1) rides the per-grain egress proxy, which audits each
 # connection.
 #
-# Rights, frozen from the grant at handshake: `read` lists players and
-# what they play, searches, browses and queries the library (tempo, key,
-# genre, history, similar songs); `write` also controls playback and the
-# queue and saves playlists; `owner` also gets `request`, the raw Lyrion
-# command escape hatch — it reaches server prefs (the password among
-# them), rescans and restarts, so it never rides a delegated grant.
+# Rights, frozen from the grant at handshake. Every grant can list
+# players and what they play, search, browse and query the library
+# (tempo, key, genre, history, similar songs). `announce` can also play
+# announcements — a doorbell automation needs nothing more; `write` can
+# do that too, and control playback and the queue and save playlists;
+# `owner` also gets `request`, the raw Lyrion command escape hatch — it
+# reaches server prefs (the password among them), rescans and restarts,
+# so it never rides a delegated grant.
 #
 # Ids: players are MAC-style ids ("00:04:20:12:34:56") from listPlayers;
 # library tracks, albums, artists, genres and playlists are numeric ids
 # (as text in Ref, as Int64 in track lists); favorites, radio,
 # ListenBrainz and Spotify menu items are the browse ids their menus give.
+
+using Blob = import "/blob.capnp".Blob;
 
 interface RmsV1 {
   # === Reads ===
@@ -134,6 +138,20 @@ interface RmsV1 {
 
   # Add library tracks to a saved playlist, at `position` (-1 = the end).
   addToPlaylist @20 (playlistId :Int64, trackIds :List(Int64), position :Int32 = -1) -> (added :UInt32);
+
+  # === Announcements (the `announce` right, or `write`) ===
+
+  # Interrupt a player (and its sync group) to play a short audio clip —
+  # a doorbell, a spoken message — then put back what it was playing and
+  # where. `volume` 0-100 plays it at that volume; -1 = the players' own.
+  #
+  # `clip` is the audio itself (mp3, wav, flac, ogg, opus, m4a or aiff,
+  # by its mimeType; at most 20 MB). Returns once the clip is queued; the
+  # server then restores the queue, track, position, power and volume.
+  # The music stops for the clip rather than mixing under it. A paused
+  # player comes back stopped at its track. Fails while another
+  # announcement plays in the same group.
+  announce @23 (playerId :Text, clip :Blob, volume :Int32 = -1) -> ();
 
   # === Owner only ===
 

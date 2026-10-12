@@ -9,6 +9,10 @@ fn main() {
     println!("cargo:rerun-if-changed=rms-v1.capnp");
     capnpc::CompilerCommand::new()
         .file("rms-v1.capnp")
+        // the SHARED blob.capnp (announce's clip): generated code uses
+        // darude_wire's type, as photoprism-bridge does
+        .import_path("../../../schemas")
+        .crate_provides("darude_wire", [0x88958d009b0f5516u64])
         .raw_code_generator_request_path(std::path::Path::new(&out_dir).join("rms-v1.schema.bin"))
         .run()
         .expect("capnpc rms-v1.capnp");
