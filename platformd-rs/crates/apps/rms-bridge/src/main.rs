@@ -66,6 +66,34 @@ const MAX_TRACK_INFO: usize = 200;
 const MAX_TRACK_LIST: usize = 2000;
 /// Largest announcement clip (the server's own limit).
 const MAX_CLIP_BYTES: usize = 20 * 1024 * 1024;
+/// Largest uploaded file: what fits in one capability message (~64 MiB).
+const MAX_UPLOAD_BYTES: usize = 60 * 1024 * 1024;
+
+/// The file name for an upload: the blob's own (only its last component), else
+/// `upload.<ext>` with the extension its MIME type stands for.
+fn upload_name(file_name: &str, mime: &str) -> Result<String, capnp::Error> {
+    let base = file_name.rsplit(['/', '\\']).next().unwrap_or("").trim();
+    if std::path::Path::new(base).extension().is_some() {
+        return Ok(base.to_string());
+    }
+    let ext = match mime.split(';').next().unwrap_or("").trim().to_ascii_lowercase().as_str() {
+        "audio/flac" | "audio/x-flac" => "flac",
+        "audio/mpeg" | "audio/mp3" => "mp3",
+        "audio/mp4" | "audio/aac" | "audio/x-m4a" | "audio/m4a" => "m4a",
+        "audio/ogg" | "audio/vorbis" | "application/ogg" => "ogg",
+        "audio/opus" => "opus",
+        "audio/wav" | "audio/x-wav" | "audio/wave" => "wav",
+        "audio/aiff" | "audio/x-aiff" => "aiff",
+        other => {
+            return Err(failed(format!(
+                "rms.v1: give the file a name with its extension (fileName), or an audio \
+                 mimeType (not {other:?})"
+            )))
+        }
+    };
+    let stem = if base.is_empty() { "upload" } else { base };
+    Ok(format!("{stem}.{ext}"))
+}
 
 /// A durable watch's scope: the player filter (ids or names; empty =
 /// all) and the last seen fingerprint per player — the probe re-reads
@@ -991,6 +1019,37 @@ impl rms_v1::Server for RmsBridge {
         })
     }
 
+    fn upload_track(
+        &mut self,
+        params: rms_v1::UploadTrackParams,
+        mut results: rms_v1::UploadTrackResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_write());
+        let (name, folder, data) = pry!((|| {
+            let p = params.get()?;
+            let blob = p.get_file()?;
+            let data = blob.get_data()?;
+            if data.is_empty() {
+                return Err(failed("rms.v1: the file is empty"));
+            }
+            if data.len() > MAX_UPLOAD_BYTES {
+                return Err(failed(format!(
+                    "rms.v1: the file is larger than {} MB",
+                    MAX_UPLOAD_BYTES >> 20
+                )));
+            }
+            let name =
+                upload_name(blob.get_file_name()?.to_str()?, blob.get_mime_type()?.to_str()?)?;
+            Ok::<_, capnp::Error>((name, text(p.get_folder()?)?, data.to_vec()))
+        })());
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            let tracks = client.upload_track(&name, &folder, data).await?;
+            set_tracks(results.get().init_tracks(tracks.len() as u32), &tracks);
+            Ok(())
+        })
+    }
+
     fn announce(
         &mut self,
         params: rms_v1::AnnounceParams,
@@ -1262,6 +1321,15 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn upload_names() {
+        assert_eq!(upload_name("01 Song.flac", "").unwrap(), "01 Song.flac");
+        assert_eq!(upload_name("../x/Song.mp3", "audio/mpeg").unwrap(), "Song.mp3");
+        assert_eq!(upload_name("", "audio/flac").unwrap(), "upload.flac");
+        assert_eq!(upload_name("Voice memo", "audio/mp4").unwrap(), "Voice memo.m4a");
+        assert!(upload_name("", "image/png").is_err());
+    }
 
     #[test]
     fn items_for_refs() {
@@ -1595,6 +1663,95 @@ mod tests {
                 .command(&pid, json!({"command": "volume", "value": before.volume}))
                 .await
                 .unwrap();
+            let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// Uploads against a real server with a login (RMS_TEST_URL,
+    /// RMS_TEST_USER/RMS_TEST_PASSWORD, ffmpeg to make the file): turns on
+    /// the server's file changes, uploads a FLAC into a folder and gets the
+    /// track back; junk is refused. Skipped without the variables.
+    #[test]
+    fn live_upload() {
+        let (Ok(url), Ok(user), Ok(password)) = (
+            std::env::var("RMS_TEST_URL"),
+            std::env::var("RMS_TEST_USER"),
+            std::env::var("RMS_TEST_PASSWORD"),
+        ) else {
+            eprintln!("RMS_TEST_URL / RMS_TEST_USER / RMS_TEST_PASSWORD unset; skipping");
+            return;
+        };
+        let dir = std::env::temp_dir().join(format!("rms-upload-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let flac = dir.join("song.flac");
+        let made = std::process::Command::new("ffmpeg")
+            .args([
+                "-loglevel",
+                "error",
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=frequency=523:duration=3",
+            ])
+            .args(["-metadata", "title=Uploaded Tone", "-metadata", "artist=Bridge Test"])
+            .arg(&flac)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
+        if !made {
+            eprintln!("ffmpeg not available; skipping");
+            return;
+        }
+        let flac = std::fs::read(&flac).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async move {
+            let cfg =
+                Rc::new(RefCell::new(api::Config { base_url: url, username: user, password }));
+            let client = Rc::new(ApiClient::new(cfg).unwrap());
+            let mk = |can_write| -> rms_v1::Client {
+                capnp_rpc::new_client(RmsBridge {
+                    client: client.clone(),
+                    can_write,
+                    can_announce: can_write,
+                    is_owner: false,
+                    watches: WatchSet::load("rms.players.changed", dir.join("watches")),
+                })
+            };
+            let (ro, rw) = (mk(false), mk(true));
+            let upload = |cap: &rms_v1::Client, name: &str, data: &[u8]| {
+                let mut req = cap.upload_track_request();
+                req.get().set_folder("Bridge Test");
+                let mut b = req.get().init_file();
+                b.set_file_name(name);
+                b.set_mime_type("audio/flac");
+                b.set_data(data);
+                req.send().promise
+            };
+            let err = upload(&ro, "x.flac", &flac).await.err().expect("read grant uploaded");
+            assert!(err.to_string().contains("`write` grant"), "{err}");
+
+            let _: Value = client
+                .builder(reqwest::Method::PATCH, "/api/v1/settings")
+                .unwrap()
+                .json(&json!({"edit_files": true}))
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let r = upload(&rw, "Uploaded Tone.flac", &flac).await.unwrap();
+            let tracks = r.get().unwrap().get_tracks().unwrap();
+            assert_eq!(tracks.len(), 1);
+            let t = tracks.get(0);
+            assert_eq!(t.get_title().unwrap().to_str().unwrap(), "Uploaded Tone");
+            assert_eq!(t.get_artist().unwrap().to_str().unwrap(), "Bridge Test");
+            assert!(t.get_track_id() > 0);
+            assert!(t.get_url().unwrap().to_str().unwrap().contains("/Uploads/Bridge%20Test/"));
+
+            let err = upload(&rw, "junk.flac", b"not audio").await.err().expect("junk uploaded");
+            assert!(err.to_string().contains("could not be read"), "{err}");
             let _ = std::fs::remove_dir_all(&dir);
         });
     }

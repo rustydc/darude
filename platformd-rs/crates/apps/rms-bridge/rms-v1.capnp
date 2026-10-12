@@ -14,7 +14,8 @@
 # players and what they play, search, browse and query the library
 # (tempo, key, genre, history, similar songs). `announce` can also play
 # announcements — a doorbell automation needs nothing more; `write` can
-# do that too, and control playback and the queue and save playlists;
+# do that too, control playback and the queue, save playlists and
+# upload music files;
 # `owner` also gets `request`, the raw Lyrion command escape hatch — it
 # reaches server prefs (the password among them), rescans and restarts,
 # so it never rides a delegated grant.
@@ -138,6 +139,18 @@ interface RmsV1 {
 
   # Add library tracks to a saved playlist, at `position` (-1 = the end).
   addToPlaylist @20 (playlistId :Int64, trackIds :List(Int64), position :Int32 = -1) -> (added :UInt32);
+
+  # Add a music file to the server's library, then return the tracks it
+  # became (with their detail). Needs `write`, and the server must allow
+  # file changes (its edit_files setting and a login).
+  #
+  # `file.fileName` names it (e.g. "01 Song.flac"; its extension must be an
+  # audio type; else one is derived from file.mimeType). It lands in the
+  # first music folder's Uploads/, inside `folder` ("Artist/Album") when
+  # given; a taken name gets a number, nothing is overwritten. At most
+  # 60 MB here (the capability message limit). A file the server can't
+  # read as audio is refused and removed.
+  uploadTrack @24 (file :Blob, folder :Text) -> (tracks :List(Track));
 
   # === Announcements (the `announce` right, or `write`) ===
 

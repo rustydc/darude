@@ -169,7 +169,8 @@ First-party grains (`platformd-rs/crates/apps/`):
   listening history, with similar-song lookup (the server's audio
   analysis) to grow a playlist around picks; `write` plays a
   hand-picked track list, runs the server's mixes, controls playback and
-  the queue, and saves playlists; an owner-only raw-command escape hatch
+  the queue, saves playlists, and uploads music files (a `Blob`) into the
+  library when the server allows file changes; an owner-only raw-command escape hatch
   covers the rest. A separate `announce` right plays a clip (a `Blob`: a
   doorbell, a spoken message) on a player and then carries on where it
   was — so a doorbell automation can make itself heard without being

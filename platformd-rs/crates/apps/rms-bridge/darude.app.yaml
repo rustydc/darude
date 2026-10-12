@@ -22,8 +22,9 @@ rights: [read, write, announce]
 #              a spoken message), after which it carries on. Nothing
 #              else: a doorbell automation can't change the music.
 #   write    — also announce, play music and mixes, control playback,
-#              volume, power, shuffle/repeat, the queue and sync, and
-#              save playlists.
+#              volume, power, shuffle/repeat, the queue and sync, save
+#              playlists, and upload music files into the library (when
+#              the server allows file changes).
 #   owner    — also the raw-command escape hatch (`request`), which
 #              reaches server prefs, rescans and restarts.
 # So "tell me what's playing in the kitchen" can be a read grant that

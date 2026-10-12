@@ -113,8 +113,17 @@ impl ApiClient {
         what: &str,
         req: reqwest::RequestBuilder,
     ) -> Result<T, capnp::Error> {
+        self.send_within(what, req, std::time::Duration::from_secs(30)).await
+    }
+
+    async fn send_within<T: DeserializeOwned>(
+        &self,
+        what: &str,
+        req: reqwest::RequestBuilder,
+        timeout: std::time::Duration,
+    ) -> Result<T, capnp::Error> {
         let resp = req
-            .timeout(std::time::Duration::from_secs(30))
+            .timeout(timeout)
             .send()
             .await
             .map_err(|e| fail(format!("music server: {what}: {e}")))?;
@@ -160,6 +169,26 @@ impl ApiClient {
     ) -> Result<T, capnp::Error> {
         let req = self.builder(reqwest::Method::POST, path)?.json(body);
         self.send(path, req).await
+    }
+
+    /// `POST /api/v1/tracks`: a music file as the body; the tracks it became.
+    pub async fn upload_track(
+        &self,
+        name: &str,
+        folder: &str,
+        data: Vec<u8>,
+    ) -> Result<Vec<TrackJson>, capnp::Error> {
+        let mut query = vec![("name", name.to_string())];
+        if !folder.is_empty() {
+            query.push(("folder", folder.to_string()));
+        }
+        let req = self
+            .builder(reqwest::Method::POST, "/api/v1/tracks")?
+            .query(&query)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(data);
+        // a big file over a slow link, then the scan, take longer than a query
+        self.send_within("upload", req, std::time::Duration::from_secs(300)).await
     }
 
     /// `POST /api/v1/players/{id}/announce`: the clip as the body.
