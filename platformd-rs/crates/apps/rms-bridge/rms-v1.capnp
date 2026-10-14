@@ -90,6 +90,21 @@ interface RmsV1 {
   # The tracks of a saved playlist, or of an album, in order.
   tracksOf @8 (ref :Ref, offset :UInt32, limit :UInt32) -> (tracks :List(Track), total :UInt32);
 
+  # What the server's audio analyses made of one library track: bliss
+  # sound features and nearest tracks, tempo/beats/key/energy, the
+  # Chromaprint fingerprint and duplicates, EffNet styles/moods, MusicBrainz.
+  #
+  # Each part has a status (done, failed, stale, pending, skipped, off);
+  # results are filled only when done. Errors for an unknown track. Use it
+  # to explain why tracks were picked as similar, to check a tempo or key
+  # before beat-matching, or to find duplicate copies of a recording.
+  trackAnalysis @25 (trackId :Int64) -> (analysis :TrackAnalysis);
+
+  # How far each audio analysis has got over the library: done, failed
+  # and pending counts, whether each is turned on, and whether the
+  # background pass is running.
+  analysisProgress @26 () -> (progress :AnalysisProgress);
+
   # === Writes ===
 
   # Play or queue one thing on a player: replace the queue and play
@@ -252,6 +267,138 @@ interface RmsV1 {
     added @18 :Int64;         # unix seconds
     mbid @19 :Text;           # MusicBrainz recording id
     analyzed @20 :Bool;       # its sound is analysed (similar() can use it)
+  }
+
+  # trackAnalysis: one section per analysis.
+  struct TrackAnalysis {
+    trackId @0 :Int64;
+    title @1 :Text;
+    artist @2 :Text;
+    file @3 :AnalysisFile;
+    bliss @4 :BlissAnalysis;
+    rhythm @5 :RhythmAnalysis;
+    chromaprint @6 :ChromaprintAnalysis;
+    effnet @7 :EffnetAnalysis;
+    musicbrainz @8 :MusicBrainzAnalysis;
+  }
+
+  struct AnalysisFile {
+    path @0 :Text;            # on the server; the URL for a non-file track
+    format @1 :Text;          # flc, mp3, …
+    bitrate @2 :UInt32;       # bits per second; 0 when unknown
+    sampleRate @3 :UInt32;
+    sampleSize @4 :UInt32;    # bits
+    channels @5 :UInt32;
+    lossless @6 :Bool;
+    sizeBytes @7 :UInt64;
+    durationSecs @8 :Float64;
+    replayGain @9 :Float64;   # dB; NaN when none
+    bpmTag @10 :UInt32;       # the BPM tag; 0 when none
+    fingerprint @11 :Text;    # the audio's id; analyses are stored under it
+  }
+
+  # Where one analysis stands for a track.
+  struct Stage {
+    status @0 :AnalysisStatus;
+    version @1 :Int64;        # of the stored results; -1 when none
+    currentVersion @2 :Int64;
+    analyzedAt @3 :Int64;     # unix seconds; 0 when unknown
+  }
+
+  enum AnalysisStatus {
+    done @0;                  # current results
+    failed @1;                # analysed, nothing came of it (unreadable, too short, not found)
+    stale @2;                 # results of an older version, to be redone
+    pending @3;               # not analysed yet
+    skipped @4;               # never analysed: over 20 minutes, or not a local file
+    off @5;                   # turned off on the server
+  }
+
+  # Another library track and how close it is.
+  struct Neighbour {
+    trackId @0 :Int64;
+    title @1 :Text;
+    artist @2 :Text;
+    score @3 :Float32;        # bliss: distance (smaller = closer); EffNet: cosine similarity (larger = closer)
+  }
+
+  struct Feature {
+    name @0 :Text;
+    value @1 :Float32;
+  }
+
+  struct BlissAnalysis {
+    stage @0 :Stage;
+    loudnessLufs @1 :Float64;     # integrated loudness (EBU R128); NaN when unknown
+    truePeak @2 :Float64;         # linear, 1.0 = full scale; NaN when unknown
+    features @3 :List(Feature);   # bliss's numbers, about -1..1: tempo, timbre, loudness, chroma
+    nearest @4 :List(Neighbour);  # the closest-sounding library tracks
+    duplicateDistance @5 :Float32; # nearer than this = taken for the same recording
+  }
+
+  struct RhythmAnalysis {
+    stage @0 :Stage;
+    bpm @1 :Float32;              # 0 when there is no steady beat
+    beatConfidence @2 :Float32;   # 0-1; below ~0.3 mixes don't beat-match
+    beats @3 :UInt32;
+    bars @4 :UInt32;              # of 4 beats, from the first downbeat
+    firstDownbeatSecs @5 :Float32; # -1 when none
+    key @6 :Text;                 # Camelot code, "8A"
+    keyName @7 :Text;             # "A minor"
+    keyConfidence @8 :Float32;    # 0-1
+    energy @9 :List(Float32);     # loudness per bar (dB): intros, builds, outros
+    energyStepSecs @10 :Float32;  # seconds per energy value
+  }
+
+  struct ChromaprintAnalysis {
+    stage @0 :Stage;
+    items @1 :UInt32;             # fingerprint length, ~8 per second
+    durationSecs @2 :Float64;     # audio covered (the first two minutes at most)
+    duplicates @3 :List(Duplicate);
+  }
+
+  # A library track that sounds like the same recording.
+  struct Duplicate {
+    trackId @0 :Int64;
+    title @1 :Text;
+    artist @2 :Text;
+    sameRecording @3 :Bool;       # the fingerprints confirm it
+  }
+
+  struct EffnetAnalysis {
+    stage @0 :Stage;
+    styles @1 :List(Feature);       # Discogs "Genre---Style", likeliest first
+    moods @2 :List(Feature);        # 0-1
+    themes @3 :List(Feature);
+    instruments @4 :List(Feature);
+    nearest @5 :List(Neighbour);    # closest in kind
+  }
+
+  struct MusicBrainzAnalysis {
+    stage @0 :Stage;
+    mbid @1 :Text;                # recording id
+    isrc @2 :Text;
+    artistMbid @3 :Text;
+    genres @4 :List(Text);
+    how @5 :Text;                 # tag, isrc, acoustid, search; none = not found
+  }
+
+  struct AnalysisProgress {
+    running @0 :Bool;             # the background pass over the audio is under way
+    bliss @1 :AnalysisCount;
+    rhythm @2 :AnalysisCount;
+    chromaprint @3 :AnalysisCount;
+    effnet @4 :AnalysisCount;
+    musicbrainz @5 :AnalysisCount;
+  }
+
+  # One analysis over the library's distinct audio.
+  struct AnalysisCount {
+    enabled @0 :Bool;
+    total @1 :UInt32;
+    done @2 :UInt32;
+    failed @3 :UInt32;
+    pending @4 :UInt32;           # not yet, or by an older version
   }
 
   # Something to play, browse or seed with: a kind plus its id.

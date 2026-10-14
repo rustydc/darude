@@ -17,7 +17,8 @@ rights: [read, write, announce]
 # One grain = one music server. Rights (enforced in the bridge):
 #   read     — list players and what they play; search, browse and
 #              query the library (tempo, key, genre, history, similar
-#              songs). Every grant can do this.
+#              songs, what the audio analysis made of each track).
+#              Every grant can do this.
 #   announce — also interrupt a player to play a short clip (a doorbell,
 #              a spoken message), after which it carries on. Nothing
 #              else: a doorbell automation can't change the music.

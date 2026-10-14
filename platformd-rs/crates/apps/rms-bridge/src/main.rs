@@ -45,6 +45,7 @@ use std::collections::BTreeMap;
 use std::rc::Rc;
 use std::time::Duration;
 
+mod analysis;
 mod api;
 mod config_ui;
 mod push;
@@ -588,6 +589,36 @@ impl rms_v1::Server for RmsBridge {
             }
             need_detail(&tracks)?;
             set_tracks(results.get().init_tracks(tracks.len() as u32), &tracks);
+            Ok(())
+        })
+    }
+
+    fn track_analysis(
+        &mut self,
+        params: rms_v1::TrackAnalysisParams,
+        mut results: rms_v1::TrackAnalysisResults,
+    ) -> Promise<(), capnp::Error> {
+        let id = pry!(params.get()).get_track_id();
+        if id <= 0 {
+            return Promise::err(failed("rms.v1: trackAnalysis needs a library track id"));
+        }
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            let a: Value = client.get(&format!("/api/v1/tracks/{id}/analysis"), &[]).await?;
+            analysis::set_analysis(results.get().init_analysis(), &a);
+            Ok(())
+        })
+    }
+
+    fn analysis_progress(
+        &mut self,
+        _params: rms_v1::AnalysisProgressParams,
+        mut results: rms_v1::AnalysisProgressResults,
+    ) -> Promise<(), capnp::Error> {
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            let p: Value = client.get("/api/v1/library/analysis", &[]).await?;
+            analysis::set_progress(results.get().init_progress(), &p);
             Ok(())
         })
     }
@@ -1753,6 +1784,105 @@ mod tests {
             let err = upload(&rw, "junk.flac", b"not audio").await.err().expect("junk uploaded");
             assert!(err.to_string().contains("could not be read"), "{err}");
             let _ = std::fs::remove_dir_all(&dir);
+        });
+    }
+
+    /// The analysis JSON (as RMS sends it, absent fields and all) into the capnp structs.
+    #[test]
+    fn analysis_json() {
+        let a = json!({
+            "track_id": 4, "title": "Song", "artist": "Band",
+            "file": {"url": "file:///m/a.flac", "path": "/m/a.flac", "format": "flc",
+                     "size": 1000, "lossless": true, "duration": 40.0, "fingerprint": "c8a3"},
+            "bliss": {"status": "done", "version": 2, "current_version": 2, "analyzed_at": 7,
+                      "result": {"features": [{"name": "tempo", "value": 0.18}],
+                                 "loudness": -10.3, "peak": 0.76, "duplicate_distance": 0.12,
+                                 "nearest": [{"id": 14, "title": "Copy", "score": 0.0}]}},
+            "rhythm": {"status": "done", "version": 1, "current_version": 1,
+                       "result": {"bpm": 120.0, "beat_confidence": 1.0, "beats": 80, "bars": 20,
+                                  "key": "11B", "key_name": "A major", "key_confidence": 0.37,
+                                  "energy": [-14.8, -14.5], "energy_step": 2.0}},
+            "chromaprint": {"status": "failed", "version": 1, "current_version": 1},
+            "effnet": {"status": "done", "version": 1, "current_version": 1,
+                       "result": {"labels": {"styles": [{"name": "Electronic---Techno", "score": 0.8}],
+                                             "moods": [], "themes": [], "instruments": []},
+                                  "nearest": []}},
+            "musicbrainz": {"status": "off", "current_version": 0}
+        });
+        let mut msg = capnp::message::Builder::new_default();
+        analysis::set_analysis(msg.init_root::<rms_v1::track_analysis::Builder>(), &a);
+        let r = msg.get_root_as_reader::<rms_v1::track_analysis::Reader>().unwrap();
+        assert_eq!(r.get_track_id(), 4);
+        assert_eq!(r.get_file().unwrap().get_path().unwrap().to_str().unwrap(), "/m/a.flac");
+        assert!(r.get_file().unwrap().get_replay_gain().is_nan());
+        let b = r.get_bliss().unwrap();
+        assert_eq!(b.get_stage().unwrap().get_status().unwrap(), rms_v1::AnalysisStatus::Done);
+        assert_eq!(b.get_features().unwrap().get(0).get_name().unwrap().to_str().unwrap(), "tempo");
+        assert_eq!(b.get_nearest().unwrap().get(0).get_track_id(), 14);
+        let rh = r.get_rhythm().unwrap();
+        assert_eq!((rh.get_bpm(), rh.get_bars()), (120.0, 20));
+        assert_eq!(rh.get_first_downbeat_secs(), -1.0);
+        assert_eq!(rh.get_energy().unwrap().len(), 2);
+        let c = r.get_chromaprint().unwrap().get_stage().unwrap();
+        assert_eq!(c.get_status().unwrap(), rms_v1::AnalysisStatus::Failed);
+        let e = r.get_effnet().unwrap();
+        assert!((e.get_styles().unwrap().get(0).get_value() - 0.8).abs() < 1e-6);
+        let m = r.get_musicbrainz().unwrap().get_stage().unwrap();
+        assert_eq!(m.get_status().unwrap(), rms_v1::AnalysisStatus::Off);
+        assert_eq!(m.get_version(), -1);
+    }
+
+    /// trackAnalysis and analysisProgress against a real RMS whose analysis has run.
+    #[test]
+    fn live_analysis() {
+        let Ok(url) = std::env::var("RMS_TEST_URL") else {
+            eprintln!("RMS_TEST_URL unset; skipping");
+            return;
+        };
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        tokio::task::LocalSet::new().block_on(&rt, async move {
+            let cfg = Rc::new(RefCell::new(api::Config {
+                base_url: url,
+                username: std::env::var("RMS_TEST_USER").unwrap_or_default(),
+                password: std::env::var("RMS_TEST_PASSWORD").unwrap_or_default(),
+            }));
+            let dir =
+                std::env::temp_dir().join(format!("rms-analysis-test-{}", std::process::id()));
+            // a read-only grant can look
+            let ro: rms_v1::Client = capnp_rpc::new_client(RmsBridge {
+                client: Rc::new(ApiClient::new(cfg).unwrap()),
+                can_write: false,
+                can_announce: false,
+                is_owner: false,
+                watches: WatchSet::load("rms.players.changed", dir),
+            });
+            let p = ro.analysis_progress_request().send().promise.await.unwrap();
+            let p = p.get().unwrap().get_progress().unwrap();
+            let bliss = p.get_bliss().unwrap();
+            assert!(bliss.get_total() > 0 && bliss.get_done() > 0, "nothing analysed");
+
+            let mut req = ro.find_tracks_request();
+            req.get().init_req().set_limit(1);
+            let t = req.send().promise.await.unwrap();
+            let id = t.get().unwrap().get_tracks().unwrap().get(0).get_track_id();
+            let mut req = ro.track_analysis_request();
+            req.get().set_track_id(id);
+            let a = req.send().promise.await.unwrap();
+            let a = a.get().unwrap().get_analysis().unwrap();
+            assert_eq!(a.get_track_id(), id);
+            assert!(!a.get_file().unwrap().get_format().unwrap().is_empty());
+            let b = a.get_bliss().unwrap();
+            assert_eq!(b.get_stage().unwrap().get_status().unwrap(), rms_v1::AnalysisStatus::Done);
+            assert!(b.get_features().unwrap().len() >= 20);
+            assert!(!b.get_nearest().unwrap().is_empty());
+            let r = a.get_rhythm().unwrap();
+            assert_eq!(r.get_stage().unwrap().get_status().unwrap(), rms_v1::AnalysisStatus::Done);
+            assert!(!r.get_key().unwrap().is_empty());
+
+            let mut req = ro.track_analysis_request();
+            req.get().set_track_id(999_999);
+            let err = req.send().promise.await.err().expect("unknown track");
+            assert!(err.to_string().contains("no such track"), "{err}");
         });
     }
 }

@@ -167,7 +167,10 @@ First-party grains (`platformd-rs/crates/apps/`):
   music: `read` lists players and what they play, and queries the
   library by tempo, musical key (Camelot), genre, year, rating and
   listening history, with similar-song lookup (the server's audio
-  analysis) to grow a playlist around picks; `write` plays a
+  analysis) to grow a playlist around picks, and each track's analysis
+  itself (bliss features and nearest tracks, tempo/key/energy per bar,
+  Chromaprint duplicates, EffNet styles and moods) with the library's
+  analysis progress; `write` plays a
   hand-picked track list, runs the server's mixes, controls playback and
   the queue, saves playlists, and uploads music files (a `Blob`) into the
   library when the server allows file changes; an owner-only raw-command escape hatch
