@@ -32,6 +32,17 @@ services:
     # works too. Ubuntu 24.04 host kernels support unprivileged user
     # namespaces (kernel.unprivileged_userns_clone=1 by default).
     privileged: true
+    # platformd is not an init: grain sandboxes leave orphans (the inner
+    # bwrap stage, its payload) that reparent to PID 1 and would sit as
+    # zombies forever. tini as PID 1 reaps them.
+    init: true
+    # Each grain holds sockets open on platformd's side (session, egress,
+    # http) and every proxied request takes another; the 1024 default
+    # soft limit is a few dozen busy grains.
+    ulimits:
+      nofile:
+        soft: 65536
+        hard: 524288
     environment:
       DARUDE_SHELL_HOST: ${DARUDE_SHELL_HOST}
       DARUDE_PUBLIC_SCHEME: https

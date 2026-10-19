@@ -464,6 +464,7 @@ fn dummy_state(
         )),
         started_at: std::time::Instant::now(),
         fuse_bridges: RefCell::new(Vec::new()),
+        egress_proxy: RefCell::new(None),
     })
 }
 
