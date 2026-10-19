@@ -1708,6 +1708,29 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-rms-bridge"
+version = "0.0.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "capnpc",
+ "darude-runtime",
+ "darude-schema-docs",
+ "darude-wire",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "darude-runtime"
 version = "0.0.0"
 dependencies = [

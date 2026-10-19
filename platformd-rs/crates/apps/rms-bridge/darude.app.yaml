@@ -1,0 +1,62 @@
+id: rms
+name: Music Server
+version: 0.1.0
+rights: [read, write, announce]
+
+# Bridge to a REMOTE RMS (Rusty Music Server) — the whole-house audio
+# the user already runs. The music server itself doesn't run here: it
+# lives next to the library and the Squeezebox / squeezelite / WiiM /
+# Chromecast / AirPlay players it finds on the LAN, which is exactly the
+# ambient LAN authority the sandbox exists to deny. This grain is the
+# trust terminus for reaching it (the home-assistant shape): the server
+# URL and optional username/password are entered via the grain's own
+# web UI, live only in this grain's private state, and all traffic rides
+# the per-grain egress proxy, which writes a `net.egress` audit row per
+# connection. Needs an RMS with the native API's track queries.
+#
+# One grain = one music server. Rights (enforced in the bridge):
+#   read     — list players and what they play; search, browse and
+#              query the library (tempo, key, genre, history, similar
+#              songs, what the audio analysis made of each track).
+#              Every grant can do this.
+#   announce — also interrupt a player to play a short clip (a doorbell,
+#              a spoken message), after which it carries on. Nothing
+#              else: a doorbell automation can't change the music.
+#   write    — also announce, play music and mixes, control playback,
+#              volume, power, shuffle/repeat, the queue and sync, save
+#              playlists, and upload music files into the library (when
+#              the server allows file changes).
+#   owner    — also the raw-command escape hatch (`request`), which
+#              reaches server prefs, rescans and restarts.
+# So "tell me what's playing in the kitchen" can be a read grant that
+# can't turn the music up at 3am.
+
+runtime:
+  type: image
+  image: "darude.local/rms-bridge"
+  archive: "img.tar"
+  command: ["/rms-bridge"]
+
+routes:
+  - path: /
+    type: http
+
+api: rms.v1
+
+requires:
+  # The reflective self-discovery handle: the pull-first watch re-arm
+  # re-derives saved-token Triggers via Self.restore (docs/self-discovery.md).
+  self: { interface: self.v1, rights: [read] }
+  net:
+    # The target is one user-configured server URL, unknown at package
+    # time, so this stays `true`; still proxied (SSRF/metadata blocked,
+    # every connection audited).
+    #
+    # A music server is almost always on the LAN (http://192.168.1.20:9000),
+    # and installing an app must never open the LAN, so that additionally
+    # needs an egress capability with `reach: lan` scoped to the server's
+    # IP literal (docs/egress-caps.md), or a route through a transport
+    # grain that reaches it (egress-tailscale). Loopback is refused even
+    # then: if RMS runs on the darude host itself, use the host's LAN
+    # address, not 127.0.0.1.
+    egress: true
