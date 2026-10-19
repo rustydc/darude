@@ -157,6 +157,31 @@ First-party grains (`platformd-rs/crates/apps/`):
   gate read vs write at the bridge. Change watches ride
   ETag-revalidated Events API polling (a quiet repo costs no rate
   limit), with GitHub event names in `opType`.
+- **rms** ("Music Server") — bridge to a *remote*
+  [RMS](https://github.com/rustydc/rms) (Rusty Music Server): the
+  whole-house audio the user already runs. The home-assistant shape
+  again — the server stays next to the library and the players it finds
+  on the LAN, the grain holds the server URL + optional HTTP credentials
+  in private state, and all traffic to the server's native JSON API
+  rides the audited egress proxy. `rms.v1` is built for an agent picking
+  music: `read` lists players and what they play, and queries the
+  library by tempo, musical key (Camelot), genre, year, rating and
+  listening history, with similar-song lookup (the server's audio
+  analysis) to grow a playlist around picks, and each track's analysis
+  itself (bliss features and nearest tracks, tempo/key/energy per bar,
+  Chromaprint duplicates, EffNet styles and moods) with the library's
+  analysis progress; `write` plays a
+  hand-picked track list, runs the server's mixes, controls playback and
+  the queue, saves playlists, and uploads music files (a `Blob`) into the
+  library when the server allows file changes; an owner-only raw-command escape hatch
+  covers the rest. A separate `announce` right plays a clip (a `Blob`: a
+  doorbell, a spoken message) on a player and then carries on where it
+  was — so a doorbell automation can make itself heard without being
+  able to change the music. Durable watches fire on track/mode/volume/power/
+  queue/sync changes within about a second (the server's event stream
+  triggers a fingerprint check, with a 60 s poll as the backstop;
+  playback position never fires). A LAN server needs a `reach: lan`
+  egress cap scoped to its IP, like a LAN Home Assistant.
 Bridged third-party apps (`apps/`, fetched/patched on the host, fronted
 by a small Rust `*-bridge`):
 
