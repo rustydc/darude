@@ -109,11 +109,31 @@ consumer egress ─(routed)→ egress-out.sock ─→ egress-tailscale ─→ ta
   **Connect**. Status (`connecting` / `connected as 100.x.y.z` / `failed:
   …`) is surfaced so a failed join isn't a silent no-op.
 
-The node joins as an **ephemeral leaf**: `accept_routes = false`,
-`advertise_exit_node = false`, `ephemeral = true` — it reaches peers, it
-doesn't reshape your tailnet, and an abandoned grain reaps its own node.
-The node key persists in the grain's state dir, so a restart rejoins as
-the same node.
+The node joins as an **ephemeral leaf**: `advertise_exit_node = false`,
+`ephemeral = true`, and by default `accept_routes = false` — it reaches
+peers, it doesn't reshape your tailnet, and an abandoned grain reaps its
+own node. The node key persists in the grain's state dir, so a restart
+rejoins as the same node.
+
+## Your LAN: accepting subnet routes
+
+A leaf reaches only peers that run tailscale themselves. To reach the
+rest of a LAN — a printer, a NAS without a client — tick **Accept subnet
+routes** in the config UI. A peer that advertises the subnet (`tailscale
+up --advertise-routes=192.168.1.0/24`, the route approved in the admin
+console or Headscale) then carries the traffic: the runtime installs that
+peer's advertised routes into the netstack (`routes_to_install`), so a
+routed consumer's `CONNECT 192.168.1.50:8123` is dialed over the tailnet
+to the subnet router and out onto its LAN.
+
+It is still fenced twice. On the platform side, a consumer reaches a LAN
+literal only through a capability scoped to it and rooted at this
+transport (the private-range floor belongs to the platform's own dial;
+see [egress-caps.md](egress-caps.md#the-floor-is-physics)). On the
+tailnet side, the ACL decides which LAN hosts this node's tag may reach
+— write it narrowly (`tag:darude-egress` → `192.168.1.50:8123`, not the
+whole /24). The toggle never makes this node a router or exit node, and
+it is off for every node saved before it existed.
 
 ## Full-tunnel: public egress via an exit node
 
@@ -132,9 +152,8 @@ set gets a full tunnel — public DHT, UDP trackers, arbitrary TCP — out
 of the exit node's IP, with the consumer's home/platform IP never in the
 swarm.
 
-Selection is `exit_node`-only (independent of `accept_routes`, which
-stays off — the default route rides the exit-node pick, not the
-subnet-route accept), and the selector is re-resolved against the live
+Selection is `exit_node`-only (independent of `accept_routes` — the
+default route rides the exit-node pick, not the subnet-route accept), and the selector is re-resolved against the live
 peer set on each netmap change. A typo'd or absent exit node resolves to
 nothing and **fails closed**: public traffic is dropped while tailnet
 peers stay reachable — never a fallthrough to un-tunnelled egress. It is
