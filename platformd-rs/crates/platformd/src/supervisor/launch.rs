@@ -208,6 +208,7 @@ impl Supervisor {
             )),
             started_at: std::time::Instant::now(),
             fuse_bridges: RefCell::new(Vec::new()),
+            egress_proxy: RefCell::new(None),
         });
         self.state.borrow_mut().insert(row.id.clone(), state.clone());
         self.push_snapshot(&row.id);
@@ -501,12 +502,13 @@ impl Supervisor {
                     }
                 });
             }
-            crate::egress::start(
+            let proxy = crate::egress::start(
                 listener,
                 self.broker.clone(),
                 row.id.clone(),
                 self.data_dir.clone(),
             );
+            *state.egress_proxy.borrow_mut() = Some(super::AbortOnDrop(proxy));
         }
 
         tracing::info!(
@@ -728,6 +730,10 @@ impl Supervisor {
         let sup = self.clone();
         let id = row.id.clone();
         let manifest_id = manifest.id.clone();
+        // THIS boot's state, not whatever `state[id]` holds by the time
+        // the child exits: a restart starts the next boot while this one
+        // is still Stopping, and that boot's proxy must survive our reap.
+        let boot = Rc::downgrade(&state);
         tokio::task::spawn_local(async move {
             let exit = match child.wait().await {
                 Ok(status) => {
@@ -784,6 +790,12 @@ impl Supervisor {
                 // reflects a hibernated/stopped grain (start_instance and
                 // mark_ready are the only other writers).
                 sup.push_snapshot(&id);
+            }
+            // Close this boot's egress listener. Per boot, not per id
+            // (see `boot` above); a boot already superseded and dropped
+            // aborted its proxy then.
+            if let Some(b) = boot.upgrade() {
+                b.egress_proxy.borrow_mut().take();
             }
         });
 

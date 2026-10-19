@@ -166,6 +166,28 @@ else
   note "fresh there; reclaim the root volume with: sudo rm -rf /var/lib/docker"
 fi
 
+# ---- containerd root on the big volume -------------------------------
+# Docker 29+ defaults to the containerd image store: image layers and
+# snapshots live under containerd's OWN root (/var/lib/containerd), not
+# Docker's data-root, so the step above alone still fills the root EBS
+# with every build. Move containerd's root alongside it.
+step "containerd root"
+if ! mountpoint -q "$MOUNT"; then
+  note "$MOUNT is not a separate mount; leaving containerd's default root."
+elif [ -f /etc/containerd/config.toml ] && grep -q '^root *=' /etc/containerd/config.toml; then
+  note "already configured: $(grep '^root *=' /etc/containerd/config.toml | xargs)"
+elif [ -f /etc/containerd/config.toml ]; then
+  note "/etc/containerd/config.toml exists without root — not touching it."
+  note "To move image storage yourself, add at the top: root = \"$MOUNT/containerd\""
+else
+  sudo systemctl stop docker docker.socket containerd 2>/dev/null || true
+  sudo mkdir -p "$MOUNT/containerd" /etc/containerd
+  printf 'version = 3\nroot = "%s/containerd"\n' "$MOUNT" | sudo tee /etc/containerd/config.toml >/dev/null
+  sudo systemctl start containerd docker 2>/dev/null || true
+  note "containerd root -> $MOUNT/containerd. Existing images start fresh there;"
+  note "reclaim the root volume with: sudo rm -rf /var/lib/containerd"
+fi
+
 # ---- step 4 (chat): the repo, on the CoW filesystem ------------------
 step "repo at $REPO_DIR"
 if [ -d "$REPO_DIR/.git" ]; then

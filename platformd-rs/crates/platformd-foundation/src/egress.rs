@@ -435,6 +435,11 @@ impl Limits {
 /// grain never races a not-yet-ready socket). Runs on the current
 /// LocalSet; returns immediately.
 ///
+/// The returned handle is the accept loop, which owns the listener and
+/// never ends on its own. The caller must abort it when the grain stops:
+/// a dropped handle detaches, and every restart would then strand one
+/// more listening socket (and its fd) for the life of platformd.
+///
 /// The proxy carries no allowlist of its own: the grain's egress
 /// CAPABILITY is resolved per connection (`resolve_policy`), so severing
 /// or narrowing it applies to the next connection with no restart.
@@ -446,7 +451,7 @@ pub fn start(
     broker: Arc<Broker>,
     subject_id: String,
     data_dir: std::path::PathBuf,
-) {
+) -> tokio::task::JoinHandle<()> {
     start_with_limits(listener, broker, subject_id, data_dir, Limits::from_env())
 }
 
@@ -458,7 +463,7 @@ pub fn start_with_limits(
     subject_id: String,
     data_dir: std::path::PathBuf,
     limits: Limits,
-) {
+) -> tokio::task::JoinHandle<()> {
     tokio::task::spawn_local(async move {
         // Live connections through THIS grain's proxy. Everything runs on
         // one LocalSet thread, so a plain Cell is the whole bookkeeping.
@@ -466,9 +471,13 @@ pub fn start_with_limits(
         loop {
             let (mut stream, _) = match listener.accept().await {
                 Ok(s) => s,
+                // Accept errors are per-connection or transient (EMFILE,
+                // ECONNABORTED): back off and keep serving. Ending the loop
+                // here would silently cut the grain's egress until restart.
                 Err(e) => {
                     tracing::warn!(subject = %subject_id, "egress: accept failed: {e}");
-                    break;
+                    tokio::time::sleep(Duration::from_secs(1)).await;
+                    continue;
                 }
             };
             if live.get() >= limits.max_conns {
@@ -498,7 +507,7 @@ pub fn start_with_limits(
                 }
             });
         }
-    });
+    })
 }
 
 /// Decrements the grain's live-connection count however the connection
@@ -2297,6 +2306,28 @@ mod tests {
         let resp = connect_and_get_status(&sock, request).await;
         assert!(resp.contains("403"), "expected 403, got: {resp:?}");
         let _ = std::fs::remove_file(&sock);
+    }
+
+    #[tokio::test]
+    async fn aborting_the_proxy_closes_its_listener() {
+        // The supervisor aborts the handle when a grain stops. That must
+        // close the listening socket itself: a stranded listener per
+        // restart is the fd leak that exhausted platformd's RLIMIT_NOFILE.
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let sock = temp_sock("abort");
+                let listener = UnixListener::bind(&sock).unwrap();
+                let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+                let proxy = start(listener, broker, "inst-test".into(), "/tmp".into());
+                UnixStream::connect(&sock).await.expect("proxy accepts while running");
+                proxy.abort();
+                let _ = proxy.await;
+                let err = UnixStream::connect(&sock).await.expect_err("listener closed");
+                assert_eq!(err.kind(), std::io::ErrorKind::ConnectionRefused);
+                let _ = std::fs::remove_file(&sock);
+            })
+            .await;
     }
 
     #[tokio::test]

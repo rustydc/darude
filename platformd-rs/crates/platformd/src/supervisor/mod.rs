@@ -264,6 +264,22 @@ pub struct InstanceState {
     /// the reap task clears the vec after the sandbox exits (so the
     /// mount doesn't outlive the consumer or double up on restart).
     pub fuse_bridges: RefCell<Vec<fs_bridge::FsBridgeHandle>>,
+    /// This boot's egress forward proxy (the accept loop that owns
+    /// `run/egress.sock`). The reap task clears it once the sandbox
+    /// exits; without that every restart stranded one listening socket,
+    /// until platformd ran out of fds.
+    pub egress_proxy: RefCell<Option<AbortOnDrop>>,
+}
+
+/// A spawned task that is aborted when this handle drops — so a task
+/// tied to one boot of a grain can't outlive the InstanceState holding
+/// it, even on a start path that errors out before the reap task exists.
+pub struct AbortOnDrop(pub tokio::task::JoinHandle<()>);
+
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
