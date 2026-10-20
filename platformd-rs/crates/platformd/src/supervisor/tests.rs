@@ -590,6 +590,68 @@ fn hibernation_sweep_only_signals_eligible_instances() {
     });
 }
 
+/// A transport grain (egress_provider) carrying a running grain's
+/// egress is never hibernated, however idle it looks: traffic through it
+/// rides its data socket, not cross-grain calls, so last_seen_at can't
+/// see it. Hibernating it cut HA and the music server off mid-use. A
+/// transport whose consumers are all stopped idles out as usual, and so
+/// does an ordinary grain. Drives the real hibernation_sweep_once.
+#[test]
+fn hibernation_keeps_a_transport_up_while_a_consumer_runs() {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let local = tokio::task::LocalSet::new();
+    local.block_on(&rt, async {
+        let sup = fresh_supervisor();
+        let db = sup.broker.db();
+        let u = crate::users::create_user(&db, "owner", "O", "hunter2hunter2", true).unwrap();
+        // Route `consumer` through `tailnet`, and `parked` through `tailnet-2`.
+        for (consumer, provider) in [("consumer", "tailnet"), ("parked", "tailnet-2")] {
+            crate::owners::set_owner(&sup.broker, provider, &u.id, &["owner".to_string()]).unwrap();
+            let root =
+                crate::users::ensure_transport_egress_root(&sup.broker, &db, &u.id, provider)
+                    .unwrap();
+            sup.broker
+                .attenuate_egress_cap(&root, consumer, &darude_broker::EgressScope::Any, None)
+                .unwrap();
+        }
+        let idle = Some(HibernatePolicy { idle_secs: 60 });
+        let mut sleepers = Vec::new();
+        let mut spawn = || {
+            let c = tokio::process::Command::new("sleep").arg("30").spawn().unwrap();
+            let pid = c.id();
+            sleepers.push(c);
+            pid
+        };
+        let transport = |id: &str, pid| {
+            let st = dummy_state(id, InstanceStatus::Ready, 300, pid, idle.clone());
+            let mut st = Rc::try_unwrap(st).ok().unwrap();
+            st.grain.egress_provider = true;
+            Rc::new(st)
+        };
+        let busy_t = transport("tailnet", spawn());
+        let lone_t = transport("tailnet-2", spawn());
+        let plain = dummy_state("plain", InstanceStatus::Ready, 300, spawn(), idle.clone());
+        // `consumer` is running (and recently busy); `parked` hibernated.
+        let consumer = dummy_state("consumer", InstanceStatus::Ready, 0, Some(99999), idle.clone());
+        let parked = dummy_state("parked", InstanceStatus::Stopped, 300, None, idle.clone());
+        for st in [busy_t, lone_t, plain, consumer, parked] {
+            sup.state.borrow_mut().insert(st.row.id.clone(), st);
+        }
+
+        sup.hibernation_sweep_once(std::time::Instant::now()).await;
+
+        let status = |id: &str| *sup.state.borrow()[id].status.borrow();
+        assert_eq!(status("tailnet"), InstanceStatus::Ready, "carries a running consumer");
+        assert_eq!(status("tailnet-2"), InstanceStatus::Stopping, "its only consumer is stopped");
+        assert_eq!(status("plain"), InstanceStatus::Stopping, "ordinary idle grain");
+        assert_eq!(status("consumer"), InstanceStatus::Ready, "recently active");
+
+        for mut c in sleepers {
+            let _ = c.kill().await;
+        }
+    });
+}
+
 /// An instance with active in-flight calls must NOT be
 /// hibernated, even if its last_seen_at predates the idle
 /// threshold (long-running streams scenario). The sweep checks

@@ -161,6 +161,25 @@ async fn run() -> Result<()> {
         });
     }
 
+    // Egress wake-on-dial: a connection routed through a transport grain
+    // that isn't running (hibernated, crashed, stopped) starts it rather
+    // than failing. Installed here, on the LocalSet every proxy runs on.
+    {
+        let sup = supervisor.clone();
+        darude_platformd_lib::egress::set_transport_waker(std::rc::Rc::new(move |id: String| {
+            let sup = sup.clone();
+            Box::pin(async move {
+                match sup.ensure_running(&id).await {
+                    Ok(()) => true,
+                    Err(e) => {
+                        tracing::warn!(transport = %id, "egress: could not wake transport: {e}");
+                        false
+                    }
+                }
+            })
+        }));
+    }
+
     // Schedule sweep: fire scheduled triggers as they come due. Sleeps
     // until the next fire_at; the clock half of the trigger system. A
     // Notify lets schedule_trigger inserts (which happen on other

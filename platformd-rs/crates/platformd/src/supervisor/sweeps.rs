@@ -55,6 +55,21 @@ impl Supervisor {
         // across the kill syscall (and to dodge mutation during
         // iteration).
         let snapshot: Vec<Rc<InstanceState>> = self.state.borrow().values().cloned().collect();
+        // Transports carrying a live grain's egress. Traffic through a
+        // transport rides its data socket, never a cross-grain call, so
+        // its last_seen_at says nothing about use: an idle-looking
+        // transport can be the only route out for a busy consumer. A
+        // consumer's start wakes its transports; keeping them up while
+        // any consumer runs makes that "consumer running ⇒ transport
+        // running" hold for the consumer's whole life. Once every
+        // consumer has hibernated, the transport idles out as usual.
+        let transports_in_use: std::collections::HashSet<String> = snapshot
+            .iter()
+            .filter(|c| {
+                matches!(*c.status.borrow(), InstanceStatus::Ready | InstanceStatus::Starting)
+            })
+            .flat_map(|c| self.broker.egress_transports_for(&c.row.id).unwrap_or_default())
+            .collect();
         for s in snapshot {
             // Escalation path: Stopping + deadline expired + still
             // alive → SIGKILL. Done first so a wedged SIGTERM gets
@@ -114,6 +129,9 @@ impl Supervisor {
             // the guard's Drop catches normal exit. This check
             // catches the long-in-flight middle.
             if *s.active_calls.borrow() > 0 {
+                continue;
+            }
+            if s.grain.egress_provider && transports_in_use.contains(&s.row.id) {
                 continue;
             }
             let Some(pid) = *s.pid.borrow() else {
