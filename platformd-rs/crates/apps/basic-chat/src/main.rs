@@ -1477,7 +1477,19 @@ impl AppCtx {
             }
         }
 
-        let tail = &messages[covered.min(messages.len())..];
+        let tail_start = covered.min(messages.len());
+        let tail = &messages[tail_start..];
+
+        // Files tools returned on earlier turns ride along by reference:
+        // each turn's go onto that turn's assistant message (context
+        // only, never stored), and seed_prior_attachments turns them
+        // into SeedBlobs under the content ids the turn first used.
+        let steps = self.store.all_steps(ROOM_KEY, &conv_id).unwrap_or_else(|e| {
+            tracing::warn!("chat store: all_steps failed; no tool blobs replayed: {e}");
+            Vec::new()
+        });
+        let (folded_blobs, mut tail_blobs) =
+            tool_blobs_by_turn(&steps, tail_start, messages.len().saturating_sub(1));
 
         let mut out = Vec::new();
         // Tell the model how to read the shared, multi-user transcript:
@@ -1495,12 +1507,21 @@ impl AppCtx {
         if !summary_text.is_empty() {
             out.push(sys_msg(&format!("Summary of earlier conversation:\n{summary_text}")));
         }
+        if !folded_blobs.is_empty() {
+            let mut m = sys_msg("Files returned by tools in the summarized turns:");
+            m.attachments = folded_blobs;
+            out.push(m);
+        }
         // Bake the author prefix into the content the model sees; the
         // stored transcript (and the `author` field) stay untouched.
-        out.extend(tail.iter().map(|m| Message {
+        out.extend(tail.iter().enumerate().map(|(i, m)| Message {
             role: m.role.clone(),
             content: wire_content(m),
-            attachments: m.attachments.clone(),
+            attachments: {
+                let mut a = m.attachments.clone();
+                a.extend(tail_blobs.remove(&(tail_start + i)).unwrap_or_default());
+                a
+            },
             author: m.author.clone(),
             author_id: m.author_id.clone(),
             model: m.model.clone(),
@@ -2473,12 +2494,16 @@ fn seed_prior_attachments(messages: &mut [Message]) -> Vec<(String, Attachment)>
         }
         let mut notes = Vec::new();
         for a in m.attachments.drain(..) {
-            let id = format!("blob://f{:016x}", fnv1a(a.data.as_bytes()));
+            let id = agent_core::content_blob_id_b64(&a.data);
+            let name = if a.file_name.is_empty() { "unnamed" } else { &a.file_name };
+            let what = match m.role.as_str() {
+                "assistant" => format!("a tool result here returned {name} ({}) as", a.mime_type),
+                "system" => format!("{name} ({}) is", a.mime_type),
+                _ => format!("attached file {name} ({}) is", a.mime_type),
+            };
             notes.push(format!(
-                "[attached file {} ({}) is {id} — call blob_view(\"{id}\") to see it, or \
-                 pass the id where a tool parameter takes a blob]",
-                if a.file_name.is_empty() { "unnamed" } else { &a.file_name },
-                a.mime_type,
+                "[{what} {id} — call blob_view(\"{id}\") to see it, or \
+                 pass the id where a tool parameter takes a blob]"
             ));
             if !seeds.iter().any(|(sid, _)| sid == &id) {
                 seeds.push((id, a));
@@ -2492,14 +2517,38 @@ fn seed_prior_attachments(messages: &mut [Message]) -> Vec<(String, Attachment)>
     seeds
 }
 
-/// FNV-1a 64-bit — cheap, dependency-free content hash for blob ids.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
+/// Group the blobs earlier tool results returned, by the assistant turn
+/// that produced them: turns before `tail_start` (folded into the
+/// summary) go into one list, the rest keyed by message index. Turn
+/// `last` (the message being answered) is skipped — only PRIOR turns
+/// replay by reference. Each list is deduped by content id.
+fn tool_blobs_by_turn(
+    steps: &[store::StepRow],
+    tail_start: usize,
+    last: usize,
+) -> (Vec<Attachment>, std::collections::HashMap<usize, Vec<Attachment>>) {
+    let mut folded: Vec<Attachment> = Vec::new();
+    let mut by_turn: std::collections::HashMap<usize, Vec<Attachment>> = Default::default();
+    let push = |list: &mut Vec<Attachment>, a: &Attachment| {
+        let id = agent_core::content_blob_id_b64(&a.data);
+        if !list.iter().any(|b| agent_core::content_blob_id_b64(&b.data) == id) {
+            list.push(Attachment { thumb: String::new(), ..a.clone() });
+        }
+    };
+    for st in steps {
+        let idx = st.message_idx.max(0) as usize;
+        if idx >= last {
+            continue;
+        }
+        for a in &st.blobs {
+            if idx < tail_start {
+                push(&mut folded, a);
+            } else {
+                push(by_turn.entry(idx).or_default(), a);
+            }
+        }
     }
-    h
+    (folded, by_turn)
 }
 
 /// Write seeded attachments into an AgentRequest's `blobs` list.
@@ -3941,6 +3990,66 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn tool_step(message_idx: i64, blobs: Vec<Attachment>) -> store::StepRow {
+        store::StepRow {
+            message_idx,
+            step_idx: 0,
+            kind: "toolResult".into(),
+            tool_name: "photoprism_getThumbnail".into(),
+            tool_args: "{}".into(),
+            content: String::new(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            blobs,
+        }
+    }
+
+    #[test]
+    fn prior_tool_blobs_group_by_turn_and_skip_the_current_one() {
+        let cat = att("image/jpeg", "cat.jpg", "AQID", "thumb");
+        let dog = att("image/jpeg", "dog.jpg", "BAU=", "");
+        let steps = vec![
+            tool_step(1, vec![cat.clone()]), // folded into the summary
+            tool_step(3, vec![dog.clone(), cat.clone()]),
+            tool_step(3, vec![dog.clone()]), // same turn, same file: deduped
+            tool_step(5, vec![dog.clone()]), // the turn being answered: skipped
+        ];
+        let (folded, by_turn) = tool_blobs_by_turn(&steps, 2, 5);
+        assert_eq!(folded.len(), 1);
+        assert_eq!(folded[0].file_name, "cat.jpg");
+        assert!(folded[0].thumb.is_empty(), "previews never go to the model");
+        assert_eq!(by_turn.len(), 1);
+        let t3: Vec<_> = by_turn[&3].iter().map(|a| a.file_name.as_str()).collect();
+        assert_eq!(t3, ["dog.jpg", "cat.jpg"]);
+    }
+
+    #[test]
+    fn prior_tool_blobs_seed_under_the_ids_their_turn_used() {
+        // What agent-core named the tool result when it ran (bytes
+        // 1,2,3) is what the replay seeds — so blob refs the model wrote
+        // in that turn still resolve, to the same bytes.
+        let returned = att("image/png", "a.png", "AQID", "");
+        let id_then = agent_core::content_blob_id(&[1, 2, 3]);
+        let mut msgs = vec![
+            Message::text("user", "show me a picture", "Rusty", "u1"),
+            Message::text("assistant", "here it is", "", ""),
+            Message::text("user", "send that one to Alice", "Rusty", "u1"),
+        ];
+        msgs[1].attachments.push(returned);
+        let seeds = seed_prior_attachments(&mut msgs);
+        assert_eq!(seeds.len(), 1);
+        assert_eq!(seeds[0].0, id_then);
+        assert!(msgs[1].attachments.is_empty(), "replayed by reference, not inline");
+        assert!(
+            msgs[1].content.contains("a tool result here returned a.png"),
+            "{}",
+            msgs[1].content
+        );
+        assert!(msgs[1].content.contains(&id_then), "{}", msgs[1].content);
+    }
 
     fn att(mime: &str, name: &str, data: &str, thumb: &str) -> Attachment {
         Attachment {

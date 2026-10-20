@@ -143,6 +143,27 @@ pub mod http_retry {
 }
 const CAP_REF_PREFIX: &str = "cap://";
 const BLOB_REF_PREFIX: &str = "blob://";
+
+/// The blob-ref id for a payload: `blob://f` + FNV-1a-64 of its base64
+/// (standard alphabet) encoding. Content-addressed, so the same bytes
+/// carry the same id in every turn — a caller replaying earlier blobs
+/// (attachments, tool results) as seeds names them exactly as the turn
+/// that first saw them did, and identical payloads collapse into one.
+/// Hashing the base64 form lets callers that only hold the stored
+/// base64 compute it without decoding (see [`content_blob_id_b64`]).
+pub fn content_blob_id(data: &[u8]) -> String {
+    content_blob_id_b64(&BASE64_STANDARD.encode(data))
+}
+
+/// [`content_blob_id`] for a payload already held as standard base64.
+pub fn content_blob_id_b64(b64: &str) -> String {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in b64.as_bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    format!("{BLOB_REF_PREFIX}f{h:016x}")
+}
 /// Schema id of `introspectable.OpaqueCap`. When the model passes a
 /// cap-ref string into an OpaqueCap-typed field we look the id up in
 /// `cap_registry` and synthesize a Value::Struct from the entry.
@@ -174,8 +195,9 @@ rather than guessing or pretending.
 - Capabilities are named by `cap://` ids (e.g. `cap://notes`). When a tool \
 argument asks for a cap-ref, pass one of those ids. A tool result may hand \
 back a new capability with its own id that you can use on later turns.
-- Binary payloads (images, PDFs, files) are named by `blob://N` ids: a tool \
-result or message attachment that carries one states its id. Pass that id \
+- Binary payloads (images, PDFs, files) are named by `blob://` ids: a tool \
+result or message attachment that carries one states its id, and the id stays \
+valid on later turns. Pass that id \
 string wherever a tool parameter takes a blob — never try to reproduce the \
 bytes yourself. If you have blob_view/blob_create/blob_forget tools: blob_view \
 shows you a blob you can't currently see (or reads slices of a text file), \
@@ -474,7 +496,7 @@ pub struct StepRecord {
     pub cache_read_tokens: u32,
     pub cache_write_tokens: u32,
     /// For ToolResult steps: the binary payloads the result carried
-    /// (each named by a `blob://N` placeholder inside `text`), so a UI
+    /// (each named by a `blob://` placeholder inside `text`), so a UI
     /// can show the user what the model saw.
     pub blobs: Vec<Part>,
 }
@@ -536,12 +558,11 @@ struct AgentState {
     registry: HashMap<String, (String, MethodInfo)>,
     /// "cap://N" -> the live cap + its interface id.
     cap_registry: HashMap<String, CapEntry>,
-    /// "blob://N" -> a payload the model can name: one it has seen (a
+    /// "blob://f<hash>" -> a payload the model can name: one it has seen (a
     /// tool-result blob or a user attachment) or one it authored via
     /// `blob_create`. Resolvable back into a Blob-typed tool param;
     /// bytes stay here, the model only handles the id.
     blob_registry: HashMap<String, Part>,
-    next_blob_id: u32,
     /// Where each blob's bytes sit in the conversation, so blob_forget
     /// can strip them from replay (payloads are blanked in place —
     /// indices stay valid).
@@ -597,7 +618,6 @@ impl AgentState {
             registry: HashMap::new(),
             cap_registry: HashMap::new(),
             blob_registry: HashMap::new(),
-            next_blob_id: 1,
             blob_locations: HashMap::new(),
             forgotten_blobs: HashSet::new(),
             builtins: HashMap::new(),
@@ -1294,12 +1314,16 @@ fn register_cap(
     cap_id
 }
 
-/// Register a binary payload under a fresh `blob://N` id so the model
-/// can pass it (by id) into a Blob-typed tool param later.
+/// Register a payload under its content id ([`content_blob_id`]) so the
+/// model can pass it (by id) into a Blob-typed tool param later. The
+/// same bytes always get the same id; registering them again (a tool
+/// returning a file the caller already seeded) keeps the first entry.
 fn register_blob(st: &mut AgentState, blob: Part) -> String {
-    let id = format!("{BLOB_REF_PREFIX}{}", st.next_blob_id);
-    st.next_blob_id += 1;
-    st.blob_registry.insert(id.clone(), blob);
+    let id = match &blob {
+        Part::Blob { data, .. } => content_blob_id(data),
+        Part::Text(t) => content_blob_id(t.as_bytes()),
+    };
+    st.blob_registry.entry(id.clone()).or_insert(blob);
     id
 }
 
@@ -1639,7 +1663,7 @@ pub fn lower_method(prefix: &str, m: &MethodInfo, cache: &SchemaCache) -> Result
 /// Rewrite Blob-typed params (tagged `x-blob` by the shared JSON-Schema
 /// lowering) into the blob-ref string form the model actually supplies.
 /// The console keeps the object form (it renders a file picker); the
-/// model passes `blob://N` ids and the loop resolves them to bytes.
+/// model passes `blob://` ids and the loop resolves them to bytes.
 fn blobify_schema(v: Value) -> Value {
     match v {
         Value::Object(mut m) => {
@@ -1957,7 +1981,7 @@ fn result_to_json(v: IValue, st: &mut AgentState, blobs: &mut Vec<(String, Part)
 /// exactly `mimeType :Text`, `fileName :Text`, `data :Data` — matched
 /// structurally, same trick as `is_opaque_cap`), extract it: viewable
 /// payloads are pushed onto `blobs` for the provider to attach AND
-/// registered under a `blob://N` id the model can pass into another
+/// registered under a content `blob://` id the model can pass into another
 /// tool's Blob param; the returned JSON tells the model both. `None`
 /// when the struct isn't a Blob.
 fn try_extract_blob(
@@ -2346,12 +2370,13 @@ mod tests {
         ];
         let ph = try_extract_blob(&fields, &mut st, &mut blobs).unwrap();
         assert!(ph.as_str().unwrap().contains("attached"), "{ph}");
-        assert!(ph.as_str().unwrap().contains("blob://1"), "{ph}");
+        let cat = content_blob_id(&[1, 2, 3]);
+        assert!(ph.as_str().unwrap().contains(&cat), "{ph}");
         assert_eq!(blobs.len(), 1);
-        assert_eq!(blobs[0].0, "blob://1");
+        assert_eq!(blobs[0].0, cat);
         assert!(matches!(&blobs[0].1, Part::Blob { mime_type, .. } if mime_type == "image/jpeg"));
         assert!(matches!(
-            st.blob_registry.get("blob://1"),
+            st.blob_registry.get(&cat),
             Some(Part::Blob { data, .. }) if data == &vec![1, 2, 3]
         ));
 
@@ -2373,7 +2398,7 @@ mod tests {
         let ph = try_extract_blob(&video, &mut st, &mut blobs).unwrap();
         assert!(ph.as_str().unwrap().contains("not viewable"), "{ph}");
         assert_eq!(blobs.len(), 1);
-        assert!(st.blob_registry.contains_key("blob://2"));
+        assert!(st.blob_registry.contains_key(&content_blob_id(&[9])));
 
         // Anything not exactly Blob-shaped passes through untouched.
         let other =
@@ -2434,7 +2459,7 @@ mod tests {
             &json!({ "text": "a,b\n1,2\n", "mimeType": "text/csv", "fileName": "t.csv" }),
         );
         let id = out["blobRef"].as_str().expect("minted");
-        assert_eq!(id, "blob://1");
+        assert_eq!(id, content_blob_id(b"a,b\n1,2\n"));
         assert_eq!(out["totalBytes"], 8);
         assert!(matches!(
             st.blob_registry.get(id),
@@ -2452,7 +2477,7 @@ mod tests {
         // mimeType defaults to text/plain.
         let out = builtin_blob_create(&mut st, &json!({ "text": "hi" }));
         assert_eq!(out["mimeType"], "text/plain");
-        assert_eq!(out["blobRef"], "blob://2");
+        assert_eq!(out["blobRef"], content_blob_id(b"hi"));
 
         // Binary types are refused in-band, pointing at the sandbox —
         // the model must never transcribe bytes itself.
@@ -2470,9 +2495,36 @@ mod tests {
             st.blob_registry.get(id),
             Some(Part::Blob { data, .. }) if data.is_empty()
         ));
-        // Only the refusals skipped an id: text/csv, hi, then .gitkeep.
-        assert_eq!(id, "blob://3");
-        assert_eq!(st.next_blob_id, 4);
+        assert_eq!(id, content_blob_id(b""));
+    }
+
+    #[test]
+    fn blob_ids_are_content_addressed_across_states() {
+        // The same bytes get the same id in a fresh AgentState — a later
+        // turn names a payload exactly as the turn that first saw it.
+        let blob = |name: &str, data: &[u8]| Part::Blob {
+            mime_type: "image/png".into(),
+            file_name: name.into(),
+            data: data.to_vec(),
+        };
+        let mut turn1 = AgentState::new();
+        let mut turn2 = AgentState::new();
+        let a = register_blob(&mut turn1, blob("a.png", &[1, 2, 3]));
+        let b = register_blob(&mut turn2, blob("a.png", &[1, 2, 3]));
+        assert_eq!(a, b);
+        assert!(a.starts_with("blob://f"), "{a}");
+        // Different bytes, different id; same bytes again dedupe (first
+        // registration's metadata kept).
+        let c = register_blob(&mut turn1, blob("c.png", &[4]));
+        assert_ne!(a, c);
+        assert_eq!(register_blob(&mut turn1, blob("renamed.png", &[1, 2, 3])), a);
+        assert_eq!(turn1.blob_registry.len(), 2);
+        assert!(matches!(
+            turn1.blob_registry.get(&a),
+            Some(Part::Blob { file_name, .. }) if file_name == "a.png"
+        ));
+        // The base64 form computes the same id without decoding.
+        assert_eq!(content_blob_id_b64(&BASE64_STANDARD.encode([1u8, 2, 3])), a);
     }
 
     /// Walk nested struct fields (lists step into their element type)
