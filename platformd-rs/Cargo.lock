@@ -1101,6 +1101,7 @@ version = "0.0.0"
 dependencies = [
  "anyhow",
  "geiserx_tailscale",
+ "geiserx_ts_derp",
  "geiserx_ts_magicsock",
  "http-body-util",
  "hyper",

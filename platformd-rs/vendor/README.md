@@ -13,9 +13,9 @@ them by hand.
 | --- | --- | --- | --- |
 | `capnp` | 0.20.6 | 20 hunks, 14 files | Runtime `SchemaLoader` (`src/schema_loader.rs`, the analogue of C++ `capnp::SchemaLoader`): loads a `CodeGeneratorRequest` at run time and resolves `schema::Field::get_type` for runtime-loaded structs. Needed by the OpaqueCap introspection handshake (`docs/capscript.md`) and the `wire`/`runtime` crates. Plus two `ClientHook` extension methods (`darude_caretaker_id`, `darude_as_any`) the broker membrane uses to recognise its own caretakers, and `AnyPointer` helpers to attach a runtime-typed cap. Also `tests/schemas/loader_test.capnp` (+ its compiled `.cgr.bin`, a binary the patch cannot carry: see below). |
 | `capnp-rpc` | 0.20.3 | 25 hunks, 5 files | The membrane export tripwire (`set_membrane_auditor`, called from platformd's `main.rs`): a raw non-caretaker cap about to be exported is refused at the wire and reported; plus the caretaker-id plumbing through `local.rs`/`rpc.rs`/`twoparty.rs`/`broken.rs` that the auditor and re-wrapping need. |
-| `geiserx_ts_http_util` | 0.43.0 | 1 hunk | `dial()`: TCP dials go through the grain's HTTP CONNECT proxy (`$HTTPS_PROXY`), because a sandboxed grain's only egress is that proxy. |
+| `geiserx_ts_http_util` | 0.43.0 | 1 hunk | `dial()`: TCP dials go through the grain's HTTP CONNECT proxy (`$HTTPS_PROXY`), because a sandboxed grain's only egress is that proxy; `proxied()` tells callers when that is so. |
 | `geiserx_ts_control` | 0.43.0 | 2 hunks | Control-plane dialer uses `ts_http_util::dial`. |
-| `geiserx_ts_derp` | 0.43.0 | 1 hunk | DERP relay dialer uses `ts_http_util::dial`. |
+| `geiserx_ts_derp` | 0.43.0 | 2 hunks | DERP relay dialer uses `ts_http_util::dial`; when that goes through the proxy, it dials the relay by hostname, not the DERP map's fixed IPs (the platform proxy refuses bare IP literals). |
 | `geiserx_ts_magicsock` | 0.43.0 | 9 hunks, 3 files | The Darude underlay seam (`src/darude_underlay.rs`): with `DARUDE_SOCKS_PROXY` set the NAT-traversal UDP underlay runs over the platform's SOCKS5 UDP relay instead of a raw socket the empty netns cannot route (`docs/tailnet-egress.md`). Unset = upstream behaviour. |
 
 The `geiserx_ts_*` crates are the GeiserX `tailscale-rs` workspace; only

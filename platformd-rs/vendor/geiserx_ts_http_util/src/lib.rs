@@ -212,6 +212,13 @@ pub async fn dial(host: &str, port: u16) -> std::io::Result<TcpStream> {
     }
 }
 
+/// Whether [`dial`] goes through a CONNECT proxy. A proxied dial should name
+/// its target by hostname: the proxy resolves names itself, and darude's
+/// refuses bare IP literals (they would bypass its name-based policy).
+pub fn proxied() -> bool {
+    proxy_env().is_some()
+}
+
 /// The HTTP CONNECT proxy address from the env, as `host:port`, or None.
 fn proxy_env() -> Option<String> {
     ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"]
