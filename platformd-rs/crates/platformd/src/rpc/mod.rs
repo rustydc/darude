@@ -36,21 +36,23 @@ pub mod volume_watch;
 /// child's manifest gets its own, scoped by the platform). One list —
 /// the supervisor's rights-coverage exemption, the launch handler's
 /// unbound-requires exemption, and the spawner's delegation refusal
-/// all key off it.
+/// all key off it. The shell's launch dialog keeps a copy (main.js
+/// `PLATFORM_SYNTH`), held in step by a platformd-http test.
+pub const PLATFORM_SYNTH: &[&str] = &[
+    "spawn.v1",
+    "schedule.v1",
+    "saver.v1",
+    "delegate.v1",
+    "self.v1",
+    "deliver.v1",
+    "shelf.v1",
+    "factory.v1",
+    "powerbox_request.v1",
+    "user-notify.v1",
+];
+
 pub fn is_platform_synth(interface: &str) -> bool {
-    matches!(
-        interface,
-        "spawn.v1"
-            | "schedule.v1"
-            | "saver.v1"
-            | "delegate.v1"
-            | "self.v1"
-            | "deliver.v1"
-            | "shelf.v1"
-            | "factory.v1"
-            | "powerbox_request.v1"
-            | "user-notify.v1"
-    )
+    PLATFORM_SYNTH.contains(&interface)
 }
 
 /// Interface IDENTITY: the capnp type id is the authoritative key;

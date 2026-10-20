@@ -65,15 +65,19 @@ const TAB_COMPONENTS = {
 // (LAN) grant controls inside it are admin-gated.
 const ADMIN_TABS = ["users", "isolation"];
 // Platform-served interfaces the platform grants at launch; never a
-// slot the launcher fills (mirrors rpc::is_platform_synth server-side).
+// slot the launcher fills (mirrors rpc::PLATFORM_SYNTH server-side; a
+// platformd-http test fails if the two drift).
 const PLATFORM_SYNTH = [
   "spawn.v1",
   "schedule.v1",
   "saver.v1",
+  "delegate.v1",
+  "self.v1",
   "deliver.v1",
   "shelf.v1",
   "factory.v1",
   "powerbox_request.v1",
+  "user-notify.v1",
 ];
 
 // Fallback poll only — the /api/events SSE stream is what actually
