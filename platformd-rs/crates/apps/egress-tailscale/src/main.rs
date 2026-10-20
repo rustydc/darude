@@ -59,6 +59,13 @@ struct Settings {
     /// tailnet-local addresses).
     #[serde(default)]
     exit_node: String,
+    /// Accept subnet routes advertised by tailnet peers (a home router
+    /// running `tailscale up --advertise-routes=192.168.1.0/24`), so a
+    /// routed consumer reaches LAN hosts that don't run tailscale
+    /// themselves. Off by default: a leaf reaches only peers, and which
+    /// LAN hosts it may reach once on is the tailnet ACL's call.
+    #[serde(default)]
+    accept_routes: bool,
 }
 
 impl Settings {
@@ -128,7 +135,15 @@ async fn connect(settings: &Settings, state_dir: &str) -> Result<Device> {
         Config::default_with_key_file(PathBuf::from(state_dir).join("ts_node_key.json"))
             .await
             .map_err(|e| anyhow::anyhow!("load key file: {e}"))?;
+    apply_settings(settings, &mut config)?;
 
+    Device::new(&config, Some(settings.auth_key.trim().to_string()))
+        .await
+        .map_err(|e| anyhow::anyhow!("join tailnet: {e}"))
+}
+
+/// The owner's settings onto a node `Config` (everything but the key file).
+fn apply_settings(settings: &Settings, config: &mut Config) -> Result<()> {
     let control = settings.control_url.trim();
     if !control.is_empty() {
         config.control_server_url =
@@ -137,9 +152,11 @@ async fn connect(settings: &Settings, state_dir: &str) -> Result<Device> {
     let hostname = settings.hostname.trim();
     config.requested_hostname =
         Some(if hostname.is_empty() { "darude-egress".to_string() } else { hostname.to_string() });
-    // Leaf node: never accept subnet routes and never advertise ourselves as
-    // an exit node — this grain reaches peers, it does not reshape the tailnet.
-    config.accept_routes = false;
+    // Never advertise ourselves as an exit node or a router: this grain
+    // reaches the tailnet, it does not reshape it. Accepting peers' subnet
+    // routes is the owner's opt-in — it widens what this node can reach to
+    // the LAN behind a subnet router, still bounded by the tailnet ACL.
+    config.accept_routes = settings.accept_routes;
     config.advertise_exit_node = false;
     // Optional full-tunnel: routing through an exit node installs that
     // peer's advertised default route (`0.0.0.0/0`), so public
@@ -159,10 +176,7 @@ async fn connect(settings: &Settings, state_dir: &str) -> Result<Device> {
     // Ephemeral so an abandoned grain's node reaps itself from the tailnet
     // instead of lingering as a stale peer (default, set explicitly).
     config.ephemeral = true;
-
-    Device::new(&config, Some(settings.auth_key.trim().to_string()))
-        .await
-        .map_err(|e| anyhow::anyhow!("join tailnet: {e}"))
+    Ok(())
 }
 
 /// Run a join attempt, publishing the outcome to `status` and, on success,
@@ -341,6 +355,14 @@ mod config_ui {
  out through that peer — the full-tunnel path, and the only way public UDP
  leaves over the tailnet.</div>
 
+ <label><input id="routes" type="checkbox" style="width:auto"{routes_checked}>
+ Accept subnet routes</label>
+ <div class="muted">Reach LAN hosts behind a peer that advertises a subnet
+ (e.g. a home router or HA box running
+ <code>tailscale up --advertise-routes=192.168.1.0/24</code>, approved in your
+ control server). Off: only peers running tailscale themselves are reachable.
+ Your tailnet ACL still decides which LAN hosts this node may reach.</div>
+
  <div><button id="save">Connect</button></div>
  <div id="result"></div>
 <script>
@@ -352,6 +374,7 @@ mod config_ui {
      control_url: document.getElementById("control").value,
      hostname: document.getElementById("hostname").value,
      exit_node: document.getElementById("exit").value,
+     accept_routes: document.getElementById("routes").checked,
    }};
    const r = await fetch("api/connect", {{ method: "POST",
      headers: {{ "content-type": "application/json" }},
@@ -365,7 +388,13 @@ mod config_ui {
             control = esc(&settings.control_url),
             hostname = esc(&settings.hostname),
             exit_node = esc(&settings.exit_node),
+            routes_checked = if settings.accept_routes { " checked" } else { "" },
         )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn page_for_test(settings: &Settings) -> String {
+        page(settings, "test")
     }
 
     fn full(b: impl Into<Bytes>) -> Full<Bytes> {
@@ -390,6 +419,8 @@ mod config_ui {
         hostname: String,
         #[serde(default)]
         exit_node: String,
+        #[serde(default)]
+        accept_routes: bool,
     }
 
     struct Ctx {
@@ -422,6 +453,7 @@ mod config_ui {
                 "control_url": settings.control_url,
                 "hostname": settings.hostname,
                 "exit_node": settings.exit_node,
+                "accept_routes": settings.accept_routes,
             })
             .to_string();
             return Ok(Response::builder()
@@ -451,6 +483,7 @@ mod config_ui {
             settings.control_url = incoming.control_url.trim().to_string();
             settings.hostname = incoming.hostname.trim().to_string();
             settings.exit_node = incoming.exit_node.trim().to_string();
+            settings.accept_routes = incoming.accept_routes;
 
             if !settings.configured() {
                 return Ok(reply(StatusCode::BAD_REQUEST, "an auth key is required"));
@@ -492,5 +525,56 @@ mod config_ui {
                 }
             });
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn settings() -> Settings {
+        Settings { auth_key: "tskey-auth-x".into(), ..Default::default() }
+    }
+
+    #[test]
+    fn subnet_routes_are_off_unless_the_owner_opts_in() {
+        let mut config = Config::default();
+        apply_settings(&settings(), &mut config).unwrap();
+        assert!(!config.accept_routes, "a leaf must not accept subnet routes by default");
+
+        let mut config = Config::default();
+        apply_settings(&Settings { accept_routes: true, ..settings() }, &mut config).unwrap();
+        assert!(config.accept_routes);
+        // Accepting routes never makes this node a router or exit node.
+        assert!(!config.advertise_exit_node);
+        assert!(config.ephemeral);
+    }
+
+    #[test]
+    fn settings_saved_before_the_toggle_load_with_it_off() {
+        let old: Settings = serde_json::from_str(
+            r#"{"auth_key":"k","control_url":"","hostname":"","exit_node":""}"#,
+        )
+        .unwrap();
+        assert!(!old.accept_routes);
+    }
+
+    #[test]
+    fn control_url_targets_headscale_and_rejects_garbage() {
+        let mut config = Config::default();
+        let hs = Settings { control_url: "https://hs.example.com".into(), ..settings() };
+        apply_settings(&hs, &mut config).unwrap();
+        assert_eq!(config.control_server_url.as_str(), "https://hs.example.com/");
+
+        let bad = Settings { control_url: "not a url".into(), ..settings() };
+        assert!(apply_settings(&bad, &mut Config::default()).is_err());
+    }
+
+    #[test]
+    fn config_page_reflects_the_toggle() {
+        let on = config_ui::page_for_test(&Settings { accept_routes: true, ..settings() });
+        assert!(on.contains(r#"id="routes" type="checkbox" style="width:auto" checked>"#));
+        let off = config_ui::page_for_test(&settings());
+        assert!(off.contains(r#"id="routes" type="checkbox" style="width:auto">"#));
     }
 }
