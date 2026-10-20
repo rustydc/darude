@@ -135,6 +135,35 @@ tailnet side, the ACL decides which LAN hosts this node's tag may reach
 whole /24). The toggle never makes this node a router or exit node, and
 it is off for every node saved before it existed.
 
+### Two things that bite on a real network
+
+**The ACL must admit the replies.** This fork's packet filter is
+stateless (`ts_packetfilter`'s `ShieldsUpFilter` docs say so): it has no
+TCP-flow tracking, so a reply to a connection this node opened is
+admitted only if the ACL would admit a new connection in that direction.
+Go clients let any non-SYN TCP through and never notice. So alongside the
+rule that lets the node reach the LAN, add its reverse:
+
+```hujson
+{"action": "accept", "src": ["tag:darude-egress"], "dst": ["192.168.1.0/24:*"]},
+{"action": "accept", "src": ["192.168.1.0/24"], "dst": ["tag:darude-egress:*"]},
+```
+
+Without it the SYN reaches the LAN host and its SYN-ACK reaches the
+tunnel, but the node drops it and the dial times out. The reverse rule
+opens nothing: the node's netstack has no listeners.
+
+**Keep the tailnet out of the subnet router's CGNAT.** Tailscale's
+addresses are carved from `100.64.0.0/10`, which is also what CGNAT ISPs
+(Starlink, cellular, many fixed-wireless) hand a home router's WAN. If
+the router's WAN gateway shares an address with a tailnet node, the
+router routes its own uplink into `tailscale0` and the whole LAN goes
+down. Give the control server a narrow block well clear of the ISP's
+gateway (Headscale: `prefixes.v4: 100.127.0.0/16`), and run the router
+with `--netfilter-mode=off`: Tailscale's own rules drop `100.64.0.0/10`
+arriving on any other interface, which includes the ISP's gateway. As
+the LAN's default gateway, the router gets the replies without them.
+
 ## Full-tunnel: public egress via an exit node
 
 By default a leaf reaches only tailnet-local addresses — peers and their
