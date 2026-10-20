@@ -563,6 +563,11 @@ struct AgentState {
     /// `blob_create`. Resolvable back into a Blob-typed tool param;
     /// bytes stay here, the model only handles the id.
     blob_registry: HashMap<String, Part>,
+    /// Blobs first registered since the last drain, so each tool call's
+    /// step can record every payload its result named — including the
+    /// text and non-viewable ones that are never attached — and a caller
+    /// replaying steps can seed them on later turns.
+    new_blobs: Vec<(String, Part)>,
     /// Where each blob's bytes sit in the conversation, so blob_forget
     /// can strip them from replay (payloads are blanked in place —
     /// indices stay valid).
@@ -618,6 +623,7 @@ impl AgentState {
             registry: HashMap::new(),
             cap_registry: HashMap::new(),
             blob_registry: HashMap::new(),
+            new_blobs: Vec::new(),
             blob_locations: HashMap::new(),
             forgotten_blobs: HashSet::new(),
             builtins: HashMap::new(),
@@ -940,8 +946,11 @@ async fn run_loop(
             return;
         }
 
-        let mut results: Vec<Option<(Value, Vec<(String, Part)>)>> =
+        let mut results: Vec<Option<(Value, Vec<(String, Part)>, Vec<Part>)>> =
             (0..turn.tool_calls.len()).map(|_| None).collect();
+        // Anything registered before this batch (the newest message's
+        // attachments) belongs to no tool result.
+        st.new_blobs.clear();
 
         // Pass 1 — loop-internal tools, serially (they mutate the
         // loop's own state: registries, pending tools, conversation).
@@ -960,6 +969,7 @@ async fn run_loop(
             .await;
             let args: Value = serde_json::from_str(&call.args_json).unwrap_or_else(|_| json!({}));
             let (result_json, blobs) = run_builtin(st, kind, &args);
+            let by_ref = drain_unattached(st, &blobs);
             let is_error = result_json.get("error").is_some();
             let parts: Vec<Part> = blobs.iter().map(|(_, p)| p.clone()).collect();
             send_tool_event(
@@ -973,7 +983,7 @@ async fn run_loop(
                 &parts,
             )
             .await;
-            results[i] = Some((result_json, blobs));
+            results[i] = Some((result_json, blobs, by_ref));
         }
 
         // Pass 2 — cap-backed tools, concurrently: prepare each
@@ -1021,6 +1031,7 @@ async fn run_loop(
                 Ok(v) => result_to_json(v, st, &mut blobs),
                 Err(e) => e,
             };
+            let by_ref = drain_unattached(st, &blobs);
             let is_error = result_json.get("error").is_some();
             let parts: Vec<Part> = blobs.iter().map(|(_, p)| p.clone()).collect();
             send_tool_event(
@@ -1034,7 +1045,7 @@ async fn run_loop(
                 &parts,
             )
             .await;
-            results[i] = Some((result_json, blobs));
+            results[i] = Some((result_json, blobs, by_ref));
         }
         drop(futs);
 
@@ -1043,9 +1054,9 @@ async fn run_loop(
         // recorded against the turn index each Tool turn lands at, so
         // blob_forget can blank the payload in place later.
         for (i, call) in turn.tool_calls.iter().enumerate() {
-            let (result_json, blobs) = results[i]
-                .take()
-                .unwrap_or_else(|| (json!({ "error": "dispatch produced no result" }), Vec::new()));
+            let (result_json, blobs, by_ref) = results[i].take().unwrap_or_else(|| {
+                (json!({ "error": "dispatch produced no result" }), Vec::new(), Vec::new())
+            });
             let turn_idx = st.conversation.len();
             let mut parts: Vec<Part> = Vec::with_capacity(blobs.len());
             for (bi, (id, part)) in blobs.into_iter().enumerate() {
@@ -1064,7 +1075,10 @@ async fn run_loop(
                 output_tokens: 0,
                 cache_read_tokens: 0,
                 cache_write_tokens: 0,
-                blobs: parts.clone(),
+                // Attached payloads plus those named only by reference:
+                // the step records everything the result named; the
+                // model was shown only `parts`.
+                blobs: parts.iter().cloned().chain(by_ref).collect(),
             });
             st.conversation.push(Turn::Tool {
                 call_id: call.id.clone(),
@@ -1323,8 +1337,21 @@ fn register_blob(st: &mut AgentState, blob: Part) -> String {
         Part::Blob { data, .. } => content_blob_id(data),
         Part::Text(t) => content_blob_id(t.as_bytes()),
     };
-    st.blob_registry.entry(id.clone()).or_insert(blob);
+    if let std::collections::hash_map::Entry::Vacant(e) = st.blob_registry.entry(id.clone()) {
+        e.insert(blob.clone());
+        st.new_blobs.push((id.clone(), blob));
+    }
     id
+}
+
+/// Take the blobs registered since the last drain that aren't already
+/// among `attached` — the payloads a result named only by reference.
+fn drain_unattached(st: &mut AgentState, attached: &[(String, Part)]) -> Vec<Part> {
+    std::mem::take(&mut st.new_blobs)
+        .into_iter()
+        .filter(|(id, _)| !attached.iter().any(|(a, _)| a == id))
+        .map(|(_, p)| p)
+        .collect()
 }
 
 // -- loop-internal tools --------------------------------------------
@@ -2496,6 +2523,33 @@ mod tests {
             Some(Part::Blob { data, .. }) if data.is_empty()
         ));
         assert_eq!(id, content_blob_id(b""));
+    }
+
+    #[test]
+    fn by_reference_blobs_drain_for_the_step_but_attached_ones_do_not_repeat() {
+        let mut st = AgentState::new();
+        let mut attached = Vec::new();
+        // A small text result is registered (inlined as text, never
+        // attached) — the step must still carry it so it can be replayed.
+        let text = vec![
+            ("mimeType".to_string(), IValue::Text("text/plain".into())),
+            ("fileName".to_string(), IValue::Text("note.txt".into())),
+            ("data".to_string(), IValue::Data(b"hello".to_vec())),
+        ];
+        let image = vec![
+            ("mimeType".to_string(), IValue::Text("image/png".into())),
+            ("fileName".to_string(), IValue::Text("a.png".into())),
+            ("data".to_string(), IValue::Data(vec![1, 2])),
+        ];
+        try_extract_blob(&text, &mut st, &mut attached).unwrap();
+        try_extract_blob(&image, &mut st, &mut attached).unwrap();
+        assert_eq!(attached.len(), 1, "only the image is shown to the model");
+        let by_ref = drain_unattached(&mut st, &attached);
+        assert!(matches!(&by_ref[..], [Part::Blob { file_name, .. }] if file_name == "note.txt"));
+        // Drained: a second call's step doesn't inherit it, and the same
+        // bytes registered again aren't "new".
+        try_extract_blob(&text, &mut st, &mut attached).unwrap();
+        assert!(drain_unattached(&mut st, &attached).is_empty());
     }
 
     #[test]
