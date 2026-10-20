@@ -1001,7 +1001,7 @@ async fn associate_via_transport(
     data_dir: std::path::PathBuf,
     transport_sock: std::path::PathBuf,
 ) -> std::io::Result<()> {
-    let mut up = match UnixStream::connect(&transport_sock).await {
+    let mut up = match connect_transport(&transport_sock).await {
         Ok(s) => s,
         Err(_) => {
             let mut client = client;
@@ -1328,8 +1328,7 @@ async fn reach_transport(
     host: &str,
     port: u16,
 ) -> Result<UnixStream, Deny> {
-    let mut up =
-        UnixStream::connect(transport_sock).await.map_err(|_| Deny::TransportUnavailable)?;
+    let mut up = connect_transport(transport_sock).await.map_err(|_| Deny::TransportUnavailable)?;
     let req = format!("CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\n\r\n");
     up.write_all(req.as_bytes()).await.map_err(|_| Deny::TransportUnavailable)?;
     // Read just the status line/head; the transport answers 200 then goes
@@ -1354,6 +1353,62 @@ async fn reach_transport(
         return Err(Deny::TransportRefused);
     }
     Ok(up)
+}
+
+/// Starts a transport grain by instance id; resolves to whether it is
+/// now running. Installed by the supervisor ([`set_transport_waker`]).
+pub type TransportWaker =
+    std::rc::Rc<dyn Fn(String) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool>>>>;
+
+thread_local! {
+    // The proxies run on the supervisor's LocalSet thread, so the hook
+    // the supervisor installs there is the one every proxy sees.
+    static TRANSPORT_WAKER: std::cell::RefCell<Option<TransportWaker>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Let the proxy wake a stopped transport on demand: a connection whose
+/// capability reaches a transport that isn't listening (hibernated,
+/// crashed, stopped by hand) asks for it to be started and retries,
+/// rather than failing — the egress twin of HTTP wake-on-call. Only an
+/// already-admitted connection can trigger it, so it grants no reach.
+pub fn set_transport_waker(waker: TransportWaker) {
+    TRANSPORT_WAKER.with(|w| *w.borrow_mut() = Some(waker));
+}
+
+/// How long a woken transport gets to bind its socket after the start.
+const TRANSPORT_WAKE_GRACE: Duration = Duration::from_secs(10);
+
+/// Connect to a transport's `egress-out.sock`, waking the transport
+/// once if nothing is listening. The provider id is the instance dir
+/// the socket lives in (`instances/<id>/run/egress-out.sock`).
+async fn connect_transport(sock: &std::path::Path) -> std::io::Result<UnixStream> {
+    let first = match UnixStream::connect(sock).await {
+        Ok(s) => return Ok(s),
+        Err(e) => e,
+    };
+    let waker = TRANSPORT_WAKER.with(|w| w.borrow().clone());
+    let provider = sock
+        .parent()
+        .and_then(|run| run.parent())
+        .and_then(|inst| inst.file_name())
+        .and_then(|id| id.to_str())
+        .map(str::to_owned);
+    let (Some(waker), Some(provider)) = (waker, provider) else {
+        return Err(first);
+    };
+    tracing::info!(provider = %provider, "egress: transport not listening; waking it");
+    if !waker(provider).await {
+        return Err(first);
+    }
+    let deadline = tokio::time::Instant::now() + TRANSPORT_WAKE_GRACE;
+    loop {
+        match UnixStream::connect(sock).await {
+            Ok(s) => return Ok(s),
+            Err(e) if tokio::time::Instant::now() >= deadline => return Err(e),
+            Err(_) => tokio::time::sleep(Duration::from_millis(200)).await,
+        }
+    }
 }
 
 /// Where the bytes go once admitted. `Direct` is the platform's own
@@ -2824,6 +2879,50 @@ mod tests {
         let row = rows.iter().find(|r| r.host == "home-nas").expect("ledger row for the consumer");
         assert_eq!(row.instance_id, "inst-test");
         assert_eq!((row.ok_count, row.denied_count), (1, 0));
+        let _ = std::fs::remove_file(&sock);
+        let _ = std::fs::remove_dir_all(&data_dir);
+    }
+
+    #[tokio::test]
+    async fn a_stopped_transport_is_woken_on_dial() {
+        // The transport isn't listening (hibernated). The proxy asks the
+        // installed waker to start it — here, by binding its socket — and
+        // the same connection then tunnels through, instead of a 403.
+        let sock = temp_sock("tr-wake");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
+        let data_dir = seed_transport_cap(&broker, "inst-test", "prov-wake", &["home-nas"]);
+        let up_sock =
+            data_dir.join("instances").join("prov-wake").join("run").join("egress-out.sock");
+        let woken = std::rc::Rc::new(std::cell::RefCell::new(Vec::<String>::new()));
+        let local = tokio::task::LocalSet::new();
+        local
+            .run_until(async {
+                let (seen, up_sock2) = (woken.clone(), up_sock.clone());
+                set_transport_waker(std::rc::Rc::new(move |id: String| {
+                    seen.borrow_mut().push(id);
+                    let up = UnixListener::bind(&up_sock2).unwrap();
+                    tokio::task::spawn_local(serve_fake_transport(up, true));
+                    Box::pin(async { true })
+                }));
+                start(listener, broker.clone(), "inst-test".into(), data_dir.clone());
+                let mut c = UnixStream::connect(&sock).await.unwrap();
+                c.write_all(b"CONNECT home-nas:22 HTTP/1.1\r\nHost: home-nas:22\r\n\r\n")
+                    .await
+                    .unwrap();
+                let mut buf = vec![0u8; 128];
+                let n = c.read(&mut buf).await.unwrap();
+                assert!(
+                    String::from_utf8_lossy(&buf[..n]).contains("200"),
+                    "woken transport should carry the connection: {}",
+                    String::from_utf8_lossy(&buf[..n])
+                );
+                c.write_all(b"ping").await.unwrap();
+                let n = c.read(&mut buf).await.unwrap();
+                assert_eq!(&buf[..n], b"ping");
+            })
+            .await;
+        assert_eq!(*woken.borrow(), ["prov-wake"], "woke exactly the reached transport, once");
         let _ = std::fs::remove_file(&sock);
         let _ = std::fs::remove_dir_all(&data_dir);
     }
