@@ -1,7 +1,7 @@
 diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/geiserx_ts_http_util/src/lib.rs b/geiserx_ts_http_util/src/lib.rs
 --- a/geiserx_ts_http_util/src/lib.rs
 +++ b/geiserx_ts_http_util/src/lib.rs
-@@ -179,19 +179,82 @@
+@@ -179,19 +179,89 @@
  }
  
  async fn dial_tcp(url: &url::Url) -> Result<TcpStream, Error> {
@@ -45,6 +45,13 @@ diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.
 +        Some(proxy) => connect_via_proxy(&proxy, host, port).await,
 +        None => TcpStream::connect((host, port)).await,
 +    }
++}
++
++/// Whether [`dial`] goes through a CONNECT proxy. A proxied dial should name
++/// its target by hostname: the proxy resolves names itself, and darude's
++/// refuses bare IP literals (they would bypass its name-based policy).
++pub fn proxied() -> bool {
++    proxy_env().is_some()
 +}
 +
 +/// The HTTP CONNECT proxy address from the env, as `host:port`, or None.

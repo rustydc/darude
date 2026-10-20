@@ -6841,6 +6841,24 @@ mod tests {
     use tower::ServiceExt;
 
     #[test]
+    fn launch_dialog_skips_exactly_the_platform_served_interfaces() {
+        // The shell keeps its own copy of the platform-synth list to decide
+        // which requires the launch dialog asks for. When it lagged (no
+        // self.v1), every app requiring Self demanded a provider grain that
+        // cannot exist.
+        let start =
+            APP_MAIN_JS.find("const PLATFORM_SYNTH = [").expect("PLATFORM_SYNTH in main.js");
+        let body = &APP_MAIN_JS[start..];
+        let body = &body[body.find('[').unwrap() + 1..body.find("];").unwrap()];
+        let mut js: Vec<&str> =
+            body.split(',').map(|s| s.trim().trim_matches('"')).filter(|s| !s.is_empty()).collect();
+        let mut rust = darude_platformd_lib::rpc::PLATFORM_SYNTH.to_vec();
+        js.sort_unstable();
+        rust.sort_unstable();
+        assert_eq!(js, rust, "main.js PLATFORM_SYNTH drifted from rpc::PLATFORM_SYNTH");
+    }
+
+    #[test]
     fn session_cookie_marks_secure_only_over_https() {
         let insecure = session_cookie("tok", false);
         assert!(!insecure.to_str().unwrap().contains("Secure"));

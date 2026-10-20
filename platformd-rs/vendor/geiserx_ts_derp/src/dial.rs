@@ -149,6 +149,15 @@ pub async fn dial_region_tcp<'c>(
 ///
 /// Returns `None` iff the server has both IPv4 and IPv6 configured as [`IpUsage::Disable`].
 pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, Error> {
+    // darude fork: through a CONNECT proxy, dial the relay ONCE by its DNS
+    // name rather than racing the DERP map's fixed v4/v6 literals — the
+    // proxy resolves names itself and refuses bare IP literals.
+    if ts_http_util::proxied() {
+        if let Some(host) = proxied_dial_host(server) {
+            return Ok(Some(ts_http_util::dial(host, server.https_port).await?));
+        }
+    }
+
     let mut js = JoinSet::new();
 
     // TODO(npry): respect ipv6 preference. The go client just adds a flat 200ms sleep to
@@ -187,6 +196,15 @@ pub async fn dial_server(server: &ServerConnInfo) -> Result<Option<TcpStream>, E
     } else {
         Ok(None)
     }
+}
+
+/// darude fork: the name to hand a CONNECT proxy for `server`, or None to
+/// fall back to the address race (no usable name, or both stacks disabled).
+fn proxied_dial_host(server: &ServerConnInfo) -> Option<&str> {
+    let disabled = |u: &IpUsage<_>| matches!(u, IpUsage::Disable);
+    let both_off = matches!(server.ipv4, IpUsage::Disable) && disabled(&server.ipv6);
+    let host = server.hostname.as_str();
+    (!both_off && !host.is_empty() && host.parse::<IpAddr>().is_err()).then_some(host)
 }
 
 #[tracing::instrument(skip_all, level = "trace")]

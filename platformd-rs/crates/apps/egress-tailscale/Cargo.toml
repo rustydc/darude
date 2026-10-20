@@ -51,3 +51,5 @@ url = "2"
 # The vendored fork carrying the Darude underlay seam, tested here (a
 # workspace member) since the patch-only vendor crate is not one.
 geiserx_ts_magicsock = "0.43"
+# Same for the DERP fork's proxied dial (tests/derp_proxy.rs).
+geiserx_ts_derp = "0.43"
