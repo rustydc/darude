@@ -55,7 +55,9 @@ interface WaveV1 {
   # stream once per wave). listen() is the cap-agnostic shape
   # (rustpad.v1.listen returns the same Subscription type), so an
   # agent can hold one ChangeListener and route both wave + pad
-  # events through it.
+  # events through it. Live only: the stream dies when either grain
+  # hibernates. To be notified with a Trigger (e.g. one from
+  # notifyMe), use watch() instead.
   listen @7 (listener :ChangeListener) -> (subscription :ChangeSubscription);
 
   # Open a streaming writer onto an existing blip: each append()

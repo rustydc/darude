@@ -1211,6 +1211,7 @@ fn prepare_dispatch(
     let Some(result_schema) = st.cache.struct_schema(method.result_type_id) else {
         return Err(json!({ "error": format!("result schema for {name} not loaded") }));
     };
+    check_cap_args(st, &cap_id, param_schema, args_json)?;
     let args_value = json_to_struct_value(args_json, param_schema, st);
     Ok(PreparedDispatch {
         name: name.to_string(),
@@ -1223,6 +1224,106 @@ fn prepare_dispatch(
         args_json: args_json.clone(),
         args_value,
     })
+}
+
+/// Refuse a cap-ref bound to a typed cap param of a different interface.
+/// The call itself would succeed — the provider only discovers the
+/// mismatch on its first callback, out of the model's sight (a notifyMe
+/// Trigger handed to `wave.listen`'s ChangeListener: listen returns a
+/// subscription, then the first event fails as Unimplemented and the
+/// stream dies silently). Bare `Capability` params and caps of unknown
+/// interface (id 0) are unconstrained. The error names the tools on the
+/// same cap that do take the passed cap, so the model can re-route.
+fn check_cap_args(
+    st: &AgentState,
+    cap_id: &str,
+    param_schema: StructSchema,
+    args_json: &Value,
+) -> Result<(), Value> {
+    for (path, want) in cap_param_slots(st, param_schema, 0) {
+        if want == 0 {
+            continue;
+        }
+        let Some(jv) = path.iter().try_fold(args_json, |v, k| v.get(k)) else { continue };
+        let refs: Vec<&str> = match jv {
+            Value::Array(a) => a.iter().filter_map(Value::as_str).collect(),
+            v => v.as_str().into_iter().collect(),
+        };
+        for r in refs {
+            let Some(entry) = st.cap_registry.get(r) else { continue };
+            if entry.interface_id == 0 || entry.interface_id == want {
+                continue;
+            }
+            let got = interface_label(&st.cache, entry.interface_id);
+            let mut msg = format!(
+                "`{}` expects a {} cap, but {r} is a {got}; nothing was called.",
+                path.join("."),
+                interface_label(&st.cache, want),
+            );
+            let mut takers: Vec<String> = st
+                .registry
+                .iter()
+                .filter(|(_, (c, _))| c == cap_id)
+                .filter_map(|(tool, (_, m))| {
+                    let s = st.cache.struct_schema(m.param_type_id)?;
+                    let slot = cap_param_slots(st, s, 0)
+                        .into_iter()
+                        .find(|(_, id)| *id == 0 || *id == entry.interface_id)?;
+                    Some(format!("{tool} ({})", slot.0.join(".")))
+                })
+                .collect();
+            if takers.is_empty() {
+                msg.push_str(&format!(" No tool on this cap takes a {got}."));
+            } else {
+                takers.sort();
+                msg.push_str(&format!(" Tools here that take it: {}.", takers.join(", ")));
+            }
+            return Err(json!({ "error": msg }));
+        }
+    }
+    Ok(())
+}
+
+/// The cap-typed fields of a param struct, as (field path, declared
+/// interface id — 0 for a bare `Capability`), descending into plain
+/// nested structs. A `List(Interface)` field reports its element's id.
+fn cap_param_slots(st: &AgentState, schema: StructSchema, depth: u32) -> Vec<(Vec<String>, u64)> {
+    use capnp::schema_capnp::{field, type_};
+    let mut out = Vec::new();
+    let Ok(fields) = schema.get_fields() else { return out };
+    for i in 0..fields.len() {
+        let f = fields.get(i);
+        let Some(name) = field_name(f) else { continue };
+        let Ok(field::Slot(slot)) = f.get_proto().which() else { continue };
+        let Ok(mut ty) = slot.get_type() else { continue };
+        if let Ok(type_::List(l)) = ty.which() {
+            let Ok(el) = l.get_element_type() else { continue };
+            ty = el;
+        }
+        match ty.which() {
+            Ok(type_::Interface(iface)) => out.push((vec![name], iface.get_type_id())),
+            Ok(type_::AnyPointer(ap)) => {
+                if let Ok(type_::any_pointer::Unconstrained(u)) = ap.which() {
+                    if let Ok(type_::any_pointer::unconstrained::Capability(())) = u.which() {
+                        out.push((vec![name], 0));
+                    }
+                }
+            }
+            Ok(type_::Struct(s)) if depth < 4 => {
+                let id = s.get_type_id();
+                if id == OPAQUE_CAP_TYPE_ID || id == BLOB_TYPE_ID {
+                    continue;
+                }
+                let Some(inner) = st.cache.struct_schema(id) else { continue };
+                for (mut p, iid) in cap_param_slots(st, inner, depth + 1) {
+                    p.insert(0, name.clone());
+                    out.push((p, iid));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// Perform one prepared dispatch. Returns the raw result `Value` for
@@ -2602,6 +2703,69 @@ mod tests {
             }
         }
         ty.expect("non-empty path")
+    }
+
+    fn stub_hook() -> Box<dyn ClientHook> {
+        struct Stub;
+        impl text_writer::Server for Stub {}
+        let c: text_writer::Client = capnp_rpc::new_client(Stub);
+        c.client.hook
+    }
+
+    #[test]
+    fn a_cap_ref_of_the_wrong_interface_is_refused_before_the_call() {
+        // cap_echo.echo(llm :LlmChatV1, …) — a typed cap param. Handing
+        // it a Trigger must fail at dispatch with a message the model can
+        // act on, not reach the provider (which would only trip over it
+        // on its first callback).
+        let mut st = AgentState::new();
+        for name in ["cap_echo.v1", "llm.chat.v1", "trigger.v1"] {
+            let (_, bytes) = darude_wire::compiled_schema_for_interface(name).expect("compiled");
+            st.cache.load(bytes).unwrap();
+        }
+        let (echo_id, echo_bytes) =
+            darude_wire::compiled_schema_for_interface("cap_echo.v1").unwrap();
+        let (llm_id, _) = darude_wire::compiled_schema_for_interface("llm.chat.v1").unwrap();
+        let (trig_id, _) = darude_wire::compiled_schema_for_interface("trigger.v1").unwrap();
+        register_cap(&mut st, stub_hook(), echo_id, "echo", echo_bytes.to_vec());
+        let trig = register_cap(&mut st, stub_hook(), trig_id, "cb", Vec::new());
+        let llm = register_cap(&mut st, stub_hook(), llm_id, "llm", Vec::new());
+        let unknown = register_cap(&mut st, stub_hook(), 0, "anon", Vec::new());
+
+        let err = prepare_dispatch(&st, "echo_echo", &json!({ "llm": trig, "prompt": "hi" }))
+            .err()
+            .expect("a Trigger in an llm.chat.v1 slot is refused");
+        let msg = err["error"].as_str().unwrap();
+        assert!(msg.contains("`llm` expects a llm.chat.v1 cap"), "{msg}");
+        assert!(msg.contains(&format!("{trig} is a trigger.v1")), "{msg}");
+        // Every cap_echo slot wants llm.chat.v1: nothing here takes a Trigger.
+        assert!(msg.contains("No tool on this cap takes a trigger.v1"), "{msg}");
+
+        // A matching cap passes; so does one whose interface is unknown.
+        assert!(prepare_dispatch(&st, "echo_echo", &json!({ "llm": llm })).is_ok());
+        assert!(prepare_dispatch(&st, "echo_echo", &json!({ "llm": unknown })).is_ok());
+        // List(Interface) elements are checked too.
+        let err = prepare_dispatch(&st, "echo_passthruMany", &json!({ "llms": [llm, trig] }))
+            .err()
+            .expect("a Trigger inside a List(LlmChatV1) is refused");
+        assert!(err["error"].as_str().unwrap().contains("`llms` expects"), "{err}");
+    }
+
+    #[test]
+    fn a_bare_capability_nested_in_a_request_is_an_open_cap_slot() {
+        // fs.v1.watch(req: {notifyMe :Capability}) — the same shape as
+        // wave.v1.watch. It accepts any cap, so the mismatch error can
+        // point a mis-routed Trigger at it.
+        let st = AgentState::new();
+        let (fs_id, bytes) = darude_wire::compiled_schema_for_interface("fs.v1").unwrap();
+        st.cache.load(bytes).unwrap();
+        let info = st.cache.interface(fs_id).unwrap();
+        let watch = info.method("watch").unwrap();
+        let params = st.cache.struct_schema(watch.param_type_id).unwrap();
+        assert_eq!(
+            cap_param_slots(&st, params, 0),
+            vec![(vec!["req".to_string(), "notifyMe".to_string()], 0)]
+        );
     }
 
     #[test]
