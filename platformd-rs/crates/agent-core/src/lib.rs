@@ -1302,13 +1302,7 @@ fn cap_param_slots(st: &AgentState, schema: StructSchema, depth: u32) -> Vec<(Ve
         }
         match ty.which() {
             Ok(type_::Interface(iface)) => out.push((vec![name], iface.get_type_id())),
-            Ok(type_::AnyPointer(ap)) => {
-                if let Ok(type_::any_pointer::Unconstrained(u)) = ap.which() {
-                    if let Ok(type_::any_pointer::unconstrained::Capability(())) = u.which() {
-                        out.push((vec![name], 0));
-                    }
-                }
-            }
+            Ok(type_::AnyPointer(_)) if lower::is_bare_capability(f) => out.push((vec![name], 0)),
             Ok(type_::Struct(s)) if depth < 4 => {
                 let id = s.get_type_id();
                 if id == OPAQUE_CAP_TYPE_ID || id == BLOB_TYPE_ID {
@@ -1932,6 +1926,14 @@ fn json_to_struct_value(json: &Value, schema: StructSchema, st: &AgentState) -> 
             let field = fields.get(i);
             let Some(name) = field_name(field) else { continue };
             if let Some(jv) = json.get(&name) {
+                if lower::is_bare_capability(field) {
+                    // An untyped cap slot (e.g. watch's notifyMe): same
+                    // cap-ref resolution as a typed one.
+                    if let Some(e) = jv.as_str().and_then(|r| st.cap_registry.get(r)) {
+                        out.push((name, IValue::Cap(CapRef::new(e.add_ref(), e.interface_id))));
+                    }
+                    continue;
+                }
                 if let Some(v) = json_to_field_value(jv, field.get_type(), st) {
                     out.push((name, v));
                 }
@@ -2766,6 +2768,30 @@ mod tests {
             cap_param_slots(&st, params, 0),
             vec![(vec!["req".to_string(), "notifyMe".to_string()], 0)]
         );
+    }
+
+    #[test]
+    fn a_watch_taking_a_bare_capability_is_a_tool_that_binds_the_trigger() {
+        // capnp introspect reports a bare `:Capability` as AnyPointer;
+        // lowering used to skip such methods, so no agent could see any
+        // bridge's watch(notifyMe). It must lower, with notifyMe as a
+        // cap-ref, and a Trigger cap-ref must bind into it.
+        let mut st = AgentState::new();
+        let (fs_id, fs_bytes) = darude_wire::compiled_schema_for_interface("fs.v1").unwrap();
+        let (trig_id, trig_bytes) =
+            darude_wire::compiled_schema_for_interface("trigger.v1").unwrap();
+        st.cache.load(fs_bytes).unwrap();
+        st.cache.load(trig_bytes).unwrap();
+        register_cap(&mut st, stub_hook(), fs_id, "fs", fs_bytes.to_vec());
+        let trig = register_cap(&mut st, stub_hook(), trig_id, "cb", Vec::new());
+        let def = st.deferred.iter().find(|d| d.name == "fs_watch").expect("fs_watch is a tool");
+        let notify = &def.parameters["properties"]["req"]["properties"]["notifyMe"];
+        assert_eq!(notify["x-cap-ref"], true, "{notify}");
+
+        let p = prepare_dispatch(&st, "fs_watch", &json!({ "req": { "notifyMe": trig } }))
+            .expect("a Trigger fits a bare Capability slot");
+        let req = p.args_value.get("req").expect("req set");
+        assert!(matches!(req.get("notifyMe"), Some(IValue::Cap(_))), "{:?}", p.args_value);
     }
 
     #[test]

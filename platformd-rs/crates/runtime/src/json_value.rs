@@ -96,6 +96,18 @@ pub fn json_to_value_with(
         if node.is_null() {
             continue;
         }
+        if crate::tool_schema::is_bare_capability(field) {
+            // An untyped cap slot: bind like a typed one, unconstrained.
+            let Some(refstr) = node.as_str().filter(|s| !s.is_empty()) else { continue };
+            match resolver {
+                Some(resolve) => out.push((name.to_string(), Value::Cap(resolve(refstr, 0)?))),
+                None => bail!(
+                    "field `{name}` is a capability; caps can't be supplied here \
+                     (e.g. a scheduled call can't carry a live cap)"
+                ),
+            }
+            continue;
+        }
         let iface_id = cap_field_interface_id(field);
         if let Some(v) = json_to_typed(node, field.get_type(), name, iface_id, resolver)? {
             out.push((name.to_string(), v));

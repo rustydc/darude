@@ -10,10 +10,11 @@
 // base64 string; Enum → a string with an `enum` list; List(T) →
 // array+items; nested Struct → recursive object. Capabilities and
 // `OpaqueCap` (matched by struct type id) lower to a "cap-ref" string —
-// a placeholder the caller resolves to a real cap. A method whose params
-// or results transitively contain an AnyPointer can't be lowered (no
-// JSON shape for an untyped pointer); `struct_has_unsupported` detects
-// that so callers can skip the method.
+// a placeholder the caller resolves to a real cap; so does a bare
+// `:Capability` field. A method whose params or results transitively
+// contain a true AnyPointer can't be lowered (no JSON shape for an
+// untyped pointer); `struct_has_unsupported` detects that so callers can
+// skip the method.
 
 use std::collections::HashSet;
 
@@ -100,7 +101,11 @@ fn lower_struct_fields(
     for i in 0..fields.len() {
         let field = fields.get(i);
         let name = field.get_proto().get_name()?.to_str()?.to_string();
-        let mut lowered = lower_type_guarded(field.get_type(), docs, in_progress)?;
+        let mut lowered = if is_bare_capability(field) {
+            cap_ref_schema("a capability from a prior result (e.g. a Trigger)")
+        } else {
+            lower_type_guarded(field.get_type(), docs, in_progress)?
+        };
         // A typed-cap field knows which interface it wants (the id lives
         // on the field's slot, not the Type), so annotate the cap-ref
         // with the interface name — the console form uses it to offer
@@ -133,6 +138,28 @@ fn lower_struct_fields(
         "properties": Value::Object(properties),
         "required": Value::Array(required),
     }))
+}
+
+/// True for a bare `:Capability` field. capnp's introspect layer reports
+/// it as `AnyPointer` (its `Capability` variant is typed interfaces only),
+/// but unlike a true AnyPointer it has a JSON form: a cap-ref string. The
+/// durable `watch(notifyMe :Capability)` methods every bridge exposes are
+/// this shape, so treating it as unsupported hid them from agents.
+pub fn is_bare_capability(field: capnp::schema::Field) -> bool {
+    use capnp::schema_capnp::{field as f, type_};
+    (|| {
+        let f::Slot(slot) = field.get_proto().which().ok()? else {
+            return None;
+        };
+        let type_::AnyPointer(ap) = slot.get_type().ok()?.which().ok()? else {
+            return None;
+        };
+        let type_::any_pointer::Unconstrained(u) = ap.which().ok()? else {
+            return None;
+        };
+        Some(matches!(u.which().ok()?, type_::any_pointer::unconstrained::Capability(())))
+    })()
+    .unwrap_or(false)
 }
 
 /// The platform-known interface name a typed-cap field wants, or None
@@ -226,7 +253,11 @@ pub fn struct_has_unsupported(schema: StructSchema, visited: &mut HashSet<u64>) 
     }
     let fields = schema.get_fields()?;
     for i in 0..fields.len() {
-        if type_has_unsupported(fields.get(i).get_type(), visited)? {
+        let field = fields.get(i);
+        if is_bare_capability(field) {
+            continue;
+        }
+        if type_has_unsupported(field.get_type(), visited)? {
             return Ok(true);
         }
     }
