@@ -1172,7 +1172,7 @@ impl AppCtx {
                 .position(|c| c.id == id)
                 .ok_or_else(|| "subagent conversation vanished".to_string())
         };
-        let context_msgs = self.build_context(&llm, idx_of(conv_id)?).await;
+        let context_msgs = self.build_context(&llm, idx_of(conv_id)?, "").await;
         let expanded = self.expanded_handles(idx_of(conv_id)?);
         // The child may recurse if the platform granted it a spawner
         // of its own (depth-gated in subagent_mgr_tool).
@@ -1240,10 +1240,10 @@ impl AppCtx {
             return;
         };
         let turn_start = std::time::Instant::now();
-        let mut context_msgs = self.build_context(&llm, idx).await;
+        let model = self.selected_model(&rem.user_id);
+        let mut context_msgs = self.build_context(&llm, idx, &model).await;
         self.prepend_personality(&rem.user_id, &mut context_msgs);
         self.prepend_principal_profile(&mut context_msgs).await;
-        let model = self.selected_model(&rem.user_id);
         // The fired turn gets the same extras as a user-driven one —
         // above all self_notify, so the model can re-arm the watch or
         // set a follow-up instead of every subscription being one-shot.
@@ -1431,7 +1431,14 @@ impl AppCtx {
     /// new summary version, and updates the live summary. If that call
     /// fails it logs and falls back to sending the full tail — never
     /// drops content.
-    async fn build_context(&self, llm: &llm_chat_v1::Client, idx: usize) -> Vec<Message> {
+    /// `chat_model` is the conversation's model, the summarizer's fallback
+    /// when the upstream default can't serve it.
+    async fn build_context(
+        &self,
+        llm: &llm_chat_v1::Client,
+        idx: usize,
+        chat_model: &str,
+    ) -> Vec<Message> {
         tracing::debug!("probe: build_context begin");
         // Snapshot the conversation, dropping the borrow before any await.
         let (mut covered, mut summary_text, messages, conv_id) = {
@@ -1455,6 +1462,11 @@ impl AppCtx {
         // Fold everything except the most recent `keep_recent`
         // messages once the verbatim tail outgrows the budget.
         let fold_end = messages.len().saturating_sub(self.keep_recent);
+        // Replayed tool logs ride on every reply past the summary — unless
+        // a needed compaction failed, when only the never-folded recent
+        // turns get them: the uncompacted rest goes as text, as it always
+        // did, rather than overflowing the model's context.
+        let mut log_from = 0usize;
         if fold_end > covered {
             let tail_tokens: usize = est_tokens(&summary_text)
                 + messages[covered..]
@@ -1471,9 +1483,11 @@ impl AppCtx {
                     .sum::<usize>();
             if tail_tokens > self.compact_tokens {
                 let chunk = &messages[covered..fold_end];
-                match summarize(llm, &summary_text, chunk).await {
+                log_from = fold_end;
+                match summarize(llm, &summary_text, chunk, chat_model).await {
                     Ok(new_summary) if !new_summary.trim().is_empty() => {
                         covered = fold_end;
+                        log_from = 0;
                         summary_text = new_summary;
                         if let Err(e) =
                             self.store.insert_summary(ROOM_KEY, &conv_id, covered, &summary_text)
@@ -1533,7 +1547,7 @@ impl AppCtx {
             role: m.role.clone(),
             content: {
                 let mut c = wire_content(m);
-                if m.role == "assistant" {
+                if m.role == "assistant" && tail_start + i >= log_from {
                     let cut_short = c.contains(agent_core::STEP_LIMIT_NOTE);
                     c.push_str(&turn_tool_log(&steps, (tail_start + i) as i64, cut_short));
                 }
@@ -2685,6 +2699,7 @@ async fn summarize(
     llm: &llm_chat_v1::Client,
     prior: &str,
     chunk: &[Message],
+    chat_model: &str,
 ) -> Result<String, String> {
     let mut rendered = String::new();
     for m in chunk {
@@ -2714,10 +2729,18 @@ async fn summarize(
                the summary, no preamble.";
     let user = format!("Prior summary:\n{prior_disp}\n\nNew messages:\n{rendered}");
     let msgs = vec![sys_msg(sys), Message::text("user", user, "", "")];
-    // Summarization uses the upstream default model (cheap, and
-    // independent of the user's chat model choice).
-    let (text, _model, _inp, _out) = send_chat(llm, &msgs, "").await?;
-    Ok(text)
+    // Summarization prefers the upstream default model (cheap, and
+    // independent of the user's chat model choice), but falls back to the
+    // chat's own model: a default whose provider is broken (a bad key)
+    // must not leave the conversation uncompactable.
+    match send_chat(llm, &msgs, "").await {
+        Ok((text, ..)) => Ok(text),
+        Err(e) if !chat_model.is_empty() => {
+            tracing::warn!("compaction: default model failed ({e}); retrying with {chat_model}");
+            send_chat(llm, &msgs, chat_model).await.map(|(text, ..)| text)
+        }
+        Err(e) => Err(e),
+    }
 }
 
 /// TextWriter::Server bound to an mpsc Sender. Each .append() pushes
@@ -3676,7 +3699,8 @@ async fn handle(
                 // then build the (possibly summarized) message list the
                 // model actually sees. The stored transcript is
                 // untouched — this only chooses context.
-                let mut context_msgs = ctx.build_context(&llm, idx).await;
+                let mut context_msgs =
+                    ctx.build_context(&llm, idx, &ctx.selected_model(&u.user_id)).await;
                 // Lead with the user's personality prompt, if any.
                 ctx.prepend_personality(&u.user_id, &mut context_msgs);
                 ctx.prepend_principal_profile(&mut context_msgs).await;
