@@ -257,6 +257,18 @@ interface HomeassistantV1 {
   # renderTemplate: templates read state, they can't call services.
   watchTemplate @24 (template :Text, notifyMe :Capability) -> (watch :Watch);
 
+  # Recent warnings and errors from Home Assistant's own log — the
+  # diagnostic read for "why did that automation fail?" or "what is
+  # HA complaining about?". Needs `write`: log lines carry hosts, URLs
+  # and integration detail a read-only share shouldn't see.
+  #
+  # Default: HA's grouped system log (Settings → System → Logs), one
+  # entry per distinct problem with its count, first/last time, source
+  # and traceback. `raw` instead returns the tail of the log file
+  # (/api/error_log), one record per log line with its continuation
+  # (traceback) lines attached.
+  errorLog @25 (req :ErrorLogQuery) -> (resp :ErrorLogResponse);
+
   # One dashboard, held as a capability. All config reads return a
   # `hash` — sha256 of the canonical stored JSON — and every mutation
   # takes an `expectedHash`: the bridge re-reads the live config
@@ -422,6 +434,44 @@ interface HomeassistantV1 {
   struct Resource {
     url @0 :Text;            # e.g. "/hacsfiles/mushroom/mushroom.js"
     kind @1 :Text;           # "module", "js", "css"
+  }
+
+  struct ErrorLogQuery {
+    # Lowest level to include: "debug", "info", "warning", "error",
+    # "critical". "" = "warning".
+    minLevel @0 :Text;
+    # Case-insensitive substring filter over the logger name, message
+    # and traceback (raw: the whole record). "" = no filter.
+    contains @1 :Text;
+    # Most entries (or raw records) to return, newest last. 0 = 50;
+    # capped at 500.
+    limit @2 :UInt32;
+    # Tail the raw log file instead of the grouped system log.
+    raw @3 :Bool;
+  }
+
+  struct ErrorLogResponse {
+    # Grouped entries (when `raw` is false), oldest first.
+    entries @0 :List(LogEntry);
+    # Raw log records (when `raw` is true), oldest first.
+    rawRecords @1 :List(Text);
+    # How many entries/records matched before `limit` was applied.
+    matched @2 :UInt32;
+  }
+
+  struct LogEntry {
+    level @0 :Text;
+    # The logger, e.g. "homeassistant.components.zha".
+    logger @1 :Text;
+    # The distinct messages grouped under this entry.
+    messages @2 :List(Text);
+    # "path/to/file.py:123".
+    source @3 :Text;
+    count @4 :UInt32;
+    firstMillis @5 :Int64;
+    lastMillis @6 :Int64;
+    # Traceback text, if the entry carried one.
+    exception @7 :Text;
   }
 
   struct StatisticsQuery {
