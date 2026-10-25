@@ -230,6 +230,21 @@ impl HaClient {
     /// Render a Jinja template through POST /api/template. Side-effect
     /// free (HA templates read state, they can't call services), so
     /// this stays a read.
+    /// The raw log file (GET /api/error_log, admin token), as text.
+    pub async fn error_log(&self) -> Result<String, capnp::Error> {
+        let (base, token) = self.base_and_token()?;
+        self.http
+            .get(format!("{base}/api/error_log"))
+            .bearer_auth(&token)
+            .send()
+            .await
+            .and_then(|r| r.error_for_status())
+            .map_err(|e| capnp::Error::failed(format!("home assistant GET /api/error_log: {e}")))?
+            .text()
+            .await
+            .map_err(|e| capnp::Error::failed(format!("home assistant error_log body: {e}")))
+    }
+
     pub async fn render_template(&self, template: &str) -> Result<String, capnp::Error> {
         let (base, token) = self.base_and_token()?;
         self.http

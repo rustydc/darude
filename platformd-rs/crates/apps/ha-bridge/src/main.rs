@@ -52,6 +52,7 @@ use std::time::Duration;
 mod config_ui;
 mod dashboards;
 mod ha;
+mod logs;
 mod registry;
 mod stats;
 mod ws;
@@ -826,6 +827,55 @@ impl homeassistant_v1::Server for HaBridge {
             let watch_cap: homeassistant_v1::watch::Client =
                 capnp_rpc::new_client(DashWatchImpl { token: tok, watches: dash_watches });
             results.get().set_watch(watch_cap);
+            Ok(())
+        })
+    }
+
+    fn error_log(
+        &mut self,
+        params: homeassistant_v1::ErrorLogParams,
+        mut results: homeassistant_v1::ErrorLogResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_write());
+        let (q, raw) = pry!((|| {
+            let req = params.get()?.get_req()?;
+            let q = logs::Query::new(
+                req.get_min_level()?.to_str()?,
+                req.get_contains()?.to_str()?,
+                req.get_limit(),
+            )?;
+            Ok::<_, capnp::Error>((q, req.get_raw()))
+        })());
+        let (client, ws) = (self.client.clone(), self.ws.clone());
+        Promise::from_future(async move {
+            if raw {
+                let (matched, recs) = logs::raw_records(&client.error_log().await?, &q);
+                let mut resp = results.get().init_resp();
+                resp.set_matched(matched as u32);
+                let mut out = resp.init_raw_records(recs.len() as u32);
+                for (i, r) in recs.iter().enumerate() {
+                    out.set(i as u32, r);
+                }
+                return Ok(());
+            }
+            let (matched, entries) = logs::system_log(&ws, &q).await?;
+            let mut resp = results.get().init_resp();
+            resp.set_matched(matched as u32);
+            let mut out = resp.init_entries(entries.len() as u32);
+            for (i, e) in entries.iter().enumerate() {
+                let mut b = out.reborrow().get(i as u32);
+                b.set_level(&e.level);
+                b.set_logger(&e.logger);
+                b.set_source(&e.source);
+                b.set_count(e.count);
+                b.set_first_millis(e.first_millis);
+                b.set_last_millis(e.last_millis);
+                b.set_exception(&e.exception);
+                let mut msgs = b.init_messages(e.messages.len() as u32);
+                for (j, m) in e.messages.iter().enumerate() {
+                    msgs.set(j as u32, m);
+                }
+            }
             Ok(())
         })
     }
