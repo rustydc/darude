@@ -186,7 +186,9 @@ async fn attempt_connect(
     state_dir: String,
     server: SharedServer,
     status: SharedStatus,
+    joining: proxy::Joining,
 ) {
+    joining.store(true, std::sync::atomic::Ordering::Release);
     *status.write().await = Status::Connecting;
     match connect(&settings, &state_dir).await {
         Ok(dev) => {
@@ -204,6 +206,7 @@ async fn attempt_connect(
             *status.write().await = Status::Failed { error: e.to_string() };
         }
     }
+    joining.store(false, std::sync::atomic::Ordering::Release);
 }
 
 fn main() -> Result<()> {
@@ -228,35 +231,43 @@ fn main() -> Result<()> {
 
         let server: SharedServer = Arc::new(RwLock::new(None));
         let status: SharedStatus = Arc::new(RwLock::new(Status::Idle));
+        // Set before the proxy listens, so a dial that woke this grain
+        // waits for the boot rejoin rather than racing it.
+        let settings = Settings::load(&state_dir);
+        let joining: proxy::Joining =
+            Arc::new(std::sync::atomic::AtomicBool::new(settings.configured()));
 
-        // The data plane: the forward proxy on egress-out.sock. It answers
-        // 503 until a node has joined, so a consumer routed here before the
-        // owner pastes a key gets a clear "not connected yet", not a hang.
+        // The data plane: the forward proxy on egress-out.sock. While a
+        // join is in flight a connection waits for it (a consumer's dial
+        // that woke this grain lands ~2s before the rejoin finishes);
+        // with no key configured it answers 503 at once, so a consumer
+        // routed here before the owner pastes one gets a clear "not
+        // connected yet", not a hang.
         {
             let sock = run_dir().join("egress-out.sock");
-            let server = server.clone();
+            let (server, joining) = (server.clone(), joining.clone());
             tokio::spawn(async move {
-                if let Err(e) = proxy::serve(&sock, server).await {
+                if let Err(e) = proxy::serve(&sock, server, joining).await {
                     tracing::error!("egress-tailscale: forward proxy ended: {e}");
                 }
             });
         }
 
         // If an auth key was already persisted, rejoin at boot.
-        let settings = Settings::load(&state_dir);
         if settings.configured() {
             tokio::spawn(attempt_connect(
                 settings,
                 state_dir.clone(),
                 server.clone(),
                 status.clone(),
+                joining.clone(),
             ));
         }
         tracing::info!("egress-tailscale: ready");
 
         // The config UI on http.sock (readiness signal), served last.
         if let Ok(socket) = std::env::var("DARUDE_HTTP_SOCKET") {
-            config_ui::serve(socket, state_dir, server, status).await?;
+            config_ui::serve(socket, state_dir, server, status, joining).await?;
         } else {
             std::future::pending::<()>().await;
         }
@@ -427,6 +438,7 @@ mod config_ui {
         state_dir: String,
         server: SharedServer,
         status: SharedStatus,
+        joining: crate::proxy::Joining,
     }
 
     async fn handle(
@@ -496,6 +508,7 @@ mod config_ui {
                 ctx.state_dir.clone(),
                 ctx.server.clone(),
                 ctx.status.clone(),
+                ctx.joining.clone(),
             ));
             return Ok(reply(StatusCode::OK, "connecting"));
         }
@@ -507,11 +520,12 @@ mod config_ui {
         state_dir: String,
         server: SharedServer,
         status: SharedStatus,
+        joining: crate::proxy::Joining,
     ) -> anyhow::Result<()> {
         let _ = std::fs::remove_file(&socket_path);
         let listener = tokio::net::UnixListener::bind(&socket_path)?;
         tracing::info!("egress-tailscale: config UI on {socket_path}");
-        let ctx = Arc::new(Ctx { state_dir, server, status });
+        let ctx = Arc::new(Ctx { state_dir, server, status, joining });
         loop {
             let (stream, _) = listener.accept().await?;
             let ctx = ctx.clone();

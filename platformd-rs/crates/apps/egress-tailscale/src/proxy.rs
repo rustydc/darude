@@ -24,7 +24,9 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 
 use tailscale::Device;
 use tokio::io::{copy_bidirectional, AsyncReadExt, AsyncWriteExt};
@@ -35,23 +37,55 @@ use tokio::sync::RwLock;
 /// key is configured and registration succeeds.
 pub type SharedServer = Arc<RwLock<Option<Arc<Device>>>>;
 
+/// True while a join attempt is in flight. A grain woken by a consumer's
+/// dial is listening ~2s before it has joined; a connection that arrives in
+/// that window waits for the join (up to [`JOIN_WAIT`]) instead of being
+/// refused.
+pub type Joining = Arc<AtomicBool>;
+
+/// How long a connection waits for an in-flight join.
+pub const JOIN_WAIT: Duration = Duration::from_secs(20);
+
 /// Serve the forward proxy on the given UDS path until the listener fails.
-pub async fn serve(sock: &Path, server: SharedServer) -> anyhow::Result<()> {
+pub async fn serve(sock: &Path, server: SharedServer, joining: Joining) -> anyhow::Result<()> {
     let _ = std::fs::remove_file(sock);
     let listener = UnixListener::bind(sock)?;
     tracing::info!("egress-tailscale: forward proxy on {}", sock.display());
     loop {
         let (conn, _) = listener.accept().await?;
-        let server = server.clone();
+        let (server, joining) = (server.clone(), joining.clone());
         tokio::spawn(async move {
-            if let Err(e) = handle_conn(conn, server).await {
+            if let Err(e) = handle_conn(conn, server, joining).await {
                 tracing::debug!("egress-tailscale: conn ended: {e}");
             }
         });
     }
 }
 
-async fn handle_conn(mut conn: UnixStream, server: SharedServer) -> anyhow::Result<()> {
+/// The joined node, waiting out an in-flight join (bounded by `wait`).
+/// None when no join is running (no key) or it didn't finish in time.
+async fn joined_device(
+    server: &SharedServer,
+    joining: &AtomicBool,
+    wait: Duration,
+) -> Option<Arc<Device>> {
+    let deadline = tokio::time::Instant::now() + wait;
+    loop {
+        if let Some(dev) = server.read().await.clone() {
+            return Some(dev);
+        }
+        if !joining.load(Ordering::Acquire) || tokio::time::Instant::now() >= deadline {
+            return None;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+}
+
+async fn handle_conn(
+    mut conn: UnixStream,
+    server: SharedServer,
+    joining: Joining,
+) -> anyhow::Result<()> {
     let head = read_request_head(&mut conn).await?;
     let associate = is_associate(&head);
     let connect = parse_connect(&head);
@@ -60,8 +94,7 @@ async fn handle_conn(mut conn: UnixStream, server: SharedServer) -> anyhow::Resu
         return Ok(());
     }
     // The node must have joined the tailnet.
-    let srv = server.read().await.clone();
-    let Some(srv) = srv else {
+    let Some(srv) = joined_device(&server, &joining, JOIN_WAIT).await else {
         let _ = conn
             .write_all(b"HTTP/1.1 503 Tailnet Not Connected\r\nContent-Length: 0\r\n\r\n")
             .await;
@@ -263,6 +296,31 @@ mod tests {
             Some(("100.64.0.5".to_string(), 443))
         );
         assert_eq!(parse_connect(b"GET / HTTP/1.1\r\n\r\n"), None);
+    }
+
+    #[tokio::test]
+    async fn a_connection_waits_out_an_in_flight_join_only() {
+        let server: SharedServer = Arc::new(RwLock::new(None));
+        // No join running (no key): refuse at once, don't hang the caller.
+        let idle = AtomicBool::new(false);
+        let t = tokio::time::Instant::now();
+        assert!(joined_device(&server, &idle, JOIN_WAIT).await.is_none());
+        assert!(t.elapsed() < Duration::from_millis(50));
+        // A join that never lands: give up at the bound.
+        let joining = AtomicBool::new(true);
+        let t = tokio::time::Instant::now();
+        assert!(joined_device(&server, &joining, Duration::from_millis(300)).await.is_none());
+        assert!(t.elapsed() >= Duration::from_millis(300));
+        // The join failing mid-wait ends the wait early.
+        let joining = Arc::new(AtomicBool::new(true));
+        let j = joining.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(150)).await;
+            j.store(false, Ordering::Release);
+        });
+        let t = tokio::time::Instant::now();
+        assert!(joined_device(&server, &joining, JOIN_WAIT).await.is_none());
+        assert!(t.elapsed() < Duration::from_secs(2));
     }
 
     #[test]
