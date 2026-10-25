@@ -230,19 +230,37 @@ impl HaClient {
     /// Render a Jinja template through POST /api/template. Side-effect
     /// free (HA templates read state, they can't call services), so
     /// this stays a read.
-    /// The raw log file (GET /api/error_log, admin token), as text.
+    /// The raw core log, as text (admin token). `/api/error_log` serves
+    /// the log file; on HA OS core logs to the journal instead and that
+    /// 404s, so fall back to the Supervisor's copy (`/api/hassio/core/logs`,
+    /// proxied by core). Terminal colour codes are stripped.
     pub async fn error_log(&self) -> Result<String, capnp::Error> {
         let (base, token) = self.base_and_token()?;
-        self.http
-            .get(format!("{base}/api/error_log"))
-            .bearer_auth(&token)
-            .send()
-            .await
-            .and_then(|r| r.error_for_status())
-            .map_err(|e| capnp::Error::failed(format!("home assistant GET /api/error_log: {e}")))?
-            .text()
-            .await
-            .map_err(|e| capnp::Error::failed(format!("home assistant error_log body: {e}")))
+        let mut last = String::new();
+        for path in ["/api/error_log", "/api/hassio/core/logs"] {
+            let r = self
+                .http
+                .get(format!("{base}{path}"))
+                .bearer_auth(&token)
+                .header("Accept", "text/plain")
+                .send()
+                .await
+                .map_err(|e| capnp::Error::failed(format!("home assistant GET {path}: {e}")))?;
+            if r.status() == reqwest::StatusCode::NOT_FOUND {
+                last = format!("home assistant GET {path}: 404 Not Found");
+                continue;
+            }
+            let text = r
+                .error_for_status()
+                .map_err(|e| capnp::Error::failed(format!("home assistant GET {path}: {e}")))?
+                .text()
+                .await
+                .map_err(|e| capnp::Error::failed(format!("home assistant {path} body: {e}")))?;
+            return Ok(strip_ansi(&text));
+        }
+        Err(capnp::Error::failed(format!(
+            "{last} — this HA exposes no raw log (neither a log file nor the Supervisor's)"
+        )))
     }
 
     pub async fn render_template(&self, template: &str) -> Result<String, capnp::Error> {
@@ -607,9 +625,35 @@ pub fn parse_rfc3339_millis(s: &str) -> i64 {
     millis
 }
 
+/// Drop ANSI escape sequences (`ESC [ … letter`), which the Supervisor's
+/// journal-backed log keeps.
+fn strip_ansi(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut it = s.chars().peekable();
+    while let Some(c) = it.next() {
+        if c == '\u{1b}' && it.peek() == Some(&'[') {
+            it.next();
+            for d in it.by_ref() {
+                if d.is_ascii_alphabetic() {
+                    break;
+                }
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strip_ansi_drops_colour_codes_only() {
+        let s = "\u{1b}[31m2026-10-25 04:00:01.002 ERROR (MainThread) [x] boom\u{1b}[0m\nplain";
+        assert_eq!(strip_ansi(s), "2026-10-25 04:00:01.002 ERROR (MainThread) [x] boom\nplain");
+    }
 
     fn st(entity_id: &str, changed: &str, updated: &str) -> HaState {
         HaState {

@@ -264,9 +264,10 @@ interface HomeassistantV1 {
   #
   # Default: HA's grouped system log (Settings → System → Logs), one
   # entry per distinct problem with its count, first/last time, source
-  # and traceback. `raw` instead returns the tail of the log file
-  # (/api/error_log), one record per log line with its continuation
-  # (traceback) lines attached.
+  # and traceback. `raw` instead returns the tail of the raw core log
+  # (/api/error_log, or on HA OS the Supervisor's journal-backed copy),
+  # one record per log line with its continuation (traceback) lines
+  # attached.
   errorLog @25 (req :ErrorLogQuery) -> (resp :ErrorLogResponse);
 
   # One dashboard, held as a capability. All config reads return a
