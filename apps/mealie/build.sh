@@ -68,6 +68,12 @@ install -D -m 0755 "$ROOT/platformd-rs/target/$T/release/mealie-sso" \
   "$R/darude/bin/mealie-sso"
 install -D -m 0755 "$HERE/start.sh" "$R/darude/start.sh"
 
+echo "build: routing Mealie's safehttp fetches through the egress proxy…"
+# Mealie's scraper/image fetch pass an explicit httpx transport, which
+# ignores HTTPS_PROXY and resolves DNS itself; a grain has no DNS, so
+# importRecipeUrl failed. See patch_safehttp.py.
+python3 -I "$HERE/patch_safehttp.py" "$R"
+
 echo "build: repacking → $OUT…"
 umoci repack --image "$TMP/oci:base" "$TMP/bundle"
 rm -f "$OUT"

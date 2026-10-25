@@ -18,8 +18,9 @@ rights: [read, write]
 #   "everything for Thursday's chicken parm" onto the list).
 #
 # Egress, a second time over: importRecipeUrl scrapes an arbitrary
-# user/agent-supplied page. Mealie's Python httpx honors the HTTPS_PROXY
-# the supervisor injects, so that fetch rides the per-grain forward proxy
+# user/agent-supplied page. build.sh patches Mealie's safehttp transport
+# to use the HTTPS_PROXY the supervisor injects (stock, it bypasses the
+# proxy and resolves DNS itself), so that fetch rides the per-grain forward proxy
 # (host allowlist, SSRF/metadata block, net.egress audit) — the same
 # egress-as-a-held-capability story as miniflux. `requires.net.egress:
 # true` below is the whole wiring.

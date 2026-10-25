@@ -1444,12 +1444,31 @@ impl AppCtx {
             (cov, txt, conv.messages.clone(), conv.id.clone())
         };
 
+        // Each earlier turn's tool calls replay as text on its reply (and
+        // its returned files ride along by reference), so load the steps
+        // first: the compaction budget below has to count them.
+        let steps = self.store.all_steps(ROOM_KEY, &conv_id).unwrap_or_else(|e| {
+            tracing::warn!("chat store: all_steps failed; no tool work replayed: {e}");
+            Vec::new()
+        });
+
         // Fold everything except the most recent `keep_recent`
         // messages once the verbatim tail outgrows the budget.
         let fold_end = messages.len().saturating_sub(self.keep_recent);
         if fold_end > covered {
             let tail_tokens: usize = est_tokens(&summary_text)
-                + messages[covered..].iter().map(est_msg_tokens).sum::<usize>();
+                + messages[covered..]
+                    .iter()
+                    .enumerate()
+                    .map(|(i, m)| {
+                        let log = if m.role == "assistant" {
+                            est_tokens(&turn_tool_log(&steps, (covered + i) as i64, false))
+                        } else {
+                            0
+                        };
+                        est_msg_tokens(m) + log
+                    })
+                    .sum::<usize>();
             if tail_tokens > self.compact_tokens {
                 let chunk = &messages[covered..fold_end];
                 match summarize(llm, &summary_text, chunk).await {
@@ -1484,10 +1503,6 @@ impl AppCtx {
         // each turn's go onto that turn's assistant message (context
         // only, never stored), and seed_prior_attachments turns them
         // into SeedBlobs under the content ids the turn first used.
-        let steps = self.store.all_steps(ROOM_KEY, &conv_id).unwrap_or_else(|e| {
-            tracing::warn!("chat store: all_steps failed; no tool blobs replayed: {e}");
-            Vec::new()
-        });
         let (folded_blobs, mut tail_blobs) =
             tool_blobs_by_turn(&steps, tail_start, messages.len().saturating_sub(1));
 
@@ -1516,7 +1531,14 @@ impl AppCtx {
         // stored transcript (and the `author` field) stay untouched.
         out.extend(tail.iter().enumerate().map(|(i, m)| Message {
             role: m.role.clone(),
-            content: wire_content(m),
+            content: {
+                let mut c = wire_content(m);
+                if m.role == "assistant" {
+                    let cut_short = c.contains(agent_core::STEP_LIMIT_NOTE);
+                    c.push_str(&turn_tool_log(&steps, (tail_start + i) as i64, cut_short));
+                }
+                c
+            },
             attachments: {
                 let mut a = m.attachments.clone();
                 a.extend(tail_blobs.remove(&(tail_start + i)).unwrap_or_default());
@@ -2522,6 +2544,34 @@ fn seed_prior_attachments(messages: &mut [Message]) -> Vec<(String, Attachment)>
 /// summary) go into one list, the rest keyed by message index. Turn
 /// `last` (the message being answered) is skipped — only PRIOR turns
 /// replay by reference. Each list is deduped by content id.
+/// Upper bound on a user's maxSteps setting.
+const MAX_STEPS_CEILING: u32 = 200;
+
+/// The tool work behind an earlier reply, as text on that reply (model
+/// context only; the stored message is untouched). The wire Message has
+/// no tool-call turns, and without this the model sees only past final
+/// texts — so it re-runs searches and fetches it already did, and a turn
+/// that ran out of steps leaves the next one starting over. Calls and
+/// results replay verbatim (each already fit the context once); they
+/// stay until compaction folds the turn into the summary, and the
+/// compaction budget counts them.
+fn turn_tool_log(steps: &[store::StepRow], message_idx: i64, cut_short: bool) -> String {
+    let mut out = String::new();
+    for c in steps.iter().filter(|s| s.message_idx == message_idx && s.kind == "toolResult") {
+        out.push_str(&format!("\n- {}({}) → {}", c.tool_name, c.tool_args, c.content));
+    }
+    if out.is_empty() {
+        return out;
+    }
+    let head = if cut_short {
+        "\n\n[Tool calls made in this turn — it stopped at the step limit; continue \
+         from these results and don't repeat calls that succeeded:]"
+    } else {
+        "\n\n[Tool calls made in this turn:]"
+    };
+    format!("{head}{out}")
+}
+
 fn tool_blobs_by_turn(
     steps: &[store::StepRow],
     tail_start: usize,
@@ -3332,7 +3382,7 @@ async fn handle(
         ctx.set_personality(&u.user_id, &personality);
         // Step budget: 0 (or absent) = provider default, capped so a
         // typo can't grant an unbounded loop.
-        let max_steps = body.max_steps.unwrap_or_default().min(100);
+        let max_steps = body.max_steps.unwrap_or_default().min(MAX_STEPS_CEILING);
         ctx.set_max_steps(&u.user_id, max_steps);
         return Ok(json_resp(
             StatusCode::OK,
@@ -4005,6 +4055,31 @@ mod tests {
             cache_write_tokens: 0,
             blobs,
         }
+    }
+
+    #[test]
+    fn earlier_turns_replay_their_tool_calls() {
+        let mut fetch = tool_step(3, vec![]);
+        fetch.tool_name = "fetch_fetch".into();
+        fetch.tool_args = r#"{"req": {"url": "https://moribyan.com/"}}"#.into();
+        fetch.content = r#"{"status": 200, "body": "…"}"#.into();
+        let mut turn = tool_step(3, vec![]);
+        turn.kind = "modelTurn".into();
+        let steps = vec![tool_step(1, vec![]), turn, fetch];
+
+        let log = turn_tool_log(&steps, 3, false);
+        assert!(log.starts_with("\n\n[Tool calls made in this turn:]"), "{log}");
+        assert!(
+            log.contains(
+                r#"- fetch_fetch({"req": {"url": "https://moribyan.com/"}}) → {"status": 200"#
+            ),
+            "{log}"
+        );
+        assert_eq!(log.matches("\n- ").count(), 1, "only turn 3's tool results: {log}");
+        assert!(turn_tool_log(&steps, 5, false).is_empty());
+        // A turn cut off at the step limit says so, so the next picks up.
+        assert!(turn_tool_log(&steps, 3, true).contains("don't repeat calls that succeeded"));
+        assert!("[hit the step limit (40) before finishing".contains(agent_core::STEP_LIMIT_NOTE));
     }
 
     #[test]
