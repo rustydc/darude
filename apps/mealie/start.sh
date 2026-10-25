@@ -25,7 +25,8 @@
 #      its registerGrain call IS the platform's readiness signal.
 #
 # Authority: no platform secrets. EGRESS is a feature — Mealie's httpx
-# honors the HTTPS_PROXY the supervisor injects, so importRecipeUrl /
+# (with build.sh's safehttp patch) uses the HTTPS_PROXY the supervisor
+# injects, so importRecipeUrl /
 # recipe-image fetches ride the per-grain forward proxy (allowlist +
 # SSRF block + audit). The shim + bridge talk only loopback (no_proxy).
 

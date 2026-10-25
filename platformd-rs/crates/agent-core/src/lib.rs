@@ -57,7 +57,13 @@ use futures::future::LocalBoxFuture;
 use futures::StreamExt;
 use serde_json::{json, Value};
 
-const DEFAULT_MAX_STEPS: u32 = 8;
+/// Model turns per agent() call when the caller passes 0. A step is one
+/// model turn, which may issue several tool calls at once.
+const DEFAULT_MAX_STEPS: u32 = 40;
+
+/// Leads the note appended to a reply that ran out of steps. Callers that
+/// replay history match on it to carry the turn's tool work forward.
+pub const STEP_LIMIT_NOTE: &str = "[hit the step limit";
 
 /// Bounded-retry HTTP send for the provider grains (feature
 /// `http-retry`). One transient upstream hiccup — a 429, a 529
@@ -1120,7 +1126,7 @@ async fn run_loop(
             _ => None,
         });
         let note =
-            format!("[hit the step limit ({}) before finishing — reply to continue]", st.max_steps);
+            format!("{STEP_LIMIT_NOTE} ({}) before finishing — reply to continue]", st.max_steps);
         st.final_text = match last_text {
             Some(t) => format!("{t}\n\n{note}"),
             None => note,
