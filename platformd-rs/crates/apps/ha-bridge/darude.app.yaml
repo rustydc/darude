@@ -1,7 +1,11 @@
 id: home-assistant
 name: Home Assistant
 version: 0.1.0
-rights: [read, write]
+rights: [read, write, admin]
+# read: states, history, registries, templates. write: call
+# services, edit dashboards, read the error log. admin: integration
+# options/enable/disable/reload and entity/device registry edits — not
+# implied by write.
 
 # Bridge to a REMOTE Home Assistant instance (HA-OS, container,
 # wherever the user already runs it). HA itself doesn't run here — its

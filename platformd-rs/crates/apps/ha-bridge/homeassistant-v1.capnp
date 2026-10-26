@@ -270,6 +270,65 @@ interface HomeassistantV1 {
   # attached.
   errorLog @25 (req :ErrorLogQuery) -> (resp :ErrorLogResponse);
 
+  # === Administration (integrations and registries) ===
+  #
+  # The surfaces behind HA's Settings → Devices & services: integration
+  # options, enabling/disabling and reloading integrations, and editing
+  # the entity/device registries. Everything that changes state — or
+  # opens an options flow — needs the `admin` right, which `write` does
+  # NOT imply (an owner grant carries it). These changes can break the
+  # house: disabling an integration drops every entity it provides.
+  # The stored token must belong to an HA administrator.
+
+  # The configured integrations (config entries), optionally one domain
+  # ("unifi"). Read-gated.
+  listIntegrations @26 (domain :Text) -> (integrations :List(Integration));
+
+  # One entity's registry entry (name, area, disabled/hidden, device,
+  # platform, unique id, options…) as JSON. Read-gated.
+  getEntity @27 (entityId :Text) -> (entryJson :Text);
+
+  # Open an integration's options flow — the form behind its Configure
+  # button. Returns the first step: its form schema with the current
+  # values as defaults (keep them: they are the only record of the
+  # options before you change them), a menu, or an abort. Then call
+  # submitOptionsStep until the flow returns `createEntry` (saved) or
+  # `abort`; abortFlow discards an open flow without saving. Needs
+  # `admin`.
+  startOptionsFlow @28 (entryId :Text) -> (step :FlowStep);
+
+  # Submit one step of an open options flow. `inputJson` is an object
+  # keyed by the step schema's field names (for a menu step:
+  # {"next_step_id": "<option>"}). A rejected input returns the same
+  # step again with `errorsJson` set. Needs `admin`.
+  submitOptionsStep @29 (flowId :Text, inputJson :Text) -> (step :FlowStep);
+
+  # Discard an open options flow without saving. Needs `admin`.
+  abortFlow @30 (flowId :Text) -> ();
+
+  # Disable (true) or re-enable (false) an integration, as the UI's
+  # Disable does. Needs `admin`.
+  setIntegrationDisabled @31 (entryId :Text, disabled :Bool) -> (requireRestart :Bool);
+
+  # Reload an integration (re-read its config, reconnect). Needs
+  # `admin`.
+  reloadIntegration @32 (entryId :Text) -> (requireRestart :Bool);
+
+  # Edit an entity's registry entry. `changesJson` is an object with
+  # any of: name, icon, area_id, disabled_by ("user" or null),
+  # hidden_by ("user" or null), new_entity_id, labels, aliases (null
+  # clears name/icon/area_id). Other keys are refused.
+  # `previousJson` holds those same keys' values before the change —
+  # pass it back to revert. Needs `admin`.
+  updateEntity @33 (entityId :Text, changesJson :Text)
+    -> (entryJson :Text, previousJson :Text);
+
+  # Edit a device's registry entry: name_by_user, area_id, disabled_by
+  # ("user" or null), labels. Same `previousJson` revert contract as
+  # updateEntity. Needs `admin`.
+  updateDevice @34 (deviceId :Text, changesJson :Text)
+    -> (deviceJson :Text, previousJson :Text);
+
   # One dashboard, held as a capability. All config reads return a
   # `hash` — sha256 of the canonical stored JSON — and every mutation
   # takes an `expectedHash`: the bridge re-reads the live config
@@ -435,6 +494,40 @@ interface HomeassistantV1 {
   struct Resource {
     url @0 :Text;            # e.g. "/hacsfiles/mushroom/mushroom.js"
     kind @1 :Text;           # "module", "js", "css"
+  }
+
+  struct Integration {
+    entryId @0 :Text;
+    domain @1 :Text;
+    title @2 :Text;
+    # "loaded", "setup_error", "setup_retry", "not_loaded", …
+    state @3 :Text;
+    # Why it isn't loaded, when HA says.
+    reason @4 :Text;
+    # "" when enabled; otherwise who disabled it ("user", …).
+    disabledBy @5 :Text;
+    # Whether startOptionsFlow applies.
+    supportsOptions @6 :Bool;
+    source @7 :Text;
+  }
+
+  struct FlowStep {
+    flowId @0 :Text;
+    # "form", "menu", "createEntry" (saved — the flow is done),
+    # "abort", or HA's raw type for anything else.
+    kind @1 :Text;
+    stepId @2 :Text;
+    # The form's fields as HA serializes them: [{name, type, required,
+    # default?, description: {suggested_value?}, options?, …}].
+    schemaJson @3 :Text;
+    # Per-field errors from the last submit ({} when none).
+    errorsJson @4 :Text;
+    # A menu step's choices (submit {"next_step_id": <choice>}).
+    menuOptions @5 :List(Text);
+    # An abort's reason, or a saved entry's title.
+    reason @6 :Text;
+    # The whole flow result, for anything the fields above don't carry.
+    rawJson @7 :Text;
   }
 
   struct ErrorLogQuery {
