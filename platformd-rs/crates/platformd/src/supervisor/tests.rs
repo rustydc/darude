@@ -1255,3 +1255,24 @@ fn cpu_bandwidth_defaults_to_two_cpus_and_parses_overrides() {
     // A sliver still gets a real quota.
     assert_eq!(cpu_bandwidth(Some("0.001")), (Some(1_000), Some(100_000)));
 }
+
+// ---- crun stale-state reap ------------------------------------
+
+#[test]
+fn a_half_torn_down_crun_state_dir_is_cleared() {
+    let root = std::env::temp_dir().join(format!("darude-crun-{}", uuid::Uuid::new_v4()));
+    let id = "ee852c23-fcb5-4c92-9abd-0c2e632d0162";
+    let dir = root.join(format!("grain-{id}"));
+    // Intact state (config.json present): crun's own delete owns it.
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("config.json"), "{}").unwrap();
+    assert!(!clear_broken_crun_state(&dir, id));
+    // config.json lost mid-teardown, process long gone: cleared.
+    std::fs::remove_file(dir.join("config.json")).unwrap();
+    std::fs::write(dir.join("status"), r#"{"pid": 4194303}"#).unwrap();
+    assert!(clear_broken_crun_state(&dir, id));
+    assert!(!dir.exists());
+    // Nothing there: nothing to do.
+    assert!(!clear_broken_crun_state(&dir, id));
+    let _ = std::fs::remove_dir_all(&root);
+}

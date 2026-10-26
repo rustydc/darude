@@ -1387,6 +1387,16 @@ impl Supervisor {
                         stderr = %String::from_utf8_lossy(&out.stderr).trim(),
                         "crun: stale-container reap (no-op if none existed)"
                     );
+                    // `delete --force` can't clear a state dir that lost its
+                    // config.json (a teardown killed midway): crun then
+                    // refuses both delete and run, forever. Clear it by hand.
+                    let dir = std::path::Path::new(&state_root).join(format!("grain-{}", row.id));
+                    if clear_broken_crun_state(&dir, &row.id) {
+                        tracing::warn!(
+                            instance = %row.id,
+                            "crun: removed a half-torn-down container state dir before relaunch"
+                        );
+                    }
                 }
                 Err(e) => {
                     tracing::warn!(instance = %row.id, "crun: stale-container reap: {e}");
@@ -2077,4 +2087,25 @@ pub(super) fn tail_lines<R>(
             }
         }
     });
+}
+
+/// Remove a crun container state dir that `crun delete --force` can't: one
+/// missing its config.json (crun was killed mid-teardown). Left alone when
+/// config.json exists (crun's own delete handles that) or when the
+/// recorded process is still this grain's. True iff it removed the dir.
+pub(super) fn clear_broken_crun_state(dir: &std::path::Path, instance_id: &str) -> bool {
+    if !dir.is_dir() || dir.join("config.json").exists() {
+        return false;
+    }
+    let pid = std::fs::read_to_string(dir.join("status"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+        .and_then(|v| v["pid"].as_u64());
+    if let Some(pid) = pid {
+        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
+        if String::from_utf8_lossy(&cmdline).contains(instance_id) {
+            return false;
+        }
+    }
+    std::fs::remove_dir_all(dir).is_ok()
 }
