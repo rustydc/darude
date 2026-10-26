@@ -1034,7 +1034,10 @@ async fn run_loop(
             let call = &turn.tool_calls[i];
             let mut blobs: Vec<(String, Part)> = Vec::new();
             let result_json = match outcome {
-                Ok(v) => result_to_json(v, st, &mut blobs),
+                Ok(v) => {
+                    let json = result_to_json(v, st, &mut blobs);
+                    spill_oversized(st, json)
+                }
                 Err(e) => e,
             };
             let by_ref = drain_unattached(st, &blobs);
@@ -2057,6 +2060,58 @@ const MAX_TOOL_BLOB_BYTES: usize = 4 * 1024 * 1024;
 /// stay ref-only until the model reads slices via blob_view.
 const TEXT_INLINE_BYTES: usize = 32 * 1024;
 
+/// A tool result whose JSON is larger than this (~16k tokens) doesn't go
+/// into the context: it becomes a JSON text blob and the model gets a
+/// preview plus the blob_view handle. Without the cap one unfiltered
+/// listing (a 2.2 MB entity registry) became a 760k-token request.
+pub const MAX_INLINE_RESULT_BYTES: usize = 64 * 1024;
+
+/// How much of a spilled result the model sees inline.
+const RESULT_PREVIEW_BYTES: usize = 4 * 1024;
+
+/// The longest prefix of `s` that is at most `max` bytes and ends on a
+/// char boundary.
+pub fn clip_to(s: &str, max: usize) -> &str {
+    if s.len() <= max {
+        return s;
+    }
+    let mut end = max;
+    while !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+/// Keep an oversized tool result out of the context (see
+/// [`MAX_INLINE_RESULT_BYTES`]): register its JSON as a text blob and
+/// return a preview with the blob ref in its place.
+fn spill_oversized(st: &mut AgentState, result: Value) -> Value {
+    let text = result.to_string();
+    if text.len() <= MAX_INLINE_RESULT_BYTES {
+        return result;
+    }
+    let total = text.len();
+    let preview = clip_to(&text, RESULT_PREVIEW_BYTES).to_string();
+    let id = register_blob(
+        st,
+        Part::Blob {
+            mime_type: "application/json".into(),
+            file_name: "tool-result.json".into(),
+            data: text.into_bytes(),
+        },
+    );
+    json!({
+        "truncated": true,
+        "totalBytes": total,
+        "blobRef": id,
+        "preview": preview,
+        "note": format!(
+            "result too large for the context ({total} bytes) — read slices with \
+             blob_view(\"{id}\", offset, limit), process it in code, or narrow the query"
+        ),
+    })
+}
+
 /// Default byte window one blob_view returns for a text blob when the
 /// model doesn't pass its own limit.
 const TEXT_VIEW_DEFAULT_LIMIT: usize = 32 * 1024;
@@ -2491,6 +2546,31 @@ mod tests {
             lazy_tool_threshold: DEFAULT_LAZY_TOOL_THRESHOLD,
             expanded_handles: vec![],
         }
+    }
+
+    #[test]
+    fn an_oversized_result_spills_to_a_blob_with_a_preview() {
+        let mut st = AgentState::new();
+        let small = json!({ "ok": true });
+        assert_eq!(spill_oversized(&mut st, small.clone()), small);
+
+        let rows: Vec<Value> = (0..5000)
+            .map(|i| json!({ "entityId": format!("sensor.port_{i}_rx"), "name": "é" }))
+            .collect();
+        let big = json!({ "entries": rows });
+        let full = big.to_string();
+        assert!(full.len() > MAX_INLINE_RESULT_BYTES);
+        let out = spill_oversized(&mut st, big);
+        assert_eq!(out["truncated"], true);
+        assert_eq!(out["totalBytes"], full.len());
+        assert!(out["preview"].as_str().unwrap().len() <= RESULT_PREVIEW_BYTES);
+        let id = out["blobRef"].as_str().unwrap();
+        // The full JSON is readable through the blob (blob_view's source).
+        assert!(matches!(
+            st.blob_registry.get(id),
+            Some(Part::Blob { mime_type, data, .. }) if mime_type == "application/json" && data == full.as_bytes()
+        ));
+        assert!(out.to_string().len() < MAX_INLINE_RESULT_BYTES / 8);
     }
 
     #[test]

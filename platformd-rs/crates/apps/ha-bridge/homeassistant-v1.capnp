@@ -314,12 +314,15 @@ interface HomeassistantV1 {
   # `admin`.
   reloadIntegration @32 (entryId :Text) -> (requireRestart :Bool);
 
-  # Edit an entity's registry entry. `changesJson` is an object with
-  # any of: name, icon, area_id, disabled_by ("user" or null),
-  # hidden_by ("user" or null), new_entity_id, labels, aliases (null
-  # clears name/icon/area_id). Other keys are refused.
-  # `previousJson` holds those same keys' values before the change —
-  # pass it back to revert. Needs `admin`.
+  # Edit an entity's registry entry (rename, disable, hide, area,
+  # labels). Returns `previousJson` to pass back for a revert. Needs
+  # `admin`.
+  #
+  # `changesJson` is an object with any of: name, icon, area_id,
+  # disabled_by ("user" or null), hidden_by ("user" or null),
+  # new_entity_id, labels, aliases (null clears name/icon/area_id).
+  # Other keys are refused. `previousJson` holds those same keys'
+  # values before the change.
   updateEntity @33 (entityId :Text, changesJson :Text)
     -> (entryJson :Text, previousJson :Text);
 
