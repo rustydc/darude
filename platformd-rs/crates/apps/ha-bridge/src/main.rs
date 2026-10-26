@@ -49,6 +49,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 use std::time::Duration;
 
+mod admin;
 mod config_ui;
 mod dashboards;
 mod ha;
@@ -116,6 +117,9 @@ struct HaBridge {
     dash: Rc<DashStore>,
     can_write: bool,
     is_owner: bool,
+    /// `admin` (or owner): integration options, enable/disable/reload,
+    /// registry edits. Not implied by `write`.
+    is_admin: bool,
     watches: Watches,
     dash_watches: DashWatches,
     template_watches: TemplateWatches,
@@ -124,6 +128,18 @@ struct HaBridge {
 impl HaBridge {
     fn require_write(&self) -> Result<(), capnp::Error> {
         require_write(self.can_write)
+    }
+
+    fn require_admin(&self) -> Result<(), capnp::Error> {
+        if self.is_admin {
+            Ok(())
+        } else {
+            Err(capnp::Error::failed(
+                "homeassistant.v1: integration and registry administration needs the `admin` \
+                 right (not implied by `write`)"
+                    .into(),
+            ))
+        }
     }
 
     fn require_owner(&self) -> Result<(), capnp::Error> {
@@ -880,6 +896,170 @@ impl homeassistant_v1::Server for HaBridge {
         })
     }
 
+    fn list_integrations(
+        &mut self,
+        params: homeassistant_v1::ListIntegrationsParams,
+        mut results: homeassistant_v1::ListIntegrationsResults,
+    ) -> Promise<(), capnp::Error> {
+        let domain = pry!(pry!(pry!(params.get()).get_domain()).to_str()).to_string();
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let list = admin::list_integrations(&ws, &domain).await?;
+            let mut out = results.get().init_integrations(list.len() as u32);
+            for (i, e) in list.iter().enumerate() {
+                let mut b = out.reborrow().get(i as u32);
+                b.set_entry_id(&e.entry_id);
+                b.set_domain(&e.domain);
+                b.set_title(&e.title);
+                b.set_state(&e.state);
+                b.set_reason(&e.reason);
+                b.set_disabled_by(&e.disabled_by);
+                b.set_supports_options(e.supports_options);
+                b.set_source(&e.source);
+            }
+            Ok(())
+        })
+    }
+
+    fn get_entity(
+        &mut self,
+        params: homeassistant_v1::GetEntityParams,
+        mut results: homeassistant_v1::GetEntityResults,
+    ) -> Promise<(), capnp::Error> {
+        let id = pry!(pry!(pry!(params.get()).get_entity_id()).to_str()).to_string();
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let entry = admin::get_entity(&ws, &id).await?;
+            results.get().set_entry_json(entry.to_string());
+            Ok(())
+        })
+    }
+
+    fn start_options_flow(
+        &mut self,
+        params: homeassistant_v1::StartOptionsFlowParams,
+        mut results: homeassistant_v1::StartOptionsFlowResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let id = pry!(pry!(pry!(params.get()).get_entry_id()).to_str()).to_string();
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            let step = admin::start_options_flow(&client, &id).await?;
+            write_flow_step(results.get().init_step(), &step);
+            Ok(())
+        })
+    }
+
+    fn submit_options_step(
+        &mut self,
+        params: homeassistant_v1::SubmitOptionsStepParams,
+        mut results: homeassistant_v1::SubmitOptionsStepResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let (flow_id, input) = pry!((|| {
+            let p = params.get()?;
+            Ok::<_, capnp::Error>((
+                p.get_flow_id()?.to_str()?.to_string(),
+                p.get_input_json()?.to_str()?.to_string(),
+            ))
+        })());
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            let step = admin::submit_options_step(&client, &flow_id, &input).await?;
+            write_flow_step(results.get().init_step(), &step);
+            Ok(())
+        })
+    }
+
+    fn abort_flow(
+        &mut self,
+        params: homeassistant_v1::AbortFlowParams,
+        _results: homeassistant_v1::AbortFlowResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let flow_id = pry!(pry!(pry!(params.get()).get_flow_id()).to_str()).to_string();
+        let client = self.client.clone();
+        Promise::from_future(async move { admin::abort_flow(&client, &flow_id).await })
+    }
+
+    fn set_integration_disabled(
+        &mut self,
+        params: homeassistant_v1::SetIntegrationDisabledParams,
+        mut results: homeassistant_v1::SetIntegrationDisabledResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let p = pry!(params.get());
+        let id = pry!(pry!(p.get_entry_id()).to_str()).to_string();
+        let disabled = p.get_disabled();
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let restart = admin::set_integration_disabled(&ws, &id, disabled).await?;
+            results.get().set_require_restart(restart);
+            Ok(())
+        })
+    }
+
+    fn reload_integration(
+        &mut self,
+        params: homeassistant_v1::ReloadIntegrationParams,
+        mut results: homeassistant_v1::ReloadIntegrationResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let id = pry!(pry!(pry!(params.get()).get_entry_id()).to_str()).to_string();
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            let restart = admin::reload_integration(&client, &id).await?;
+            results.get().set_require_restart(restart);
+            Ok(())
+        })
+    }
+
+    fn update_entity(
+        &mut self,
+        params: homeassistant_v1::UpdateEntityParams,
+        mut results: homeassistant_v1::UpdateEntityResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let (id, changes) = pry!((|| {
+            let p = params.get()?;
+            Ok::<_, capnp::Error>((
+                p.get_entity_id()?.to_str()?.to_string(),
+                p.get_changes_json()?.to_str()?.to_string(),
+            ))
+        })());
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let (entry, previous) = admin::update_entity(&ws, &id, &changes).await?;
+            let mut r = results.get();
+            r.set_entry_json(entry.to_string());
+            r.set_previous_json(previous.to_string());
+            Ok(())
+        })
+    }
+
+    fn update_device(
+        &mut self,
+        params: homeassistant_v1::UpdateDeviceParams,
+        mut results: homeassistant_v1::UpdateDeviceResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let (id, changes) = pry!((|| {
+            let p = params.get()?;
+            Ok::<_, capnp::Error>((
+                p.get_device_id()?.to_str()?.to_string(),
+                p.get_changes_json()?.to_str()?.to_string(),
+            ))
+        })());
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let (device, previous) = admin::update_device(&ws, &id, &changes).await?;
+            let mut r = results.get();
+            r.set_device_json(device.to_string());
+            r.set_previous_json(previous.to_string());
+            Ok(())
+        })
+    }
+
     fn watch_template(
         &mut self,
         params: homeassistant_v1::WatchTemplateParams,
@@ -1604,6 +1784,7 @@ fn main() -> Result<()> {
                     // the house.
                     let can_write = rights::allow_write(&ctx.rights);
                     let is_owner = rights::owner(&ctx.rights);
+                    let is_admin = rights::allows(&ctx.rights, "admin");
 
                     // Re-arm persisted watches: re-derive each saved
                     // token's durable Trigger via Self.restore — all
@@ -1622,6 +1803,7 @@ fn main() -> Result<()> {
                         dash,
                         can_write,
                         is_owner,
+                        is_admin,
                         watches,
                         dash_watches,
                         template_watches,
@@ -1653,6 +1835,20 @@ fn main() -> Result<()> {
         Ok::<(), anyhow::Error>(())
     })?;
     Ok(())
+}
+
+fn write_flow_step(mut b: homeassistant_v1::flow_step::Builder<'_>, s: &admin::FlowStep) {
+    b.set_flow_id(&s.flow_id);
+    b.set_kind(&s.kind);
+    b.set_step_id(&s.step_id);
+    b.set_schema_json(&s.schema_json);
+    b.set_errors_json(&s.errors_json);
+    b.set_reason(&s.reason);
+    b.set_raw_json(&s.raw_json);
+    let mut m = b.init_menu_options(s.menu_options.len() as u32);
+    for (i, o) in s.menu_options.iter().enumerate() {
+        m.set(i as u32, o);
+    }
 }
 
 #[cfg(test)]

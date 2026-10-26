@@ -230,6 +230,34 @@ impl HaClient {
     /// Render a Jinja template through POST /api/template. Side-effect
     /// free (HA templates read state, they can't call services), so
     /// this stays a read.
+    /// One REST call with an optional JSON body, returning the JSON reply
+    /// (null for an empty one). HA's error replies carry a JSON message,
+    /// kept in the error.
+    pub async fn request_json(
+        &self,
+        method: reqwest::Method,
+        path: &str,
+        body: Option<&serde_json::Value>,
+    ) -> Result<serde_json::Value, capnp::Error> {
+        let (base, token) = self.base_and_token()?;
+        let mut req =
+            self.http.request(method.clone(), format!("{base}{path}")).bearer_auth(&token);
+        if let Some(b) = body {
+            req = req.json(b);
+        }
+        let what = format!("home assistant {method} {path}");
+        let r = req.send().await.map_err(|e| capnp::Error::failed(format!("{what}: {e}")))?;
+        let status = r.status();
+        let text = r.text().await.map_err(|e| capnp::Error::failed(format!("{what} body: {e}")))?;
+        if !status.is_success() {
+            return Err(capnp::Error::failed(format!("{what}: {status}: {}", text.trim())));
+        }
+        if text.trim().is_empty() {
+            return Ok(serde_json::Value::Null);
+        }
+        serde_json::from_str(&text).map_err(|e| capnp::Error::failed(format!("{what} parse: {e}")))
+    }
+
     /// The raw core log, as text (admin token). `/api/error_log` serves
     /// the log file; on HA OS core logs to the journal instead and that
     /// 404s, so fall back to the Supervisor's copy (`/api/hassio/core/logs`,
