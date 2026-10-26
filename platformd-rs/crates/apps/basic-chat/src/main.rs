@@ -2226,6 +2226,9 @@ async fn send_chat(
     {
         let mut req_b = req.get().init_req();
         req_b.set_model(model);
+        // Unset (NaN), not the field's 0.0 default: reasoning models
+        // (gpt-6.1-sol) reject any temperature, which broke compaction.
+        req_b.set_temperature(f32::NAN);
         let msgs_b = req_b.reborrow().init_messages(messages.len() as u32);
         write_wire_messages(msgs_b, messages);
     }
@@ -2572,7 +2575,19 @@ const MAX_STEPS_CEILING: u32 = 200;
 fn turn_tool_log(steps: &[store::StepRow], message_idx: i64, cut_short: bool) -> String {
     let mut out = String::new();
     for c in steps.iter().filter(|s| s.message_idx == message_idx && s.kind == "toolResult") {
-        out.push_str(&format!("\n- {}({}) → {}", c.tool_name, c.tool_args, c.content));
+        // agent-core keeps oversized results out of the context; apply the
+        // same bound here, so a step recorded before that cap (or by an
+        // older provider) can't replay megabytes into every later turn.
+        let content = if c.content.len() > agent_core::MAX_INLINE_RESULT_BYTES {
+            format!(
+                "{}… [truncated in replay: {} bytes]",
+                agent_core::clip_to(&c.content, 4 * 1024),
+                c.content.len()
+            )
+        } else {
+            c.content.clone()
+        };
+        out.push_str(&format!("\n- {}({}) → {}", c.tool_name, c.tool_args, content));
     }
     if out.is_empty() {
         return out;
@@ -4101,6 +4116,13 @@ mod tests {
         );
         assert_eq!(log.matches("\n- ").count(), 1, "only turn 3's tool results: {log}");
         assert!(turn_tool_log(&steps, 5, false).is_empty());
+        // A pathological result recorded before the inline cap replays
+        // clipped, not whole.
+        let mut huge = tool_step(7, vec![]);
+        huge.content = "x".repeat(agent_core::MAX_INLINE_RESULT_BYTES * 30);
+        let log = turn_tool_log(&[huge], 7, false);
+        assert!(log.len() < 8 * 1024, "{}", log.len());
+        assert!(log.contains("[truncated in replay:"));
         // A turn cut off at the step limit says so, so the next picks up.
         assert!(turn_tool_log(&steps, 3, true).contains("don't repeat calls that succeeded"));
         assert!("[hit the step limit (40) before finishing".contains(agent_core::STEP_LIMIT_NOTE));
