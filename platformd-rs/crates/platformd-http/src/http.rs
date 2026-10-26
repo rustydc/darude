@@ -280,7 +280,12 @@ fn cookie_secure(state: &AppState) -> bool {
 }
 
 fn session_cookie(token: &str, secure: bool) -> HeaderValue {
-    let max_age = 7 * 24 * 3600;
+    // The server's sliding idle timeout decides when a session ends (see
+    // auth::SESSION_IDLE_TTL_MS); the cookie just has to outlive it, and
+    // it is only set at login, so give it the longest life browsers honor
+    // (400 days) rather than a fixed span that would log out a session in
+    // daily use.
+    let max_age = 400 * 24 * 3600;
     let sec = if secure { "; Secure" } else { "" };
     HeaderValue::from_str(&format!(
         "{SESSION_COOKIE_NAME}={token}; HttpOnly; SameSite=Lax; Path=/; Max-Age={max_age}{sec}"

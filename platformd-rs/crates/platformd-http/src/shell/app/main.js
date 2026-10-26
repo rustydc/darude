@@ -18,6 +18,7 @@ import {
   short,
   uploadAvatar,
   removeAvatar,
+  installSessionGuard,
 } from "@app/api.js";
 import { useInterval, Avatar, AppIcon, LogPanel } from "@app/ui.js";
 import { AppCtx } from "@app/ctx.js";
@@ -2088,4 +2089,5 @@ async function disablePush() {
   await sub.unsubscribe();
 }
 
+installSessionGuard();
 render(html`<${App} />`, document.getElementById("app"));

@@ -20,7 +20,9 @@ const SCRYPT_KEYLEN: usize = 32;
 
 pub const SESSION_COOKIE_NAME: &str = "darude_session";
 pub const TAB_COOKIE_NAME: &str = "darude_tab";
-const SESSION_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+/// Sliding idle timeout: a session expires this long after its LAST use,
+/// and every use pushes it out again — a login in daily use never lapses.
+pub const SESSION_IDLE_TTL_MS: i64 = 30 * 24 * 60 * 60 * 1000;
 
 pub fn hash_password(password: &str) -> Result<String> {
     let mut salt = [0u8; 16];
@@ -106,7 +108,7 @@ fn random_token(bytes: usize) -> String {
 pub fn create_session(db: &Db, user_id: &str, user_agent: Option<&str>) -> Result<SessionRow> {
     let now = wall_clock_millis();
     let token = random_token(32);
-    let expires = now + SESSION_TTL_MS;
+    let expires = now + SESSION_IDLE_TTL_MS;
     db.with(|c| -> Result<()> {
         c.execute(
             "INSERT INTO sessions (id, user_id, created_at, last_used_at, expires_at, user_agent)
@@ -155,11 +157,15 @@ pub fn find_session(db: &Db, token: &str) -> Result<Option<SessionRow>> {
         delete_session(db, token)?;
         return Ok(None);
     }
+    let expires_at = now + SESSION_IDLE_TTL_MS;
     db.with(|c| -> Result<()> {
-        c.execute("UPDATE sessions SET last_used_at = ?1 WHERE id = ?2", params![now, token])?;
+        c.execute(
+            "UPDATE sessions SET last_used_at = ?1, expires_at = ?2 WHERE id = ?3",
+            params![now, expires_at, token],
+        )?;
         Ok(())
     })?;
-    Ok(Some(row))
+    Ok(Some(SessionRow { last_used_at: now, expires_at, ..row }))
 }
 
 pub fn delete_session(db: &Db, token: &str) -> Result<()> {
@@ -291,6 +297,45 @@ mod tests {
         let found = find_session(&db, &s.id).unwrap().unwrap();
         assert_eq!(found.user_id, "u1");
         delete_session(&db, &s.id).unwrap();
+        assert!(find_session(&db, &s.id).unwrap().is_none());
+    }
+
+    #[test]
+    fn a_used_session_slides_and_an_idle_one_lapses() {
+        let db = Db::memory().unwrap();
+        db.with(|c| {
+            c.execute(
+                "INSERT INTO objects (id, type, name, created_at) VALUES ('u1', 'user', 'x', 0)",
+                [],
+            )
+            .unwrap();
+            c.execute(
+                "INSERT INTO users (id, handle, display_name, is_admin, created_at) VALUES ('u1','u','U',0,0)",
+                [],
+            )
+            .unwrap();
+        });
+        let set_expiry = |id: &str, at: i64| {
+            db.with(|c| {
+                c.execute("UPDATE sessions SET expires_at = ?1 WHERE id = ?2", params![at, id])
+                    .unwrap();
+            });
+        };
+        // A session one minute from expiring is used: pushed out a full
+        // idle window from now.
+        let s = create_session(&db, "u1", None).unwrap();
+        set_expiry(&s.id, wall_clock_millis() + 60_000);
+        let found = find_session(&db, &s.id).unwrap().unwrap();
+        assert!(found.expires_at > wall_clock_millis() + SESSION_IDLE_TTL_MS - 60_000);
+        let stored: i64 = db.with(|c| {
+            c.query_row("SELECT expires_at FROM sessions WHERE id = ?1", params![s.id], |r| {
+                r.get(0)
+            })
+            .unwrap()
+        });
+        assert_eq!(stored, found.expires_at, "the new expiry is persisted");
+        // One that sat idle past its window is gone.
+        set_expiry(&s.id, wall_clock_millis() - 1);
         assert!(find_session(&db, &s.id).unwrap().is_none());
     }
 

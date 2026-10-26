@@ -35,6 +35,31 @@ export function nameFor(id) {
 
 // --- low-level fetch helpers ------------------------------------------
 
+// Send the user to the login page, coming back here after.
+export function toLogin() {
+  location.href = "/login?next=" + encodeURIComponent(location.pathname + location.search + location.hash);
+}
+
+// A lapsed session must land on the login page, not surface as a bare
+// "not logged in" in whatever dialog made the call. The shell has raw
+// fetches beyond these helpers, so wrap fetch itself: any same-origin
+// /api/ 401 (every one means "no valid session") bounces to login once.
+export function installSessionGuard() {
+  const orig = window.fetch.bind(window);
+  let bounced = false;
+  window.fetch = async (input, init) => {
+    const r = await orig(input, init);
+    if (r.status === 401 && !bounced) {
+      const url = new URL(typeof input === "string" ? input : input.url, location.href);
+      if (url.origin === location.origin && url.pathname.startsWith("/api/")) {
+        bounced = true;
+        toLogin();
+      }
+    }
+    return r;
+  };
+}
+
 async function readJson(r) {
   try {
     return await r.json();
@@ -118,7 +143,7 @@ export async function removeAgentAvatar(agentId) {
 export async function loadMe() {
   const r = await fetch("/api/me");
   if (!r.ok) {
-    location.href = "/login";
+    toLogin();
     return null;
   }
   const me = await r.json();
