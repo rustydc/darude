@@ -3701,109 +3701,32 @@ async fn handle(
                 // build (compaction included) through the model loop
                 // counts toward the reply's durationMs.
                 let turn_start = std::time::Instant::now();
-                let Some(root_llm) = ctx.llm.borrow().clone() else {
-                    return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, "llm not bound"));
-                };
-                let llm = match llm_for(&ctx, &u, &root_llm).await {
-                    Ok(c) => c,
-                    Err(e) => {
-                        return Ok(err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()))
-                    }
-                };
-                // Compact if the conversation has outgrown the budget,
-                // then build the (possibly summarized) message list the
-                // model actually sees. The stored transcript is
-                // untouched — this only chooses context.
-                let mut context_msgs =
-                    ctx.build_context(&llm, idx, &ctx.selected_model(&u.user_id)).await;
-                // Lead with the user's personality prompt, if any.
-                ctx.prepend_personality(&u.user_id, &mut context_msgs);
-                ctx.prepend_principal_profile(&mut context_msgs).await;
-                // The user's chosen model (empty = upstream default);
-                // the router picks the provider from it.
-                let req_model = ctx.selected_model(&u.user_id);
-                // Streaming branch: when the caller set
-                // `Accept: text/event-stream` (read above before the
-                // body was consumed), switch from JSON to SSE. The
-                // chat HTML opts in; e2e doesn't.
-                if wants_stream {
-                    let extra_tools = ctx.agent_extra_tools(id, &u.user_id, &u.display_name).await;
-                    let snapshot =
-                        context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model);
-                    let expanded = ctx.expanded_handles(idx);
-                    return Ok(start_streaming_send(
-                        ctx.clone(),
-                        u.user_id.clone(),
-                        idx,
-                        id.to_string(),
-                        content.clone(),
-                        llm,
-                        ctx.stash.clone(),
-                        extra_tools,
-                        context_msgs,
-                        req_model,
-                        expanded,
-                        snapshot,
-                        turn_start,
-                    ));
-                }
-                // Branch: if the user has offered any caps into this
-                // chat (via powerbox), use the agent() loop so the
-                // LLM can dispatch them as tools. This is always the
-                // agent() path: the platform notify tool is stashed at
-                // every handshake, so the plain chat() fallback was
-                // unreachable — it survives only as summarize()'s
-                // deliberate tool-free call.
-                let extra_tools = ctx.agent_extra_tools(id, &u.user_id, &u.display_name).await;
-                let snapshot =
-                    context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model);
-                let expanded = ctx.expanded_handles(idx);
-                let max_steps = ctx.max_steps(&u.user_id);
-                let (text, model, inp, out, steps) = match send_agent(
-                    &llm,
-                    &ctx.stash,
-                    &extra_tools,
-                    &context_msgs,
-                    &req_model,
-                    &expanded,
-                    max_steps,
-                )
-                .await
-                {
-                    Ok(r) => r,
-                    Err(msg) => {
-                        // Persist the failed turn through push_message
-                        // (NOT a bare in-memory push: that desyncs
-                        // message indices from the store, and a later
-                        // append can then overwrite a stored row after
-                        // a restart), keep its prompt snapshot for
-                        // diagnostics, and fan it out to watchers.
-                        let reply = Message::assistant(format!("[error] {msg}"), "", turn_start);
-                        let mi = ctx.push_message(idx, reply.clone());
-                        ctx.record_context(idx, mi, &snapshot);
-                        ctx.broadcast_message(id, "", &reply, mi);
-                        return Ok(err_resp(StatusCode::BAD_GATEWAY, &msg));
-                    }
-                };
-                let reply_msg = Message::assistant(text.as_str(), model.as_str(), turn_start);
-                let mi = ctx.push_message(idx, reply_msg.clone());
-                ctx.maybe_title(idx, &content);
-                ctx.record_steps(idx, mi, &steps);
-                ctx.record_context(idx, mi, &snapshot);
-                ctx.note_model_used(&u.user_id, &req_model);
-                // The sender may have closed the tab mid-turn; ping
-                // only if nobody is attached anymore.
-                ctx.notify_unattended(false, &text);
-                // Fan the assistant reply out to every watcher (the
-                // sender's tab dedups on the message index).
-                ctx.broadcast_message(id, "", &reply_msg, mi);
-                return Ok(json_resp(
-                    StatusCode::OK,
-                    &serde_json::json!({
-                        "reply": text, "model": model,
-                        "inputTokens": inp, "outputTokens": out,
-                    }),
-                ));
+                // Everything after the stored user message — model wiring,
+                // compaction, the model loop — runs in its own task: a
+                // client that disconnects mid-turn (a phone sleeping, a
+                // reload) must not cancel it. Compaction alone can take
+                // tens of seconds, and a request dropped in that window
+                // used to kill the turn silently: the message stored, no
+                // reply ever started.
+                let (resp_tx, resp_rx) = tokio::sync::oneshot::channel();
+                let turn = run_send_turn(
+                    ctx.clone(),
+                    u.clone(),
+                    idx,
+                    id.to_string(),
+                    content,
+                    wants_stream,
+                    turn_start,
+                );
+                tokio::task::spawn_local(async move {
+                    let _ = resp_tx.send(turn.await);
+                });
+                return Ok(resp_rx.await.unwrap_or_else(|_| {
+                    err_resp(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "turn task ended without a response",
+                    )
+                }));
             }
         }
     }
@@ -3822,6 +3745,120 @@ async fn handle(
     }
 
     Ok(err_resp(StatusCode::NOT_FOUND, "not found"))
+}
+
+/// One chat turn after the user's message is stored: model wiring,
+/// compaction, then the model loop (streamed or one-shot). Runs in its
+/// own task (see the send handler) so a client that disconnects can't
+/// cancel it.
+#[allow(clippy::too_many_arguments)]
+async fn run_send_turn(
+    ctx: AppCtx,
+    u: HeaderUser,
+    idx: usize,
+    id: String,
+    content: String,
+    wants_stream: bool,
+    turn_start: std::time::Instant,
+) -> Response<ChatBody> {
+    let Some(root_llm) = ctx.llm.borrow().clone() else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "llm not bound");
+    };
+    let llm = match llm_for(&ctx, &u, &root_llm).await {
+        Ok(c) => c,
+        Err(e) => return err_resp(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    // Compact if the conversation has outgrown the budget,
+    // then build the (possibly summarized) message list the
+    // model actually sees. The stored transcript is
+    // untouched — this only chooses context.
+    let mut context_msgs = ctx.build_context(&llm, idx, &ctx.selected_model(&u.user_id)).await;
+    // Lead with the user's personality prompt, if any.
+    ctx.prepend_personality(&u.user_id, &mut context_msgs);
+    ctx.prepend_principal_profile(&mut context_msgs).await;
+    // The user's chosen model (empty = upstream default);
+    // the router picks the provider from it.
+    let req_model = ctx.selected_model(&u.user_id);
+    // Streaming branch: when the caller set
+    // `Accept: text/event-stream` (read above before the
+    // body was consumed), switch from JSON to SSE. The
+    // chat HTML opts in; e2e doesn't.
+    if wants_stream {
+        let extra_tools = ctx.agent_extra_tools(&id, &u.user_id, &u.display_name).await;
+        let snapshot = context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model);
+        let expanded = ctx.expanded_handles(idx);
+        return start_streaming_send(
+            ctx.clone(),
+            u.user_id.clone(),
+            idx,
+            id.clone(),
+            content.clone(),
+            llm,
+            ctx.stash.clone(),
+            extra_tools,
+            context_msgs,
+            req_model,
+            expanded,
+            snapshot,
+            turn_start,
+        );
+    }
+    // Branch: if the user has offered any caps into this
+    // chat (via powerbox), use the agent() loop so the
+    // LLM can dispatch them as tools. This is always the
+    // agent() path: the platform notify tool is stashed at
+    // every handshake, so the plain chat() fallback was
+    // unreachable — it survives only as summarize()'s
+    // deliberate tool-free call.
+    let extra_tools = ctx.agent_extra_tools(&id, &u.user_id, &u.display_name).await;
+    let snapshot = context_snapshot(&ctx.stash, &extra_tools, &context_msgs, &req_model);
+    let expanded = ctx.expanded_handles(idx);
+    let max_steps = ctx.max_steps(&u.user_id);
+    let (text, model, inp, out, steps) = match send_agent(
+        &llm,
+        &ctx.stash,
+        &extra_tools,
+        &context_msgs,
+        &req_model,
+        &expanded,
+        max_steps,
+    )
+    .await
+    {
+        Ok(r) => r,
+        Err(msg) => {
+            // Persist the failed turn through push_message
+            // (NOT a bare in-memory push: that desyncs
+            // message indices from the store, and a later
+            // append can then overwrite a stored row after
+            // a restart), keep its prompt snapshot for
+            // diagnostics, and fan it out to watchers.
+            let reply = Message::assistant(format!("[error] {msg}"), "", turn_start);
+            let mi = ctx.push_message(idx, reply.clone());
+            ctx.record_context(idx, mi, &snapshot);
+            ctx.broadcast_message(&id, "", &reply, mi);
+            return err_resp(StatusCode::BAD_GATEWAY, &msg);
+        }
+    };
+    let reply_msg = Message::assistant(text.as_str(), model.as_str(), turn_start);
+    let mi = ctx.push_message(idx, reply_msg.clone());
+    ctx.maybe_title(idx, &content);
+    ctx.record_steps(idx, mi, &steps);
+    ctx.record_context(idx, mi, &snapshot);
+    ctx.note_model_used(&u.user_id, &req_model);
+    // The sender may have closed the tab mid-turn; ping
+    // only if nobody is attached anymore.
+    ctx.notify_unattended(false, &text);
+    // Fan the assistant reply out to every watcher (the
+    // sender's tab dedups on the message index).
+    ctx.broadcast_message(&id, "", &reply_msg, mi);
+    json_resp(
+        StatusCode::OK,
+        &serde_json::json!({
+            "reply": text, "model": model,
+            "inputTokens": inp, "outputTokens": out,
+        }),
+    )
 }
 
 fn main() -> Result<()> {
