@@ -26,7 +26,10 @@ use std::rc::Rc;
 
 pub fn split<F, T1, T2, E>(
     f: F,
-) -> (impl Future<Output = Result<T1, E>>, impl Future<Output = Result<T2, E>>)
+) -> (
+    impl Future<Output = Result<T1, E>>,
+    impl Future<Output = Result<T2, E>>,
+)
 where
     F: Future<Output = Result<(T1, T2), E>>,
     E: Clone,
@@ -38,7 +41,9 @@ where
         })
         .shared();
     (
-        shared.clone().map(|r| Ok::<T1, E>(r?.borrow_mut().0.take().unwrap())),
+        shared
+            .clone()
+            .map(|r| Ok::<T1, E>(r?.borrow_mut().0.take().unwrap())),
         shared.map(|r| Ok::<T2, E>(r?.borrow_mut().1.take().unwrap())),
     )
 }

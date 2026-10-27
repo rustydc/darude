@@ -55,7 +55,10 @@ where
     where
         Self: Sized,
     {
-        AttachFuture { original_future: self, value: Some(value) }
+        AttachFuture {
+            original_future: self,
+            value: Some(value),
+        }
     }
 }
 

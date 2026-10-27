@@ -106,7 +106,9 @@ where
 
 impl<F, C> Clone for Client<F, C> {
     fn clone(&self) -> Self {
-        Self { inner: self.inner.clone() }
+        Self {
+            inner: self.inner.clone(),
+        }
     }
 }
 
@@ -127,7 +129,9 @@ where
         method_id: u16,
         size_hint: Option<capnp::MessageSize>,
     ) -> capnp::capability::Request<capnp::any_pointer::Owned, capnp::any_pointer::Owned> {
-        let result = self.get_current().new_call(interface_id, method_id, size_hint);
+        let result = self
+            .get_current()
+            .new_call(interface_id, method_id, size_hint);
         let hook = Request::new(self.clone(), result.hook);
         capnp::capability::Request::new(Box::new(hook))
     }
@@ -139,7 +143,9 @@ where
         params: Box<dyn capnp::private::capability::ParamsHook>,
         results: Box<dyn capnp::private::capability::ResultsHook>,
     ) -> Promise<(), capnp::Error> {
-        let result = self.get_current().call(interface_id, method_id, params, results);
+        let result = self
+            .get_current()
+            .call(interface_id, method_id, params, results);
         self.wrap(result)
     }
 
@@ -203,8 +209,11 @@ where
 
     fn tail_send(
         self: Box<Self>,
-    ) -> Option<(u32, Promise<(), capnp::Error>, Box<dyn capnp::private::capability::PipelineHook>)>
-    {
+    ) -> Option<(
+        u32,
+        Promise<(), capnp::Error>,
+        Box<dyn capnp::private::capability::PipelineHook>,
+    )> {
         todo!()
     }
 }

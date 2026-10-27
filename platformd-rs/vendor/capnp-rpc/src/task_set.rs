@@ -87,7 +87,8 @@ where
 
         // If the FuturesUnordered ever gets empty, its stream will terminate, which
         // is not what we want. So we make sure there is always at least one future in it.
-        set.in_progress.push(TaskInProgress::Task(Box::pin(::futures::future::pending())));
+        set.in_progress
+            .push(TaskInProgress::Task(Box::pin(::futures::future::pending())));
 
         let handle = TaskSetHandle { sender };
 

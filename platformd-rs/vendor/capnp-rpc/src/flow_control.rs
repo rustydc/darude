@@ -65,7 +65,9 @@ impl FixedWindowFlowController {
             empty_fulfiller: None,
         };
         let inner = Rc::new(RefCell::new(inner));
-        let (tasks, task_future) = TaskSet::new(Box::new(Reaper { inner: inner.clone() }));
+        let (tasks, task_future) = TaskSet::new(Box::new(Reaper {
+            inner: inner.clone(),
+        }));
         (Self { inner, tasks }, Promise::from_future(task_future))
     }
 }

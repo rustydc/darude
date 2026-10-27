@@ -131,7 +131,12 @@ pub trait OutgoingMessage {
 
     /// Sends the message. Returns a promise that resolves once the send has completed.
     /// Dropping the returned promise does *not* cancel the send.
-    fn send(self: Box<Self>) -> (Promise<(), Error>, Rc<message::Builder<message::HeapAllocator>>);
+    fn send(
+        self: Box<Self>,
+    ) -> (
+        Promise<(), Error>,
+        Rc<message::Builder<message::HeapAllocator>>,
+    );
 
     /// Takes the inner message out of `self`.
     fn take(self: Box<Self>) -> ::capnp::message::Builder<::capnp::message::HeapAllocator>;
@@ -404,7 +409,9 @@ where
     C: capnp::capability::FromServer<S>,
 {
     fn default() -> Self {
-        Self { caps: std::default::Default::default() }
+        Self {
+            caps: std::default::Default::default(),
+        }
     }
 }
 
@@ -524,7 +531,10 @@ where
     A: ::capnp::message::Allocator,
 {
     pub fn new(allocator: A) -> Self {
-        Self { builder: ::capnp::message::Builder::new(allocator), cap_table: Vec::new() }
+        Self {
+            builder: ::capnp::message::Builder::new(allocator),
+            cap_table: Vec::new(),
+        }
     }
 
     pub fn get_root<'a, T>(&'a mut self) -> ::capnp::Result<T>

@@ -64,12 +64,20 @@ impl crate::OutgoingMessage for OutgoingMessage {
 
     fn send(
         self: Box<Self>,
-    ) -> (Promise<(), ::capnp::Error>, Rc<::capnp::message::Builder<::capnp::message::HeapAllocator>>)
-    {
+    ) -> (
+        Promise<(), ::capnp::Error>,
+        Rc<::capnp::message::Builder<::capnp::message::HeapAllocator>>,
+    ) {
         let tmp = *self;
-        let Self { message, mut sender } = tmp;
+        let Self {
+            message,
+            mut sender,
+        } = tmp;
         let m = Rc::new(message);
-        (Promise::from_future(sender.send(m.clone()).map_ok(|_| ())), m)
+        (
+            Promise::from_future(sender.send(m.clone()).map_ok(|_| ())),
+            m,
+        )
     }
 
     fn take(self: Box<Self>) -> ::capnp::message::Builder<::capnp::message::HeapAllocator> {
@@ -155,7 +163,10 @@ where
         let message = ::capnp::message::Builder::new(
             ::capnp::message::HeapAllocator::new().first_segment_words(first_segment_word_size),
         );
-        Box::new(OutgoingMessage { message, sender: self.inner.borrow().sender.clone() })
+        Box::new(OutgoingMessage {
+            message,
+            sender: self.inner.borrow().sender.clone(),
+        })
     }
 
     fn receive_incoming_message(
@@ -179,7 +190,9 @@ where
                 })
             }
             None => {
-                Promise::err(::capnp::Error::failed("this should not be possible".to_string()))
+                Promise::err(::capnp::Error::failed(
+                    "this should not be possible".to_string(),
+                ))
                 //   unreachable!(),
             }
         }
@@ -247,7 +260,9 @@ where
             // resolve even if `write_queue` resolves to an error.
             (
                 Promise::from_future(write_queue.then(move |r| {
-                    disconnect_promise.then(move |_| futures::future::ready(r)).map_ok(|_| ())
+                    disconnect_promise
+                        .then(move |_| futures::future::ready(r))
+                        .map_ok(|_| ())
                 }))
                 .shared(),
                 tx,
@@ -282,7 +297,9 @@ where
             None
         } else {
             match self.weak_connection_inner.upgrade() {
-                Some(connection_inner) => Some(Box::new(Connection { inner: connection_inner })),
+                Some(connection_inner) => Some(Box::new(Connection {
+                    inner: connection_inner,
+                })),
                 None => {
                     panic!("tried to reconnect a disconnected twoparty vat network.")
                 }

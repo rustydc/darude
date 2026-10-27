@@ -118,7 +118,11 @@ impl Drop for Results {
 impl ResultsHook for Results {
     fn get(&mut self) -> ::capnp::Result<any_pointer::Builder<'_>> {
         match *self {
-            Self { message: Some(ref mut message), ref mut cap_table, .. } => {
+            Self {
+                message: Some(ref mut message),
+                ref mut cap_table,
+                ..
+            } => {
                 let mut result: any_pointer::Builder = message.get_root()?;
                 result.imbue_mut(cap_table);
                 Ok(result)
@@ -176,13 +180,17 @@ impl ResultsDone {
         message: message::Builder<message::HeapAllocator>,
         cap_table: Vec<Option<Box<dyn ClientHook>>>,
     ) -> Self {
-        Self { inner: Rc::new(ResultsDoneInner { message, cap_table }) }
+        Self {
+            inner: Rc::new(ResultsDoneInner { message, cap_table }),
+        }
     }
 }
 
 impl ResultsDoneHook for ResultsDone {
     fn add_ref(&self) -> Box<dyn ResultsDoneHook> {
-        Box::new(Self { inner: self.inner.clone() })
+        Box::new(Self {
+            inner: self.inner.clone(),
+        })
     }
     fn get(&self) -> ::capnp::Result<any_pointer::Reader<'_>> {
         let mut result: any_pointer::Reader = self.inner.message.get_root_as_reader()?;
@@ -266,7 +274,10 @@ impl RequestHook for Request {
         pipeline.drive(right);
         let pipeline = any_pointer::Pipeline::new(Box::new(pipeline));
 
-        capability::RemotePromise { promise: Promise::from_future(left), pipeline }
+        capability::RemotePromise {
+            promise: Promise::from_future(left),
+            pipeline,
+        }
     }
     fn send_streaming(self: Box<Self>) -> Promise<(), Error> {
         // Local client gets no special handling for streaming, because there is no
@@ -291,13 +302,17 @@ pub struct Pipeline {
 
 impl Pipeline {
     pub fn new(results: Box<dyn ResultsDoneHook>) -> Self {
-        Self { inner: Rc::new(RefCell::new(PipelineInner { results })) }
+        Self {
+            inner: Rc::new(RefCell::new(PipelineInner { results })),
+        }
     }
 }
 
 impl Clone for Pipeline {
     fn clone(&self) -> Self {
-        Self { inner: self.inner.clone() }
+        Self {
+            inner: self.inner.clone(),
+        }
     }
 }
 
@@ -306,7 +321,14 @@ impl PipelineHook for Pipeline {
         Box::new(self.clone())
     }
     fn get_pipelined_cap(&self, ops: &[PipelineOp]) -> Box<dyn ClientHook> {
-        match self.inner.borrow_mut().results.get().unwrap().get_pipelined_cap(ops) {
+        match self
+            .inner
+            .borrow_mut()
+            .results
+            .get()
+            .unwrap()
+            .get_pipelined_cap(ops)
+        {
             Ok(v) => v,
             Err(e) => Box::new(crate::broken::Client::new(e, true, 0)) as Box<dyn ClientHook>,
         }
@@ -329,11 +351,17 @@ where
     S: capability::Server,
 {
     pub fn new(server: S) -> Self {
-        Self { inner: Rc::new(RefCell::new(server)), broken_error: Rc::new(RefCell::new(None)) }
+        Self {
+            inner: Rc::new(RefCell::new(server)),
+            broken_error: Rc::new(RefCell::new(None)),
+        }
     }
 
     pub fn from_rc(inner: Rc<RefCell<S>>) -> Self {
-        Self { inner, broken_error: Rc::new(RefCell::new(None)) }
+        Self {
+            inner,
+            broken_error: Rc::new(RefCell::new(None)),
+        }
     }
 }
 
@@ -342,7 +370,10 @@ where
     S: capability::Server,
 {
     fn clone(&self) -> Self {
-        Self { inner: self.inner.clone(), broken_error: self.broken_error.clone() }
+        Self {
+            inner: self.inner.clone(),
+            broken_error: self.broken_error.clone(),
+        }
     }
 }
 

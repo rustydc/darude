@@ -75,7 +75,10 @@ pub struct PipelineInnerSender {
 
 impl PipelineInnerSender {
     pub(crate) fn weak_clone(&self) -> Self {
-        Self { inner: self.inner.clone(), resolve_on_drop: false }
+        Self {
+            inner: self.inner.clone(),
+            resolve_on_drop: false,
+        }
     }
 }
 
@@ -119,7 +122,10 @@ impl Pipeline {
         }));
 
         (
-            PipelineInnerSender { inner: Some(Rc::downgrade(&inner)), resolve_on_drop: true },
+            PipelineInnerSender {
+                inner: Some(Rc::downgrade(&inner)),
+                resolve_on_drop: true,
+            },
             Self { inner },
         )
     }
@@ -139,7 +145,9 @@ impl Pipeline {
 
 impl Clone for Pipeline {
     fn clone(&self) -> Self {
-        Self { inner: self.inner.clone() }
+        Self {
+            inner: self.inner.clone(),
+        }
     }
 }
 
@@ -159,7 +167,10 @@ impl PipelineHook for Pipeline {
         let mut queued_client = Client::new(Some(self.inner.clone()));
         queued_client.drive(self.inner.borrow().promise_to_drive.clone());
         let weak_queued = Rc::downgrade(&queued_client.inner);
-        self.inner.borrow_mut().clients_to_resolve.push_detach((weak_queued, ops));
+        self.inner
+            .borrow_mut()
+            .clients_to_resolve
+            .push_detach((weak_queued, ops));
 
         Box::new(queued_client)
     }
@@ -239,7 +250,9 @@ impl Client {
 
 impl ClientHook for Client {
     fn add_ref(&self) -> Box<dyn ClientHook> {
-        Box::new(Self { inner: self.inner.clone() })
+        Box::new(Self {
+            inner: self.inner.clone(),
+        })
     }
     fn new_call(
         &self,
