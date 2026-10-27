@@ -208,6 +208,70 @@ pub async fn remove_entities(
     Ok((removed, failed))
 }
 
+/// Why `device` must not be detached from `config_entry`, if anything.
+fn device_refusal(
+    device: Option<&crate::registry::Device>,
+    config_entry: &str,
+    include_with_entities: bool,
+) -> Option<String> {
+    let Some(d) = device else { return Some("not in the device registry".into()) };
+    if !d.config_entries.iter().any(|c| c == config_entry) {
+        return Some(format!("not owned by integration {config_entry}"));
+    }
+    if d.entity_count > 0 && !include_with_entities {
+        return Some(format!(
+            "has {} entities — remove them first, or pass includeWithEntities",
+            d.entity_count
+        ));
+    }
+    None
+}
+
+/// (removed, [(id, reason)]).
+pub async fn remove_devices(
+    ws: &WsClient,
+    ids: &[String],
+    config_entry: &str,
+    include_with_entities: bool,
+) -> Result<(Vec<String>, Vec<(String, String)>), capnp::Error> {
+    if config_entry.trim().is_empty() {
+        return Err(bad("configEntryId is required (see listIntegrations)".into()));
+    }
+    if ids.len() > MAX_REMOVE {
+        return Err(bad(format!(
+            "{} devices in one call — at most {MAX_REMOVE}; split the list",
+            ids.len()
+        )));
+    }
+    let devices = crate::registry::fetch_devices(ws, "", false).await?;
+    let by_id: std::collections::HashMap<&str, &crate::registry::Device> =
+        devices.iter().map(|d| (d.id.as_str(), d)).collect();
+    let (mut removed, mut failed) = (Vec::new(), Vec::new());
+    for id in ids {
+        if let Some(why) =
+            device_refusal(by_id.get(id.as_str()).copied(), config_entry, include_with_entities)
+        {
+            failed.push((id.clone(), why));
+            continue;
+        }
+        match ws
+            .command(
+                &format!("device registry remove {id}"),
+                json!({
+                    "type": "config/device_registry/remove_config_entry",
+                    "device_id": id,
+                    "config_entry_id": config_entry,
+                }),
+            )
+            .await
+        {
+            Ok(_) => removed.push(id.clone()),
+            Err(e) => failed.push((id.clone(), e.to_string())),
+        }
+    }
+    Ok((removed, failed))
+}
+
 pub async fn set_integration_disabled(
     ws: &WsClient,
     entry_id: &str,
@@ -386,6 +450,25 @@ mod tests {
         assert!(remove_refusal(Some(false), false).unwrap().contains("enabled"));
         assert_eq!(remove_refusal(Some(false), true), None);
         assert_eq!(remove_refusal(Some(true), false), None);
+    }
+
+    #[test]
+    fn device_removal_refuses_unknown_foreign_and_populated_devices() {
+        let dev = |entries: &[&str], n: u32| crate::registry::Device {
+            id: "d1".into(),
+            config_entries: entries.iter().map(|s| s.to_string()).collect(),
+            entity_count: n,
+            ..Default::default()
+        };
+        assert!(device_refusal(None, "unifi1", false).unwrap().contains("not in the device"));
+        assert!(device_refusal(Some(&dev(&["hue1"], 0)), "unifi1", false)
+            .unwrap()
+            .contains("not owned"));
+        assert!(device_refusal(Some(&dev(&["unifi1"], 3)), "unifi1", false)
+            .unwrap()
+            .contains("has 3 entities"));
+        assert_eq!(device_refusal(Some(&dev(&["unifi1"], 3)), "unifi1", true), None);
+        assert_eq!(device_refusal(Some(&dev(&["unifi1", "hue1"], 0)), "unifi1", false), None);
     }
 
     #[test]

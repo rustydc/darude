@@ -157,7 +157,10 @@ interface HomeassistantV1 {
 
   # Physical devices: what integration/hardware an entity comes from,
   # and the device→area assignment entities inherit.
-  listDevices @14 () -> (devices :List(Device));
+  #
+  # Filter to the devices one integration owns (`configEntryId`, from
+  # listIntegrations), and/or those with no entities left (`onlyEmpty`).
+  listDevices @14 (configEntryId :Text, onlyEmpty :Bool) -> (devices :List(Device));
 
   # List the entity registry: one row per *known* entity, including
   # disabled/hidden ones REST never shows. Filter by domain/area
@@ -343,6 +346,17 @@ interface HomeassistantV1 {
   removeEntities @35 (entityIds :List(Text), includeEnabled :Bool)
     -> (removed :List(Text), failed :List(RemoveFailure));
 
+  # Detach devices from one integration — irreversible; the device is
+  # deleted once no integration owns it. Refuses devices that still
+  # have entities unless `includeWithEntities`. Up to 1000 per call.
+  # Needs `admin`.
+  #
+  # The integration is asked first and may refuse (UniFi keeps clients
+  # it still sees). `configEntryId` comes from listIntegrations; a
+  # device that integration doesn't own is refused.
+  removeDevices @36 (deviceIds :List(Text), configEntryId :Text, includeWithEntities :Bool)
+    -> (removed :List(Text), failed :List(DeviceRemoveFailure));
+
   # One dashboard, held as a capability. All config reads return a
   # `hash` — sha256 of the canonical stored JSON — and every mutation
   # takes an `expectedHash`: the bridge re-reads the live config
@@ -456,6 +470,12 @@ interface HomeassistantV1 {
     manufacturer @2 :Text;
     model @3 :Text;
     areaId @4 :Text;         # "" when unassigned
+    # The integrations (config entry ids) that own this device.
+    configEntries @5 :List(Text);
+    # The device's identifiers, as "domain:value" (e.g. "unifi:aa:bb:…").
+    identifiers @6 :List(Text);
+    # Registry entities attached to it, disabled ones included.
+    entityCount @7 :UInt32;
   }
 
   struct EntityRegistryQuery {
@@ -523,6 +543,11 @@ interface HomeassistantV1 {
     # Whether startOptionsFlow applies.
     supportsOptions @6 :Bool;
     source @7 :Text;
+  }
+
+  struct DeviceRemoveFailure {
+    deviceId @0 :Text;
+    reason @1 :Text;
   }
 
   struct RemoveFailure {
