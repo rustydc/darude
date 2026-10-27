@@ -57,7 +57,7 @@ impl llm_chat_v1::Server for OpenRouterProvider {
         let req = pry!(pry!(params.get()).get_req());
         let mut messages: Vec<Value> = Vec::new();
         for m in pry!(req.get_messages()).iter() {
-            let msg = pry!(agent_core::read_message(m));
+            let msg = pry!(agent_core::read_message_flat(m));
             messages.push(json!({
                 "role": msg.role,
                 "content": client::parts_to_content(&msg.parts),

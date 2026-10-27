@@ -708,6 +708,8 @@ fn load_messages(
             model: r.get(5)?,
             created_at: r.get::<_, i64>(6)? as u64,
             duration_ms: r.get::<_, i64>(7)? as u64,
+            tool_calls: Vec::new(),
+            tool_results: Vec::new(),
         })
     })?;
     rows.collect()

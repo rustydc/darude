@@ -306,16 +306,52 @@ impl Part {
 }
 
 /// One conversation message as read off the wire: a role plus ordered
-/// content parts.
-#[derive(Debug, Clone)]
+/// content parts. Replayed tool history rides alongside: `tool_calls`
+/// on an assistant message (the calls that turn made), `tool_results`
+/// on a `tool` message (one per call, answering it by id).
+#[derive(Debug, Clone, Default)]
 pub struct ChatMessage {
     pub role: String,
     pub parts: Vec<Part>,
+    pub tool_calls: Vec<ToolCall>,
+    pub tool_results: Vec<ToolResult>,
+}
+
+/// A replayed tool result: what the call with id `call_id` returned.
+#[derive(Debug, Clone)]
+pub struct ToolResult {
+    pub call_id: String,
+    pub content: String,
 }
 
 impl ChatMessage {
     pub fn text(role: &str, text: &str) -> Self {
-        Self { role: role.to_string(), parts: vec![Part::Text(text.to_string())] }
+        Self {
+            role: role.to_string(),
+            parts: vec![Part::Text(text.to_string())],
+            ..Default::default()
+        }
+    }
+
+    /// This message with its tool history rendered as labeled text, for
+    /// paths that carry no tools (chat(), whose vendors reject tool
+    /// blocks without a tool list). A `tool` message becomes a user
+    /// message, so the result reads as input, not as the model's words.
+    pub fn flattened(mut self) -> Self {
+        let mut notes = Vec::new();
+        for c in self.tool_calls.drain(..) {
+            notes.push(format!("[called tool {}({}) — id {}]", c.name, c.args_json, c.id));
+        }
+        for r in self.tool_results.drain(..) {
+            notes.push(format!("[tool result for {}]\n{}", r.call_id, r.content));
+        }
+        if !notes.is_empty() {
+            self.parts.push(Part::Text(notes.join("\n")));
+        }
+        if self.role == "tool" {
+            self.role = "user".to_string();
+        }
+        self
     }
 
     /// The message's text parts, concatenated. Blobs don't render to
@@ -831,8 +867,21 @@ pub async fn run_agent(
             // System and assistant history are text: blobs only make
             // sense on user turns (and tool results, inside the loop).
             "system" => Turn::System(m.joined_text()),
-            "assistant" => {
-                Turn::Assistant { text: m.joined_text(), tool_calls: Vec::new(), vendor: None }
+            "assistant" => Turn::Assistant {
+                text: m.joined_text(),
+                tool_calls: m.tool_calls.clone(),
+                vendor: None,
+            },
+            // Replayed results: one native tool turn per call answered.
+            "tool" => {
+                for r in m.tool_results {
+                    st.conversation.push(Turn::Tool {
+                        call_id: r.call_id,
+                        content: r.content,
+                        blobs: Vec::new(),
+                    });
+                }
+                continue;
             }
             _ => {
                 // Register each attachment as a blob-ref and tell the
@@ -2330,6 +2379,18 @@ pub fn role_str(role: llm_chat_v1::Role) -> &'static str {
         llm_chat_v1::Role::System => "system",
         llm_chat_v1::Role::User => "user",
         llm_chat_v1::Role::Assistant => "assistant",
+        llm_chat_v1::Role::Tool => "tool",
+    }
+}
+
+/// The wire role for a lowercase role string (anything unknown is a
+/// user turn).
+pub fn role_from_str(role: &str) -> llm_chat_v1::Role {
+    match role {
+        "system" => llm_chat_v1::Role::System,
+        "assistant" => llm_chat_v1::Role::Assistant,
+        "tool" => llm_chat_v1::Role::Tool,
+        _ => llm_chat_v1::Role::User,
     }
 }
 
@@ -2337,6 +2398,8 @@ pub fn role_str(role: llm_chat_v1::Role) -> &'static str {
 pub fn read_message(m: llm_chat_v1::message::Reader) -> capnp::Result<ChatMessage> {
     let role = role_str(m.get_role()?).to_string();
     let mut parts = Vec::new();
+    let mut tool_calls = Vec::new();
+    let mut tool_results = Vec::new();
     for p in m.get_parts()?.iter() {
         match p.which()? {
             llm_chat_v1::part::Which::Text(t) => {
@@ -2350,9 +2413,30 @@ pub fn read_message(m: llm_chat_v1::message::Reader) -> capnp::Result<ChatMessag
                     data: b.get_data()?.to_vec(),
                 });
             }
+            llm_chat_v1::part::Which::ToolCall(c) => {
+                let c = c?;
+                tool_calls.push(ToolCall {
+                    id: c.get_id()?.to_str()?.to_string(),
+                    name: c.get_name()?.to_str()?.to_string(),
+                    args_json: c.get_args_json()?.to_str()?.to_string(),
+                });
+            }
+            llm_chat_v1::part::Which::ToolResult(r) => {
+                let r = r?;
+                tool_results.push(ToolResult {
+                    call_id: r.get_call_id()?.to_str()?.to_string(),
+                    content: r.get_content()?.to_str()?.to_string(),
+                });
+            }
         }
     }
-    Ok(ChatMessage { role, parts })
+    Ok(ChatMessage { role, parts, tool_calls, tool_results })
+}
+
+/// Read one wire `Message` for a path that carries no tools (chat()):
+/// its tool history, if any, comes back as labeled text.
+pub fn read_message_flat(m: llm_chat_v1::message::Reader) -> capnp::Result<ChatMessage> {
+    Ok(read_message(m)?.flattened())
 }
 
 /// Write one wire `Message` from role + parts.
@@ -2364,16 +2448,45 @@ pub fn write_message(
     b.set_role(role);
     let mut list = b.init_parts(parts.len() as u32);
     for (i, p) in parts.iter().enumerate() {
-        let mut e = list.reborrow().get(i as u32);
-        match p {
-            Part::Text(t) => e.set_text(t),
-            Part::Blob { mime_type, file_name, data } => {
-                let mut blob = e.init_blob();
-                blob.set_mime_type(mime_type);
-                blob.set_file_name(file_name);
-                blob.set_data(data);
-            }
+        write_part(list.reborrow().get(i as u32), p);
+    }
+}
+
+fn write_part(mut e: llm_chat_v1::part::Builder, p: &Part) {
+    match p {
+        Part::Text(t) => e.set_text(t),
+        Part::Blob { mime_type, file_name, data } => {
+            let mut blob = e.init_blob();
+            blob.set_mime_type(mime_type);
+            blob.set_file_name(file_name);
+            blob.set_data(data);
         }
+    }
+}
+
+/// Write one wire `Message` from a `ChatMessage`: its parts, then its
+/// tool calls and tool results as their own parts.
+pub fn write_chat_message(mut b: llm_chat_v1::message::Builder, m: &ChatMessage) {
+    b.set_role(role_from_str(&m.role));
+    let n = m.parts.len() + m.tool_calls.len() + m.tool_results.len();
+    let mut list = b.init_parts(n as u32);
+    let mut i = 0u32;
+    for p in &m.parts {
+        write_part(list.reborrow().get(i), p);
+        i += 1;
+    }
+    for c in &m.tool_calls {
+        let mut tc = list.reborrow().get(i).init_tool_call();
+        tc.set_id(&c.id);
+        tc.set_name(&c.name);
+        tc.set_args_json(&c.args_json);
+        i += 1;
+    }
+    for r in &m.tool_results {
+        let mut tr = list.reborrow().get(i).init_tool_result();
+        tr.set_call_id(&r.call_id);
+        tr.set_content(&r.content);
+        i += 1;
     }
 }
 
@@ -3123,5 +3236,104 @@ mod tests {
             assert!(s < f, "started must precede finished for {id}");
             assert!(log[f].3, "missing tool must surface as an error event");
         }
+    }
+
+    /// Records the conversation of its one step and answers with text.
+    struct CaptureConv(std::cell::RefCell<Vec<Turn>>);
+
+    impl ModelClient for CaptureConv {
+        fn step<'a>(&'a self, p: StepParams<'a>) -> LocalBoxFuture<'a, Result<ModelTurn>> {
+            *self.0.borrow_mut() = p.conv.to_vec();
+            Box::pin(async { Ok(ModelTurn { text: "ok".into(), ..Default::default() }) })
+        }
+    }
+
+    fn replayed_history() -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::text("user", "is the light on?"),
+            ChatMessage {
+                role: "assistant".into(),
+                parts: vec![Part::Text("Checking.".into())],
+                tool_calls: vec![ToolCall {
+                    id: "t1_0".into(),
+                    name: "ha_getState".into(),
+                    args_json: r#"{"entityId":"light.x"}"#.into(),
+                }],
+                ..Default::default()
+            },
+            ChatMessage {
+                role: "tool".into(),
+                tool_results: vec![ToolResult { call_id: "t1_0".into(), content: "on".into() }],
+                ..Default::default()
+            },
+            ChatMessage::text("assistant", "It's on."),
+            ChatMessage::text("user", "thanks"),
+        ]
+    }
+
+    #[test]
+    fn replayed_tool_history_becomes_native_turns() {
+        let client = CaptureConv(Default::default());
+        let out = futures::executor::block_on(run_agent(
+            &client,
+            input(replayed_history(), 4),
+            None,
+            None,
+        ));
+        assert_eq!(out.text, "ok");
+        let conv = client.0.borrow();
+        let shape: Vec<String> = conv
+            .iter()
+            .map(|t| match t {
+                Turn::System(_) => "system".to_string(),
+                Turn::User(p) => format!("user:{}", Turn::user_joined_text(p)),
+                Turn::Assistant { text, tool_calls, .. } => {
+                    let calls: Vec<&str> = tool_calls.iter().map(|c| c.name.as_str()).collect();
+                    format!("assistant:{text}{calls:?}")
+                }
+                Turn::Tool { call_id, content, .. } => format!("tool:{call_id}={content}"),
+                Turn::ToolsAdded { .. } => "tools".to_string(),
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                "system",
+                "user:is the light on?",
+                "assistant:Checking.[\"ha_getState\"]",
+                "tool:t1_0=on",
+                "assistant:It's on.[]",
+                "user:thanks",
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_history_round_trips_the_wire_and_flattens_for_chat() {
+        let mut msg = capnp::message::Builder::new_default();
+        let mut list = msg.init_root::<llm_chat_v1::request::Builder>().init_messages(5);
+        for (i, m) in replayed_history().iter().enumerate() {
+            write_chat_message(list.reborrow().get(i as u32), m);
+        }
+        let req = msg.get_root_as_reader::<llm_chat_v1::request::Reader>().unwrap();
+        let read: Vec<ChatMessage> =
+            req.get_messages().unwrap().iter().map(|m| read_message(m).unwrap()).collect();
+        assert_eq!(read[1].role, "assistant");
+        assert_eq!(read[1].joined_text(), "Checking.");
+        assert_eq!(read[1].tool_calls[0].id, "t1_0");
+        assert_eq!(read[1].tool_calls[0].args_json, r#"{"entityId":"light.x"}"#);
+        assert_eq!(read[2].role, "tool");
+        assert_eq!(read[2].tool_results[0].content, "on");
+
+        // chat() carries no tools: the history reads as labeled text,
+        // and the results arrive as input rather than the model's words.
+        let flat: Vec<ChatMessage> =
+            req.get_messages().unwrap().iter().map(|m| read_message_flat(m).unwrap()).collect();
+        assert!(flat[1].tool_calls.is_empty());
+        assert!(flat[1]
+            .joined_text()
+            .contains(r#"[called tool ha_getState({"entityId":"light.x"})"#));
+        assert_eq!(flat[2].role, "user");
+        assert!(flat[2].joined_text().contains("[tool result for t1_0]\non"));
     }
 }

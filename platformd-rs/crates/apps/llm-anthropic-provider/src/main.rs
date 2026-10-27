@@ -53,7 +53,7 @@ impl llm_chat_v1::Server for AnthropicProvider {
         let mut system = String::new();
         let mut messages: Vec<Value> = Vec::new();
         for m in pry!(req.get_messages()).iter() {
-            let msg = pry!(agent_core::read_message(m));
+            let msg = pry!(agent_core::read_message_flat(m));
             if msg.role == "system" {
                 if !system.is_empty() {
                     system.push_str("\n\n");
