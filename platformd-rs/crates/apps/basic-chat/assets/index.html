@@ -631,6 +631,24 @@
     }
   }
 
+  // The reply being built by a turn this tab isn't streaming itself
+  // (it loaded mid-turn, or its own send stream died): one assistant
+  // row, fed by the server's recorded/relayed progress events.
+  function inflightRow() {
+    let el = log.querySelector(".msg[data-inflight]");
+    if (!el) {
+      el = makeMsgEl("assistant", "", "", "", null, "", 0);
+      el.dataset.inflight = "1";
+      log.appendChild(el);
+      placeSummaries();
+    }
+    return el;
+  }
+  function applyProgress(el, ev) {
+    if (ev.t === "chunk") appendText(el, ev.d || "");
+    else if (ev.t === "tool") applyToolEvent(el, ev.d || {});
+  }
+
   // The clickable/scroll-triggered "there's more above" sentinel.
   function olderNotice() {
     const d = document.createElement("div");
@@ -650,6 +668,10 @@
     if (c.start > 0) log.appendChild(olderNotice());
     c.messages.forEach((m, i) => log.appendChild(renderRow(m, c.start + i, stepsByMsg)));
     summaries = c.summaries || [];
+    if (c.inFlight && !sending) {
+      const el = inflightRow();
+      for (const ev of c.inFlight) applyProgress(el, ev);
+    }
     placeSummaries();
     log.scrollTop = log.scrollHeight;
     // Keep the diagnostics pane current when it's the one on screen.
@@ -877,6 +899,18 @@
       summaries.push(s);
       placeSummaries();
     });
+    // A turn's progress (from any tab — ours too once our own send
+    // stream is gone): build the in-flight reply live.
+    evtSource.addEventListener("turn_start", () => {
+      if (!sending) inflightRow();
+    });
+    evtSource.addEventListener("progress", (e) => {
+      if (sending) return;
+      let ev;
+      try { ev = JSON.parse(e.data); } catch { return; }
+      applyProgress(inflightRow(), ev);
+      log.scrollTop = log.scrollHeight;
+    });
     evtSource.addEventListener("compacting", () => {
       compacting = true;
       placeSummaries();
@@ -900,6 +934,8 @@
   // the background), so a tab that already rendered index N — streamed
   // it itself, or got an earlier delivery — skips the duplicate.
   function appendLiveMessage(m) {
+    // The finished reply replaces the in-flight one built from progress.
+    if (m.role === "assistant") log.querySelectorAll(".msg[data-inflight]").forEach((el) => el.remove());
     if (m.idx != null && log.querySelector(`.msg[data-idx="${m.idx}"]`)) return;
     const el = makeMsgEl(m.role, m.content, m.author, m.authorId, m.attachments, m.model, m.createdAt, m.durationMs);
     if (m.idx != null) el.dataset.idx = m.idx;
