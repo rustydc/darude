@@ -1494,6 +1494,13 @@ impl AppCtx {
                         {
                             tracing::warn!("chat store: insert_summary failed: {e}");
                         }
+                        // Every open tab (the sender's too) shows the
+                        // compaction as a divider in the log.
+                        let data = serde_json::json!({
+                            "covered": covered, "content": summary_text,
+                            "createdAt": now_millis(),
+                        });
+                        self.broadcast(&conv_id, "", "summary", &data.to_string());
                         if let Some(conv) = self.room.borrow_mut().conversations.get_mut(idx) {
                             conv.summary =
                                 Some(SummaryState { covered, content: summary_text.clone() });
@@ -3595,6 +3602,10 @@ async fn handle(
                                 &serde_json::json!({
                                     "id": c.id, "title": c.title, "total": total, "start": start,
                                     "messages": messages, "steps": steps,
+                                    // Compactions render as dividers in
+                                    // the log; all of them, so any window
+                                    // can place its own.
+                                    "summaries": ctx.store.all_summaries(ROOM_KEY, id).unwrap_or_default(),
                                 }),
                             )
                         }

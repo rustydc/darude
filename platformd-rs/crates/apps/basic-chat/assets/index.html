@@ -320,6 +320,17 @@
     padding: 8px; cursor: pointer; user-select: none;
   }
   .older:hover { color: var(--fg); }
+  /* A compaction: where earlier messages were folded into a summary. */
+  .compaction {
+    color: var(--muted); font-size: 11px; margin: 10px auto; max-width: 720px; width: 100%;
+    border-top: 1px dashed var(--muted); padding-top: 6px; text-align: center;
+  }
+  .compaction summary { cursor: pointer; list-style: none; }
+  .compaction summary::-webkit-details-marker { display: none; }
+  .compaction .sum-body {
+    text-align: left; white-space: pre-wrap; font-size: 12px; color: var(--fg);
+    margin-top: 6px; max-height: 40vh; overflow: auto;
+  }
   /* Diagnostics pane: reuses the .debug block styles for each turn. */
   #diag .empty { color: var(--muted); font-size: 13px; max-width: 720px; margin: 0 auto; width: 100%; }
   #diag .debug summary .muted { font-weight: 400; }
@@ -401,6 +412,9 @@
   // Last conversation payload fetched (messages + steps + summaries +
   // per-turn prompt contexts) — what the diagnostics tab renders.
   let lastConv = null;
+  // Compaction summaries for the open conversation (rendered as
+  // dividers in the log at the moment each happened).
+  let summaries = [];
   // True while this tab is consuming a live send stream. Gates the
   // visibility-regain resync: a live stream repaints on its own, and
   // rebuilding the log under it would orphan the streaming element.
@@ -561,6 +575,40 @@
     return div;
   }
 
+  // One compaction divider: everything before message `covered` now
+  // reaches the model only as the summary.
+  function compactionEl(s) {
+    const d = document.createElement("details");
+    d.className = "compaction";
+    const when = s.createdAt ? new Date(s.createdAt).toLocaleString() : "";
+    const sum = document.createElement("summary");
+    sum.textContent = `🗜 earlier messages summarized — 1–${s.covered} now reach the model as a summary · ${when} · show`;
+    d.appendChild(sum);
+    const body = document.createElement("div");
+    body.className = "sum-body";
+    body.textContent = s.content || "";
+    d.appendChild(body);
+    return d;
+  }
+
+  // (Re)place every compaction divider at the moment it happened: before
+  // the first loaded row created after it. A row without a timestamp
+  // (the reply still streaming) counts as after. One older than the
+  // loaded window waits for loadOlder to bring its spot in.
+  function placeSummaries() {
+    log.querySelectorAll(".compaction").forEach((el) => el.remove());
+    const rows = [...log.querySelectorAll(".msg")];
+    for (const s of summaries) {
+      const at = rows.find((r) => !r.dataset.created || Number(r.dataset.created) > s.createdAt);
+      if (at) {
+        if (at === rows[0] && loadedStart > 0) continue;
+        log.insertBefore(compactionEl(s), at);
+      } else if (rows.length) {
+        log.appendChild(compactionEl(s));
+      }
+    }
+  }
+
   // The clickable/scroll-triggered "there's more above" sentinel.
   function olderNotice() {
     const d = document.createElement("div");
@@ -579,6 +627,8 @@
     log.innerHTML = "";
     if (c.start > 0) log.appendChild(olderNotice());
     c.messages.forEach((m, i) => log.appendChild(renderRow(m, c.start + i, stepsByMsg)));
+    summaries = c.summaries || [];
+    placeSummaries();
     log.scrollTop = log.scrollHeight;
     // Keep the diagnostics pane current when it's the one on screen.
     if (!diag.hidden) refreshDiag().catch(() => {});
@@ -603,6 +653,8 @@
       log.insertBefore(frag, notice ? notice.nextSibling : log.firstChild);
       loadedStart = c.start;
       if (loadedStart === 0 && notice) notice.remove();
+      if (c.summaries) summaries = c.summaries;
+      placeSummaries();
       log.scrollTop = prevTop + (log.scrollHeight - prevHeight);
     } finally {
       loadingOlder = false;
@@ -794,6 +846,13 @@
       let m;
       try { m = JSON.parse(e.data); } catch { return; }
       appendLiveMessage(m);
+    });
+    // A compaction just ran (on any tab's turn): show its divider.
+    evtSource.addEventListener("summary", (e) => {
+      let s;
+      try { s = JSON.parse(e.data); } catch { return; }
+      summaries.push(s);
+      placeSummaries();
     });
     // The server pushes the full tool set whenever a cap is offered
     // into the grain, so the tools panel live-updates.
@@ -1139,6 +1198,7 @@
   function makeMsgEl(role, text, author, authorId, attachments, model, createdAt, durationMs) {
     const div = document.createElement("div");
     div.className = "msg " + role;
+    if (createdAt) div.dataset.created = createdAt;
     // Left column. User messages show the author's avatar served by
     // the platform at /_darude/avatar/{opaque-id}.webp — the grain
     // never sees the bytes; the id is the per-instance
@@ -1425,6 +1485,9 @@
       // place as SSE chunks arrive.
       log.appendChild(makeMsgEl("user", content, myDisplayName, myUserId, attachments, "", Date.now()));
       const assistantEl = makeMsgEl("assistant", "", "", "", null, "", Date.now());
+      // Not yet created: a compaction that runs during this turn lands
+      // above the reply, not below it.
+      delete assistantEl.dataset.created;
       log.appendChild(assistantEl);
       log.scrollTop = log.scrollHeight;
       const r = await fetch(`/api/conversations/${conversationId}/send`, {
