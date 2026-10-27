@@ -3899,10 +3899,14 @@ fn main() -> Result<()> {
         let state_dir = std::env::var("DARUDE_STATE_DIR").ok().map(std::path::PathBuf::from);
         let store = Rc::new(Store::open(state_dir.as_deref())?);
 
-        // Compaction knobs (env-overridable). The defaults bound the
-        // context modestly so long threads don't grow unbounded while
-        // keeping recent turns verbatim.
-        let compact_tokens = env_usize("DARUDE_CHAT_COMPACT_TOKENS", 3000);
+        // Compaction knobs (env-overridable). Compact only once the
+        // uncompacted history is genuinely large: the budget counts the
+        // summary itself (~3k tokens for a long thread) plus replayed
+        // tool logs, so a small one (it was 3000) re-summarized nearly
+        // every turn — an extra model call each time, and a summary that
+        // drifts with every rewrite. 60k is still a fraction of a modern
+        // model's window.
+        let compact_tokens = env_usize("DARUDE_CHAT_COMPACT_TOKENS", 60_000);
         let keep_recent = env_usize("DARUDE_CHAT_KEEP_RECENT", 6);
 
         // Subagent tree depth: a spawned chat reads it from the
