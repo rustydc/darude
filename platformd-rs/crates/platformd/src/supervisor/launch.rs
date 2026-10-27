@@ -1205,13 +1205,43 @@ impl Supervisor {
             Ok(out) if out.status.success() => {
                 tracing::info!(instance = %row.id, %cid, "gvisor: reaped stale container before relaunch");
             }
-            // The common case: nothing to delete. runsc exits non-zero; debug only.
+            // Usually nothing to delete (runsc exits non-zero; debug only).
+            // But a leftover can also survive the force-delete — seen after
+            // a platformd container restart, when RMS then failed every
+            // launch with "container already exists" — so ask runsc what it
+            // sees, and clear a stopped container's files by hand.
             Ok(out) => {
-                tracing::debug!(
-                    instance = %row.id, %cid, code = ?out.status.code(),
-                    stderr = %String::from_utf8_lossy(&out.stderr).trim(),
-                    "gvisor: stale-container reap (no-op if none existed)"
-                );
+                let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+                let status = tokio::process::Command::new(&runsc)
+                    .args(&global_flags)
+                    .arg("state")
+                    .arg(&cid)
+                    .env_clear()
+                    .output()
+                    .await
+                    .ok()
+                    .filter(|o| o.status.success())
+                    .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+                    .and_then(|v| v["status"].as_str().map(String::from));
+                if status.is_none() {
+                    tracing::debug!(
+                        instance = %row.id, %cid, code = ?out.status.code(), %stderr,
+                        "gvisor: stale-container reap (no-op if none existed)"
+                    );
+                } else {
+                    tracing::warn!(
+                        instance = %row.id, %cid, code = ?out.status.code(), %stderr,
+                        runsc_status = ?status, "gvisor: stale-container reap failed"
+                    );
+                    if status.as_deref() == Some("stopped")
+                        && clear_runsc_state_files(std::path::Path::new(&state_root), &cid) > 0
+                    {
+                        tracing::warn!(
+                            instance = %row.id, %cid,
+                            "gvisor: removed a stopped container's state files that delete couldn't"
+                        );
+                    }
+                }
             }
             Err(e) => {
                 tracing::warn!(instance = %row.id, "gvisor: stale-container reap could not spawn runsc: {e}");
@@ -2102,6 +2132,20 @@ pub(super) fn tail_lines<R>(
             }
         }
     });
+}
+
+/// Remove a runsc container's metadata from its --root (the
+/// `<cid>_sandbox:<cid>.state` file and its `.lock`), for a container runsc
+/// reports stopped but `delete --force` couldn't clear. Returns how many
+/// files it removed.
+pub(super) fn clear_runsc_state_files(root: &std::path::Path, cid: &str) -> usize {
+    let prefix = format!("{cid}_sandbox:");
+    let Ok(entries) = std::fs::read_dir(root) else { return 0 };
+    entries
+        .flatten()
+        .filter(|e| e.file_name().to_string_lossy().starts_with(&prefix))
+        .filter(|e| std::fs::remove_file(e.path()).is_ok())
+        .count()
 }
 
 /// Remove a crun container state dir that `crun delete --force` couldn't,

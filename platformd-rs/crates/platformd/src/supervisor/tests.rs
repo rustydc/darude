@@ -1282,3 +1282,26 @@ fn a_dead_crun_state_dir_is_cleared_and_a_live_one_kept() {
     assert!(!clear_dead_crun_state(&dir, None));
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn a_stopped_runsc_containers_files_are_cleared_and_only_its_own() {
+    let root = std::env::temp_dir().join(format!("darude-runsc-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let mine = "grain-fac6c992";
+    let other = "grain-fac6c992-2";
+    for c in [mine, other] {
+        for ext in ["state", "lock"] {
+            std::fs::write(root.join(format!("{c}_sandbox:{c}.{ext}")), "").unwrap();
+        }
+    }
+    assert_eq!(clear_runsc_state_files(&root, mine), 2);
+    let left: Vec<String> = std::fs::read_dir(&root)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(left.len(), 2, "the other container's files stay: {left:?}");
+    assert!(left.iter().all(|n| n.starts_with(&format!("{other}_sandbox:"))));
+    assert_eq!(clear_runsc_state_files(&root, mine), 0);
+    let _ = std::fs::remove_dir_all(&root);
+}
