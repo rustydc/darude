@@ -41,6 +41,13 @@ pub struct Device {
     pub manufacturer: String,
     pub model: String,
     pub area_id: String,
+    /// Config entry ids of the integrations that own it.
+    pub config_entries: Vec<String>,
+    /// "domain:value" per identifier pair.
+    pub identifiers: Vec<String>,
+    /// Registry entities attached (disabled included); filled by
+    /// fetch_devices.
+    pub entity_count: u32,
 }
 
 #[derive(Clone, Default)]
@@ -112,6 +119,26 @@ pub fn parse_devices(raw: &Value) -> Vec<Device> {
                     manufacturer: s(r, "manufacturer"),
                     model: s(r, "model"),
                     area_id: s(r, "area_id"),
+                    config_entries: r["config_entries"]
+                        .as_array()
+                        .map(|a| a.iter().filter_map(|v| v.as_str().map(String::from)).collect())
+                        .unwrap_or_default(),
+                    identifiers: r["identifiers"]
+                        .as_array()
+                        .map(|a| {
+                            a.iter()
+                                .filter_map(|p| {
+                                    let p = p.as_array()?;
+                                    Some(format!(
+                                        "{}:{}",
+                                        p.first()?.as_str()?,
+                                        p.get(1)?.as_str()?
+                                    ))
+                                })
+                                .collect()
+                        })
+                        .unwrap_or_default(),
+                    entity_count: 0,
                 })
                 .collect()
         })
@@ -231,11 +258,37 @@ pub async fn fetch_labels(ws: &Rc<WsClient>) -> Result<Vec<Label>, capnp::Error>
     Ok(labels)
 }
 
-pub async fn fetch_devices(ws: &Rc<WsClient>) -> Result<Vec<Device>, capnp::Error> {
+/// Every device (with its entity count), optionally only those one
+/// integration owns and/or only those with no entities.
+pub async fn fetch_devices(
+    ws: &WsClient,
+    config_entry: &str,
+    only_empty: bool,
+) -> Result<Vec<Device>, capnp::Error> {
     let raw = ws.command("device registry", json!({"type": "config/device_registry/list"})).await?;
-    let mut devices = parse_devices(&raw);
+    let ents =
+        ws.command("entity registry", json!({"type": "config/entity_registry/list"})).await?;
+    let mut devices = with_entity_counts(parse_devices(&raw), &ents);
+    devices.retain(|d| {
+        (config_entry.is_empty() || d.config_entries.iter().any(|c| c == config_entry))
+            && (!only_empty || d.entity_count == 0)
+    });
     devices.sort_by(|a, b| a.name.cmp(&b.name));
     Ok(devices)
+}
+
+/// Fill each device's entity_count from the entity registry rows.
+pub fn with_entity_counts(mut devices: Vec<Device>, entities: &Value) -> Vec<Device> {
+    let mut counts: HashMap<&str, u32> = HashMap::new();
+    for e in entities.as_array().map(|a| a.as_slice()).unwrap_or_default() {
+        if let Some(d) = e["device_id"].as_str() {
+            *counts.entry(d).or_default() += 1;
+        }
+    }
+    for d in &mut devices {
+        d.entity_count = counts.get(d.id.as_str()).copied().unwrap_or(0);
+    }
+    devices
 }
 
 pub async fn fetch_entities(ws: &Rc<WsClient>) -> Result<Vec<EntityEntry>, capnp::Error> {
@@ -367,6 +420,20 @@ mod tests {
     fn parsers_tolerate_garbage() {
         assert!(parse_floors(&json!("nope")).is_empty());
         assert!(parse_devices(&json!(null)).is_empty());
+        // Ownership, identifiers and entity counts.
+        let devs = with_entity_counts(
+            parse_devices(&json!([{
+                "id": "d1", "name": "phone", "config_entries": ["unifi1", "mobile1"],
+                "identifiers": [["unifi", "aa:bb"], ["mobile_app", "x"]]
+            }, {"id": "d2", "name": "tv"}])),
+            &json!([{"entity_id": "sensor.a", "device_id": "d1"},
+                    {"entity_id": "sensor.b", "device_id": "d1"},
+                    {"entity_id": "sun.sun", "device_id": null}]),
+        );
+        assert_eq!(devs[0].config_entries, ["unifi1", "mobile1"]);
+        assert_eq!(devs[0].identifiers, ["unifi:aa:bb", "mobile_app:x"]);
+        assert_eq!((devs[0].entity_count, devs[1].entity_count), (2, 0));
+        assert!(devs[1].config_entries.is_empty());
         assert!(parse_entities(&json!({}), &[]).is_empty());
         assert!(join_areas(&json!(17), &[]).is_empty());
         assert!(parse_labels(&json!([])).is_empty());

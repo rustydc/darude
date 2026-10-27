@@ -253,12 +253,19 @@ impl homeassistant_v1::Server for HaBridge {
 
     fn list_devices(
         &mut self,
-        _params: homeassistant_v1::ListDevicesParams,
+        params: homeassistant_v1::ListDevicesParams,
         mut results: homeassistant_v1::ListDevicesResults,
     ) -> Promise<(), capnp::Error> {
+        let (entry, only_empty) = pry!((|| {
+            let p = params.get()?;
+            Ok::<_, capnp::Error>((
+                p.get_config_entry_id()?.to_str()?.to_string(),
+                p.get_only_empty(),
+            ))
+        })());
         let ws = self.ws.clone();
         Promise::from_future(async move {
-            let devices = registry::fetch_devices(&ws).await?;
+            let devices = registry::fetch_devices(&ws, &entry, only_empty).await?;
             let mut out = results.get().init_devices(devices.len() as u32);
             for (i, d) in devices.iter().enumerate() {
                 let mut b = out.reborrow().get(i as u32);
@@ -267,6 +274,15 @@ impl homeassistant_v1::Server for HaBridge {
                 b.set_manufacturer(&d.manufacturer);
                 b.set_model(&d.model);
                 b.set_area_id(&d.area_id);
+                b.set_entity_count(d.entity_count);
+                let mut ce = b.reborrow().init_config_entries(d.config_entries.len() as u32);
+                for (j, c) in d.config_entries.iter().enumerate() {
+                    ce.set(j as u32, c);
+                }
+                let mut ids = b.init_identifiers(d.identifiers.len() as u32);
+                for (j, c) in d.identifiers.iter().enumerate() {
+                    ids.set(j as u32, c);
+                }
             }
             Ok(())
         })
@@ -1033,6 +1049,47 @@ impl homeassistant_v1::Server for HaBridge {
             let mut r = results.get();
             r.set_entry_json(entry.to_string());
             r.set_previous_json(previous.to_string());
+            Ok(())
+        })
+    }
+
+    fn remove_devices(
+        &mut self,
+        params: homeassistant_v1::RemoveDevicesParams,
+        mut results: homeassistant_v1::RemoveDevicesResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let (ids, entry, include) = pry!((|| {
+            let p = params.get()?;
+            let mut ids = Vec::new();
+            for id in p.get_device_ids()?.iter() {
+                ids.push(id?.to_str()?.to_string());
+            }
+            Ok::<_, capnp::Error>((
+                ids,
+                p.get_config_entry_id()?.to_str()?.to_string(),
+                p.get_include_with_entities(),
+            ))
+        })());
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let (removed, failed) = admin::remove_devices(&ws, &ids, &entry, include).await?;
+            tracing::info!(
+                removed = removed.len(),
+                failed = failed.len(),
+                "homeassistant: removeDevices"
+            );
+            let mut r = results.get();
+            let mut out = r.reborrow().init_removed(removed.len() as u32);
+            for (i, id) in removed.iter().enumerate() {
+                out.set(i as u32, id);
+            }
+            let mut out = r.init_failed(failed.len() as u32);
+            for (i, (id, why)) in failed.iter().enumerate() {
+                let mut b = out.reborrow().get(i as u32);
+                b.set_device_id(id);
+                b.set_reason(why);
+            }
             Ok(())
         })
     }
