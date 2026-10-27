@@ -332,6 +332,17 @@ interface HomeassistantV1 {
   updateDevice @34 (deviceId :Text, changesJson :Text)
     -> (deviceJson :Text, previousJson :Text);
 
+  # Delete entities from the registry — irreversible. Only disabled
+  # entities are removed unless `includeEnabled` is set. Up to 1000 per
+  # call. Needs `admin`.
+  #
+  # Disable the source first (e.g. the integration option that creates
+  # them): an integration re-creates on its next reload any entity it
+  # still provides. Each id is removed independently; `failed` lists
+  # the ones that weren't, with why.
+  removeEntities @35 (entityIds :List(Text), includeEnabled :Bool)
+    -> (removed :List(Text), failed :List(RemoveFailure));
+
   # One dashboard, held as a capability. All config reads return a
   # `hash` — sha256 of the canonical stored JSON — and every mutation
   # takes an `expectedHash`: the bridge re-reads the live config
@@ -512,6 +523,11 @@ interface HomeassistantV1 {
     # Whether startOptionsFlow applies.
     supportsOptions @6 :Bool;
     source @7 :Text;
+  }
+
+  struct RemoveFailure {
+    entityId @0 :Text;
+    reason @1 :Text;
   }
 
   struct FlowStep {

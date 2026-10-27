@@ -146,6 +146,68 @@ pub async fn update_device(
     Ok((res, previous))
 }
 
+/// Most entities one removeEntities call takes.
+pub const MAX_REMOVE: usize = 1000;
+
+/// The registry's disabled state per entity id (None = not in the
+/// registry), fetched once per batch.
+async fn disabled_by_id(
+    ws: &WsClient,
+) -> Result<std::collections::HashMap<String, bool>, capnp::Error> {
+    let all = ws.command("entity registry", json!({"type": "config/entity_registry/list"})).await?;
+    Ok(all
+        .as_array()
+        .map(|a| a.as_slice())
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|e| Some((e["entity_id"].as_str()?.to_string(), !e["disabled_by"].is_null())))
+        .collect())
+}
+
+/// Why `id` must not be removed under this policy, if anything.
+fn remove_refusal(disabled: Option<bool>, include_enabled: bool) -> Option<&'static str> {
+    match disabled {
+        None => Some("not in the entity registry"),
+        Some(false) if !include_enabled => {
+            Some("entity is enabled — disable it first, or pass includeEnabled")
+        }
+        _ => None,
+    }
+}
+
+/// (removed, [(id, reason)]).
+pub async fn remove_entities(
+    ws: &WsClient,
+    ids: &[String],
+    include_enabled: bool,
+) -> Result<(Vec<String>, Vec<(String, String)>), capnp::Error> {
+    if ids.len() > MAX_REMOVE {
+        return Err(bad(format!(
+            "{} entities in one call — at most {MAX_REMOVE}; split the list",
+            ids.len()
+        )));
+    }
+    let known = disabled_by_id(ws).await?;
+    let (mut removed, mut failed) = (Vec::new(), Vec::new());
+    for id in ids {
+        if let Some(why) = remove_refusal(known.get(id).copied(), include_enabled) {
+            failed.push((id.clone(), why.to_string()));
+            continue;
+        }
+        match ws
+            .command(
+                &format!("entity registry remove {id}"),
+                json!({"type": "config/entity_registry/remove", "entity_id": id}),
+            )
+            .await
+        {
+            Ok(_) => removed.push(id.clone()),
+            Err(e) => failed.push((id.clone(), e.to_string())),
+        }
+    }
+    Ok((removed, failed))
+}
+
 pub async fn set_integration_disabled(
     ws: &WsClient,
     entry_id: &str,
@@ -316,6 +378,14 @@ mod tests {
         assert_eq!(flow_step(&done).kind, "createEntry");
         let aborted = json!({"type": "abort", "flow_id": "f1", "reason": "already_in_progress"});
         assert_eq!(flow_step(&aborted).reason, "already_in_progress");
+    }
+
+    #[test]
+    fn removal_refuses_unknown_and_enabled_entities_by_default() {
+        assert_eq!(remove_refusal(None, true), Some("not in the entity registry"));
+        assert!(remove_refusal(Some(false), false).unwrap().contains("enabled"));
+        assert_eq!(remove_refusal(Some(false), true), None);
+        assert_eq!(remove_refusal(Some(true), false), None);
     }
 
     #[test]
