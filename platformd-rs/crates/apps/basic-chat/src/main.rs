@@ -59,7 +59,7 @@ use hyper::{Method, Request, Response, StatusCode};
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -305,6 +305,27 @@ struct UserPrefs {
 /// and model prefs are still keyed by the real per-user id.)
 const ROOM_KEY: &str = "__room__";
 
+/// Marks a conversation as compacting for as long as it lives, so the
+/// mark clears however the summarize ends — even if the turn is dropped
+/// mid-await.
+struct CompactingGuard {
+    set: Rc<RefCell<HashSet<String>>>,
+    conv_id: String,
+}
+
+impl CompactingGuard {
+    fn new(set: &Rc<RefCell<HashSet<String>>>, conv_id: &str) -> Self {
+        set.borrow_mut().insert(conv_id.to_string());
+        Self { set: set.clone(), conv_id: conv_id.to_string() }
+    }
+}
+
+impl Drop for CompactingGuard {
+    fn drop(&mut self) {
+        self.set.borrow_mut().remove(&self.conv_id);
+    }
+}
+
 /// One live SSE subscriber to a conversation's message stream. Used to
 /// push collaborator messages to every connected client so the view
 /// live-updates without a reload.
@@ -336,6 +357,11 @@ struct AppCtx {
     /// Served with the conversation so a tab that loads (or lost its
     /// send stream) mid-turn still shows the reply being built.
     inflight: Rc<RefCell<HashMap<String, Vec<serde_json::Value>>>>,
+    /// Conversations whose compaction is running right now. Served with
+    /// the conversation so a tab that missed the `summary` (or
+    /// `compaction_failed`) event — its event stream dropped mid-
+    /// summarize — stops showing "compacting" on its next reload.
+    compacting: Rc<RefCell<HashSet<String>>>,
     llm: Rc<RefCell<Option<llm_chat_v1::Client>>>,
     /// The spawn.v1 cap from the `spawner` require, when the manifest
     /// declares one. Held for the subagent manager tool — the model
@@ -1525,6 +1551,7 @@ impl AppCtx {
                 // Open tabs show a "compacting" divider until the
                 // `summary` (or `compaction_failed`) event below.
                 self.broadcast(&conv_id, "", "compacting", "{}");
+                let _compacting = CompactingGuard::new(&self.compacting, &conv_id);
                 match summarize(llm, &summary_text, chunk, chat_model).await {
                     Ok(new_summary) if !new_summary.trim().is_empty() => {
                         covered = fold_end;
@@ -3661,6 +3688,7 @@ async fn handle(
                                     // can place its own.
                                     "summaries": ctx.store.all_summaries(ROOM_KEY, id).unwrap_or_default(),
                                     "inFlight": ctx.inflight.borrow().get(id).cloned(),
+                                    "compacting": ctx.compacting.borrow().contains(id),
                                 }),
                             )
                         }
@@ -3691,6 +3719,7 @@ async fn handle(
                                 "messages": messages, "summaries": summaries,
                                 "steps": steps, "contexts": contexts,
                                 "inFlight": ctx.inflight.borrow().get(id).cloned(),
+                                "compacting": ctx.compacting.borrow().contains(id),
                             }),
                         )
                     }
@@ -3981,6 +4010,7 @@ fn main() -> Result<()> {
             prefs: Rc::new(RefCell::new(HashMap::new())),
             subscribers: Rc::new(RefCell::new(Vec::new())),
             inflight: Rc::new(RefCell::new(HashMap::new())),
+            compacting: Rc::new(RefCell::new(HashSet::new())),
             llm: Rc::new(RefCell::new(None)),
             spawner: Rc::new(RefCell::new(None)),
             delegate_cap: Rc::new(RefCell::new(None)),
