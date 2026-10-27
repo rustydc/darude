@@ -331,6 +331,11 @@ struct AppCtx {
     prefs: Rc<RefCell<HashMap<String, UserPrefs>>>,
     /// Live message-stream subscribers, for collaborator live updates.
     subscribers: Rc<RefCell<Vec<Subscriber>>>,
+    /// Each conversation's turn in progress, as the `progress` events
+    /// so far (`{"t":"chunk","d":text}` / `{"t":"tool","d":toolEvent}`).
+    /// Served with the conversation so a tab that loads (or lost its
+    /// send stream) mid-turn still shows the reply being built.
+    inflight: Rc<RefCell<HashMap<String, Vec<serde_json::Value>>>>,
     llm: Rc<RefCell<Option<llm_chat_v1::Client>>>,
     /// The spawn.v1 cap from the `spawner` require, when the manifest
     /// declares one. Held for the subagent manager tool — the model
@@ -463,6 +468,39 @@ impl AppCtx {
             }
             s.tx.send(frame.clone()).is_ok()
         });
+    }
+
+    /// A streamed turn started: record it and tell every watcher.
+    fn turn_begin(&self, conv_id: &str) {
+        self.inflight.borrow_mut().insert(conv_id.to_string(), Vec::new());
+        self.broadcast(conv_id, "", "turn_start", "{}");
+    }
+
+    /// One piece of the in-flight reply (a text chunk or a tool event):
+    /// record it (consecutive chunks coalesce) and relay it to every
+    /// watcher. The sending tab ignores these while its own send stream
+    /// is alive.
+    fn turn_progress(&self, conv_id: &str, ev: serde_json::Value) {
+        if let Some(evs) = self.inflight.borrow_mut().get_mut(conv_id) {
+            match evs.last_mut() {
+                Some(last) if ev["t"] == "chunk" && last["t"] == "chunk" => {
+                    let joined = format!(
+                        "{}{}",
+                        last["d"].as_str().unwrap_or(""),
+                        ev["d"].as_str().unwrap_or("")
+                    );
+                    last["d"] = serde_json::Value::String(joined);
+                }
+                _ => evs.push(ev.clone()),
+            }
+        }
+        self.broadcast(conv_id, "", "progress", &ev.to_string());
+    }
+
+    /// The turn's reply is persisted (or failed): stop serving it as
+    /// in flight. Call before broadcasting the final message.
+    fn turn_end(&self, conv_id: &str) {
+        self.inflight.borrow_mut().remove(conv_id);
     }
 
     /// Broadcast one message to a conversation's live watchers. `idx`
@@ -2799,6 +2837,8 @@ impl text_writer::Server for StreamSink {
 /// the UI correlates on callId).
 struct ToolEventSink {
     tx: tokio::sync::mpsc::UnboundedSender<Bytes>,
+    ctx: AppCtx,
+    conv_id: String,
 }
 
 impl llm_chat_v1::agent_event_sink::Server for ToolEventSink {
@@ -2835,6 +2875,7 @@ impl llm_chat_v1::agent_event_sink::Server for ToolEventSink {
         });
         // Closed receiver (client disconnected) is fine — drop the event.
         let _ = self.tx.send(sse_event("tool", &data.to_string()));
+        self.ctx.turn_progress(&self.conv_id, serde_json::json!({"t": "tool", "d": data}));
         Promise::ok(())
     }
 }
@@ -2923,6 +2964,7 @@ fn start_streaming_send(
     prompt_snapshot: String,
     turn_start: std::time::Instant,
 ) -> Response<ChatBody> {
+    ctx.turn_begin(&conv_id);
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
     let tx_chunks = tx.clone();
     let chunk_sink_tx = {
@@ -2931,11 +2973,12 @@ fn start_streaming_send(
         // stream's type uniform (Bytes only).
         let (text_tx, mut text_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
         let chunks_tx = tx_chunks.clone();
+        let (pctx, pconv) = (ctx.clone(), conv_id.clone());
         tokio::task::spawn_local(async move {
             while let Some(chunk) = text_rx.recv().await {
-                if chunks_tx.send(sse_chunk(&chunk)).is_err() {
-                    break;
-                }
+                // The sender may be gone; keep recording for everyone else.
+                let _ = chunks_tx.send(sse_chunk(&chunk));
+                pctx.turn_progress(&pconv, serde_json::json!({"t": "chunk", "d": chunk}));
             }
         });
         text_tx
@@ -2955,8 +2998,11 @@ fn start_streaming_send(
         let sink: text_writer::Client = capnp_rpc::new_client(sink_impl);
         // Live per-tool-call status events, relayed as `event: tool`
         // SSE frames for the badge UI.
-        let events: llm_chat_v1::agent_event_sink::Client =
-            capnp_rpc::new_client(ToolEventSink { tx: tool_event_tx });
+        let events: llm_chat_v1::agent_event_sink::Client = capnp_rpc::new_client(ToolEventSink {
+            tx: tool_event_tx,
+            ctx: ctx_done.clone(),
+            conv_id: conv_id_done.clone(),
+        });
 
         // Build the agent_stream request. Prior turns' attachments
         // replay by reference (SeedBlob); only the newest message's
@@ -3038,6 +3084,7 @@ fn start_streaming_send(
                         reported_model.as_str(),
                         turn_start,
                     );
+                    ctx_done.turn_end(&conv_id_done);
                     let mi = ctx_done.push_message(idx, reply.clone());
                     ctx_done.record_steps(idx, mi, &steps);
                     ctx_done.record_context(idx, mi, &prompt_snapshot);
@@ -3046,6 +3093,7 @@ fn start_streaming_send(
                 } else {
                     let reply =
                         Message::assistant(text.as_str(), reported_model.as_str(), turn_start);
+                    ctx_done.turn_end(&conv_id_done);
                     let mi = ctx_done.push_message(idx, reply.clone());
                     ctx_done.maybe_title(idx, &user_content_done);
                     ctx_done.record_steps(idx, mi, &steps);
@@ -3075,6 +3123,7 @@ fn start_streaming_send(
                 // died). Same treatment: persist the record, then tell
                 // the streaming tab.
                 let reply = Message::assistant(format!("[error] {e}"), "", turn_start);
+                ctx_done.turn_end(&conv_id_done);
                 let mi = ctx_done.push_message(idx, reply.clone());
                 ctx_done.record_context(idx, mi, &prompt_snapshot);
                 ctx_done.broadcast_message(&conv_id_done, "", &reply, mi);
@@ -3611,6 +3660,7 @@ async fn handle(
                                     // the log; all of them, so any window
                                     // can place its own.
                                     "summaries": ctx.store.all_summaries(ROOM_KEY, id).unwrap_or_default(),
+                                    "inFlight": ctx.inflight.borrow().get(id).cloned(),
                                 }),
                             )
                         }
@@ -3640,6 +3690,7 @@ async fn handle(
                                 "id": c.id, "title": c.title, "createdAt": c.created_at as u64,
                                 "messages": messages, "summaries": summaries,
                                 "steps": steps, "contexts": contexts,
+                                "inFlight": ctx.inflight.borrow().get(id).cloned(),
                             }),
                         )
                     }
@@ -3929,6 +3980,7 @@ fn main() -> Result<()> {
             room: Rc::new(RefCell::new(RoomState::default())),
             prefs: Rc::new(RefCell::new(HashMap::new())),
             subscribers: Rc::new(RefCell::new(Vec::new())),
+            inflight: Rc::new(RefCell::new(HashMap::new())),
             llm: Rc::new(RefCell::new(None)),
             spawner: Rc::new(RefCell::new(None)),
             delegate_cap: Rc::new(RefCell::new(None)),
