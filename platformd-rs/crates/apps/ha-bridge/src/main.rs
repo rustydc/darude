@@ -53,6 +53,7 @@ mod admin;
 mod config_ui;
 mod dashboards;
 mod ha;
+mod hacs;
 mod logs;
 mod registry;
 mod stats;
@@ -910,6 +911,132 @@ impl homeassistant_v1::Server for HaBridge {
             }
             Ok(())
         })
+    }
+
+    fn hacs_list(
+        &mut self,
+        params: homeassistant_v1::HacsListParams,
+        mut results: homeassistant_v1::HacsListResults,
+    ) -> Promise<(), capnp::Error> {
+        let (category, installed_only, query, limit) = pry!((|| {
+            let p = params.get()?;
+            Ok::<_, capnp::Error>((
+                p.get_category()?.to_str()?.to_string(),
+                p.get_installed_only(),
+                p.get_query()?.to_str()?.to_string(),
+                p.get_limit() as usize,
+            ))
+        })());
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let (repos, total) = hacs::list(&ws, &category, installed_only, &query, limit).await?;
+            let mut r = results.get();
+            r.set_total(total as u32);
+            let mut out = r.init_repositories(repos.len() as u32);
+            for (i, repo) in repos.iter().enumerate() {
+                set_hacs_repo(out.reborrow().get(i as u32), repo);
+            }
+            Ok(())
+        })
+    }
+
+    fn hacs_repository(
+        &mut self,
+        params: homeassistant_v1::HacsRepositoryParams,
+        mut results: homeassistant_v1::HacsRepositoryResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let id = pry!(pry!(p.get_repository_id()).to_str()).to_string();
+        let refresh = p.get_refresh();
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let (repo, releases) = hacs::repository(&ws, &id, refresh).await?;
+            let mut r = results.get();
+            set_hacs_repo(r.reborrow().init_repository(), &repo);
+            let mut out = r.init_releases(releases.len() as u32);
+            for (i, rel) in releases.iter().enumerate() {
+                let mut b = out.reborrow().get(i as u32);
+                b.set_tag(&rel.tag);
+                b.set_name(&rel.name);
+                b.set_published_at(&rel.published_at);
+                b.set_prerelease(rel.prerelease);
+            }
+            Ok(())
+        })
+    }
+
+    fn hacs_install(
+        &mut self,
+        params: homeassistant_v1::HacsInstallParams,
+        mut results: homeassistant_v1::HacsInstallResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let (id, version) = pry!((|| {
+            let p = params.get()?;
+            Ok::<_, capnp::Error>((
+                p.get_repository_id()?.to_str()?.to_string(),
+                p.get_version()?.to_str()?.to_string(),
+            ))
+        })());
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let (repo, f) = hacs::install(&ws, &id, &version).await?;
+            let mut r = results.get();
+            set_hacs_repo(r.reborrow().init_repository(), &repo);
+            r.set_restart_required(f.restart_required);
+            r.set_note(&f.note);
+            Ok(())
+        })
+    }
+
+    fn hacs_uninstall(
+        &mut self,
+        params: homeassistant_v1::HacsUninstallParams,
+        mut results: homeassistant_v1::HacsUninstallResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let id = pry!(pry!(pry!(params.get()).get_repository_id()).to_str()).to_string();
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let (repo, f) = hacs::uninstall(&ws, &id).await?;
+            let mut r = results.get();
+            set_hacs_repo(r.reborrow().init_repository(), &repo);
+            r.set_restart_required(f.restart_required);
+            r.set_note(&f.note);
+            Ok(())
+        })
+    }
+
+    fn hacs_add_repository(
+        &mut self,
+        params: homeassistant_v1::HacsAddRepositoryParams,
+        mut results: homeassistant_v1::HacsAddRepositoryResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let (url, category) = pry!((|| {
+            let p = params.get()?;
+            Ok::<_, capnp::Error>((
+                p.get_url()?.to_str()?.to_string(),
+                p.get_category()?.to_str()?.to_string(),
+            ))
+        })());
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let repo = hacs::add_repository(&ws, &url, &category).await?;
+            set_hacs_repo(results.get().init_repository(), &repo);
+            Ok(())
+        })
+    }
+
+    fn hacs_remove_repository(
+        &mut self,
+        params: homeassistant_v1::HacsRemoveRepositoryParams,
+        _results: homeassistant_v1::HacsRemoveRepositoryResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let id = pry!(pry!(pry!(params.get()).get_repository_id()).to_str()).to_string();
+        let ws = self.ws.clone();
+        Promise::from_future(async move { hacs::remove_repository(&ws, &id).await })
     }
 
     fn list_integrations(
@@ -1943,6 +2070,25 @@ fn write_flow_step(mut b: homeassistant_v1::flow_step::Builder<'_>, s: &admin::F
     for (i, o) in s.menu_options.iter().enumerate() {
         m.set(i as u32, o);
     }
+}
+
+fn set_hacs_repo(mut b: homeassistant_v1::hacs_repository::Builder, r: &hacs::Repo) {
+    b.set_id(&r.id);
+    b.set_full_name(&r.full_name);
+    b.set_name(&r.name);
+    b.set_category(&r.category);
+    b.set_description(&r.description);
+    b.set_installed(r.installed);
+    b.set_installed_version(&r.installed_version);
+    b.set_available_version(&r.available_version);
+    b.set_pending_upgrade(r.pending_upgrade);
+    b.set_can_download(r.can_download);
+    b.set_custom(r.custom);
+    b.set_domain(&r.domain);
+    b.set_stars(r.stars);
+    b.set_status(&r.status);
+    b.set_min_home_assistant(&r.min_home_assistant);
+    b.set_last_updated(&r.last_updated);
 }
 
 #[cfg(test)]
