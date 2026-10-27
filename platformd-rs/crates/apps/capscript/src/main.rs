@@ -268,7 +268,7 @@ pub fn method_docs(iface_id: u64, schema_bytes: &[u8]) -> (Vec<MethodDoc>, Optio
     for m in &iface.methods {
         let unwrapped = |type_id: u64| -> Vec<FieldDoc> {
             let Some(schema) = cache.struct_schema(type_id) else { return Vec::new() };
-            match darude_monty_driver::single_struct_field(schema) {
+            match darude_runtime::call_shape::single_struct_field(schema) {
                 Some((_, inner)) => field_docs(&cache, inner),
                 None => field_docs(&cache, schema),
             }

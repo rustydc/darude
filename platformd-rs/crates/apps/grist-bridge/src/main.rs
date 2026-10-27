@@ -34,7 +34,6 @@
 
 use anyhow::{anyhow, Context as _, Result};
 use capnp::capability::{FromClientHook, Promise};
-use capnp::introspect::TypeVariant;
 use capnp::private::capability::ClientHook;
 use capnp::schema::StructSchema;
 use capnp_rpc::pry;
@@ -1115,7 +1114,7 @@ async fn dispatch_tool(reg: &ToolRegistry, call: &ToolCall) -> Result<Json> {
         &arg_value,
     )
     .await?;
-    Ok(value_to_json(&unwrap_result(result_schema, result)))
+    Ok(value_to_json(&darude_runtime::call_shape::unwrap_result(result_schema, result)))
 }
 
 /// Catalog of available tools, for the `describe` op the sandbox calls
@@ -1150,27 +1149,10 @@ fn describe_tools(reg: &ToolRegistry) -> Vec<Json> {
 /// for the `method (req :T)` shape the names are `T`'s fields; otherwise
 /// they're the param struct's own fields.
 fn method_param_names(reg: &ToolRegistry, method: &introspect::MethodInfo) -> Vec<String> {
-    let Some(param_schema) = reg.cache.struct_schema(method.param_type_id) else {
-        return Vec::new();
-    };
-    let schema = match single_struct_field(param_schema) {
-        Some((_, inner)) => inner,
-        None => param_schema,
-    };
-    let Ok(fields) = schema.get_non_union_fields() else {
-        return Vec::new();
-    };
-    (0..fields.len())
-        .filter_map(|i| {
-            fields
-                .get(i)
-                .get_proto()
-                .get_name()
-                .ok()
-                .and_then(|n| n.to_str().ok())
-                .map(|s| s.to_string())
-        })
-        .collect()
+    reg.cache
+        .struct_schema(method.param_type_id)
+        .map(darude_runtime::call_shape::param_names)
+        .unwrap_or_default()
 }
 
 /// Build the param `Value` from a JSON args object. Mirrors code-exec's
@@ -1178,37 +1160,8 @@ fn method_param_names(reg: &ToolRegistry, method: &introspect::MethodInfo) -> Ve
 /// `method (req :T)` shape), the args fill that inner struct; otherwise
 /// they map onto the param struct's own fields.
 fn build_args(param_schema: StructSchema, args: &Json) -> Result<Value> {
-    if let Some((field, inner)) = single_struct_field(param_schema) {
-        Ok(Value::struct_of([(field, json_to_value(args, inner)?)]))
-    } else {
-        json_to_value(args, param_schema)
-    }
-}
-
-/// If `schema` is a struct with exactly one field that is itself a
-/// struct (`method (req :T)` / `-> (resp :T)`), return that field's name
-/// and inner schema. Lets callers/readers use the inner struct directly.
-fn single_struct_field(schema: StructSchema) -> Option<(String, StructSchema)> {
-    let fields = schema.get_fields().ok()?;
-    if fields.len() != 1 {
-        return None;
-    }
-    let f = fields.get(0);
-    if let TypeVariant::Struct(inner) = f.get_type().which() {
-        let name = f.get_proto().get_name().ok()?.to_str().ok()?.to_string();
-        Some((name, inner.into()))
-    } else {
-        None
-    }
-}
-
-/// Unwrap a single-struct-field result (`-> (resp :T)`) to its inner
-/// struct, so the formula reads result fields directly.
-fn unwrap_result(result_schema: StructSchema, value: Value) -> Value {
-    match single_struct_field(result_schema) {
-        Some((field, _)) => value.get(&field).cloned().unwrap_or(Value::Null),
-        None => value,
-    }
+    use darude_runtime::call_shape::{visible_params, wrap_args};
+    Ok(wrap_args(param_schema, json_to_value(args, visible_params(param_schema))?))
 }
 
 /// Serve the tool socket: newline-delimited JSON, one `ToolCall` per

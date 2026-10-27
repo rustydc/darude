@@ -46,6 +46,7 @@ use capnp::private::capability::ClientHook;
 use capnp::schema::StructSchema;
 use capnp::traits::HasTypeId;
 use darude_runtime::accept_cap;
+use darude_runtime::call_shape;
 use darude_runtime::introspect::{self, CapRef, MethodInfo, SchemaCache, Value as IValue};
 use darude_runtime::llm_chat_v1;
 use darude_runtime::llm_chat_v1::agent_event_sink;
@@ -1220,8 +1221,12 @@ fn prepare_dispatch(
     let Some(result_schema) = st.cache.struct_schema(method.result_type_id) else {
         return Err(json!({ "error": format!("result schema for {name} not loaded") }));
     };
-    check_cap_args(st, &cap_id, param_schema, args_json)?;
-    let args_value = json_to_struct_value(args_json, param_schema, st);
+    let visible = call_shape::visible_params(param_schema);
+    call_shape::check_arg_names(&method, &st.cache, args_json)
+        .map_err(|e| json!({ "error": e }))?;
+    check_cap_args(st, &cap_id, visible, args_json)?;
+    let args_value =
+        call_shape::wrap_args(param_schema, json_to_struct_value(args_json, visible, st));
     Ok(PreparedDispatch {
         name: name.to_string(),
         cap_id,
@@ -1274,7 +1279,7 @@ fn check_cap_args(
                 .iter()
                 .filter(|(_, (c, _))| c == cap_id)
                 .filter_map(|(tool, (_, m))| {
-                    let s = st.cache.struct_schema(m.param_type_id)?;
+                    let s = call_shape::visible_params(st.cache.struct_schema(m.param_type_id)?);
                     let slot = cap_param_slots(st, s, 0)
                         .into_iter()
                         .find(|(_, id)| *id == 0 || *id == entry.interface_id)?;
@@ -1351,7 +1356,7 @@ async fn execute_dispatch(p: PreparedDispatch) -> Result<IValue, Value> {
                 elapsed_ms = started.elapsed().as_millis() as u64,
                 "agent dispatch: done"
             );
-            Ok(v)
+            Ok(call_shape::unwrap_result(p.result_schema, v))
         }
         Err(e) => {
             tracing::warn!(
@@ -1780,14 +1785,24 @@ pub fn lower_method(prefix: &str, m: &MethodInfo, cache: &SchemaCache) -> Result
     {
         return Ok(None);
     }
-    let description = special_description(prefix, &m.name, param).unwrap_or_else(|| match &m.doc {
-        Some(d) => lower::first_paragraph(d),
-        None => format!("{prefix}.{}: capnp method. Returns a dict of result fields.", m.name),
-    });
+    // The shared calling convention (darude_runtime::call_shape): the
+    // model passes a `m (req :T)` method's T fields directly — the same
+    // shape code_run scripts and the console use — and the description
+    // leads with that signature.
+    let visible = call_shape::visible_params(param);
+    let description =
+        special_description(prefix, &m.name, visible).unwrap_or_else(|| match &m.doc {
+            Some(d) => lower::first_paragraph(d),
+            None => format!("{prefix}.{}: capnp method. Returns a dict of result fields.", m.name),
+        });
+    let description = match call_shape::signature(m, cache) {
+        Some(sig) => format!("`{sig}` — {description}"),
+        None => description,
+    };
     Ok(Some(ToolDef {
         name: format!("{prefix}_{}", m.name),
         description,
-        parameters: blobify_schema(lower::lower_struct(param, Some(cache))?),
+        parameters: blobify_schema(lower::lower_struct(visible, Some(cache))?),
     }))
 }
 
@@ -1869,8 +1884,9 @@ fn special_description(prefix: &str, method_name: &str, param: StructSchema) -> 
             The sandbox is regular Python with no file/network access \
             except through caps the host injects. Cap methods are async: \
             call them as `await cap.method(arg=value)` (fan out with \
-            `asyncio.gather`). Each call returns a dict of the method's \
-            result fields.\n"
+            `asyncio.gather`). A cap method takes the same arguments and \
+            returns the same result as its direct tool — the signature at \
+            the start of that tool's description.\n"
             .to_string();
         if has_tools {
             desc.push_str(
@@ -2871,13 +2887,23 @@ mod tests {
         register_cap(&mut st, stub_hook(), fs_id, "fs", fs_bytes.to_vec());
         let trig = register_cap(&mut st, stub_hook(), trig_id, "cb", Vec::new());
         let def = st.deferred.iter().find(|d| d.name == "fs_watch").expect("fs_watch is a tool");
-        let notify = &def.parameters["properties"]["req"]["properties"]["notifyMe"];
+        // Flat (the shared call shape): no `req` wrapper for the model.
+        let notify = &def.parameters["properties"]["notifyMe"];
+        assert!(def.description.starts_with("`watch(notifyMe: cap) -> "), "{}", def.description);
         assert_eq!(notify["x-cap-ref"], true, "{notify}");
 
-        let p = prepare_dispatch(&st, "fs_watch", &json!({ "req": { "notifyMe": trig } }))
+        let p = prepare_dispatch(&st, "fs_watch", &json!({ "notifyMe": trig }))
             .expect("a Trigger fits a bare Capability slot");
         let req = p.args_value.get("req").expect("req set");
         assert!(matches!(req.get("notifyMe"), Some(IValue::Cap(_))), "{:?}", p.args_value);
+        // The wire wrapper is not a caller shape: passing it is refused,
+        // with the signature, rather than silently dropped.
+        let err = prepare_dispatch(&st, "fs_watch", &json!({ "req": { "notifyMe": trig } }))
+            .err()
+            .expect("the wrapped shape is refused");
+        let msg = err["error"].as_str().unwrap();
+        assert!(msg.contains("watch doesn't take `req`"), "{msg}");
+        assert!(msg.contains("`watch(notifyMe: cap) -> "), "{msg}");
     }
 
     #[test]
@@ -2919,8 +2945,8 @@ mod tests {
         let info = cache.interface(iface_id).unwrap();
         let chat = info.method("chat").unwrap();
         let def = lower_method("chat", chat, &cache).unwrap().unwrap();
-        let blob = &def.parameters["properties"]["req"]["properties"]["messages"]["items"]
-            ["properties"]["parts"]["items"]["properties"]["blob"];
+        let blob = &def.parameters["properties"]["messages"]["items"]["properties"]["parts"]
+            ["items"]["properties"]["blob"];
         assert_eq!(blob["type"], "string", "{blob}");
         assert!(blob["description"].as_str().unwrap().contains("blob://"), "{blob}");
     }
