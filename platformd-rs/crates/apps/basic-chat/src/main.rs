@@ -1484,6 +1484,9 @@ impl AppCtx {
             if tail_tokens > self.compact_tokens {
                 let chunk = &messages[covered..fold_end];
                 log_from = fold_end;
+                // Open tabs show a "compacting" divider until the
+                // `summary` (or `compaction_failed`) event below.
+                self.broadcast(&conv_id, "", "compacting", "{}");
                 match summarize(llm, &summary_text, chunk, chat_model).await {
                     Ok(new_summary) if !new_summary.trim().is_empty() => {
                         covered = fold_end;
@@ -1509,9 +1512,11 @@ impl AppCtx {
                             covered, conv = %conv_id, "compaction: folded prefix into summary"
                         );
                     }
-                    Ok(_) => {} // empty summary — skip, keep full tail
+                    // Empty summary — skip, keep full tail.
+                    Ok(_) => self.broadcast(&conv_id, "", "compaction_failed", "{}"),
                     Err(e) => {
                         tracing::warn!("compaction: summarize failed; sending full tail: {e}");
+                        self.broadcast(&conv_id, "", "compaction_failed", "{}");
                     }
                 }
             }
