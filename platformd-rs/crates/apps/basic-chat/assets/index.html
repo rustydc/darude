@@ -320,13 +320,18 @@
     padding: 8px; cursor: pointer; user-select: none;
   }
   .older:hover { color: var(--fg); }
-  /* A compaction: where earlier messages were folded into a summary. */
+  /* A compaction: a rule across the log with the word in the middle. */
   .compaction {
     color: var(--muted); font-size: 11px; margin: 10px auto; max-width: 720px; width: 100%;
-    border-top: 1px dashed var(--muted); padding-top: 6px; text-align: center;
   }
-  .compaction summary { cursor: pointer; list-style: none; }
+  .compaction summary {
+    display: flex; align-items: center; gap: 10px; list-style: none; cursor: pointer;
+  }
+  .compaction.pending summary { cursor: default; }
   .compaction summary::-webkit-details-marker { display: none; }
+  .compaction summary::before, .compaction summary::after {
+    content: ""; flex: 1; border-top: 1px solid var(--muted); opacity: 0.5;
+  }
   .compaction .sum-body {
     text-align: left; white-space: pre-wrap; font-size: 12px; color: var(--fg);
     margin-top: 6px; max-height: 40vh; overflow: auto;
@@ -415,6 +420,9 @@
   // Compaction summaries for the open conversation (rendered as
   // dividers in the log at the moment each happened).
   let summaries = [];
+  // True while a compaction is running (between the `compacting` and
+  // `summary`/`compaction_failed` events).
+  let compacting = false;
   // True while this tab is consuming a live send stream. Gates the
   // visibility-regain resync: a live stream repaints on its own, and
   // rebuilding the log under it would orphan the streaming element.
@@ -580,9 +588,9 @@
   function compactionEl(s) {
     const d = document.createElement("details");
     d.className = "compaction";
-    const when = s.createdAt ? new Date(s.createdAt).toLocaleString() : "";
     const sum = document.createElement("summary");
-    sum.textContent = `🗜 earlier messages summarized — 1–${s.covered} now reach the model as a summary · ${when} · show`;
+    sum.textContent = "compacted";
+    if (s.createdAt) sum.title = `${new Date(s.createdAt).toLocaleString()} · messages 1–${s.covered} summarized`;
     d.appendChild(sum);
     const body = document.createElement("div");
     body.className = "sum-body";
@@ -590,6 +598,16 @@
     d.appendChild(body);
     return d;
   }
+
+  function compactingEl() {
+    const d = document.createElement("div");
+    d.className = "compaction pending";
+    const sum = document.createElement("summary");
+    sum.textContent = "compacting";
+    d.appendChild(sum);
+    return d;
+  }
+
 
   // (Re)place every compaction divider at the moment it happened: before
   // the first loaded row created after it. A row without a timestamp
@@ -606,6 +624,10 @@
       } else if (rows.length) {
         log.appendChild(compactionEl(s));
       }
+    }
+    if (compacting) {
+      const streaming = rows.find((r) => !r.dataset.created);
+      log.insertBefore(compactingEl(), streaming || null);
     }
   }
 
@@ -851,7 +873,16 @@
     evtSource.addEventListener("summary", (e) => {
       let s;
       try { s = JSON.parse(e.data); } catch { return; }
+      compacting = false;
       summaries.push(s);
+      placeSummaries();
+    });
+    evtSource.addEventListener("compacting", () => {
+      compacting = true;
+      placeSummaries();
+    });
+    evtSource.addEventListener("compaction_failed", () => {
+      compacting = false;
       placeSummaries();
     });
     // The server pushes the full tool set whenever a cap is offered
