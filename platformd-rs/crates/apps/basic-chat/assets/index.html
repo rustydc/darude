@@ -668,6 +668,9 @@
     if (c.start > 0) log.appendChild(olderNotice());
     c.messages.forEach((m, i) => log.appendChild(renderRow(m, c.start + i, stepsByMsg)));
     summaries = c.summaries || [];
+    // The server's word, not the last event seen: a `summary` lost to a
+    // dropped event stream must not leave "compacting" up for good.
+    compacting = !!c.compacting;
     if (c.inFlight && !sending) {
       const el = inflightRow();
       for (const ev of c.inFlight) applyProgress(el, ev);
