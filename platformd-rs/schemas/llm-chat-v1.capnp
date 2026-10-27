@@ -85,11 +85,33 @@ interface LlmChatV1 {
   # content-block shape: image/* becomes a vision block, application/pdf
   # a document block (OpenAI input_image/input_file), anything else is
   # degraded to an in-band note.
+  #
+  # Tool history rides as its own parts, so a caller replaying earlier
+  # turns hands the model the calls it really made rather than a text
+  # transcript of them: `toolCall` parts on an assistant message (the
+  # calls that turn emitted, alongside any text it said first), and
+  # `toolResult` parts on a `tool` message (one per call, answering it
+  # by id). agent/agentStream render them as the vendor's native
+  # tool-call blocks; chat(), which carries no tools, degrades them to
+  # labeled text.
   struct Part {
     union {
-      text @0 :Text;
-      blob @1 :Blob;
+      text       @0 :Text;
+      blob       @1 :Blob;
+      toolCall   @2 :ToolCall;
+      toolResult @3 :ToolResult;
     }
+  }
+
+  struct ToolCall {
+    id       @0 :Text;  # unique within the request; results answer it
+    name     @1 :Text;  # the tool name the model called
+    argsJson @2 :Text;  # the JSON arguments, verbatim
+  }
+
+  struct ToolResult {
+    callId  @0 :Text;   # the ToolCall.id this answers
+    content @1 :Text;   # what the tool returned (or its error), as text
   }
 
   struct Message {
@@ -101,6 +123,9 @@ interface LlmChatV1 {
     system    @0;
     user      @1;
     assistant @2;
+    # Tool results (toolResult parts) answering the preceding
+    # assistant message's toolCall parts.
+    tool      @3;
   }
 
   struct Request {

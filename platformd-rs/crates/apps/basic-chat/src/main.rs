@@ -155,6 +155,14 @@ struct Message {
     /// user/system messages and legacy rows. Display-only.
     #[serde(rename = "durationMs", default)]
     duration_ms: u64,
+    /// Context only, never stored: an earlier turn's tool calls,
+    /// replayed from its recorded steps as an assistant message ahead
+    /// of its reply…
+    #[serde(skip)]
+    tool_calls: Vec<agent_core::ToolCall>,
+    /// …and their results, on the `tool` message that follows it.
+    #[serde(skip)]
+    tool_results: Vec<agent_core::ToolResult>,
 }
 
 impl Message {
@@ -184,6 +192,8 @@ impl Message {
             model: String::new(),
             created_at: now_millis() as u64,
             duration_ms: 0,
+            tool_calls: Vec::new(),
+            tool_results: Vec::new(),
         }
     }
 }
@@ -1538,7 +1548,10 @@ impl AppCtx {
                     .enumerate()
                     .map(|(i, m)| {
                         let log = if m.role == "assistant" {
-                            est_tokens(&turn_tool_log(&steps, (covered + i) as i64, false))
+                            turn_replay(&steps, (covered + i) as i64)
+                                .iter()
+                                .map(est_msg_tokens)
+                                .sum()
                         } else {
                             0
                         };
@@ -1620,27 +1633,31 @@ impl AppCtx {
         }
         // Bake the author prefix into the content the model sees; the
         // stored transcript (and the `author` field) stay untouched.
-        out.extend(tail.iter().enumerate().map(|(i, m)| Message {
-            role: m.role.clone(),
-            content: {
-                let mut c = wire_content(m);
-                if m.role == "assistant" && tail_start + i >= log_from {
-                    let cut_short = c.contains(agent_core::STEP_LIMIT_NOTE);
-                    c.push_str(&turn_tool_log(&steps, (tail_start + i) as i64, cut_short));
-                }
-                c
-            },
-            attachments: {
-                let mut a = m.attachments.clone();
-                a.extend(tail_blobs.remove(&(tail_start + i)).unwrap_or_default());
-                a
-            },
-            author: m.author.clone(),
-            author_id: m.author_id.clone(),
-            model: m.model.clone(),
-            created_at: m.created_at,
-            duration_ms: m.duration_ms,
-        }));
+        // Each earlier reply is preceded by the tool calls its turn made
+        // and their results, replayed from its steps as native tool
+        // history.
+        for (i, m) in tail.iter().enumerate() {
+            let at = tail_start + i;
+            if m.role == "assistant" && at >= log_from {
+                out.extend(turn_replay(&steps, at as i64));
+            }
+            out.push(Message {
+                role: m.role.clone(),
+                content: wire_content(m),
+                attachments: {
+                    let mut a = m.attachments.clone();
+                    a.extend(tail_blobs.remove(&at).unwrap_or_default());
+                    a
+                },
+                author: m.author.clone(),
+                author_id: m.author_id.clone(),
+                model: m.model.clone(),
+                created_at: m.created_at,
+                duration_ms: m.duration_ms,
+                tool_calls: Vec::new(),
+                tool_results: Vec::new(),
+            });
+        }
         out
     }
 
@@ -1783,7 +1800,16 @@ fn context_snapshot(
                 .iter()
                 .map(|a| serde_json::json!({ "fileName": a.file_name, "mimeType": a.mime_type }))
                 .collect();
-            serde_json::json!({ "role": m.role, "content": m.content, "attachments": atts })
+            // Replayed tool history shows as text here (the model gets
+            // it as native tool calls and results).
+            let mut content = m.content.clone();
+            for c in &m.tool_calls {
+                content.push_str(&format!("\n→ {}({}) [{}]", c.name, c.args_json, c.id));
+            }
+            for r in &m.tool_results {
+                content.push_str(&format!("\n[{}] {}", r.call_id, r.content));
+            }
+            serde_json::json!({ "role": m.role, "content": content.trim_start(), "attachments": atts })
         })
         .collect();
     let tools = {
@@ -2533,7 +2559,10 @@ fn est_tokens(s: &str) -> usize {
 /// A message's estimated tokens: its text plus a flat per-attachment
 /// charge (a vision block costs on the order of a thousand tokens).
 fn est_msg_tokens(m: &Message) -> usize {
-    est_tokens(&m.content) + m.attachments.len() * 1500
+    est_tokens(&m.content)
+        + m.attachments.len() * 1500
+        + m.tool_calls.iter().map(|c| est_tokens(&c.name) + est_tokens(&c.args_json)).sum::<usize>()
+        + m.tool_results.iter().map(|r| est_tokens(&r.content)).sum::<usize>()
 }
 
 /// A system message (no author).
@@ -2585,7 +2614,14 @@ fn write_wire_messages(
     messages: &[Message],
 ) {
     for (i, m) in messages.iter().enumerate() {
-        agent_core::write_message(list.reborrow().get(i as u32), role_for(m), &wire_parts(m));
+        let msg = agent_core::ChatMessage {
+            role: m.role.clone(),
+            // A replayed `tool` message is its results alone.
+            parts: if m.role == "tool" { Vec::new() } else { wire_parts(m) },
+            tool_calls: m.tool_calls.clone(),
+            tool_results: m.tool_results.clone(),
+        };
+        agent_core::write_chat_message(list.reborrow().get(i as u32), &msg);
     }
 }
 
@@ -2641,41 +2677,67 @@ fn seed_prior_attachments(messages: &mut [Message]) -> Vec<(String, Attachment)>
 /// Upper bound on a user's maxSteps setting.
 const MAX_STEPS_CEILING: u32 = 200;
 
-/// The tool work behind an earlier reply, as text on that reply (model
-/// context only; the stored message is untouched). The wire Message has
-/// no tool-call turns, and without this the model sees only past final
-/// texts — so it re-runs searches and fetches it already did, and a turn
-/// that ran out of steps leaves the next one starting over. Calls and
-/// results replay verbatim (each already fit the context once); they
-/// stay until compaction folds the turn into the summary, and the
-/// compaction budget counts them.
-fn turn_tool_log(steps: &[store::StepRow], message_idx: i64, cut_short: bool) -> String {
-    let mut out = String::new();
-    for c in steps.iter().filter(|s| s.message_idx == message_idx && s.kind == "toolResult") {
-        // agent-core keeps oversized results out of the context; apply the
-        // same bound here, so a step recorded before that cap (or by an
-        // older provider) can't replay megabytes into every later turn.
-        let content = if c.content.len() > agent_core::MAX_INLINE_RESULT_BYTES {
-            format!(
-                "{}… [truncated in replay: {} bytes]",
-                agent_core::clip_to(&c.content, 4 * 1024),
-                c.content.len()
-            )
-        } else {
-            c.content.clone()
-        };
-        out.push_str(&format!("\n- {}({}) → {}", c.tool_name, c.tool_args, content));
-    }
-    if out.is_empty() {
-        return out;
-    }
-    let head = if cut_short {
-        "\n\n[Tool calls made in this turn — it stopped at the step limit; continue \
-         from these results and don't repeat calls that succeeded:]"
-    } else {
-        "\n\n[Tool calls made in this turn:]"
+/// One earlier turn's tool work as native history: for each model step
+/// that called tools, an assistant message carrying those calls (and
+/// whatever it said first), then a `tool` message with their results.
+/// Goes in ahead of the turn's reply, in the order it happened. Results
+/// are bounded the way agent-core bounds live ones, so a step recorded
+/// before that cap (or by an older provider) can't replay megabytes
+/// into every later turn. Without this the model sees only past final
+/// texts, so it re-runs searches it already did and a turn cut off at
+/// the step limit starts over. Replays stay until compaction folds the
+/// turn into the summary; the compaction budget counts them.
+fn turn_replay(steps: &[store::StepRow], message_idx: i64) -> Vec<Message> {
+    let mut out = Vec::new();
+    let mut said = String::new();
+    let mut calls = Vec::new();
+    let mut results = Vec::new();
+    let mut n = 0;
+    let flush = |out: &mut Vec<Message>,
+                 said: &mut String,
+                 calls: &mut Vec<agent_core::ToolCall>,
+                 results: &mut Vec<agent_core::ToolResult>| {
+        if calls.is_empty() {
+            said.clear();
+            return;
+        }
+        let mut a = Message::text("assistant", std::mem::take(said), "", "");
+        a.tool_calls = std::mem::take(calls);
+        let mut t = Message::text("tool", "", "", "");
+        t.tool_results = std::mem::take(results);
+        out.push(a);
+        out.push(t);
     };
-    format!("{head}{out}")
+    for s in steps.iter().filter(|s| s.message_idx == message_idx) {
+        match s.kind.as_str() {
+            "modelTurn" => {
+                flush(&mut out, &mut said, &mut calls, &mut results);
+                said = s.content.clone();
+            }
+            "toolResult" => {
+                let id = format!("t{message_idx}_{n}");
+                n += 1;
+                let content = if s.content.len() > agent_core::MAX_INLINE_RESULT_BYTES {
+                    format!(
+                        "{}… [truncated in replay: {} bytes]",
+                        agent_core::clip_to(&s.content, 4 * 1024),
+                        s.content.len()
+                    )
+                } else {
+                    s.content.clone()
+                };
+                calls.push(agent_core::ToolCall {
+                    id: id.clone(),
+                    name: s.tool_name.clone(),
+                    args_json: s.tool_args.clone(),
+                });
+                results.push(agent_core::ToolResult { call_id: id, content });
+            }
+            _ => {}
+        }
+    }
+    flush(&mut out, &mut said, &mut calls, &mut results);
+    out
 }
 
 fn tool_blobs_by_turn(
@@ -3172,14 +3234,6 @@ fn start_streaming_send(
         .header("x-accel-buffering", "no")
         .body(body)
         .unwrap()
-}
-
-fn role_for(m: &Message) -> llm_chat_v1::Role {
-    match m.role.as_str() {
-        "system" => llm_chat_v1::Role::System,
-        "assistant" => llm_chat_v1::Role::Assistant,
-        _ => llm_chat_v1::Role::User,
-    }
 }
 
 async fn llm_for(
@@ -3790,6 +3844,8 @@ async fn handle(
                     model: String::new(),
                     created_at: now_millis() as u64,
                     duration_ms: 0,
+                    tool_calls: Vec::new(),
+                    tool_results: Vec::new(),
                 };
                 let umi = ctx.push_message(idx, user_msg.clone());
                 ctx.broadcast_message(id, &client_id, &user_msg, umi);
@@ -4236,35 +4292,49 @@ mod tests {
     }
 
     #[test]
-    fn earlier_turns_replay_their_tool_calls() {
-        let mut fetch = tool_step(3, vec![]);
-        fetch.tool_name = "fetch_fetch".into();
-        fetch.tool_args = r#"{"req": {"url": "https://moribyan.com/"}}"#.into();
-        fetch.content = r#"{"status": 200, "body": "…"}"#.into();
-        let mut turn = tool_step(3, vec![]);
-        turn.kind = "modelTurn".into();
-        let steps = vec![tool_step(1, vec![]), turn, fetch];
-
-        let log = turn_tool_log(&steps, 3, false);
-        assert!(log.starts_with("\n\n[Tool calls made in this turn:]"), "{log}");
-        assert!(
-            log.contains(
-                r#"- fetch_fetch({"req": {"url": "https://moribyan.com/"}}) → {"status": 200"#
-            ),
-            "{log}"
-        );
-        assert_eq!(log.matches("\n- ").count(), 1, "only turn 3's tool results: {log}");
-        assert!(turn_tool_log(&steps, 5, false).is_empty());
+    fn earlier_turns_replay_their_tool_calls_natively() {
+        let step = |kind: &str, name: &str, args: &str, content: &str| {
+            let mut s = tool_step(3, vec![]);
+            s.kind = kind.into();
+            s.tool_name = name.into();
+            s.tool_args = args.into();
+            s.content = content.into();
+            s
+        };
+        let steps = vec![
+            tool_step(1, vec![]), // another turn's
+            step("modelTurn", "", "", "Let me look."),
+            step("toolResult", "fetch_fetch", r#"{"url":"https://a/"}"#, r#"{"status":200}"#),
+            step("toolResult", "fetch_fetch", r#"{"url":"https://b/"}"#, r#"{"status":404}"#),
+            step("modelTurn", "", "", ""),
+            step("toolResult", "ha_getState", r#"{"entityId":"x"}"#, "on"),
+            step("modelTurn", "", "", "The final answer."), // the reply itself
+        ];
+        let r = turn_replay(&steps, 3);
+        let roles: Vec<&str> = r.iter().map(|m| m.role.as_str()).collect();
+        assert_eq!(roles, ["assistant", "tool", "assistant", "tool"]);
+        // What the model said before calling rides with its calls.
+        assert_eq!(r[0].content, "Let me look.");
+        let ids: Vec<&str> = r[0].tool_calls.iter().map(|c| c.id.as_str()).collect();
+        assert_eq!(ids, ["t3_0", "t3_1"]);
+        assert_eq!(r[0].tool_calls[1].args_json, r#"{"url":"https://b/"}"#);
+        // Each result answers its call by id.
+        let answered: Vec<(&str, &str)> =
+            r[1].tool_results.iter().map(|t| (t.call_id.as_str(), t.content.as_str())).collect();
+        assert_eq!(answered, [("t3_0", r#"{"status":200}"#), ("t3_1", r#"{"status":404}"#)]);
+        assert_eq!(r[2].tool_calls[0].id, "t3_2");
+        assert_eq!(r[2].tool_calls[0].name, "ha_getState");
+        assert_eq!(r[3].tool_results[0].call_id, "t3_2");
+        // A turn without tool work replays nothing.
+        assert!(turn_replay(&steps, 5).is_empty());
         // A pathological result recorded before the inline cap replays
         // clipped, not whole.
         let mut huge = tool_step(7, vec![]);
         huge.content = "x".repeat(agent_core::MAX_INLINE_RESULT_BYTES * 30);
-        let log = turn_tool_log(&[huge], 7, false);
-        assert!(log.len() < 8 * 1024, "{}", log.len());
-        assert!(log.contains("[truncated in replay:"));
-        // A turn cut off at the step limit says so, so the next picks up.
-        assert!(turn_tool_log(&steps, 3, true).contains("don't repeat calls that succeeded"));
-        assert!("[hit the step limit (40) before finishing".contains(agent_core::STEP_LIMIT_NOTE));
+        let r = turn_replay(&[huge], 7);
+        let c = &r[1].tool_results[0].content;
+        assert!(c.len() < 8 * 1024, "{}", c.len());
+        assert!(c.contains("[truncated in replay:"));
     }
 
     #[test]
@@ -4569,6 +4639,8 @@ mod tests {
             model: String::new(),
             created_at: 42,
             duration_ms: 0,
+            tool_calls: Vec::new(),
+            tool_results: Vec::new(),
         };
         let v = message_api_json("c1", 7, &m);
         let atts = v["attachments"].as_array().unwrap();

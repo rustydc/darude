@@ -57,11 +57,7 @@ pub struct Request {
 
 impl Request {
     pub fn new(error: Error, _size_hint: Option<::capnp::MessageSize>) -> Self {
-        Self {
-            error,
-            message: ::capnp::message::Builder::new_default(),
-            cap_table: Vec::new(),
-        }
+        Self { error, message: ::capnp::message::Builder::new_default(), cap_table: Vec::new() }
     }
 }
 
@@ -101,21 +97,13 @@ pub struct Client {
 
 impl Client {
     pub fn new(error: Error, resolved: bool, brand: usize) -> Self {
-        Self {
-            inner: Rc::new(ClientInner {
-                error,
-                _resolved: resolved,
-                brand,
-            }),
-        }
+        Self { inner: Rc::new(ClientInner { error, _resolved: resolved, brand }) }
     }
 }
 
 impl ClientHook for Client {
     fn add_ref(&self) -> Box<dyn ClientHook> {
-        Box::new(Self {
-            inner: self.inner.clone(),
-        })
+        Box::new(Self { inner: self.inner.clone() })
     }
     fn new_call(
         &self,

@@ -77,12 +77,7 @@ where
     Out: 'static,
 {
     pub fn new() -> Self {
-        Self {
-            inner: Rc::new(RefCell::new(Inner {
-                next_id: 0,
-                map: BTreeMap::new(),
-            })),
-        }
+        Self { inner: Rc::new(RefCell::new(Inner { next_id: 0, map: BTreeMap::new() })) }
     }
 
     /// Pushes `value` to the queue, returning a promise that resolves after
@@ -90,53 +85,35 @@ where
     /// is dropped, then `value` is removed from the queue.
     pub fn push(&mut self, value: In) -> Promise<Out, Error> {
         let weak_inner = Rc::downgrade(&self.inner);
-        let Inner {
-            ref mut next_id,
-            ref mut map,
-            ..
-        } = *self.inner.borrow_mut();
+        let Inner { ref mut next_id, ref mut map, .. } = *self.inner.borrow_mut();
         let (tx, rx) = oneshot::channel();
         map.insert(*next_id, (value, tx));
 
-        let remover = Remover {
-            id: *next_id,
-            inner: weak_inner,
-        };
+        let remover = Remover { id: *next_id, inner: weak_inner };
 
         *next_id += 1;
 
-        Promise::from_future(
-            rx.map_err(|_| Error::failed("SenderQueue canceled".into()))
-                .map(move |out| {
-                    drop(remover);
-                    out
-                }),
-        )
+        Promise::from_future(rx.map_err(|_| Error::failed("SenderQueue canceled".into())).map(
+            move |out| {
+                drop(remover);
+                out
+            },
+        ))
     }
 
     /// Pushes `values` to the queue.
     pub fn push_detach(&mut self, value: In) {
-        let Inner {
-            ref mut next_id,
-            ref mut map,
-            ..
-        } = *self.inner.borrow_mut();
+        let Inner { ref mut next_id, ref mut map, .. } = *self.inner.borrow_mut();
         let (tx, _rx) = oneshot::channel();
         map.insert(*next_id, (value, tx));
         *next_id += 1;
     }
 
     pub fn drain(&mut self) -> Drain<In, Out> {
-        let Inner {
-            ref mut next_id,
-            ref mut map,
-            ..
-        } = *self.inner.borrow_mut();
+        let Inner { ref mut next_id, ref mut map, .. } = *self.inner.borrow_mut();
         *next_id = 0;
         let map = ::std::mem::take(map);
-        Drain {
-            iter: map.into_iter(),
-        }
+        Drain { iter: map.into_iter() }
     }
 }
 

@@ -76,7 +76,7 @@ impl llm_chat_v1::Server for OpenAIProvider {
         let req = pry!(pry!(params.get()).get_req());
         let mut messages: Vec<agent_core::ChatMessage> = Vec::new();
         for m in pry!(req.get_messages()).iter() {
-            messages.push(pry!(agent_core::read_message(m)));
+            messages.push(pry!(agent_core::read_message_flat(m)));
         }
         let model_in = pry!(pry!(req.get_model()).to_str()).to_string();
         let model = if !model_in.is_empty() {
