@@ -275,7 +275,7 @@ export function ConsoleTab() {
     const out = [];
     for (const iface of d.interfaces || []) {
       for (const m of iface.methods || []) {
-        out.push({ interface: iface.interface, name: m.name, params: m.params, doc: m.doc });
+        out.push({ interface: iface.interface, name: m.name, params: m.params, doc: m.doc, signature: m.signature });
       }
     }
     return out;
@@ -391,6 +391,9 @@ export function ConsoleTab() {
       <select value=${String(methodIdx)} onChange=${(e) => setMethodIdx(parseInt(e.target.value, 10))}>
         ${methods.map((m, idx) => html`<option key=${idx} value=${String(idx)}>${m.interface} · ${m.name}</option>`)}
       </select>
+      ${method && method.signature
+        ? html`<div class="status"><code>${method.signature}</code></div>`
+        : ""}
       ${method && method.doc
         ? html`<div class="status" style="white-space:normal;max-width:640px;" title=${method.doc}>${firstPara(method.doc)}</div>`
         : null}

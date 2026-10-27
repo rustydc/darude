@@ -10,6 +10,9 @@
 // `sessions` module for the helpers that wrap that flow and the
 // `introspect` module for the OpaqueCap receive-side dispatcher.
 
+/// The calling convention all caller-facing surfaces share (agent tools,
+/// the console, script engines): a single-struct param/result is flattened.
+pub mod call_shape;
 /// Introspectable-cap dispatch: load an interface's schema at runtime
 /// and call its methods dynamically. Built on the vendored capnp's
 /// `schema_loader`; this is the receiver side of the OpaqueCap protocol.

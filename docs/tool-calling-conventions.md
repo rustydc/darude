@@ -57,8 +57,11 @@ interface WebFetchV1 {
    as `U`'s inner fields — the ubiquitous `(req :…)/(resp :…)` wrapper is
    peeled off so callers stay idiomatic. So `fetch` takes `url` / `maxBytes`
    (not a nested `req`), and returns `status` / `body` / …. Multi-field
-   params/results map field-for-field. (`single_struct_field` /
-   `unwrap_result`, implemented identically in code-exec and grist-bridge.)
+   params/results map field-for-field. One implementation,
+   `darude_runtime::call_shape`, used by every surface — agent tools, the
+   shell console, code-exec's Monty, Node-RED and Grist — so they can't
+   drift. Tool descriptions and the console show the resulting signature
+   (`call_shape::signature`), e.g. `fetch(url: str, maxBytes: int) -> …`.
 2. **Schema-directed JSON.** Where args arrive as JSON (every surface except
    the typed capnp call itself), they're coerced against the method's param
    schema — int vs uint vs float, nested structs, enums by name or ordinal —

@@ -25,6 +25,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, bail, Result};
 use capnp::private::capability::ClientHook;
 use darude_broker::{Broker, CapabilityRow, Db};
+use darude_runtime::call_shape;
 use darude_runtime::introspect::{dynamic_call, CapRef, SchemaCache, Value};
 use darude_runtime::json_value::{json_to_value, value_to_json};
 use darude_runtime::tool_schema;
@@ -206,10 +207,17 @@ pub fn list_methods(provided_interfaces: &[String]) -> Result<Json> {
             // build): the method's own comment plus per-param
             // descriptions inside the lowered JSON schema. The console
             // UI renders both.
+            // The shared calling convention (call_shape): a human fills
+            // the same flat fields an agent or script passes — a
+            // `m (req :T)` method's form is T's fields, no `req` wrapper.
             methods.push(json!({
                 "name": m.name,
                 "doc": m.doc,
-                "params": tool_schema::lower_struct(param_schema, Some(&cache))?,
+                "signature": call_shape::signature(m, &cache),
+                "params": tool_schema::lower_struct(
+                    call_shape::visible_params(param_schema),
+                    Some(&cache),
+                )?,
             }));
         }
         interfaces.push(json!({
@@ -403,14 +411,20 @@ pub async fn invoke_method(
         Ok(darude_runtime::introspect::CapRef::new(hook, id))
     };
     let mut resolver_opt: Option<darude_runtime::json_value::CapResolver> = Some(&mut resolver);
-    let args = darude_runtime::json_value::json_to_value_with(
-        params_json,
+    call_shape::check_arg_names(method, &cache, params_json).map_err(|e| anyhow!(e))?;
+    let args = call_shape::wrap_args(
         param_schema,
-        &mut resolver_opt,
-    )?;
+        darude_runtime::json_value::json_to_value_with(
+            params_json,
+            call_shape::visible_params(param_schema),
+            &mut resolver_opt,
+        )?,
+    );
 
-    let result =
-        dynamic_call(&*target_hook, iface_id, method, param_schema, result_schema, &args).await?;
+    let result = call_shape::unwrap_result(
+        result_schema,
+        dynamic_call(&*target_hook, iface_id, method, param_schema, result_schema, &args).await?,
+    );
     // Stash any returned caps and surface them as re-usable refs — carry
     // this call's schema so a follow-up call can target them (a returned
     // cap's interface, e.g. workspace.v1 `Process`, is defined in the
@@ -481,7 +495,11 @@ pub fn schedule_invoke(
     let param_schema = cache
         .struct_schema(method.param_type_id)
         .ok_or_else(|| anyhow!("param schema for `{method_name}` not loaded"))?;
-    let args = json_to_value(params_json, param_schema)?;
+    call_shape::check_arg_names(method, &cache, params_json).map_err(|e| anyhow!(e))?;
+    let args = call_shape::wrap_args(
+        param_schema,
+        json_to_value(params_json, call_shape::visible_params(param_schema))?,
+    );
     if value_contains_cap(&args) {
         bail!(
             "scheduled params must be data-only; a live capability can't be \
@@ -560,9 +578,17 @@ mod tests {
         assert_eq!(ifaces[0]["interface"], "web.fetch.v1");
         let methods = ifaces[0]["methods"].as_array().unwrap();
         let fetch = methods.iter().find(|m| m["name"] == "fetch").expect("fetch method");
-        // The param schema is a JSON-Schema object with a `req` property.
+        // The param schema is the flat shared call shape: fetch(req :
+        // FetchRequest)'s form is FetchRequest's fields, and the signature
+        // says so.
         assert_eq!(fetch["params"]["type"], "object");
-        assert!(fetch["params"]["properties"].get("req").is_some());
+        assert!(fetch["params"]["properties"].get("req").is_none());
+        assert!(fetch["params"]["properties"].get("url").is_some(), "{}", fetch["params"]);
+        assert!(
+            fetch["signature"].as_str().is_some_and(|s| s.starts_with("fetch(url: str")),
+            "{}",
+            fetch["signature"]
+        );
         // Docs from the schema bytes reach the payload: fetch's method
         // doc, and llm.chat.v1's interface doc + agent()'s method doc.
         assert!(

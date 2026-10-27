@@ -38,7 +38,6 @@
 // Pythonic. Multi-field params/results map field-for-field.
 
 use anyhow::Result;
-use capnp::introspect::TypeVariant;
 use capnp::private::capability::ClientHook;
 use capnp::schema::StructSchema;
 use darude_runtime::introspect::{self, InterfaceInfo, SchemaCache, Value};
@@ -937,33 +936,8 @@ fn collect_struct<T: monty::ResourceTracker>(
     Ok(Value::Struct(out))
 }
 
-/// If `schema` is a struct with exactly one field that is itself a
-/// struct, returns (field name, inner struct schema). Public because
-/// the single-struct unwrap is a cross-surface *convention*
-/// (docs/tool-calling-conventions.md) — hosts presenting a method's
-/// parameters (capscript's editor autocomplete) need the same view of
-/// them the dispatch path uses.
-pub fn single_struct_field(schema: StructSchema) -> Option<(String, StructSchema)> {
-    let fields = schema.get_fields().ok()?;
-    if fields.len() != 1 {
-        return None;
-    }
-    let f = fields.get(0);
-    if let TypeVariant::Struct(inner) = f.get_type().which() {
-        Some((field_name(f).ok()?, inner.into()))
-    } else {
-        None
-    }
-}
-
-/// Unwraps a single-struct-field result (`-> (resp :T)`) to its inner
-/// struct, so scripts read result fields directly.
-fn unwrap_result(result_schema: StructSchema, value: Value) -> Value {
-    match single_struct_field(result_schema) {
-        Some((field, _)) => value.get(&field).cloned().unwrap_or(Value::Null),
-        None => value,
-    }
-}
+pub use darude_runtime::call_shape::single_struct_field;
+use darude_runtime::call_shape::unwrap_result;
 
 fn field_name(f: capnp::schema::Field) -> Result<String, String> {
     Ok(f.get_proto()
