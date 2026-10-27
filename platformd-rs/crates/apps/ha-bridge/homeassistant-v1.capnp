@@ -357,6 +357,54 @@ interface HomeassistantV1 {
   removeDevices @36 (deviceIds :List(Text), configEntryId :Text, includeWithEntities :Bool)
     -> (removed :List(Text), failed :List(DeviceRemoveFailure));
 
+  # --- HACS (the Home Assistant Community Store) ---
+  #
+  # Custom integrations, dashboard cards, themes and scripts installed
+  # from GitHub through HACS, which must itself be installed in HA.
+  # Categories: "integration", "plugin" (dashboard cards/resources),
+  # "theme", "python_script", "appdaemon", "template". Repositories are
+  # named by HACS's `id`, from hacsList. Listing is read-gated; anything
+  # that changes what's installed needs `admin`.
+
+  # Search HACS's store (thousands of repositories — filter): one
+  # category ("" = all), installed ones only, and/or a case-insensitive
+  # `query` over name, owner/repo, domain and description. Installed
+  # first, then most-starred; `limit` 0 = 50, at most 500. `total`
+  # counts every match. An installed repo with `pendingUpgrade` has a
+  # newer `availableVersion`.
+  hacsList @37 (category :Text, installedOnly :Bool, query :Text, limit :UInt32)
+    -> (repositories :List(HacsRepository), total :UInt32);
+
+  # One repository and its GitHub releases, newest first (empty for
+  # one that ships from a branch). `refresh` makes HACS re-check GitHub
+  # first — for "is there an update?". Read-gated.
+  hacsRepository @38 (repositoryId :Text, refresh :Bool)
+    -> (repository :HacsRepository, releases :List(HacsRelease));
+
+  # Install a repository, or move an installed one to another version
+  # (upgrade, downgrade, pin). `version` is a release tag from
+  # hacsRepository, or "" for the latest HACS offers. Refused when HACS
+  # says the running HA can't take it. `note` says what's left before it
+  # takes effect — an integration needs `restartRequired` (a Home
+  # Assistant restart); a card needs a browser reload. Needs `admin`.
+  hacsInstall @39 (repositoryId :Text, version :Text)
+    -> (repository :HacsRepository, restartRequired :Bool, note :Text);
+
+  # Uninstall a repository: HACS deletes its files (it stays listed, so
+  # hacsInstall can bring it back). An integration's config entries stay
+  # behind and fail to load until deleted. Needs `admin`.
+  hacsUninstall @40 (repositoryId :Text)
+    -> (repository :HacsRepository, restartRequired :Bool, note :Text);
+
+  # Add a custom repository — a GitHub repo outside HACS's default
+  # store — as `category`. `url` is its GitHub URL or "owner/repo".
+  # Only lists it; follow with hacsInstall. Needs `admin`.
+  hacsAddRepository @41 (url :Text, category :Text) -> (repository :HacsRepository);
+
+  # Drop a custom repository from HACS's list (uninstall it first).
+  # Default-store repositories can't be dropped. Needs `admin`.
+  hacsRemoveRepository @42 (repositoryId :Text) -> ();
+
   # One dashboard, held as a capability. All config reads return a
   # `hash` — sha256 of the canonical stored JSON — and every mutation
   # takes an `expectedHash`: the bridge re-reads the live config
@@ -543,6 +591,39 @@ interface HomeassistantV1 {
     # Whether startOptionsFlow applies.
     supportsOptions @6 :Bool;
     source @7 :Text;
+  }
+
+  struct HacsRepository {
+    # HACS's id for it — what the other hacs* methods take.
+    id @0 :Text;
+    fullName @1 :Text;          # "owner/repo" on GitHub
+    name @2 :Text;
+    category @3 :Text;
+    description @4 :Text;
+    installed @5 :Bool;
+    installedVersion @6 :Text;
+    availableVersion @7 :Text;
+    # Installed and `availableVersion` is newer.
+    pendingUpgrade @8 :Bool;
+    # False when HACS won't install it here (e.g. too old an HA — see
+    # minHomeAssistant).
+    canDownload @9 :Bool;
+    # Added with hacsAddRepository rather than from the default store.
+    custom @10 :Bool;
+    # An integration's HA domain ("yoto"), for listIntegrations.
+    domain @11 :Text;
+    stars @12 :UInt32;
+    # HACS's status: "installed", "pending-upgrade", "new", "default"…
+    status @13 :Text;
+    minHomeAssistant @14 :Text;
+    lastUpdated @15 :Text;
+  }
+
+  struct HacsRelease {
+    tag @0 :Text;               # what hacsInstall's `version` takes
+    name @1 :Text;
+    publishedAt @2 :Text;
+    prerelease @3 :Bool;
   }
 
   struct DeviceRemoveFailure {

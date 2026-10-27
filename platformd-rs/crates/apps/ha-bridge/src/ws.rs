@@ -208,13 +208,24 @@ impl WsClient {
     /// Send one command (`payload` sans id) and return its result.
     /// `what` labels errors ("lovelace/config kitchen").
     pub async fn command(&self, what: &str, payload: Value) -> Result<Value, capnp::Error> {
+        self.command_within(what, payload, COMMAND_TIMEOUT).await
+    }
+
+    /// `command` for one that legitimately runs long (a HACS download
+    /// fetching from GitHub): waits up to `timeout` for the answer.
+    pub async fn command_within(
+        &self,
+        what: &str,
+        payload: Value,
+        timeout: Duration,
+    ) -> Result<Value, capnp::Error> {
         let mut last = String::new();
         for _attempt in 0..2 {
             let (tx, rx) = oneshot::channel();
             if self.cmd_tx.send(Cmd { payload: payload.clone(), reply: tx }).is_err() {
                 return Err(capnp::Error::failed("homeassistant.v1: websocket driver gone".into()));
             }
-            match tokio::time::timeout(COMMAND_TIMEOUT, rx).await {
+            match tokio::time::timeout(timeout, rx).await {
                 Err(_) => {
                     // The connection may be wedged — poison it so the
                     // next command starts fresh.
