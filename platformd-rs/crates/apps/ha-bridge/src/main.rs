@@ -1037,6 +1037,43 @@ impl homeassistant_v1::Server for HaBridge {
         })
     }
 
+    fn remove_entities(
+        &mut self,
+        params: homeassistant_v1::RemoveEntitiesParams,
+        mut results: homeassistant_v1::RemoveEntitiesResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let (ids, include_enabled) = pry!((|| {
+            let p = params.get()?;
+            let mut ids = Vec::new();
+            for id in p.get_entity_ids()?.iter() {
+                ids.push(id?.to_str()?.to_string());
+            }
+            Ok::<_, capnp::Error>((ids, p.get_include_enabled()))
+        })());
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let (removed, failed) = admin::remove_entities(&ws, &ids, include_enabled).await?;
+            tracing::info!(
+                removed = removed.len(),
+                failed = failed.len(),
+                "homeassistant: removeEntities"
+            );
+            let mut r = results.get();
+            let mut out = r.reborrow().init_removed(removed.len() as u32);
+            for (i, id) in removed.iter().enumerate() {
+                out.set(i as u32, id);
+            }
+            let mut out = r.init_failed(failed.len() as u32);
+            for (i, (id, why)) in failed.iter().enumerate() {
+                let mut b = out.reborrow().get(i as u32);
+                b.set_entity_id(id);
+                b.set_reason(why);
+            }
+            Ok(())
+        })
+    }
+
     fn update_device(
         &mut self,
         params: homeassistant_v1::UpdateDeviceParams,
