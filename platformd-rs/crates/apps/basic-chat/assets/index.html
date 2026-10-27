@@ -233,7 +233,7 @@
   }
   .toolcall pre {
     margin: 2px 0; white-space: pre-wrap; word-wrap: break-word;
-    max-height: 180px; overflow: auto; font: 11px/1.4 ui-monospace, monospace;
+    max-height: 320px; overflow: auto; font: 11px/1.4 ui-monospace, monospace;
   }
   @keyframes toolpulse { 50% { opacity: 0.3; } }
   /* Diagnostics blocks (the diagnostics tab): one collapsible section
@@ -779,14 +779,37 @@
     if (p && badge._preview) badge._preview.textContent = p;
   }
 
+  // A tool call's args or result, made readable: JSON is indented, and
+  // a top-level string that spans lines (code_run's script and stdout)
+  // comes out of the JSON into its own block with real line breaks
+  // rather than "\n" escapes. Non-JSON text passes through as is.
+  // Returns [[tagSuffix, text], ...].
+  function prettyToolText(text) {
+    let v;
+    try { v = JSON.parse(text); } catch { return [["", text]]; }
+    if (!v || typeof v !== "object") return [["", text]];
+    const pulled = [];
+    if (!Array.isArray(v)) {
+      for (const [k, x] of Object.entries(v)) {
+        if (typeof x === "string" && x.includes("\n")) {
+          pulled.push([`.${k}`, x.replace(/\n$/, "")]);
+          v[k] = "(below)";
+        }
+      }
+    }
+    return [["", JSON.stringify(v, null, 2)], ...pulled];
+  }
+
   function badgeSection(badge, tag, text) {
-    const t = document.createElement("span");
-    t.className = "tag";
-    t.textContent = tag;
-    badge._body.appendChild(t);
-    const pre = document.createElement("pre");
-    pre.textContent = text;
-    badge._body.appendChild(pre);
+    for (const [suffix, body] of prettyToolText(text)) {
+      const t = document.createElement("span");
+      t.className = "tag";
+      t.textContent = tag + suffix;
+      badge._body.appendChild(t);
+      const pre = document.createElement("pre");
+      pre.textContent = body;
+      badge._body.appendChild(pre);
+    }
   }
 
   // Binary payloads a tool result carried (what the model saw): shown
@@ -1121,8 +1144,10 @@
           let label, detail;
           if (s.kind === "toolResult") {
             label = `🛠 ${s.toolName || "tool"}`;
-            const args = s.toolArgs ? `args: ${s.toolArgs}\n` : "";
-            detail = `${args}result: ${s.content}`;
+            const block = (tag, text) => prettyToolText(text)
+              .map(([suffix, body]) => `${tag}${suffix}:\n${body}`).join("\n");
+            const args = s.toolArgs ? `${block("args", s.toolArgs)}\n` : "";
+            detail = `${args}${block("result", s.content)}`;
           } else {
             label = "💭 model turn";
             detail = s.content || "(tool call only)";
