@@ -1387,14 +1387,29 @@ impl Supervisor {
                         stderr = %String::from_utf8_lossy(&out.stderr).trim(),
                         "crun: stale-container reap (no-op if none existed)"
                     );
-                    // `delete --force` can't clear a state dir that lost its
-                    // config.json (a teardown killed midway): crun then
-                    // refuses both delete and run, forever. Clear it by hand.
+                    // `delete --force` can fail on a container crun was
+                    // killed tearing down (see clear_dead_crun_state); crun
+                    // then refuses `run` forever. Ask crun what it sees, and
+                    // clear the dir by hand if nothing runs there.
                     let dir = std::path::Path::new(&state_root).join(format!("grain-{}", row.id));
-                    if clear_broken_crun_state(&dir, &row.id) {
+                    let status = tokio::process::Command::new(&crun)
+                        .arg(format!("--root={state_root}"))
+                        .arg("state")
+                        .arg(format!("grain-{}", row.id))
+                        .env_clear()
+                        .env("PATH", "/usr/bin:/bin")
+                        .env("HOME", &state_root)
+                        .env("XDG_RUNTIME_DIR", &state_root)
+                        .output()
+                        .await
+                        .ok()
+                        .filter(|o| o.status.success())
+                        .and_then(|o| serde_json::from_slice::<serde_json::Value>(&o.stdout).ok())
+                        .and_then(|v| v["status"].as_str().map(String::from));
+                    if clear_dead_crun_state(&dir, status.as_deref()) {
                         tracing::warn!(
-                            instance = %row.id,
-                            "crun: removed a half-torn-down container state dir before relaunch"
+                            instance = %row.id, crun_status = ?status,
+                            "crun: removed a dead container's state dir that delete couldn't"
                         );
                     }
                 }
@@ -2089,23 +2104,26 @@ pub(super) fn tail_lines<R>(
     });
 }
 
-/// Remove a crun container state dir that `crun delete --force` can't: one
-/// missing its config.json (crun was killed mid-teardown). Left alone when
-/// config.json exists (crun's own delete handles that) or when the
-/// recorded process is still this grain's. True iff it removed the dir.
-pub(super) fn clear_broken_crun_state(dir: &std::path::Path, instance_id: &str) -> bool {
-    if !dir.is_dir() || dir.join("config.json").exists() {
+/// Remove a crun container state dir that `crun delete --force` couldn't,
+/// when nothing runs there. Two shapes seen after a container restart
+/// killed crun mid-teardown: config.json gone (crun can read no state —
+/// `crun_status` None), and a "stopped" container whose recorded pid no
+/// longer exists (delete fails opening its pidfd). Whatever crun reports as
+/// running, created or paused is left alone; with no readable state the dir
+/// goes only if its recorded pid is not a live process (crun runs in
+/// platformd's pid namespace). True iff it removed the dir.
+pub(super) fn clear_dead_crun_state(dir: &std::path::Path, crun_status: Option<&str>) -> bool {
+    if !dir.is_dir() {
         return false;
     }
-    let pid = std::fs::read_to_string(dir.join("status"))
-        .ok()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-        .and_then(|v| v["pid"].as_u64());
-    if let Some(pid) = pid {
-        let cmdline = std::fs::read(format!("/proc/{pid}/cmdline")).unwrap_or_default();
-        if String::from_utf8_lossy(&cmdline).contains(instance_id) {
-            return false;
-        }
-    }
-    std::fs::remove_dir_all(dir).is_ok()
+    let dead = match crun_status {
+        Some("stopped") => true,
+        Some(_) => false,
+        None => std::fs::read_to_string(dir.join("status"))
+            .ok()
+            .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+            .and_then(|v| v["pid"].as_u64())
+            .is_none_or(|pid| !std::path::Path::new(&format!("/proc/{pid}")).exists()),
+    };
+    dead && std::fs::remove_dir_all(dir).is_ok()
 }

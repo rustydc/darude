@@ -1259,20 +1259,26 @@ fn cpu_bandwidth_defaults_to_two_cpus_and_parses_overrides() {
 // ---- crun stale-state reap ------------------------------------
 
 #[test]
-fn a_half_torn_down_crun_state_dir_is_cleared() {
+fn a_dead_crun_state_dir_is_cleared_and_a_live_one_kept() {
     let root = std::env::temp_dir().join(format!("darude-crun-{}", uuid::Uuid::new_v4()));
-    let id = "ee852c23-fcb5-4c92-9abd-0c2e632d0162";
-    let dir = root.join(format!("grain-{id}"));
-    // Intact state (config.json present): crun's own delete owns it.
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("config.json"), "{}").unwrap();
-    assert!(!clear_broken_crun_state(&dir, id));
-    // config.json lost mid-teardown, process long gone: cleared.
-    std::fs::remove_file(dir.join("config.json")).unwrap();
-    std::fs::write(dir.join("status"), r#"{"pid": 4194303}"#).unwrap();
-    assert!(clear_broken_crun_state(&dir, id));
+    let dir = root.join("grain-x");
+    let make = |pid: u32| {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("status"), format!(r#"{{"pid": {pid}}}"#)).unwrap();
+    };
+    // crun says it's running (or created/paused): never touched.
+    make(4194303);
+    assert!(!clear_dead_crun_state(&dir, Some("running")));
+    assert!(!clear_dead_crun_state(&dir, Some("paused")));
+    // crun says stopped (delete failed on its vanished pidfd): cleared.
+    assert!(clear_dead_crun_state(&dir, Some("stopped")));
     assert!(!dir.exists());
+    // crun can't read it (config.json lost): cleared iff the pid is dead.
+    make(std::process::id());
+    assert!(!clear_dead_crun_state(&dir, None), "recorded pid is alive");
+    make(4194303);
+    assert!(clear_dead_crun_state(&dir, None));
     // Nothing there: nothing to do.
-    assert!(!clear_broken_crun_state(&dir, id));
+    assert!(!clear_dead_crun_state(&dir, None));
     let _ = std::fs::remove_dir_all(&root);
 }
