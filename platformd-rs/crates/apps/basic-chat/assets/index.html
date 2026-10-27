@@ -722,11 +722,15 @@
   }
 
   // A persisted tool result is an error iff its JSON payload is an
-  // object with an "error" key (the shape agent-core feeds the model).
+  // object whose "error" says something (agent-core's
+  // result_is_error). code_run and other results with their own
+  // `error` field carry it empty on success.
   function stepLooksLikeError(content) {
     try {
       const v = JSON.parse(content);
-      return !!(v && typeof v === "object" && !Array.isArray(v) && v.error !== undefined);
+      if (!v || typeof v !== "object" || Array.isArray(v)) return false;
+      const e = v.error;
+      return !(e === undefined || e === null || e === false || e === "");
     } catch { return false; }
   }
 

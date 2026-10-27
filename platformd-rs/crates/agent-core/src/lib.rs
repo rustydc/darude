@@ -1026,7 +1026,7 @@ async fn run_loop(
             let args: Value = serde_json::from_str(&call.args_json).unwrap_or_else(|_| json!({}));
             let (result_json, blobs) = run_builtin(st, kind, &args);
             let by_ref = drain_unattached(st, &blobs);
-            let is_error = result_json.get("error").is_some();
+            let is_error = result_is_error(&result_json);
             let parts: Vec<Part> = blobs.iter().map(|(_, p)| p.clone()).collect();
             send_tool_event(
                 events,
@@ -1091,7 +1091,7 @@ async fn run_loop(
                 Err(e) => e,
             };
             let by_ref = drain_unattached(st, &blobs);
-            let is_error = result_json.get("error").is_some();
+            let is_error = result_is_error(&result_json);
             let parts: Vec<Part> = blobs.iter().map(|(_, p)| p.clone()).collect();
             send_tool_event(
                 events,
@@ -1184,6 +1184,18 @@ async fn run_loop(
             Some(t) => format!("{t}\n\n{note}"),
             None => note,
         };
+    }
+}
+
+/// Whether a tool result reports failure: an `error` that says
+/// something. Results whose own schema has an `error` field (code_run's
+/// `{ok, error, ...}`) carry it empty on success, so presence alone
+/// isn't failure.
+pub fn result_is_error(v: &Value) -> bool {
+    match v.get("error") {
+        None | Some(Value::Null) | Some(Value::Bool(false)) => false,
+        Some(Value::String(e)) => !e.is_empty(),
+        Some(_) => true,
     }
 }
 
@@ -3236,6 +3248,17 @@ mod tests {
             assert!(s < f, "started must precede finished for {id}");
             assert!(log[f].3, "missing tool must surface as an error event");
         }
+    }
+
+    #[test]
+    fn only_a_nonempty_error_marks_a_result_failed() {
+        assert!(result_is_error(&json!({ "error": "no such tool: x" })));
+        assert!(result_is_error(&json!({ "error": { "code": 3 } })));
+        // code_run's success shape: the field is there, but empty.
+        assert!(!result_is_error(&json!({ "ok": true, "error": "", "stdout": "hi" })));
+        assert!(!result_is_error(&json!({ "error": null })));
+        assert!(!result_is_error(&json!({ "states": [] })));
+        assert!(!result_is_error(&json!([1, 2])));
     }
 
     /// Records the conversation of its one step and answers with text.
