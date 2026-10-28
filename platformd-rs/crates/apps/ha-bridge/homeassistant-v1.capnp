@@ -17,9 +17,12 @@
 # change drains/watches) need `read`; the mutations — `callService`
 # (device/entity actions), the config writes (`writeConfig`/
 # `deleteConfig`, which author HA's stored automations/scripts/
-# scenes), and dashboard edits — need `write` (or `owner`). Dashboard
-# *lifecycle* (create/delete a dashboard) needs `owner`. A `read`
-# grant is a genuinely look-don't-touch view of the house.
+# scenes), and dashboard edits — need `write` (or `owner`). What can
+# break the house — creating/deleting dashboards, integration and
+# registry administration, HACS installs, restarting or stopping HA —
+# needs `admin`, which `write` does NOT imply (an owner grant carries
+# it). A `read` grant is a genuinely look-don't-touch view of the
+# house.
 #
 # Transport: HA's REST API for states/services/history/stored-config,
 # plus HA's WebSocket API (/api/websocket, same base URL + token) for
@@ -110,7 +113,9 @@ interface HomeassistantV1 {
   # Call a Home Assistant service (POST /api/services/<domain>/<service>)
   # — turn_on, set_temperature, activate a scene, run a script. HA's
   # one mutating primitive for device/entity actions.
-  # Returns the states HA reports changed by the call.
+  # Returns the states HA reports changed by the call. Needs `write`;
+  # the services that take HA or its host down (homeassistant.restart/
+  # stop, hassio.host_reboot/host_shutdown) need `admin`.
   callService @6 (req :ServiceCall) -> (resp :ServiceResult);
 
   # === Stored config (automations / scripts / scenes / helpers) ===
@@ -179,7 +184,7 @@ interface HomeassistantV1 {
   # Lovelace dashboards have no REST API at all; these ride the
   # lovelace/* WebSocket commands. Listing/inspection is read-gated;
   # per-dashboard edits are write-gated and live on the Dashboard
-  # sub-cap below; creating/deleting whole dashboards is owner-gated.
+  # sub-cap below; creating/deleting whole dashboards needs `admin`.
   #
   # HA-side caveat: the lovelace save/delete commands are admin-only,
   # so *writes* additionally require the grain's long-lived token to
@@ -212,13 +217,13 @@ interface HomeassistantV1 {
   # the dashboard exists yet (get() will say so).
   dashboard @19 (urlPath :Text) -> (dashboard :Dashboard);
 
-  # Create a new (storage-mode) dashboard. Owner-gated: adding or
+  # Create a new (storage-mode) dashboard. Needs `admin`: adding or
   # removing whole dashboards is house-topology, not layout-editing.
   # urlPath must contain a hyphen (an HA rule, e.g. "wall-tablet").
   createDashboard @20 (urlPath :Text, title :Text, icon :Text,
                        requireAdmin :Bool, showInSidebar :Bool) -> ();
 
-  # Delete a dashboard and its stored config. Owner-gated. The default
+  # Delete a dashboard and its stored config. Needs `admin`. The default
   # dashboard ("") cannot be deleted — clearing its config back to
   # auto-generated is Dashboard.save's business, not deletion.
   deleteDashboard @21 (urlPath :Text) -> ();
@@ -362,7 +367,9 @@ interface HomeassistantV1 {
   # under way — or, with `waitUntilBack`, once HA has gone down and
   # answers again (up to ~6 minutes; the error says which step didn't
   # happen). callService(homeassistant, restart|stop) also returns as
-  # soon as HA starts going down. Needs `write`.
+  # soon as HA starts going down. Needs `admin` — as do
+  # callService's homeassistant.restart/stop and hassio.host_reboot/
+  # host_shutdown.
   restartHomeAssistant @43 (waitUntilBack :Bool) -> (status :Text);
 
   # --- HACS (the Home Assistant Community Store) ---
