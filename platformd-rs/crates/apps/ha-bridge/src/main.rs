@@ -15,10 +15,11 @@
 //   to HA's REST API (states/services/history/stored-config) and its
 //   WebSocket API (registries + Lovelace dashboards — surfaces REST
 //   simply doesn't have; see ws.rs); and gate mutations by the
-//   session's rights, frozen at handshake (`write`/`owner` unlocks
-//   callService and dashboard edits, `owner` alone unlocks dashboard
-//   create/delete — the rustpad rule), so a `read` grant is a
-//   genuinely look-don't-touch view of the house.
+//   session's rights, frozen at handshake (`write` unlocks
+//   callService and dashboard edits; `admin` — which `write` doesn't
+//   imply — unlocks what can break the house: dashboard create/delete,
+//   integration and registry administration, HACS, restarting HA), so
+//   a `read` grant is a genuinely look-don't-touch view of the house.
 //
 // Events are cursor-polled from /api/states (every entity carries
 // last_updated), the silverbullet drain model: changesSince is an
@@ -110,16 +111,17 @@ struct TemplateWatchScope {
 
 type TemplateWatches = WatchSet<TemplateWatchScope>;
 
-/// One homeassistant.v1 capability. `can_write`/`is_owner` are frozen
+/// One homeassistant.v1 capability. `can_write`/`is_admin` are frozen
 /// from the grant's rights at session-handshake time.
 struct HaBridge {
     client: Rc<HaClient>,
     ws: Rc<WsClient>,
     dash: Rc<DashStore>,
     can_write: bool,
-    is_owner: bool,
-    /// `admin` (or owner): integration options, enable/disable/reload,
-    /// registry edits. Not implied by `write`.
+    /// `admin` (or owner): anything that can break the house —
+    /// integration options, enable/disable/reload, registry edits,
+    /// HACS installs, restarting HA, creating/deleting dashboards. Not
+    /// implied by `write`.
     is_admin: bool,
     watches: Watches,
     dash_watches: DashWatches,
@@ -136,22 +138,18 @@ impl HaBridge {
             Ok(())
         } else {
             Err(capnp::Error::failed(
-                "homeassistant.v1: integration and registry administration needs the `admin` \
-                 right (not implied by `write`)"
-                    .into(),
+                "homeassistant.v1: this needs the `admin` right (not implied by `write`)".into(),
             ))
         }
     }
+}
 
-    fn require_owner(&self) -> Result<(), capnp::Error> {
-        if self.is_owner {
-            Ok(())
-        } else {
-            Err(capnp::Error::failed(
-                "homeassistant.v1: creating/deleting dashboards needs an `owner` grant".into(),
-            ))
-        }
-    }
+/// Services that take Home Assistant or its host down.
+fn is_power_service(domain: &str, service: &str) -> bool {
+    matches!(
+        (domain, service),
+        ("homeassistant", "restart" | "stop") | ("hassio", "host_reboot" | "host_shutdown")
+    )
 }
 
 fn require_write(can_write: bool) -> Result<(), capnp::Error> {
@@ -513,6 +511,11 @@ impl homeassistant_v1::Server for HaBridge {
             };
             Ok::<_, capnp::Error>((domain, service, entity_ids, data))
         })());
+        // Taking HA (or its host) down needs `admin`, like everything
+        // else that can break the house.
+        if is_power_service(&domain, &service) {
+            pry!(self.require_admin());
+        }
         let client = self.client.clone();
         Promise::from_future(async move {
             // HA answers these only as it goes down; see HaClient::power.
@@ -742,7 +745,7 @@ impl homeassistant_v1::Server for HaBridge {
         params: homeassistant_v1::CreateDashboardParams,
         _results: homeassistant_v1::CreateDashboardResults,
     ) -> Promise<(), capnp::Error> {
-        pry!(self.require_owner());
+        pry!(self.require_admin());
         let (url_path, title, icon, require_admin, show_in_sidebar) = pry!((|| {
             let p = params.get()?;
             Ok::<_, capnp::Error>((
@@ -776,7 +779,7 @@ impl homeassistant_v1::Server for HaBridge {
         params: homeassistant_v1::DeleteDashboardParams,
         _results: homeassistant_v1::DeleteDashboardResults,
     ) -> Promise<(), capnp::Error> {
-        pry!(self.require_owner());
+        pry!(self.require_admin());
         let url_path = pry!(pry!(pry!(params.get()).get_url_path()).to_str()).to_string();
         if url_path.is_empty() {
             return Promise::err(capnp::Error::failed(
@@ -924,7 +927,7 @@ impl homeassistant_v1::Server for HaBridge {
         params: homeassistant_v1::RestartHomeAssistantParams,
         mut results: homeassistant_v1::RestartHomeAssistantResults,
     ) -> Promise<(), capnp::Error> {
-        pry!(self.require_write());
+        pry!(self.require_admin());
         let wait = pry!(params.get()).get_wait_until_back();
         let client = self.client.clone();
         Promise::from_future(async move {
@@ -2028,12 +2031,10 @@ fn main() -> Result<()> {
                 Box::pin(async move {
                     // The per-session facts: whether the grant's rights
                     // allow mutations (callService, dashboard edits),
-                    // and whether they allow dashboard lifecycle
-                    // (create/delete — owner only). A `read`-only
-                    // powerbox grant gets a look-don't-touch view of
-                    // the house.
+                    // and whether they allow administration (`admin`,
+                    // or owner). A `read`-only powerbox grant gets a
+                    // look-don't-touch view of the house.
                     let can_write = rights::allow_write(&ctx.rights);
-                    let is_owner = rights::owner(&ctx.rights);
                     let is_admin = rights::allows(&ctx.rights, "admin");
 
                     // Re-arm persisted watches: re-derive each saved
@@ -2052,7 +2053,6 @@ fn main() -> Result<()> {
                         ws: ws_client,
                         dash,
                         can_write,
-                        is_owner,
                         is_admin,
                         watches,
                         dash_watches,
@@ -2123,6 +2123,15 @@ fn set_hacs_repo(mut b: homeassistant_v1::hacs_repository::Builder, r: &hacs::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_services_that_take_the_house_down_count_as_power() {
+        assert!(is_power_service("homeassistant", "restart"));
+        assert!(is_power_service("homeassistant", "stop"));
+        assert!(is_power_service("hassio", "host_reboot"));
+        assert!(!is_power_service("homeassistant", "reload_all"));
+        assert!(!is_power_service("light", "turn_off"));
+    }
 
     #[test]
     fn state_events_poke_only_matching_scopes() {

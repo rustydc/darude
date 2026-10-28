@@ -182,7 +182,7 @@ revertDashboard @21 (urlPath :Text);
 ```
 
 Dashboard CRUD (`createDashboard` / `updateDashboardMeta` /
-`deleteDashboard`) rides too, but gated `owner` rather than `write`:
+`deleteDashboard`) rides too, but gated `admin` rather than `write`:
 "restyle the kitchen tablet view" and "delete a dashboard" are
 different amounts of house.
 
@@ -298,7 +298,7 @@ WS client pays for itself beyond the headline feature.
    ring + `revertDashboard` + validation tripwires. `takeControl`
    for auto-generated. Config-UI note about admin tokens.
 3. **Card verbs + attenuation.** `addCard`/`updateCard`/`removeCard`/
-   `moveCard`, `dashboard()` sub-cap, `owner`-gated dashboard CRUD.
+   `moveCard`, `dashboard()` sub-cap, `admin`-gated dashboard CRUD.
 4. **Push plumbing.** `lovelace_updated` watch; WS state feed behind
    the existing changesSince/watch contract; registries replace the
    template hack; statistics.

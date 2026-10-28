@@ -3,9 +3,10 @@ name: Home Assistant
 version: 0.1.0
 rights: [read, write, admin]
 # read: states, history, registries, templates. write: call
-# services, edit dashboards, read the error log. admin: integration
-# options/enable/disable/reload and entity/device registry edits — not
-# implied by write.
+# services, edit dashboards, read the error log. admin: what can break
+# the house — creating/deleting dashboards, integration options/enable/
+# disable/reload, entity/device registry edits, HACS installs,
+# restarting or stopping HA — not implied by write.
 
 # Bridge to a REMOTE Home Assistant instance (HA-OS, container,
 # wherever the user already runs it). HA itself doesn't run here — its
