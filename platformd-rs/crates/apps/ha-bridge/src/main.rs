@@ -51,6 +51,7 @@ use std::rc::Rc;
 use std::time::Duration;
 
 mod admin;
+mod areas;
 mod config_ui;
 mod dashboards;
 mod ha;
@@ -141,6 +142,12 @@ impl HaBridge {
                 "homeassistant.v1: this needs the `admin` right (not implied by `write`)".into(),
             ))
         }
+    }
+}
+
+fn set_text_list(mut list: capnp::text_list::Builder<'_>, items: &[String]) {
+    for (i, s) in items.iter().enumerate() {
+        list.set(i as u32, s);
     }
 }
 
@@ -922,6 +929,119 @@ impl homeassistant_v1::Server for HaBridge {
         })
     }
 
+    fn create_area(
+        &mut self,
+        params: homeassistant_v1::CreateAreaParams,
+        mut results: homeassistant_v1::CreateAreaResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let (name, fields) = pry!(params.get().and_then(|p| -> capnp::Result<(String, String)> {
+            Ok((p.get_name()?.to_str()?.to_string(), p.get_fields_json()?.to_str()?.to_string()))
+        }));
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let area = areas::create_area(&ws, &name, &fields).await?;
+            results.get().set_area_json(area.to_string());
+            Ok(())
+        })
+    }
+
+    fn update_area(
+        &mut self,
+        params: homeassistant_v1::UpdateAreaParams,
+        mut results: homeassistant_v1::UpdateAreaResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let (id, changes) = pry!(params.get().and_then(|p| -> capnp::Result<(String, String)> {
+            Ok((
+                p.get_area_id()?.to_str()?.to_string(),
+                p.get_changes_json()?.to_str()?.to_string(),
+            ))
+        }));
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let (area, previous) = areas::update_area(&ws, &id, &changes).await?;
+            let mut r = results.get();
+            r.set_area_json(area.to_string());
+            r.set_previous_json(previous.to_string());
+            Ok(())
+        })
+    }
+
+    fn delete_area(
+        &mut self,
+        params: homeassistant_v1::DeleteAreaParams,
+        mut results: homeassistant_v1::DeleteAreaResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let id = pry!(pry!(pry!(params.get()).get_area_id()).to_str()).to_string();
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let d = areas::delete_area(&ws, &id).await?;
+            let mut r = results.get();
+            r.set_area_json(d.area.to_string());
+            set_text_list(r.reborrow().init_device_ids(d.device_ids.len() as u32), &d.device_ids);
+            set_text_list(r.init_entity_ids(d.entity_ids.len() as u32), &d.entity_ids);
+            Ok(())
+        })
+    }
+
+    fn create_floor(
+        &mut self,
+        params: homeassistant_v1::CreateFloorParams,
+        mut results: homeassistant_v1::CreateFloorResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let (name, fields) = pry!(params.get().and_then(|p| -> capnp::Result<(String, String)> {
+            Ok((p.get_name()?.to_str()?.to_string(), p.get_fields_json()?.to_str()?.to_string()))
+        }));
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let floor = areas::create_floor(&ws, &name, &fields).await?;
+            results.get().set_floor_json(floor.to_string());
+            Ok(())
+        })
+    }
+
+    fn update_floor(
+        &mut self,
+        params: homeassistant_v1::UpdateFloorParams,
+        mut results: homeassistant_v1::UpdateFloorResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let (id, changes) = pry!(params.get().and_then(|p| -> capnp::Result<(String, String)> {
+            Ok((
+                p.get_floor_id()?.to_str()?.to_string(),
+                p.get_changes_json()?.to_str()?.to_string(),
+            ))
+        }));
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let (floor, previous) = areas::update_floor(&ws, &id, &changes).await?;
+            let mut r = results.get();
+            r.set_floor_json(floor.to_string());
+            r.set_previous_json(previous.to_string());
+            Ok(())
+        })
+    }
+
+    fn delete_floor(
+        &mut self,
+        params: homeassistant_v1::DeleteFloorParams,
+        mut results: homeassistant_v1::DeleteFloorResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_admin());
+        let id = pry!(pry!(pry!(params.get()).get_floor_id()).to_str()).to_string();
+        let ws = self.ws.clone();
+        Promise::from_future(async move {
+            let (floor, area_ids) = areas::delete_floor(&ws, &id).await?;
+            let mut r = results.get();
+            r.set_floor_json(floor.to_string());
+            set_text_list(r.init_area_ids(area_ids.len() as u32), &area_ids);
+            Ok(())
+        })
+    }
+
     fn restart_home_assistant(
         &mut self,
         params: homeassistant_v1::RestartHomeAssistantParams,
@@ -1239,10 +1359,7 @@ impl homeassistant_v1::Server for HaBridge {
                 "homeassistant: removeDevices"
             );
             let mut r = results.get();
-            let mut out = r.reborrow().init_removed(removed.len() as u32);
-            for (i, id) in removed.iter().enumerate() {
-                out.set(i as u32, id);
-            }
+            set_text_list(r.reborrow().init_removed(removed.len() as u32), &removed);
             let mut out = r.init_failed(failed.len() as u32);
             for (i, (id, why)) in failed.iter().enumerate() {
                 let mut b = out.reborrow().get(i as u32);
@@ -1276,10 +1393,7 @@ impl homeassistant_v1::Server for HaBridge {
                 "homeassistant: removeEntities"
             );
             let mut r = results.get();
-            let mut out = r.reborrow().init_removed(removed.len() as u32);
-            for (i, id) in removed.iter().enumerate() {
-                out.set(i as u32, id);
-            }
+            set_text_list(r.reborrow().init_removed(removed.len() as u32), &removed);
             let mut out = r.init_failed(failed.len() as u32);
             for (i, (id, why)) in failed.iter().enumerate() {
                 let mut b = out.reborrow().get(i as u32);
