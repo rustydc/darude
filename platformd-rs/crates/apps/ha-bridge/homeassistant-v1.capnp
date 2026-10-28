@@ -357,6 +357,14 @@ interface HomeassistantV1 {
   removeDevices @36 (deviceIds :List(Text), configEntryId :Text, includeWithEntities :Bool)
     -> (removed :List(Text), failed :List(DeviceRemoveFailure));
 
+  # Restart Home Assistant. Checks the configuration first and refuses
+  # (with HA's errors) if it's invalid. Returns once the restart is
+  # under way — or, with `waitUntilBack`, once HA has gone down and
+  # answers again (up to ~6 minutes; the error says which step didn't
+  # happen). callService(homeassistant, restart|stop) also returns as
+  # soon as HA starts going down. Needs `write`.
+  restartHomeAssistant @43 (waitUntilBack :Bool) -> (status :Text);
+
   # --- HACS (the Home Assistant Community Store) ---
   #
   # Custom integrations, dashboard cards, themes and scripts installed

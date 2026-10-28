@@ -17,7 +17,9 @@
 
 use std::cell::RefCell;
 use std::rc::Rc;
+use std::time::Duration;
 
+use reqwest::Method;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -91,6 +93,31 @@ pub struct HaInfo {
     #[serde(default)]
     pub time_zone: String,
 }
+
+/// How long a restart/stop request waits for HA's reply before taking
+/// silence as "going down".
+#[cfg(not(test))]
+const POWER_SEND_TIMEOUT: Duration = Duration::from_secs(10);
+#[cfg(not(test))]
+const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+#[cfg(not(test))]
+const PROBE_EVERY: Duration = Duration::from_secs(3);
+/// A restart that hasn't taken HA down by now didn't start.
+#[cfg(not(test))]
+const DOWN_WITHIN: Duration = Duration::from_secs(90);
+#[cfg(not(test))]
+const BACK_WITHIN: Duration = Duration::from_secs(300);
+// Tests run the same waits in milliseconds.
+#[cfg(test)]
+const POWER_SEND_TIMEOUT: Duration = Duration::from_millis(300);
+#[cfg(test)]
+const PROBE_TIMEOUT: Duration = Duration::from_millis(200);
+#[cfg(test)]
+const PROBE_EVERY: Duration = Duration::from_millis(20);
+#[cfg(test)]
+const DOWN_WITHIN: Duration = Duration::from_millis(600);
+#[cfg(test)]
+const BACK_WITHIN: Duration = Duration::from_millis(1500);
 
 pub struct HaClient {
     http: reqwest::Client,
@@ -256,6 +283,90 @@ impl HaClient {
             return Ok(serde_json::Value::Null);
         }
         serde_json::from_str(&text).map_err(|e| capnp::Error::failed(format!("{what} parse: {e}")))
+    }
+
+    /// Restart (or stop) Home Assistant without waiting on the reply it
+    /// never sends: HA answers the service call only as it goes down,
+    /// so a plain call ends in a timeout (or the proxy's 504) and
+    /// nobody can tell whether it started. A restart checks the config
+    /// first — HA would refuse a broken one anyway, and this says why.
+    /// Then the request goes out with a short deadline; a reply, a
+    /// deadline hit, a dropped connection or a gateway error all mean
+    /// it's going down. Only HA refusing the call is an error.
+    pub async fn power(&self, service: &str) -> Result<(), capnp::Error> {
+        if service == "restart" {
+            let check =
+                self.request_json(Method::POST, "/api/config/core/check_config", None).await?;
+            if check["result"].as_str() == Some("invalid") {
+                return Err(capnp::Error::failed(format!(
+                    "home assistant restart: not restarting — the configuration check failed: {}",
+                    check["errors"].as_str().unwrap_or("(no detail)").trim()
+                )));
+            }
+        }
+        let (base, token) = self.base_and_token()?;
+        let sent = self
+            .http
+            .post(format!("{base}/api/services/homeassistant/{service}"))
+            .bearer_auth(&token)
+            .json(&json!({}))
+            .timeout(POWER_SEND_TIMEOUT)
+            .send()
+            .await;
+        match sent {
+            Err(_) => Ok(()),
+            Ok(r) if r.status().is_success() || r.status().is_server_error() => Ok(()),
+            Ok(r) => {
+                let status = r.status();
+                let body = r.text().await.unwrap_or_default();
+                Err(capnp::Error::failed(format!(
+                    "home assistant {service}: {status}: {}",
+                    body.trim()
+                )))
+            }
+        }
+    }
+
+    /// Whether HA's API answers right now.
+    async fn up(&self) -> bool {
+        let Ok((base, token)) = self.base_and_token() else { return false };
+        matches!(
+            self.http
+                .get(format!("{base}/api/"))
+                .bearer_auth(&token)
+                .timeout(PROBE_TIMEOUT)
+                .send()
+                .await,
+            Ok(r) if r.status().is_success()
+        )
+    }
+
+    /// After `power("restart")`: wait for HA to go down, then to answer
+    /// again. Returns seconds until it was back, or why it wasn't.
+    pub async fn wait_back(&self) -> Result<u64, capnp::Error> {
+        let start = tokio::time::Instant::now();
+        // Down first, or a probe that lands before HA stops reads as
+        // "back" at once.
+        while self.up().await {
+            if start.elapsed() > DOWN_WITHIN {
+                return Err(capnp::Error::failed(format!(
+                    "home assistant restart: still up after {}s — the restart may not have \
+                     started (check errorLog)",
+                    DOWN_WITHIN.as_secs()
+                )));
+            }
+            tokio::time::sleep(PROBE_EVERY).await;
+        }
+        while !self.up().await {
+            if start.elapsed() > BACK_WITHIN {
+                return Err(capnp::Error::failed(format!(
+                    "home assistant restart: not back after {}s — it may still be starting",
+                    BACK_WITHIN.as_secs()
+                )));
+            }
+            tokio::time::sleep(PROBE_EVERY).await;
+        }
+        Ok(start.elapsed().as_secs())
     }
 
     /// The raw core log, as text (admin token). `/api/error_log` serves
@@ -676,6 +787,136 @@ fn strip_ansi(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    /// What the fake HA does with one request.
+    enum Reply {
+        Json(u16, &'static str),
+        /// Accept and never answer (HA mid-shutdown).
+        Hang,
+        /// Close without a response (HA gone).
+        Drop,
+    }
+
+    /// A one-request-per-connection HTTP fake: `route(path, nth call to
+    /// that path)` picks the reply; every path requested is recorded.
+    async fn fake_http<F>(route: F) -> (HaClient, Arc<Mutex<Vec<String>>>)
+    where
+        F: Fn(&str, usize) -> Reply + Send + Sync + 'static,
+    {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let (seen2, route) = (seen.clone(), Arc::new(route));
+        let counts = Arc::new(Mutex::new(std::collections::HashMap::<String, usize>::new()));
+        tokio::spawn(async move {
+            loop {
+                let Ok((mut sock, _)) = listener.accept().await else { return };
+                let (seen, route, counts) = (seen2.clone(), route.clone(), counts.clone());
+                tokio::spawn(async move {
+                    let mut buf = vec![0u8; 8192];
+                    let n = sock.read(&mut buf).await.unwrap_or(0);
+                    let head = String::from_utf8_lossy(&buf[..n]).to_string();
+                    let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+                    seen.lock().unwrap().push(path.clone());
+                    let nth = {
+                        let mut c = counts.lock().unwrap();
+                        let e = c.entry(path.clone()).or_default();
+                        *e += 1;
+                        *e
+                    };
+                    match route(&path, nth) {
+                        Reply::Json(code, body) => {
+                            let resp = format!(
+                                "HTTP/1.1 {code} X\r\ncontent-type: application/json\r\n\
+                                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                body.len()
+                            );
+                            let _ = sock.write_all(resp.as_bytes()).await;
+                        }
+                        Reply::Hang => tokio::time::sleep(Duration::from_secs(30)).await,
+                        Reply::Drop => {}
+                    }
+                });
+            }
+        });
+        let cfg =
+            Rc::new(RefCell::new(Config { base_url: format!("http://{addr}"), token: "t".into() }));
+        (HaClient::new(cfg).unwrap(), seen)
+    }
+
+    const VALID: Reply = Reply::Json(200, r#"{"result":"valid","errors":null}"#);
+
+    #[tokio::test]
+    async fn restart_returns_once_ha_goes_quiet() {
+        for going_down in [|| Reply::Hang, || Reply::Drop, || Reply::Json(504, "{}")] {
+            let (ha, seen) = fake_http(move |p, _| match p {
+                "/api/config/core/check_config" => VALID,
+                _ => going_down(),
+            })
+            .await;
+            ha.power("restart").await.unwrap();
+            let seen = seen.lock().unwrap().clone();
+            assert_eq!(
+                seen,
+                ["/api/config/core/check_config", "/api/services/homeassistant/restart"]
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn restart_refuses_a_broken_config_and_ha_refusals() {
+        let (ha, seen) = fake_http(|p, _| match p {
+            "/api/config/core/check_config" => {
+                Reply::Json(200, r#"{"result":"invalid","errors":"bad yaml at line 3"}"#)
+            }
+            _ => Reply::Json(200, "[]"),
+        })
+        .await;
+        let e = ha.power("restart").await.unwrap_err().to_string();
+        assert!(e.contains("bad yaml at line 3"), "{e}");
+        assert_eq!(seen.lock().unwrap().len(), 1, "no restart sent");
+
+        let (ha, _) = fake_http(|p, _| match p {
+            "/api/config/core/check_config" => VALID,
+            _ => Reply::Json(401, r#"{"message":"Unauthorized"}"#),
+        })
+        .await;
+        let e = ha.power("restart").await.unwrap_err().to_string();
+        assert!(e.contains("401"), "{e}");
+    }
+
+    #[tokio::test]
+    async fn wait_back_needs_down_then_up() {
+        // Up twice, down three probes, then up again.
+        let (ha, _) = fake_http(|_, nth| match nth {
+            1 | 2 => Reply::Json(200, r#"{"message":"API running."}"#),
+            3..=5 => Reply::Drop,
+            _ => Reply::Json(200, r#"{"message":"API running."}"#),
+        })
+        .await;
+        ha.wait_back().await.unwrap();
+
+        // Never went down: the restart didn't happen.
+        let (ha, _) = fake_http(|_, _| Reply::Json(200, "{}")).await;
+        let e = ha.wait_back().await.unwrap_err().to_string();
+        assert!(e.contains("still up"), "{e}");
+
+        // Went down and stayed down.
+        let probes = Arc::new(AtomicUsize::new(0));
+        let p2 = probes.clone();
+        let (ha, _) = fake_http(move |_, _| {
+            p2.fetch_add(1, Ordering::SeqCst);
+            Reply::Json(502, "{}")
+        })
+        .await;
+        let e = ha.wait_back().await.unwrap_err().to_string();
+        assert!(e.contains("not back"), "{e}");
+        assert!(probes.load(Ordering::SeqCst) > 1);
+    }
 
     #[test]
     fn strip_ansi_drops_colour_codes_only() {
