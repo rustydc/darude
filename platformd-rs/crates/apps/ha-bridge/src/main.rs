@@ -515,6 +515,12 @@ impl homeassistant_v1::Server for HaBridge {
         })());
         let client = self.client.clone();
         Promise::from_future(async move {
+            // HA answers these only as it goes down; see HaClient::power.
+            if domain == "homeassistant" && matches!(service.as_str(), "restart" | "stop") {
+                client.power(&service).await?;
+                results.get().init_resp().init_changed(0);
+                return Ok(());
+            }
             let changed = client.call_service(&domain, &service, &entity_ids, data).await?;
             let mut out = results.get().init_resp().init_changed(changed.len() as u32);
             for (i, s) in changed.iter().enumerate() {
@@ -909,6 +915,29 @@ impl homeassistant_v1::Server for HaBridge {
                     msgs.set(j as u32, m);
                 }
             }
+            Ok(())
+        })
+    }
+
+    fn restart_home_assistant(
+        &mut self,
+        params: homeassistant_v1::RestartHomeAssistantParams,
+        mut results: homeassistant_v1::RestartHomeAssistantResults,
+    ) -> Promise<(), capnp::Error> {
+        pry!(self.require_write());
+        let wait = pry!(params.get()).get_wait_until_back();
+        let client = self.client.clone();
+        Promise::from_future(async move {
+            client.power("restart").await?;
+            let status = if wait {
+                let secs = client.wait_back().await?;
+                format!("restarted — Home Assistant answered again after {secs}s")
+            } else {
+                "restarting — Home Assistant is going down; it's usually back within a minute \
+                 or two (pass waitUntilBack to wait for it)"
+                    .to_string()
+            };
+            results.get().set_status(&status);
             Ok(())
         })
     }
