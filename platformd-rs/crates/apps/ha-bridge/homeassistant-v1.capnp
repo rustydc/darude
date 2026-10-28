@@ -19,7 +19,8 @@
 # `deleteConfig`, which author HA's stored automations/scripts/
 # scenes), and dashboard edits — need `write` (or `owner`). What can
 # break the house — creating/deleting dashboards, integration and
-# registry administration, HACS installs, restarting or stopping HA —
+# registry administration (areas and floors included), HACS installs,
+# restarting or stopping HA —
 # needs `admin`, which `write` does NOT imply (an owner grant carries
 # it). A `read` grant is a genuinely look-don't-touch view of the
 # house.
@@ -371,6 +372,43 @@ interface HomeassistantV1 {
   # callService's homeassistant.restart/stop and hassio.host_reboot/
   # host_shutdown.
   restartHomeAssistant @43 (waitUntilBack :Bool) -> (status :Text);
+
+  # --- Areas and floors ---
+  #
+  # Areas are rooms; floors group areas. Read them with listAreas /
+  # listFloors; put a device or entity in an area with updateDevice /
+  # updateEntity (area_id). All of these need `admin`.
+
+  # Create an area. `fieldsJson` ("" for none) may set: floor_id, icon
+  # ("mdi:sofa"), aliases (voice-assistant names), labels, picture,
+  # temperature_entity_id, humidity_entity_id. HA derives the area id
+  # from the name; it's in the returned `areaJson`.
+  createArea @44 (name :Text, fieldsJson :Text) -> (areaJson :Text);
+
+  # Edit an area: any of name, floor_id, icon, aliases, labels, picture,
+  # temperature_entity_id, humidity_entity_id (null clears floor_id,
+  # icon, picture and the sensors). `previousJson` holds those keys'
+  # values before, to pass back for a revert.
+  updateArea @45 (areaId :Text, changesJson :Text)
+    -> (areaJson :Text, previousJson :Text);
+
+  # Delete an area. HA unassigns everything in it; the result lists the
+  # devices that were assigned to it and the entities that overrode
+  # their device's area with it — what to reassign to rebuild it.
+  deleteArea @46 (areaId :Text)
+    -> (areaJson :Text, deviceIds :List(Text), entityIds :List(Text));
+
+  # Create a floor. `fieldsJson` may set icon, level (0 = ground,
+  # negative = basement) and aliases.
+  createFloor @47 (name :Text, fieldsJson :Text) -> (floorJson :Text);
+
+  # Edit a floor: name, icon, level, aliases. Same revert contract as
+  # updateArea.
+  updateFloor @48 (floorId :Text, changesJson :Text)
+    -> (floorJson :Text, previousJson :Text);
+
+  # Delete a floor; its areas stay, on no floor. `areaIds` lists them.
+  deleteFloor @49 (floorId :Text) -> (floorJson :Text, areaIds :List(Text));
 
   # --- HACS (the Home Assistant Community Store) ---
   #
