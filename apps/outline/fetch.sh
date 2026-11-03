@@ -17,12 +17,20 @@ cd "$ROOT"
 
 VERSION="${OUTLINE_VERSION:-v1.8.1}"
 SRC="dist/outline-src"
+# OUTLINE_REPACK=1: re-pack the image around an already-built $SRC (a start.sh
+# or bridge change) — skips the fetch, graft and the heavy yarn build, and the
+# state template (existing instances keep their own state).
+REPACK="${OUTLINE_REPACK:-}"
+if [ -n "$REPACK" ] && { [ ! -d "$SRC/build" ] || [ ! -d "$SRC/node_modules" ]; }; then
+  echo "outline: OUTLINE_REPACK needs a built $SRC (run without it first)." >&2
+  exit 1
+fi
 UPSTREAM_REPO="outline/outline"
 
 # --- 1. fetch upstream -------------------------------------------------------
 # The git smart-protocol is policy-denied in the locked-down build env (403),
 # but the codeload release tarball is allowed — fetch a pinned release tarball.
-if [ -d "$SRC" ] && [ -z "${OUTLINE_CLEAN:-}" ]; then
+if [ -n "$REPACK" ] || { [ -d "$SRC" ] && [ -z "${OUTLINE_CLEAN:-}" ]; }; then
   echo "outline: $SRC present (re-run with OUTLINE_CLEAN=1 to refetch)."
 else
   rm -rf "$SRC"; mkdir -p "$SRC"
@@ -32,6 +40,7 @@ else
 fi
 
 # --- 2. graft the proxy-auth plugin + auto-login -----------------------------
+if [ -z "$REPACK" ]; then
 echo "outline: installing proxy-auth plugin..."
 rm -rf "$SRC/plugins/proxy"
 cp -r plugin/proxy "$SRC/plugins/proxy"
@@ -51,6 +60,7 @@ export YARN_HTTP_TIMEOUT="${YARN_HTTP_TIMEOUT:-60000}"
   yarn install
   yarn build
 )
+fi
 # .sequelizerc loads @dotenvx/dotenvx from .env; the image rootfs is read-only at
 # runtime, and all config arrives via start.sh's env, so ship an empty .env to
 # keep dotenvx quiet (it warns on a missing file). Real config never lives here.
@@ -151,7 +161,9 @@ echo "outline: packed img.tar"
 # Deployment instances clone it and skip the migration chain. Per-instance
 # secrets are minted into run/ at boot, never sealed.
 PLATFORMD="$REPO_ROOT/platformd-rs/target/release/platformd"
-if [ -x "$PLATFORMD" ]; then
+if [ -n "$REPACK" ]; then
+  echo "outline: repack only; state template left as is."
+elif [ -x "$PLATFORMD" ]; then
   echo "outline: building state template..."
   DARUDE_WORKSPACE="$REPO_ROOT" \
   DARUDE_DEFAULT_ISOLATION="${DARUDE_DEFAULT_ISOLATION:-gvisor}" \

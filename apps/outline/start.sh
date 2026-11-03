@@ -87,8 +87,6 @@ echo "outline: Postgres privilege-drop method: $PG_METHOD (uid $PG_UID)"
 
 # --- 1. bring up bundled Postgres --------------------------------------------
 mkdir -p "$STATE" "$PGSOCK" "$PGDATA"
-NEED_INITDB=0
-[ -s "$PGDATA/PG_VERSION" ] || NEED_INITDB=1
 if [ "$PG_METHOD" = "setpriv" ]; then
   chmod 700 "$PGDATA" 2>/dev/null || true
   # PGSOCK is owned by uid 999 (Postgres) but the uid-0 Outline/migrate process
@@ -97,6 +95,13 @@ if [ "$PG_METHOD" = "setpriv" ]; then
   chmod 755 "$PGSOCK" 2>/dev/null || true
   chown -R "$PG_UID:$PG_GID" "$PGDATA" "$PGSOCK" 2>/dev/null || true
 fi
+# Decide whether to initdb AS the Postgres uid (miniflux's fix): after the
+# first boot pgdata is 0700 / uid-999, and the grain's uid-0 shell has no
+# CAP_DAC_OVERRIDE — a root-side `[ -s PG_VERSION ]` can't stat the file,
+# misreads a healthy cluster as absent, and initdb then refuses the non-empty
+# dir on every wake. Run after the chown above so the probe uid can read it.
+NEED_INITDB=0
+pg_run test -s "$PGDATA/PG_VERSION" >/dev/null 2>&1 || NEED_INITDB=1
 if [ "$NEED_INITDB" = 1 ]; then
   echo "outline: initializing Postgres data dir at $PGDATA ..."
   pg_run "$PGBIN/initdb" -D "$PGDATA" -U postgres --auth=trust -E UTF8 >/dev/null
