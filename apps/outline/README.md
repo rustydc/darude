@@ -12,6 +12,9 @@ packaged as a **single multi-user workspace grain**.
 > but the `pglite-socket` wire bridge can't serve Sequelize's pooled,
 > transactional workload (see [Spike results](#spike-results); minimal repro in
 > `pglite-socket-repro.mjs`).
+>
+> After a `start.sh` or bridge change, `OUTLINE_REPACK=1 ./fetch.sh` re-packs
+> `img.tar` around the already-built tree (no fetch, yarn build or template).
 
 ## Grain scope: per-workspace, multi-user
 
