@@ -105,9 +105,21 @@ thread_local! {
     /// Per-thread schema cache for walking forwarded responses. The
     /// caretaker runs on a single LocalSet, so a thread-local cache is
     /// shared by every caretaker on that thread; each interface's CGR
-    /// is loaded at most once. !Send (RefCell inside), which suits the
-    /// LocalSet world.
-    static SCHEMA_CACHE: SchemaCache = SchemaCache::new();
+    /// is loaded once per version. !Send (RefCell inside), which suits
+    /// the LocalSet world.
+    ///
+    /// A grain redeployed with an evolved schema re-announces it
+    /// (`reregister_schema` swaps the registry's bytes), and a loader
+    /// can't drop a node it already holds — so when the registry's bytes
+    /// for a loaded interface change, the whole cache is replaced. The
+    /// old one is leaked, not dropped: schemas handed out from it point
+    /// into its loader and may still be in use. Bounded by redeploys.
+    static SCHEMA_CACHE: std::cell::Cell<&'static SchemaCache> =
+        std::cell::Cell::new(Box::leak(Box::new(SchemaCache::new())));
+    /// The registry bytes (their address — registry bytes are leaked, so
+    /// a new version is a new address) each interface was loaded from.
+    static SCHEMA_LOADED_FROM: std::cell::RefCell<std::collections::HashMap<u64, usize>> =
+        std::cell::RefCell::new(std::collections::HashMap::new());
 
     /// Count of caps wrapped by the in-progress `rewrap_pointer` walk, for
     /// the forward diagnostic. Reset at the start of each walk; the walk is
@@ -179,17 +191,23 @@ fn method_struct_schema(
     method_id: u16,
     side: Side,
 ) -> Option<StructSchema> {
-    SCHEMA_CACHE.with(|cache| {
+    let cache = current_schema_cache(interface_id);
+    {
         // The thread-local cache accumulates: once any caretaker has
         // loaded a CGR closure containing this interface, get_node finds
         // it without reloading. Otherwise load the called interface's own
         // CGR, falling back to the caretaker interface's (whose closure
         // includes superinterfaces + nested return types).
         if cache.loader().get_node(interface_id).is_none() {
-            let bytes = darude_wire::schema_for_interface_id(interface_id).or_else(|| {
+            let own = darude_wire::schema_for_interface_id(interface_id);
+            let bytes = own.or_else(|| {
                 darude_wire::schema_for_interface(caretaker_interface).map(|(_, b)| b)
             })?;
             cache.load(bytes).ok()?;
+            if let Some(b) = own {
+                SCHEMA_LOADED_FROM
+                    .with(|m| m.borrow_mut().insert(interface_id, b.as_ptr() as usize));
+            }
         }
         let info = cache.interface(interface_id).ok()?;
         let method = info.methods.iter().find(|m| m.ordinal == method_id)?;
@@ -198,7 +216,23 @@ fn method_struct_schema(
             Side::Results => method.result_type_id,
         };
         cache.struct_schema(type_id)
-    })
+    }
+}
+
+/// This thread's schema cache, replaced first if the registry now holds
+/// different bytes for `interface_id` than the cache loaded it from (a
+/// grain re-announced an evolved schema).
+fn current_schema_cache(interface_id: u64) -> &'static SchemaCache {
+    let now = darude_wire::schema_for_interface_id(interface_id).map(|b| b.as_ptr() as usize);
+    let stale = SCHEMA_LOADED_FROM.with(|m| match (m.borrow().get(&interface_id), now) {
+        (Some(loaded), Some(now)) => *loaded != now,
+        _ => false,
+    });
+    if stale {
+        SCHEMA_CACHE.with(|c| c.set(Box::leak(Box::new(SchemaCache::new()))));
+        SCHEMA_LOADED_FROM.with(|m| m.borrow_mut().clear());
+    }
+    SCHEMA_CACHE.with(|c| c.get())
 }
 
 /// Error for a forwarded call the membrane can't introspect, hence
@@ -3136,6 +3170,23 @@ mod tests {
                 "armed save mints a real SturdyRef token"
             );
         });
+    }
+
+    #[test]
+    fn a_reannounced_schema_replaces_the_cached_one() {
+        // Each test runs on its own thread, so this thread's cache
+        // starts empty. Load cap_echo.v1 as registered…
+        register_cap_echo();
+        let (id, bytes) = darude_wire::compiled_schema_for_interface("cap_echo.v1").unwrap();
+        assert!(method_struct_schema("cap_echo.v1", id, 0, Side::Params).is_some());
+        let first: *const SchemaCache = current_schema_cache(id);
+        // …a second lookup reuses the same cache…
+        assert!(std::ptr::eq(first, current_schema_cache(id)));
+        // …then the grain re-announces (new bytes, same id): the cache
+        // is replaced, and the interface still resolves from the new one.
+        assert!(darude_wire::reregister_schema("cap_echo.v1", id, bytes.to_vec()));
+        assert!(!std::ptr::eq(first, current_schema_cache(id)));
+        assert!(method_struct_schema("cap_echo.v1", id, 0, Side::Params).is_some());
     }
 
     // cap_echo.v1 isn't platform-seeded; register it so the caretaker
