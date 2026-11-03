@@ -40,14 +40,40 @@ interface OutlineV1 {
   # === Writes (require the `write` right; the bridge rejects
   #     these on a read-only cap before any REST call) ===
 
-  # Create a document in a collection. `publish=false` leaves it as
-  # a draft (nested under the user, not in the collection structure).
+  # Create a document in a collection — under `parentDocumentId` when
+  # set, which nests it in the collection's tree. `publish=false`
+  # leaves it as a draft (nested under the user, not in the collection
+  # structure).
   createDocument @4 (req :CreateRequest) -> (doc :Document);
 
   # Update a document. With `append=true`, `text` is appended to the
   # existing body (the agent-friendly "add a section" verb); other-
   # wise `title`/`text`, when non-empty, replace.
   updateDocument @5 (req :UpdateRequest) -> (doc :Document);
+
+  # Delete a document (and its nested children) to Outline's trash,
+  # restorable from the UI for 30 days. `permanent=true` purges one
+  # that is already in the trash.
+  deleteDocument @11 (id :Text, permanent :Bool) -> ();
+
+  # Move a document: into another collection, and/or under another
+  # document (nesting it). `parentDocumentId` empty = top level of the
+  # collection; `collectionId` empty = stay in the current one. Children
+  # move with it. Returns the moved document.
+  moveDocument @12 (id :Text, collectionId :Text, parentDocumentId :Text)
+    -> (doc :Document);
+
+  # Create a collection (a top-level section of the workspace).
+  createCollection @8 (name :Text, description :Text) -> (collection :Collection);
+
+  # Rename a collection and/or replace its description (empty = leave
+  # unchanged).
+  updateCollection @9 (id :Text, name :Text, description :Text)
+    -> (collection :Collection);
+
+  # Delete a collection AND every document in it — irreversible from
+  # here. Move documents out first to keep them.
+  deleteCollection @10 (id :Text) -> ();
 
   # === Change feed (read) ===
 
@@ -128,6 +154,7 @@ interface OutlineV1 {
   struct Collection {
     id @0 :Text;
     name @1 :Text;
+    description @2 :Text;
   }
 
   struct Document {
@@ -137,6 +164,7 @@ interface OutlineV1 {
     text @3 :Text;          # Markdown body
     url @4 :Text;           # path for linking, e.g. /doc/<urlId>
     updatedAt @5 :Int64;    # unix millis
+    parentDocumentId @6 :Text;  # "" at the top level of its collection
   }
 
   struct ListDocumentsRequest {
@@ -170,6 +198,7 @@ interface OutlineV1 {
     title @1 :Text;
     text @2 :Text;          # Markdown body
     publish @3 :Bool;
+    parentDocumentId @4 :Text;  # "" = top level of the collection
   }
 
   struct UpdateRequest {

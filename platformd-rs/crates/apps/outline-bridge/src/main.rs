@@ -193,9 +193,7 @@ impl outline_v1::Server for OutlineBridge {
             .await?;
             let mut out = results.get().init_collections(resp.data.len() as u32);
             for (i, c) in resp.data.iter().enumerate() {
-                let mut b = out.reborrow().get(i as u32);
-                b.set_id(&c.id);
-                b.set_name(&c.name);
+                write_collection(c, out.reborrow().get(i as u32));
             }
             Ok(())
         })
@@ -309,22 +307,21 @@ impl outline_v1::Server for OutlineBridge {
         let title = pry!(pry!(req.get_title()).to_str()).to_string();
         let text = pry!(pry!(req.get_text()).to_str()).to_string();
         let publish = req.get_publish();
+        let parent = pry!(pry!(req.get_parent_document_id()).to_str()).to_string();
         let (inner, principal, display, token) = self.read_ctx();
         Promise::from_future(async move {
-            let resp: DataEnvelope<WireDocument> = api_post(
-                &inner,
-                &principal,
-                &display,
-                &token,
-                "/api/documents.create",
-                serde_json::json!({
-                    "collectionId": collection_id,
-                    "title": title,
-                    "text": text,
-                    "publish": publish,
-                }),
-            )
-            .await?;
+            let mut body = serde_json::json!({
+                "collectionId": collection_id,
+                "title": title,
+                "text": text,
+                "publish": publish,
+            });
+            if !parent.is_empty() {
+                body["parentDocumentId"] = parent.into();
+            }
+            let resp: DataEnvelope<WireDocument> =
+                api_post(&inner, &principal, &display, &token, "/api/documents.create", body)
+                    .await?;
             write_document(&resp.data, results.get().init_doc());
             Ok(())
         })
@@ -364,6 +361,162 @@ impl outline_v1::Server for OutlineBridge {
             )
             .await?;
             write_document(&resp.data, results.get().init_doc());
+            Ok(())
+        })
+    }
+
+    fn delete_document(
+        &mut self,
+        params: outline_v1::DeleteDocumentParams,
+        _results: outline_v1::DeleteDocumentResults,
+    ) -> Promise<(), capnp::Error> {
+        if !self.can_write {
+            return Promise::err(read_only_err("deleteDocument"));
+        }
+        let p = pry!(params.get());
+        let id = pry!(pry!(p.get_id()).to_str()).to_string();
+        let permanent = p.get_permanent();
+        let (inner, principal, display, token) = self.read_ctx();
+        Promise::from_future(async move {
+            let _: serde_json::Value = api_post(
+                &inner,
+                &principal,
+                &display,
+                &token,
+                "/api/documents.delete",
+                serde_json::json!({ "id": id, "permanent": permanent }),
+            )
+            .await?;
+            Ok(())
+        })
+    }
+
+    fn move_document(
+        &mut self,
+        params: outline_v1::MoveDocumentParams,
+        mut results: outline_v1::MoveDocumentResults,
+    ) -> Promise<(), capnp::Error> {
+        if !self.can_write {
+            return Promise::err(read_only_err("moveDocument"));
+        }
+        let p = pry!(params.get());
+        let id = pry!(pry!(p.get_id()).to_str()).to_string();
+        let collection_id = pry!(pry!(p.get_collection_id()).to_str()).to_string();
+        let parent = pry!(pry!(p.get_parent_document_id()).to_str()).to_string();
+        let (inner, principal, display, token) = self.read_ctx();
+        Promise::from_future(async move {
+            // An empty parent means the collection's top level (null),
+            // not "leave the parent alone": that's what a move is for.
+            let mut body = serde_json::json!({
+                "id": id,
+                "parentDocumentId": if parent.is_empty() { serde_json::Value::Null } else { parent.into() },
+            });
+            if !collection_id.is_empty() {
+                body["collectionId"] = collection_id.into();
+            }
+            let _: serde_json::Value =
+                api_post(&inner, &principal, &display, &token, "/api/documents.move", body).await?;
+            // documents.move answers with the whole moved subtree; the
+            // caller wants the document itself, as it now stands.
+            let resp: DataEnvelope<WireDocument> = api_post(
+                &inner,
+                &principal,
+                &display,
+                &token,
+                "/api/documents.info",
+                serde_json::json!({ "id": id }),
+            )
+            .await?;
+            write_document(&resp.data, results.get().init_doc());
+            Ok(())
+        })
+    }
+
+    fn create_collection(
+        &mut self,
+        params: outline_v1::CreateCollectionParams,
+        mut results: outline_v1::CreateCollectionResults,
+    ) -> Promise<(), capnp::Error> {
+        if !self.can_write {
+            return Promise::err(read_only_err("createCollection"));
+        }
+        let p = pry!(params.get());
+        let name = pry!(pry!(p.get_name()).to_str()).trim().to_string();
+        let description = pry!(pry!(p.get_description()).to_str()).to_string();
+        if name.is_empty() {
+            return Promise::err(capnp::Error::failed(
+                "outline.v1 createCollection: a collection needs a name".into(),
+            ));
+        }
+        let (inner, principal, display, token) = self.read_ctx();
+        Promise::from_future(async move {
+            let mut body = serde_json::json!({ "name": name });
+            if !description.is_empty() {
+                body["description"] = description.into();
+            }
+            let resp: DataEnvelope<WireCollection> =
+                api_post(&inner, &principal, &display, &token, "/api/collections.create", body)
+                    .await?;
+            write_collection(&resp.data, results.get().init_collection());
+            Ok(())
+        })
+    }
+
+    fn update_collection(
+        &mut self,
+        params: outline_v1::UpdateCollectionParams,
+        mut results: outline_v1::UpdateCollectionResults,
+    ) -> Promise<(), capnp::Error> {
+        if !self.can_write {
+            return Promise::err(read_only_err("updateCollection"));
+        }
+        let p = pry!(params.get());
+        let id = pry!(pry!(p.get_id()).to_str()).to_string();
+        let name = pry!(pry!(p.get_name()).to_str()).trim().to_string();
+        let description = pry!(pry!(p.get_description()).to_str()).to_string();
+        if name.is_empty() && description.is_empty() {
+            return Promise::err(capnp::Error::failed(
+                "outline.v1 updateCollection: nothing to change (name and description empty)"
+                    .into(),
+            ));
+        }
+        let (inner, principal, display, token) = self.read_ctx();
+        Promise::from_future(async move {
+            let mut body = serde_json::json!({ "id": id });
+            if !name.is_empty() {
+                body["name"] = name.into();
+            }
+            if !description.is_empty() {
+                body["description"] = description.into();
+            }
+            let resp: DataEnvelope<WireCollection> =
+                api_post(&inner, &principal, &display, &token, "/api/collections.update", body)
+                    .await?;
+            write_collection(&resp.data, results.get().init_collection());
+            Ok(())
+        })
+    }
+
+    fn delete_collection(
+        &mut self,
+        params: outline_v1::DeleteCollectionParams,
+        _results: outline_v1::DeleteCollectionResults,
+    ) -> Promise<(), capnp::Error> {
+        if !self.can_write {
+            return Promise::err(read_only_err("deleteCollection"));
+        }
+        let id = pry!(pry!(pry!(params.get()).get_id()).to_str()).to_string();
+        let (inner, principal, display, token) = self.read_ctx();
+        Promise::from_future(async move {
+            let _: serde_json::Value = api_post(
+                &inner,
+                &principal,
+                &display,
+                &token,
+                "/api/collections.delete",
+                serde_json::json!({ "id": id }),
+            )
+            .await?;
             Ok(())
         })
     }
@@ -483,6 +636,8 @@ struct WireCollection {
     id: String,
     #[serde(default)]
     name: String,
+    #[serde(default)]
+    description: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -499,6 +654,8 @@ struct WireDocument {
     updated_at: String,
     #[serde(default)]
     url: String,
+    #[serde(default, rename = "parentDocumentId")]
+    parent_document_id: Option<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -516,6 +673,13 @@ fn write_document(src: &WireDocument, mut dest: outline_v1::document::Builder) {
     dest.set_text(&src.text);
     dest.set_url(&src.url);
     dest.set_updated_at(parse_rfc3339_millis(&src.updated_at));
+    dest.set_parent_document_id(src.parent_document_id.as_deref().unwrap_or(""));
+}
+
+fn write_collection(src: &WireCollection, mut dest: outline_v1::collection::Builder) {
+    dest.set_id(&src.id);
+    dest.set_name(&src.name);
+    dest.set_description(src.description.as_deref().unwrap_or(""));
 }
 
 /// Parse an ISO-8601/RFC-3339 timestamp's date+time to unix millis (sub-second
