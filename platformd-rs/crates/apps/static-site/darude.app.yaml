@@ -1,0 +1,30 @@
+id: static-site
+name: Static Site
+version: 0.1.0
+
+# A static website served from a volume. The grain holds no content of its
+# own: share a volume (or a subfolder of one) into its `site` slot and it
+# serves that tree — index.html for a directory, your 404.html for a miss.
+# The mount is read-only (the slot asks for `read` only), so the server can
+# never change the site; edit the files through the volume itself (the
+# volumes UI, or an agent holding a writable share of it). A new binding
+# applies on the grain's next restart (bind mounts are set at launch).
+#
+# Private: pages are behind darude sign-in like any grain; hand a page to
+# someone with a share link.
+
+runtime:
+  type: image
+  image: "darude.local/static-site"
+  archive: "img.tar"
+  command: ["/static-site"]
+
+routes:
+  - path: /
+    type: http
+
+requires:
+  site:
+    interface: fs.v1
+    mount: /srv/site
+    rights: [read]
