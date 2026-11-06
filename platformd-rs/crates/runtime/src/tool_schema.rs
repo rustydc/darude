@@ -96,6 +96,7 @@ fn lower_struct_fields(
 ) -> Result<Value> {
     let struct_id = schema.get_proto().get_id();
     let fields = schema.get_fields()?;
+    let union_members = union_member_names(schema);
     let mut properties = Map::new();
     let mut required = Vec::new();
     for i in 0..fields.len() {
@@ -130,6 +131,23 @@ fn lower_struct_fields(
                 m.insert("description".into(), Value::String(merged));
             }
         }
+        // An unnamed-union member is one alternative: never required,
+        // and its description names the others.
+        if union_members.contains(&name) {
+            let note = format!(
+                "Set exactly one of {}.",
+                union_members.iter().map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", ")
+            );
+            if let Value::Object(m) = &mut lowered {
+                let merged = match m.get("description").and_then(Value::as_str) {
+                    Some(existing) => format!("{note} {existing}"),
+                    None => note,
+                };
+                m.insert("description".into(), Value::String(merged));
+            }
+            properties.insert(name, lowered);
+            continue;
+        }
         properties.insert(name.clone(), lowered);
         required.push(Value::String(name));
     }
@@ -138,6 +156,19 @@ fn lower_struct_fields(
         "properties": Value::Object(properties),
         "required": Value::Array(required),
     }))
+}
+
+/// The members of a struct's unnamed union, in declaration order (empty
+/// when it has none). Each is an alternative: a value sets exactly one.
+pub fn union_member_names(schema: StructSchema) -> Vec<String> {
+    let Ok(fields) = schema.get_fields() else { return Vec::new() };
+    (0..fields.len())
+        .map(|i| fields.get(i))
+        .filter(|f| {
+            f.get_proto().get_discriminant_value() != capnp::schema_capnp::field::NO_DISCRIMINANT
+        })
+        .filter_map(|f| Some(f.get_proto().get_name().ok()?.to_str().ok()?.to_string()))
+        .collect()
 }
 
 /// True for a bare `:Capability` field. capnp's introspect layer reports
@@ -302,6 +333,27 @@ mod tests {
         assert!(blob["properties"].get("mimeType").is_some());
         // Data lowers as a base64 string.
         assert_eq!(blob["properties"]["data"]["contentEncoding"], "base64");
+    }
+
+    #[test]
+    fn union_members_are_alternatives_not_required() {
+        // llm.chat.v1's Part is an unnamed union (text | blob | toolCall |
+        // toolResult): none is required, and each says so.
+        let (id, bytes) =
+            darude_wire::compiled_schema_for_interface("llm.chat.v1").expect("compiled");
+        let cache = SchemaCache::new();
+        cache.load(bytes).unwrap();
+        let chat = cache.interface(id).unwrap().method("chat").cloned().unwrap();
+        let params = cache.struct_schema(chat.param_type_id).unwrap();
+        let j = lower_struct(params, None).unwrap();
+        let part = &j["properties"]["req"]["properties"]["messages"]["items"]["properties"]
+            ["parts"]["items"];
+        assert_eq!(part["required"], serde_json::json!([]), "part: {part}");
+        let d = part["properties"]["text"]["description"].as_str().unwrap();
+        assert!(
+            d.starts_with("Set exactly one of `text`, `blob`, `toolCall`, `toolResult`."),
+            "{d}"
+        );
     }
 
     // trigger.v1's TriggerValue is RECURSIVE (list/object arms hold

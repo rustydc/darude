@@ -117,14 +117,28 @@ pub fn signature(method: &MethodInfo, cache: &SchemaCache) -> Option<String> {
 
 fn field_list(schema: StructSchema, sep: &str) -> String {
     let Ok(fields) = schema.get_fields() else { return String::new() };
-    (0..fields.len())
-        .filter_map(|i| {
-            let f = fields.get(i);
-            let name = f.get_proto().get_name().ok()?.to_str().ok()?;
-            Some(format!("{name}: {}", type_name(f.get_type(), f)))
-        })
-        .collect::<Vec<_>>()
-        .join(sep)
+    let mut out: Vec<String> = Vec::new();
+    // The members of an unnamed union render as one `a: T | b: U` entry,
+    // where the first of them sits.
+    let mut union_at: Option<usize> = None;
+    for i in 0..fields.len() {
+        let f = fields.get(i);
+        let Some(name) = f.get_proto().get_name().ok().and_then(|n| n.to_str().ok()) else {
+            continue;
+        };
+        let item = format!("{name}: {}", type_name(f.get_type(), f));
+        let in_union =
+            f.get_proto().get_discriminant_value() != capnp::schema_capnp::field::NO_DISCRIMINANT;
+        match (in_union, union_at) {
+            (true, Some(at)) => out[at] = format!("{} | {item}", out[at]),
+            (true, None) => {
+                union_at = Some(out.len());
+                out.push(item);
+            }
+            (false, _) => out.push(item),
+        }
+    }
+    out.join(sep)
 }
 
 fn type_name(ty: capnp::introspect::Type, field: capnp::schema::Field) -> String {
@@ -159,6 +173,29 @@ fn struct_name(s: StructSchema) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_union_renders_as_alternatives() {
+        use capnp::introspect::TypeVariant;
+        let (id, bytes) =
+            darude_wire::compiled_schema_for_interface("llm.chat.v1").expect("compiled");
+        let cache = crate::introspect::SchemaCache::new();
+        cache.load(bytes).unwrap();
+        let chat = cache.interface(id).unwrap().method("chat").cloned().unwrap();
+        let mut s = cache.struct_schema(chat.param_type_id).unwrap();
+        for name in ["req", "messages", "parts"] {
+            let f = s.get_field_by_name(name).unwrap();
+            let ty = match f.get_type().which() {
+                TypeVariant::List(el) => el,
+                _ => f.get_type(),
+            };
+            let TypeVariant::Struct(raw) = ty.which() else { panic!("{name}") };
+            s = raw.into();
+        }
+        let got = field_list(s, ", ");
+        assert!(got.starts_with("text: str | blob: "), "{got}");
+        assert_eq!(got.matches(" | ").count(), 3, "{got}");
+    }
 
     fn fs_cache() -> (SchemaCache, crate::introspect::InterfaceInfo) {
         let (id, bytes) = darude_wire::compiled_schema_for_interface("fs.v1").unwrap();
