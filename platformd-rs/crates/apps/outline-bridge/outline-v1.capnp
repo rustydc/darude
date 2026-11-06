@@ -167,7 +167,9 @@ interface OutlineV1 {
 
   struct Attachment {
     id @0 :Text;
-    url @1 :Text;           # the link Outline documents use for it
+    # The attachment's in-Outline link (relative, as Outline pages embed
+    # it); getAttachment takes it.
+    url @1 :Text;
     name @2 :Text;
     contentType @3 :Text;
     size @4 :UInt64;
@@ -187,7 +189,9 @@ interface OutlineV1 {
     title @1 :Text;
     collectionId @2 :Text;
     text @3 :Text;          # Markdown body
-    url @4 :Text;           # path for linking, e.g. /doc/<urlId>
+    # The document's link — absolute, on this Outline's address, so it
+    # opens from anywhere (a chat reply, another page).
+    url @4 :Text;
     updatedAt @5 :Int64;    # unix millis
     parentDocumentId @6 :Text;  # "" at the top level of its collection
   }
