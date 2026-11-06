@@ -690,6 +690,9 @@ fn maybe_seed_defaults(
         // (server URL + optional HTTP credentials entered via the
         // grain's own UI; a LAN server needs a `reach: lan` egress cap).
         "platformd-rs/crates/apps/rms-bridge",
+        // Static Site — serves a website from a volume shared into its
+        // read-only `site` slot (fs.v1, mounted at /srv/site).
+        "platformd-rs/crates/apps/static-site",
         // Apache Wave 0.4 grain. Needs apps/wave/fetch.sh on the
         // host before launch.
         "apps/wave",

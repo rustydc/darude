@@ -1,0 +1,25 @@
+[package]
+name = "darude-static-site"
+version = "0.0.0"
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "static-site"
+path = "src/main.rs"
+
+[dependencies]
+darude-runtime = { path = "../../runtime" }
+tokio.workspace = true
+tokio-util = { workspace = true, features = ["io"] }
+futures.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util = "0.1"

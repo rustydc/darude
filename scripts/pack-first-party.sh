@@ -19,7 +19,7 @@ PACK_APP="$ROOT/scripts/pack-app-image.sh"
 STANDALONE=(basic-chat web-search llm-enforcer llm-router
             llm-openai-provider llm-anthropic-provider llm-openrouter-provider cap-echo
             code-exec capscript github-bridge ha-bridge rms-bridge workspace-monitor
-            remote-host egress-tailscale llm-fake web-fetch observer-probe)
+            remote-host egress-tailscale llm-fake web-fetch observer-probe static-site)
 BUILD=("${STANDALONE[@]}")
 
 command -v x86_64-linux-musl-gcc >/dev/null \

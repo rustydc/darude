@@ -18,6 +18,7 @@ members = [
     "crates/apps/llm-anthropic-provider",
     "crates/apps/llm-openrouter-provider",
     "crates/apps/llm-router",
+    "crates/apps/static-site",
     "crates/apps/basic-chat",
     "crates/apps/grist-bridge",
     "crates/apps/ha-bridge",
