@@ -903,13 +903,30 @@ pub async fn run_agent(
                         data.len(),
                     );
                     let id = register_blob(&mut st, p.clone());
-                    if Part::is_texty(&mime) && size > TEXT_INLINE_BYTES {
+                    // An image is shown only once it decodes; an oversized
+                    // one as a downscaled copy (the id keeps the original).
+                    let view =
+                        if mime.starts_with("image/") { image_view(p) } else { ImageView::AsIs };
+                    if let ImageView::Unreadable(why) = &view {
+                        *p = Part::Text(format!(
+                            "[attached file {label} ({size} bytes, {mime}) is {id} — it can't \
+                             be shown here ({why}); pass the id where a tool parameter takes \
+                             a blob]"
+                        ));
+                    } else if Part::is_texty(&mime) && size > TEXT_INLINE_BYTES {
                         *p = Part::Text(format!(
                             "[attached file {label} ({size} bytes, {mime}) is {id} — call \
                              blob_view(\"{id}\") to read slices of it, or pass the id where \
                              a tool parameter takes a blob]"
                         ));
                     } else {
+                        if let ImageView::Scaled { part: small, width, height } = view {
+                            *p = small;
+                            notes.push(format!(
+                                "(the attached file {label} is shown downscaled to \
+                                 {width}x{height}; {id} is the full-size original)"
+                            ));
+                        }
                         st.blob_locations
                             .entry(id.clone())
                             .or_default()
@@ -1679,8 +1696,32 @@ fn builtin_blob_view(st: &mut AgentState, args: &Value) -> (Value, Vec<(String, 
         );
     }
 
-    // Images / PDFs: attach so the model can see them.
-    if mime.starts_with("image/") || mime == "application/pdf" {
+    // Images: decoded first, oversized ones shown as a downscaled copy.
+    if mime.starts_with("image/") {
+        return match image_view(&part) {
+            ImageView::AsIs => (
+                json!(format!("{refstr} is attached to this result — you can see it now")),
+                vec![(refstr.to_string(), part.clone())],
+            ),
+            ImageView::Scaled { part: view, width, height } => (
+                json!(format!(
+                    "{refstr} ({} bytes) is attached downscaled to {width}x{height} — you can \
+                     see it now; {refstr} itself is still the full-size original for tools",
+                    data.len()
+                )),
+                vec![(refstr.to_string(), view)],
+            ),
+            ImageView::Unreadable(why) => (
+                json!({ "error": format!(
+                    "{refstr} isn't an image this model can be shown ({why}); it can still be \
+                     passed to tools by its id"
+                ) }),
+                Vec::new(),
+            ),
+        };
+    }
+    // PDFs: attach so the model can see them.
+    if mime == "application/pdf" {
         if data.len() > MAX_TOOL_BLOB_BYTES {
             return (
                 json!({ "error": format!(
@@ -2132,6 +2173,64 @@ fn json_to_field_value(jv: &Value, ty: Type, st: &AgentState) -> Option<IValue> 
 /// similarly bounded; past this, tell the model to fetch smaller.
 const MAX_TOOL_BLOB_BYTES: usize = 4 * 1024 * 1024;
 
+/// Longest side of the downscaled copy shown for an oversized image.
+const VIEW_MAX_DIM: u32 = 2048;
+
+/// What the model can be shown for an image payload. A vendor rejects the
+/// WHOLE request over one image it can't decode, so an image is decoded
+/// before it's ever shown; one over the byte ceiling is shown as a
+/// downscaled JPEG copy while the original stays registered under its id
+/// for tools (an upload gets the full-size bytes).
+enum ImageView {
+    /// Show the payload as it is.
+    AsIs,
+    /// Show this smaller copy instead.
+    Scaled { part: Part, width: u32, height: u32 },
+    /// Not a decodable image (corrupt, truncated, or an unsupported
+    /// format such as HEIC): show nothing, say why.
+    Unreadable(String),
+}
+
+fn image_view(part: &Part) -> ImageView {
+    let Part::Blob { mime_type, file_name, data } = part else { return ImageView::AsIs };
+    if !mime_type.starts_with("image/") || data.is_empty() {
+        return ImageView::AsIs;
+    }
+    let img = match image::load_from_memory(data) {
+        Ok(img) => img,
+        Err(e) => return ImageView::Unreadable(e.to_string()),
+    };
+    if data.len() <= MAX_TOOL_BLOB_BYTES {
+        return ImageView::AsIs;
+    }
+    let img = if img.width().max(img.height()) > VIEW_MAX_DIM {
+        img.resize(VIEW_MAX_DIM, VIEW_MAX_DIM, image::imageops::FilterType::Triangle)
+    } else {
+        img
+    };
+    let rgb = img.to_rgb8();
+    for quality in [85u8, 65, 45] {
+        let mut out = Vec::new();
+        let enc = image::codecs::jpeg::JpegEncoder::new_with_quality(&mut out, quality);
+        if rgb.write_with_encoder(enc).is_err() {
+            break;
+        }
+        if out.len() <= MAX_TOOL_BLOB_BYTES {
+            let stem = file_name.rsplit_once('.').map(|(s, _)| s).unwrap_or(file_name);
+            return ImageView::Scaled {
+                part: Part::Blob {
+                    mime_type: "image/jpeg".into(),
+                    file_name: format!("{stem} (view).jpg"),
+                    data: out,
+                },
+                width: rgb.width(),
+                height: rgb.height(),
+            };
+        }
+    }
+    ImageView::Unreadable("too large to show even downscaled".into())
+}
+
 /// Text blobs at or under this decode straight into the context (a
 /// small JSON snippet isn't worth a blob_view round trip); larger ones
 /// stay ref-only until the model reads slices via blob_view.
@@ -2318,6 +2417,29 @@ fn try_extract_blob(
              parameter takes a blob>",
             data.len()
         )));
+    }
+    if mime_norm.starts_with("image/") {
+        match image_view(&part) {
+            ImageView::AsIs => {}
+            ImageView::Scaled { part: view, width, height } => {
+                let id = register_blob(st, part);
+                blobs.push((id.clone(), view));
+                return Some(json!(format!(
+                    "<{id}: {} bytes of {mime}, attached downscaled to {width}x{height} — you \
+                     can see it; pass \"{id}\" where a tool parameter takes a blob (the \
+                     full-size original goes)>",
+                    data.len()
+                )));
+            }
+            ImageView::Unreadable(why) => {
+                let id = register_blob(st, part);
+                return Some(json!(format!(
+                    "<{id}: {} bytes claiming {mime}, but not an image this model can be shown \
+                     ({why}); pass \"{id}\" where a tool parameter takes a blob>",
+                    data.len()
+                )));
+            }
+        }
     }
     if data.len() > MAX_TOOL_BLOB_BYTES {
         let id = register_blob(st, part);
@@ -2716,6 +2838,7 @@ mod tests {
 
     #[test]
     fn blob_shaped_results_are_extracted_and_registered() {
+        let jpeg = encode(noise(4, 4), image::ImageFormat::Jpeg);
         let mut st = AgentState::new();
         let mut blobs = Vec::new();
         // A viewable Blob → attached + placeholder note carrying its
@@ -2723,18 +2846,18 @@ mod tests {
         let fields = vec![
             ("mimeType".to_string(), IValue::Text("image/jpeg".into())),
             ("fileName".to_string(), IValue::Text("cat.jpg".into())),
-            ("data".to_string(), IValue::Data(vec![1, 2, 3])),
+            ("data".to_string(), IValue::Data(jpeg.clone())),
         ];
         let ph = try_extract_blob(&fields, &mut st, &mut blobs).unwrap();
         assert!(ph.as_str().unwrap().contains("attached"), "{ph}");
-        let cat = content_blob_id(&[1, 2, 3]);
+        let cat = content_blob_id(&jpeg);
         assert!(ph.as_str().unwrap().contains(&cat), "{ph}");
         assert_eq!(blobs.len(), 1);
         assert_eq!(blobs[0].0, cat);
         assert!(matches!(&blobs[0].1, Part::Blob { mime_type, .. } if mime_type == "image/jpeg"));
         assert!(matches!(
             st.blob_registry.get(&cat),
-            Some(Part::Blob { data, .. }) if data == &vec![1, 2, 3]
+            Some(Part::Blob { data, .. }) if data == &jpeg
         ));
 
         // An unset Blob field (all-empty struct) → null, nothing attached.
@@ -2869,7 +2992,7 @@ mod tests {
         let image = vec![
             ("mimeType".to_string(), IValue::Text("image/png".into())),
             ("fileName".to_string(), IValue::Text("a.png".into())),
-            ("data".to_string(), IValue::Data(vec![1, 2])),
+            ("data".to_string(), IValue::Data(encode(noise(4, 4), image::ImageFormat::Png))),
         ];
         try_extract_blob(&text, &mut st, &mut attached).unwrap();
         try_extract_blob(&image, &mut st, &mut attached).unwrap();
@@ -3259,6 +3382,72 @@ mod tests {
         assert!(!result_is_error(&json!({ "error": null })));
         assert!(!result_is_error(&json!({ "states": [] })));
         assert!(!result_is_error(&json!([1, 2])));
+    }
+
+    fn encode(img: image::DynamicImage, fmt: image::ImageFormat) -> Vec<u8> {
+        let mut out = std::io::Cursor::new(Vec::new());
+        img.write_to(&mut out, fmt).unwrap();
+        out.into_inner()
+    }
+
+    fn noise(w: u32, h: u32) -> image::DynamicImage {
+        // Incompressible, so the encoded size tracks the pixel count.
+        let mut x: u32 = 0x9e37_79b9;
+        image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(w, h, |_, _| {
+            let mut px = [0u8; 3];
+            for c in &mut px {
+                x ^= x << 13;
+                x ^= x >> 17;
+                x ^= x << 5;
+                *c = x as u8;
+            }
+            image::Rgb(px)
+        }))
+    }
+
+    fn blob(mime: &str, data: Vec<u8>) -> Part {
+        Part::Blob { mime_type: mime.into(), file_name: "photo.jpg".into(), data }
+    }
+
+    #[test]
+    fn images_are_decoded_before_a_model_sees_them() {
+        let small = encode(noise(8, 8), image::ImageFormat::Png);
+        assert!(matches!(image_view(&blob("image/png", small)), ImageView::AsIs));
+        // Garbage, and a JPEG cut short (start of file to its first end
+        // marker, the slice that broke a turn), are refused.
+        assert!(matches!(
+            image_view(&blob("image/jpeg", b"not an image".to_vec())),
+            ImageView::Unreadable(_)
+        ));
+        // A camera JPEG's start up to the first end marker — which is the
+        // end of the EXIF thumbnail inside APP1, so the EXIF segment's
+        // declared length runs past the data.
+        let mut cut = vec![0xFF, 0xD8, 0xFF, 0xE1, 0x03, 0xE8];
+        cut.extend(std::iter::repeat_n(0u8, 300));
+        cut.extend([0xFF, 0xD9]);
+        assert!(matches!(image_view(&blob("image/jpeg", cut)), ImageView::Unreadable(_)));
+        // Non-images pass through untouched.
+        assert!(matches!(image_view(&blob("application/pdf", b"%PDF-".to_vec())), ImageView::AsIs));
+    }
+
+    #[test]
+    fn an_oversized_image_is_shown_as_a_downscaled_copy() {
+        let big = encode(noise(2200, 1000), image::ImageFormat::Png);
+        assert!(big.len() > MAX_TOOL_BLOB_BYTES, "{}", big.len());
+        match image_view(&blob("image/png", big)) {
+            ImageView::Scaled {
+                part: Part::Blob { mime_type, file_name, data },
+                width,
+                height,
+            } => {
+                assert_eq!(mime_type, "image/jpeg");
+                assert_eq!(file_name, "photo (view).jpg");
+                assert!(data.len() <= MAX_TOOL_BLOB_BYTES, "{}", data.len());
+                assert_eq!((width, height), (2048, 931));
+                assert!(image::load_from_memory(&data).is_ok());
+            }
+            _ => panic!("expected a downscaled copy"),
+        }
     }
 
     /// Records the conversation of its one step and answers with text.

@@ -17,6 +17,9 @@ anyhow.workspace = true
 tracing.workspace = true
 serde_json.workspace = true
 futures.workspace = true
+# Decode images before they reach a model (a bad one fails the whole
+# request) and downscale oversized ones to a viewable copy.
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 # http-retry only — the LLM providers' shared transient-failure
 # backoff. Kept behind a feature so the non-HTTP consumers (basic-chat,
 # llm-router, llm-fake) don't pull an HTTP stack.
