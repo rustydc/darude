@@ -224,10 +224,13 @@ interface ForgejoV1 {
     name @1 :Text;
     sha @2 :Text;            # blob sha (pass back to putFile/deleteFile)
     size @3 :Int64;
-    # The file itself (Forgejo's base64 decoded). Its type is sniffed:
-    # images and PDFs by their bytes, valid UTF-8 as text/plain, the
-    # rest application/octet-stream.
-    file @4 :Blob;
+    # The contents: `text` for a UTF-8 text file (source, Markdown,
+    # config), `file` for anything else (an image, a PDF, a binary),
+    # typed by sniffing — images and PDFs by their bytes.
+    union {
+      text @7 :Text;
+      file @4 :Blob;
+    }
     htmlUrl @5 :Text;
     downloadUrl @6 :Text;
   }
@@ -252,9 +255,12 @@ interface ForgejoV1 {
 
   struct PutFileRequest {
     path @0 :Text;
-    # The new contents. To write text you've composed, make it a blob
-    # first (blob_create).
-    file @1 :Blob;
+    # The new contents: `text` for a text file you've written, `file`
+    # for one you hold as a blob (a photo, a PDF).
+    union {
+      text @6 :Text;
+      file @1 :Blob;
+    }
     message @2 :Text;        # commit message
     # Empty = create a new file; the replaced blob's sha = update it.
     sha @3 :Text;

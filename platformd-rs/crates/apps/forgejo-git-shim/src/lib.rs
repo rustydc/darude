@@ -107,7 +107,31 @@ impl Repos {
     }
 }
 
-/// The MIME type for a repository file's bytes (forgejo.v1 FileContent.file).
+/// Fill a forgejo.v1 FileContent's contents: `text` when the bytes are a
+/// text file (sniff_mime says text/plain), else `file`, typed.
+pub fn set_file_contents(mut dest: forgejo_v1::file_content::Builder, name: &str, data: &[u8]) {
+    let mime = sniff_mime(data);
+    match (mime, std::str::from_utf8(data)) {
+        ("text/plain", Ok(text)) => dest.set_text(text),
+        _ => {
+            let mut file = dest.init_file();
+            file.set_mime_type(mime);
+            file.set_file_name(name);
+            file.set_data(data);
+        }
+    }
+}
+
+/// A forgejo.v1 PutFileRequest's new contents, as bytes.
+pub fn put_file_bytes(req: forgejo_v1::put_file_request::Reader) -> capnp::Result<Vec<u8>> {
+    use forgejo_v1::put_file_request::Which;
+    Ok(match req.which()? {
+        Which::Text(t) => t?.as_bytes().to_vec(),
+        Which::File(f) => f?.get_data()?.to_vec(),
+    })
+}
+
+/// The MIME type for a repository file's bytes (forgejo.v1 FileContent).
 /// Neither forge reports one, and an agent handles a blob by its type —
 /// an image is shown, text is read — so sniff: the common image formats
 /// and PDF by their magic bytes, valid UTF-8 without NULs as text, the
@@ -324,6 +348,38 @@ fn respond(out: capnp::Result<(u16, String, Vec<u8>)>, ctx: &str) -> Response<Fu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn text_files_come_back_as_text_and_the_rest_as_typed_files() {
+        use super::forgejo_v1::file_content;
+        let mut msg = capnp::message::Builder::new_default();
+        let mut fc = msg.init_root::<file_content::Builder>();
+        super::set_file_contents(fc.reborrow(), "main.rs", b"fn main() {}\n");
+        match fc.reborrow_as_reader().which().unwrap() {
+            file_content::Which::Text(t) => assert_eq!(t.unwrap(), "fn main() {}\n"),
+            file_content::Which::File(_) => panic!("text file came back as a blob"),
+        }
+        super::set_file_contents(fc.reborrow(), "p.png", b"\x89PNG\r\n\x1a\nIHDR");
+        match fc.reborrow_as_reader().which().unwrap() {
+            file_content::Which::File(f) => {
+                let f = f.unwrap();
+                assert_eq!(f.get_mime_type().unwrap(), "image/png");
+                assert_eq!(f.get_file_name().unwrap(), "p.png");
+            }
+            file_content::Which::Text(_) => panic!("image came back as text"),
+        }
+    }
+
+    #[test]
+    fn put_file_takes_text_or_a_file() {
+        use super::forgejo_v1::put_file_request;
+        let mut msg = capnp::message::Builder::new_default();
+        let mut req = msg.init_root::<put_file_request::Builder>();
+        req.set_text("hello");
+        assert_eq!(super::put_file_bytes(req.reborrow_as_reader()).unwrap(), b"hello");
+        req.reborrow().init_file().set_data(b"\x00\x01");
+        assert_eq!(super::put_file_bytes(req.reborrow_as_reader()).unwrap(), b"\x00\x01");
+    }
+
     #[test]
     fn sniff_mime_tells_images_text_and_binary_apart() {
         assert_eq!(super::sniff_mime(b"\x89PNG\r\n\x1a\nrest"), "image/png");

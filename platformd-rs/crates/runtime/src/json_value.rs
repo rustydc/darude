@@ -88,6 +88,20 @@ pub fn json_to_value_with(
         bail!("expected a JSON object for struct, got {json}");
     };
     let fields = schema.get_fields().map_err(ce)?;
+    // An unnamed union holds one member: setting two would silently keep
+    // the last, so refuse and name the alternatives.
+    let union_members = crate::tool_schema::union_member_names(schema);
+    let given: Vec<&String> = union_members
+        .iter()
+        .filter(|m| obj.get(m.as_str()).is_some_and(|v| !v.is_null()))
+        .collect();
+    if given.len() > 1 {
+        bail!(
+            "{} are alternatives — set exactly one of {}",
+            given.iter().map(|m| format!("`{m}`")).collect::<Vec<_>>().join(" and "),
+            union_members.iter().map(|m| format!("`{m}`")).collect::<Vec<_>>().join(", ")
+        );
+    }
     let mut out: Vec<(String, Value)> = Vec::new();
     for i in 0..fields.len() {
         let field = fields.get(i);
@@ -246,6 +260,40 @@ mod tests {
     use super::*;
     use crate::introspect::{value_to_struct, SchemaCache};
     use serde_json::json;
+
+    /// llm.chat.v1's Part — an unnamed union (text | blob | toolCall |
+    /// toolResult) — reached through chat(req).messages[].parts[].
+    fn part_schema() -> (SchemaCache, StructSchema) {
+        use capnp::introspect::TypeVariant;
+        let (id, bytes) =
+            darude_wire::compiled_schema_for_interface("llm.chat.v1").expect("compiled");
+        let cache = SchemaCache::new();
+        cache.load(bytes).unwrap();
+        let chat = cache.interface(id).unwrap().method("chat").cloned().unwrap();
+        let mut s = cache.struct_schema(chat.param_type_id).unwrap();
+        for name in ["req", "messages", "parts"] {
+            let f = s.get_field_by_name(name).unwrap();
+            let ty = match f.get_type().which() {
+                TypeVariant::List(el) => el,
+                _ => f.get_type(),
+            };
+            let TypeVariant::Struct(raw) = ty.which() else { panic!("{name} not a struct") };
+            s = raw.into();
+        }
+        (cache, s)
+    }
+
+    #[test]
+    fn two_alternatives_of_a_union_are_refused() {
+        let (_cache, part) = part_schema();
+        let e = json_to_value(&json!({"text": "hi", "blob": {"data": ""}}), part).unwrap_err();
+        assert!(
+            e.to_string().contains("`text` and `blob` are alternatives — set exactly one of"),
+            "{e}"
+        );
+        // One alternative (and nulls for the rest) is fine.
+        assert!(json_to_value(&json!({"text": "hi", "blob": null}), part).is_ok());
+    }
 
     // web.fetch.v1's FetchRequest { url :Text, maxBytes :UInt32 } is a
     // convenient real struct with a Text + an unsigned field.

@@ -272,8 +272,8 @@ impl forgejo_v1::Server for ForgejoBridge {
         }
         let req = pry!(pry!(params.get()).get_req());
         let path = pry!(pry!(req.get_path()).to_str()).to_string();
-        let content_b64 =
-            base64::engine::general_purpose::STANDARD.encode(pry!(pry!(req.get_file()).get_data()));
+        let content_b64 = base64::engine::general_purpose::STANDARD
+            .encode(pry!(darude_forgejo_git_shim::put_file_bytes(req)));
         let message = pry!(pry!(req.get_message()).to_str()).to_string();
         let sha = pry!(pry!(req.get_sha()).to_str()).to_string();
         let branch = pry!(pry!(req.get_branch()).to_str()).to_string();
@@ -1164,10 +1164,7 @@ fn write_file_content(src: &WireContents, mut dest: forgejo_v1::file_content::Bu
     dest.set_sha(&src.sha);
     dest.set_size(src.size);
     let decoded = src.content.as_deref().map(decode_b64).unwrap_or_default();
-    let mut file = dest.reborrow().init_file();
-    file.set_mime_type(darude_forgejo_git_shim::sniff_mime(&decoded));
-    file.set_file_name(&src.name);
-    file.set_data(&decoded);
+    darude_forgejo_git_shim::set_file_contents(dest.reborrow(), &src.name, &decoded);
     dest.set_html_url(&src.html_url);
     dest.set_download_url(src.download_url.as_deref().unwrap_or(""));
 }
