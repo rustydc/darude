@@ -285,8 +285,18 @@ struct WireAttachment {
     name: String,
     #[serde(default, rename = "contentType")]
     content_type: String,
-    #[serde(default)]
+    // A Postgres BIGINT: the driver hands it back as a string.
+    #[serde(default, deserialize_with = "u64_or_string")]
     size: u64,
+}
+
+/// A count that may arrive as a JSON number or as a numeric string.
+fn u64_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Number(n) => Ok(n.as_u64().unwrap_or(0)),
+        serde_json::Value::String(s) => Ok(s.trim().parse().unwrap_or(0)),
+        _ => Ok(0),
+    }
 }
 
 impl outline_v1::Server for OutlineBridge {
@@ -1213,6 +1223,20 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use outline_v1_capnp::outline_v1::ChangeKind;
+
+    #[test]
+    fn attachments_create_reply_parses_with_a_string_size() {
+        // Shaped like Outline 1.8.1's answer: size is a BIGINT string.
+        let reply = r#"{"data":{"uploadUrl":"/api/files.create",
+            "form":{"Cache-Control":"max-age=31557600","Content-Type":"image/png",
+                    "key":"uploads/u/a/red.png","acl":"private","maxUploadSize":"262144000"},
+            "attachment":{"id":"a1","name":"red.png","contentType":"image/png",
+                          "size":"70","url":"/api/attachments.redirect?id=a1"}}}"#;
+        let up: DataEnvelope<WireUpload> = serde_json::from_str(reply).unwrap();
+        assert_eq!(up.data.upload_url, "/api/files.create");
+        assert_eq!(up.data.attachment.size, 70);
+        assert_eq!(up.data.form["key"], "uploads/u/a/red.png");
+    }
 
     #[test]
     fn attachment_ids_come_from_ids_or_document_links() {
