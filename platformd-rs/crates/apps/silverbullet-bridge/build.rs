@@ -3,11 +3,17 @@
 // than compiled into the shared darude_wire crate the platform links. The CGR
 // is shipped as OpaqueCap.schema at handshake (SessionProvides::add_with_schema)
 // and the platform learns it at runtime (register + persist + rehydrate).
+//
+// silverbullet-v1.capnp imports the SHARED blob.capnp (file contents);
+// `crate_provides` maps it to darude_wire so the generated code uses the
+// type the agent loop uses.
 fn main() {
     let out_dir = std::env::var("OUT_DIR").unwrap();
     println!("cargo:rerun-if-changed=silverbullet-v1.capnp");
     capnpc::CompilerCommand::new()
         .file("silverbullet-v1.capnp")
+        .import_path("../../../schemas") // shared blob.capnp
+        .crate_provides("darude_wire", [0x88958d009b0f5516u64])
         .raw_code_generator_request_path(
             std::path::Path::new(&out_dir).join("silverbullet-v1.schema.bin"),
         )

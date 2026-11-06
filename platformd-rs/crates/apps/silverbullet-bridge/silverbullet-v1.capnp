@@ -1,4 +1,6 @@
 @0xe9238c1dd237a173;
+
+using Blob = import "/blob.capnp".Blob;
 # silverbullet.v1 — capnp wrapper around SilverBullet's HTTP file API.
 #
 # Wire model: SilverBullet is single-user per space, so unlike memos.v1
@@ -38,11 +40,13 @@ interface SilverbulletV1 {
   # Every file in the space, SilverBullet-internal ones included.
   listFiles @4 () -> (files :List(FileMeta));
 
-  # Read a file's bytes.
-  readFile @5 (path :Text) -> (data :Data, meta :FileMeta);
+  # Read a file (an attachment, an image) — typed by SilverBullet's
+  # Content-Type. Pages read better as text with readPage.
+  readFile @5 (path :Text) -> (file :Blob, meta :FileMeta);
 
-  # Create or replace a file.
-  writeFile @6 (path :Text, data :Data) -> (meta :FileMeta);
+  # Create or replace a file — e.g. a photo, then link it from a page
+  # with ![caption](path). Write pages with writePage.
+  writeFile @6 (path :Text, file :Blob) -> (meta :FileMeta);
 
   # Delete a file.
   deleteFile @7 (path :Text) -> ();

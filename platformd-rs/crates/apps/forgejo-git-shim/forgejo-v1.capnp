@@ -1,4 +1,6 @@
 @0xe7d9c4b3a2f15608;
+
+using Blob = import "/blob.capnp".Blob;
 # forgejo.v1 — capnp wrapper around the Forgejo REST API, scoped to ONE
 # repository.
 #
@@ -222,9 +224,10 @@ interface ForgejoV1 {
     name @1 :Text;
     sha @2 :Text;            # blob sha (pass back to putFile/deleteFile)
     size @3 :Int64;
-    # Decoded file bytes. Forgejo returns base64; the bridge decodes it
-    # here so callers get the raw content directly.
-    content @4 :Data;
+    # The file itself (Forgejo's base64 decoded). Its type is sniffed:
+    # images and PDFs by their bytes, valid UTF-8 as text/plain, the
+    # rest application/octet-stream.
+    file @4 :Blob;
     htmlUrl @5 :Text;
     downloadUrl @6 :Text;
   }
@@ -249,7 +252,9 @@ interface ForgejoV1 {
 
   struct PutFileRequest {
     path @0 :Text;
-    content @1 :Data;        # raw bytes; the bridge base64-encodes them
+    # The new contents. To write text you've composed, make it a blob
+    # first (blob_create).
+    file @1 :Blob;
     message @2 :Text;        # commit message
     # Empty = create a new file; the replaced blob's sha = update it.
     sha @3 :Text;

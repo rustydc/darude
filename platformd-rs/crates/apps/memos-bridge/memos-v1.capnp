@@ -15,6 +15,7 @@
 # creator.
 
 using ChangeSubscription = import "/change-listener.capnp".Subscription;
+using Blob = import "/blob.capnp".Blob;
 
 interface MemosV1 {
   # === Reads ===
@@ -47,6 +48,18 @@ interface MemosV1 {
   # Delete a memo. Errors if the principal didn't create it (only
   # the creator can delete — memos enforces this server-side too).
   delete @5 (id :Text) -> ();
+
+  # Attach a file (a photo, a PDF) to memo `memoId`. Memos shows a
+  # memo's attachments under it — images as a gallery — so nothing needs
+  # adding to the content. Returns the attachment (its id is what
+  # getAttachment / deleteAttachment take).
+  attach @9 (memoId :Text, file :Blob) -> (attachment :Attachment);
+
+  # Fetch an attachment's bytes, by its id (from Memo.attachments).
+  getAttachment @10 (id :Text) -> (file :Blob);
+
+  # Delete an attachment (it leaves its memo).
+  deleteAttachment @11 (id :Text) -> ();
 
   # === Streaming ===
 
@@ -178,6 +191,16 @@ interface MemosV1 {
     # Short text preview (~100 chars) for list views that don't
     # want to render full markdown. Computed by memos.
     snippet @8 :Text;
+    # Files attached to the memo (attach), oldest first.
+    attachments @9 :List(Attachment);
+  }
+
+  struct Attachment {
+    # Bare id, no "attachments/" prefix.
+    id @0 :Text;
+    filename @1 :Text;
+    contentType @2 :Text;
+    size @3 :UInt64;
   }
 
   interface Subscriber {
