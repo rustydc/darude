@@ -372,6 +372,11 @@ struct AppCtx {
     /// `compaction_failed`) event — its event stream dropped mid-
     /// summarize — stops showing "compacting" on its next reload.
     compacting: Rc<RefCell<HashSet<String>>>,
+    /// One turn at a time per conversation: a message sent while a turn
+    /// runs is stored and shown at once, but its turn waits here for the
+    /// running one to finish — so it sees that reply, and two turns never
+    /// act on the same tools at once. Fired (notification) turns queue too.
+    turn_slots: Rc<RefCell<HashMap<String, std::sync::Arc<tokio::sync::Mutex<()>>>>>,
     llm: Rc<RefCell<Option<llm_chat_v1::Client>>>,
     /// The spawn.v1 cap from the `spawner` require, when the manifest
     /// declares one. Held for the subagent manager tool — the model
@@ -504,6 +509,19 @@ impl AppCtx {
             }
             s.tx.send(frame.clone()).is_ok()
         });
+    }
+
+    /// Wait for `conv_id`'s turn slot; holding the guard is running the
+    /// conversation's one turn (see `turn_slots`).
+    async fn turn_slot(&self, conv_id: &str) -> tokio::sync::OwnedMutexGuard<()> {
+        let slot = self.turn_slots.borrow_mut().entry(conv_id.to_string()).or_default().clone();
+        slot.lock_owned().await
+    }
+
+    /// The conversation's current position (indices shift as chats are
+    /// created), if it still exists.
+    fn conv_index(&self, conv_id: &str) -> Option<usize> {
+        self.room.borrow().conversations.iter().position(|c| c.id == conv_id)
     }
 
     /// A streamed turn started: record it and tell every watcher.
@@ -1313,6 +1331,9 @@ impl AppCtx {
             tracing::warn!("fired trigger: llm not bound; left the notification in the thread");
             return;
         };
+        // Queue behind a turn already running here (see `turn_slots`).
+        let _slot = self.turn_slot(&conv_id).await;
+        let Some(idx) = self.conv_index(&conv_id) else { return };
         let turn_start = std::time::Instant::now();
         let model = self.selected_model(&rem.user_id);
         let mut context_msgs = self.build_context(&llm, idx, &model).await;
@@ -2419,7 +2440,12 @@ impl notify::SelfFire for ChatFire {
         payloads: Vec<Value>,
     ) -> futures::future::LocalBoxFuture<'static, ()> {
         let app = self.app.clone();
-        Box::pin(async move { app.run_fired_turn(&memo_id, &payloads).await })
+        // Run the turn on its own task and acknowledge the trigger now: a
+        // fired turn queues behind the conversation's running turn
+        // (`turn_slots`), and that turn may itself be waiting on the call
+        // that fired this trigger — awaiting here would deadlock both.
+        tokio::task::spawn_local(async move { app.run_fired_turn(&memo_id, &payloads).await });
+        Box::pin(async {})
     }
 }
 
@@ -3052,6 +3078,7 @@ fn start_streaming_send(
     expanded: Vec<String>,
     prompt_snapshot: String,
     turn_start: std::time::Instant,
+    slot: tokio::sync::OwnedMutexGuard<()>,
 ) -> Response<ChatBody> {
     ctx.turn_begin(&conv_id);
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
@@ -3083,6 +3110,9 @@ fn start_streaming_send(
     let conv_id_done = conv_id.clone();
     let tool_event_tx = tx.clone();
     tokio::task::spawn_local(async move {
+        // The conversation's turn slot rides with the turn and frees when
+        // it ends — after the reply is stored and broadcast.
+        let _slot = slot;
         let sink_impl = StreamSink { tx: chunk_sink_tx };
         let sink: text_writer::Client = capnp_rpc::new_client(sink_impl);
         // Live per-tool-call status events, relayed as `event: tool`
@@ -3913,6 +3943,11 @@ async fn run_send_turn(
     wants_stream: bool,
     turn_start: std::time::Instant,
 ) -> Response<ChatBody> {
+    // Queue behind a turn already running in this conversation; the
+    // message is stored and shown already. Positions may have moved
+    // while waiting.
+    let slot = ctx.turn_slot(&id).await;
+    let idx = ctx.conv_index(&id).unwrap_or(idx);
     let Some(root_llm) = ctx.llm.borrow().clone() else {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "llm not bound");
     };
@@ -3953,6 +3988,7 @@ async fn run_send_turn(
             expanded,
             snapshot,
             turn_start,
+            slot,
         );
     }
     // Branch: if the user has offered any caps into this
@@ -4067,6 +4103,7 @@ fn main() -> Result<()> {
             subscribers: Rc::new(RefCell::new(Vec::new())),
             inflight: Rc::new(RefCell::new(HashMap::new())),
             compacting: Rc::new(RefCell::new(HashSet::new())),
+            turn_slots: Rc::new(RefCell::new(HashMap::new())),
             llm: Rc::new(RefCell::new(None)),
             spawner: Rc::new(RefCell::new(None)),
             delegate_cap: Rc::new(RefCell::new(None)),
