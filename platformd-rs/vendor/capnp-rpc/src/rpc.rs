@@ -1522,11 +1522,21 @@ impl<VatId> ConnectionState<VatId> {
             inner = resolved;
         }
         if inner.get_brand() == state.get_brand() {
-            let result = match Client::from_ptr(inner.get_ptr(), state) {
-                Some(c) => c.write_descriptor(descriptor),
-                None => unreachable!(),
-            };
-            Ok(result)
+            // Darude: upstream treats a same-brand hook that isn't in this
+            // connection's client table as unreachable and panics — which
+            // takes down every session the process serves. It happens when
+            // a cap outlives the bookkeeping behind it (seen with two agent
+            // loops sharing a forwarded cap, one tearing down mid-call).
+            // Fail just this message instead: the caller sees a
+            // disconnected cap and can fetch a fresh one.
+            match Client::from_ptr(inner.get_ptr(), state) {
+                Some(c) => Ok(c.write_descriptor(descriptor)),
+                None => Err(Error::disconnected(
+                    "capability is no longer valid on this connection (its import was \
+                     released); fetch it again"
+                        .into(),
+                )),
+            }
         } else {
             // Darude membrane export tripwire (fail-closed). `inner` is
             // foreign to this connection; see `audit_membrane_export` for
