@@ -302,6 +302,149 @@ impl memos_v1::Server for MemosBridge {
         })
     }
 
+    fn attach(
+        &mut self,
+        params: memos_v1::AttachParams,
+        mut results: memos_v1::AttachResults,
+    ) -> Promise<(), capnp::Error> {
+        use base64::Engine;
+        let p = pry!(params.get());
+        let memo_id = pry!(pry!(p.get_memo_id()).to_str()).trim().to_string();
+        let file = pry!(p.get_file());
+        let data = pry!(file.get_data()).to_vec();
+        let mut mime = pry!(pry!(file.get_mime_type()).to_str()).trim().to_string();
+        if mime.is_empty() {
+            mime = "application/octet-stream".into();
+        }
+        let mut filename = pry!(pry!(file.get_file_name()).to_str()).trim().to_string();
+        if filename.is_empty() {
+            let ext = mime.split(['/', ';']).nth(1).unwrap_or("bin");
+            filename = format!("attachment.{ext}");
+        }
+        if memo_id.is_empty() || data.is_empty() {
+            return Promise::err(capnp::Error::failed(
+                "memos attach: needs a memo id and a non-empty file".into(),
+            ));
+        }
+        let inner = self.inner.clone();
+        let principal = self.principal.clone();
+        let permissions = self.permissions.clone();
+        Promise::from_future(async move {
+            let memo = memo_id.strip_prefix("memos/").unwrap_or(&memo_id).to_string();
+            let body = serde_json::json!({
+                "filename": filename,
+                "content": base64::engine::general_purpose::STANDARD.encode(&data),
+                "type": mime,
+                "memo": format!("memos/{memo}"),
+            });
+            let a: WireAttachment = inner
+                .http
+                .post(format!("{MEMOS_BASE}/api/v1/attachments"))
+                .header(AUTH_HEADER, &principal)
+                .header(PERMS_HEADER, &permissions)
+                .json(&body)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| capnp::Error::failed(format!("memos attach: {e}")))?
+                .json()
+                .await
+                .map_err(|e| capnp::Error::failed(format!("memos attach parse: {e}")))?;
+            write_attachment(&a, results.get().init_attachment());
+            Ok(())
+        })
+    }
+
+    fn get_attachment(
+        &mut self,
+        params: memos_v1::GetAttachmentParams,
+        mut results: memos_v1::GetAttachmentResults,
+    ) -> Promise<(), capnp::Error> {
+        let id = bare_attachment_id(pry!(pry!(pry!(params.get()).get_id()).to_str())).to_string();
+        let inner = self.inner.clone();
+        let principal = self.principal.clone();
+        let permissions = self.permissions.clone();
+        Promise::from_future(async move {
+            let fail = |what: &str, e: String| {
+                capnp::Error::failed(format!("memos getAttachment {id} ({what}): {e}"))
+            };
+            let a: WireAttachment = inner
+                .http
+                .get(format!("{MEMOS_BASE}/api/v1/attachments/{id}"))
+                .header(AUTH_HEADER, &principal)
+                .header(PERMS_HEADER, &permissions)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| fail("info", e.to_string()))?
+                .json()
+                .await
+                .map_err(|e| fail("info", e.to_string()))?;
+            // The file route checks a bearer token, not the trust header;
+            // the patched RefreshToken mints one for the header's user.
+            let tok: serde_json::Value = inner
+                .http
+                .post(format!("{MEMOS_BASE}/api/v1/auth/refresh"))
+                .header(AUTH_HEADER, &principal)
+                .header(PERMS_HEADER, &permissions)
+                .json(&serde_json::json!({}))
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| fail("token", e.to_string()))?
+                .json()
+                .await
+                .map_err(|e| fail("token", e.to_string()))?;
+            let token = tok["accessToken"].as_str().unwrap_or("").to_string();
+            if token.is_empty() {
+                return Err(fail("token", "no accessToken in the refresh reply".into()));
+            }
+            let bytes = inner
+                .http
+                .get(format!("{MEMOS_BASE}/file/attachments/{id}/{}", urlencode(&a.filename)))
+                .bearer_auth(&token)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| fail("download", e.to_string()))?
+                .bytes()
+                .await
+                .map_err(|e| fail("download", e.to_string()))?;
+            let mut file = results.get().init_file();
+            file.set_mime_type(if a.mime.is_empty() {
+                "application/octet-stream"
+            } else {
+                &a.mime
+            });
+            file.set_file_name(&a.filename);
+            file.set_data(&bytes);
+            Ok(())
+        })
+    }
+
+    fn delete_attachment(
+        &mut self,
+        params: memos_v1::DeleteAttachmentParams,
+        _results: memos_v1::DeleteAttachmentResults,
+    ) -> Promise<(), capnp::Error> {
+        let id = bare_attachment_id(pry!(pry!(pry!(params.get()).get_id()).to_str())).to_string();
+        let inner = self.inner.clone();
+        let principal = self.principal.clone();
+        let permissions = self.permissions.clone();
+        Promise::from_future(async move {
+            inner
+                .http
+                .delete(format!("{MEMOS_BASE}/api/v1/attachments/{id}"))
+                .header(AUTH_HEADER, &principal)
+                .header(PERMS_HEADER, &permissions)
+                .send()
+                .await
+                .and_then(|r| r.error_for_status())
+                .map_err(|e| capnp::Error::failed(format!("memos deleteAttachment: {e}")))?;
+            Ok(())
+        })
+    }
+
     fn subscribe(
         &mut self,
         _params: memos_v1::SubscribeParams,
@@ -433,6 +576,43 @@ struct WireMemo {
     pinned: bool,
     #[serde(default)]
     snippet: String,
+    #[serde(default)]
+    attachments: Vec<WireAttachment>,
+}
+
+#[derive(Deserialize, Default)]
+struct WireAttachment {
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    filename: String,
+    #[serde(default, rename = "type")]
+    mime: String,
+    // An int64: protojson writes it as a string.
+    #[serde(default, deserialize_with = "u64_or_string")]
+    size: u64,
+}
+
+/// A count that may arrive as a JSON number or as a numeric string.
+fn u64_or_string<'de, D: serde::Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+    match serde_json::Value::deserialize(d)? {
+        serde_json::Value::Number(n) => Ok(n.as_u64().unwrap_or(0)),
+        serde_json::Value::String(s) => Ok(s.trim().parse().unwrap_or(0)),
+        _ => Ok(0),
+    }
+}
+
+fn write_attachment(src: &WireAttachment, mut dest: memos_v1::attachment::Builder) {
+    dest.set_id(bare_attachment_id(&src.name));
+    dest.set_filename(&src.filename);
+    dest.set_content_type(&src.mime);
+    dest.set_size(src.size);
+}
+
+/// An attachment id without its "attachments/" resource prefix.
+fn bare_attachment_id(s: &str) -> &str {
+    let s = s.trim();
+    s.strip_prefix("attachments/").unwrap_or(s)
 }
 
 fn write_memo(src: &WireMemo, mut dest: memos_v1::memo::Builder) {
@@ -446,9 +626,13 @@ fn write_memo(src: &WireMemo, mut dest: memos_v1::memo::Builder) {
     dest.set_visibility(visibility_from_wire(&src.visibility));
     dest.set_pinned(src.pinned);
     dest.set_snippet(&src.snippet);
-    let mut tags = dest.init_tags(src.tags.len() as u32);
+    let mut tags = dest.reborrow().init_tags(src.tags.len() as u32);
     for (i, t) in src.tags.iter().enumerate() {
         tags.set(i as u32, t.as_str());
+    }
+    let mut atts = dest.init_attachments(src.attachments.len() as u32);
+    for (i, a) in src.attachments.iter().enumerate() {
+        write_attachment(a, atts.reborrow().get(i as u32));
     }
 }
 
@@ -668,6 +852,19 @@ fn main() -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn memos_attachments_parse_with_a_string_size() {
+        let m: WireMemo = serde_json::from_str(
+            r#"{"name":"memos/m1","content":"x","attachments":[
+                {"name":"attachments/a1","filename":"p.jpg","type":"image/jpeg","size":"2048"}]}"#,
+        )
+        .unwrap();
+        assert_eq!(m.attachments.len(), 1);
+        assert_eq!(m.attachments[0].size, 2048);
+        assert_eq!(bare_attachment_id(&m.attachments[0].name), "a1");
+        assert_eq!(bare_attachment_id("a1"), "a1");
+    }
+
     use super::*;
 
     fn wm(name: &str, create: &str, update: &str) -> WireMemo {

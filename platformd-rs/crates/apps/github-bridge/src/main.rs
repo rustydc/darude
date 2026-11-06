@@ -214,7 +214,12 @@ impl forgejo_v1::Server for GithubBridge {
             d.set_name(&c.name);
             d.set_sha(&c.sha);
             d.set_size(c.size);
-            d.set_content(&content);
+            {
+                let mut file = d.reborrow().init_file();
+                file.set_mime_type(darude_forgejo_git_shim::sniff_mime(&content));
+                file.set_file_name(&c.name);
+                file.set_data(&content);
+            }
             d.set_html_url(&c.html_url);
             d.set_download_url(c.download_url.as_deref().unwrap_or(""));
             Ok(())
@@ -265,7 +270,7 @@ impl forgejo_v1::Server for GithubBridge {
         let path = pry!(pry!(req.get_path()).to_str()).to_string();
         let content_b64 = {
             use base64::Engine;
-            base64::engine::general_purpose::STANDARD.encode(pry!(req.get_content()))
+            base64::engine::general_purpose::STANDARD.encode(pry!(pry!(req.get_file()).get_data()))
         };
         let message = pry!(pry!(req.get_message()).to_str()).to_string();
         let sha = pry!(pry!(req.get_sha()).to_str()).to_string();

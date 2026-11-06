@@ -107,6 +107,31 @@ impl Repos {
     }
 }
 
+/// The MIME type for a repository file's bytes (forgejo.v1 FileContent.file).
+/// Neither forge reports one, and an agent handles a blob by its type —
+/// an image is shown, text is read — so sniff: the common image formats
+/// and PDF by their magic bytes, valid UTF-8 without NULs as text, the
+/// rest as opaque bytes.
+pub fn sniff_mime(data: &[u8]) -> &'static str {
+    const MAGIC: &[(&[u8], &str)] = &[
+        (b"\x89PNG\r\n\x1a\n", "image/png"),
+        (b"\xff\xd8\xff", "image/jpeg"),
+        (b"GIF87a", "image/gif"),
+        (b"GIF89a", "image/gif"),
+        (b"%PDF-", "application/pdf"),
+    ];
+    if let Some((_, m)) = MAGIC.iter().find(|(sig, _)| data.starts_with(sig)) {
+        return m;
+    }
+    if data.len() >= 12 && &data[..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    if !data.contains(&0) && std::str::from_utf8(data).is_ok() {
+        return "text/plain";
+    }
+    "application/octet-stream"
+}
+
 /// Extract the "owner/repo" routing key from a git smart-HTTP path:
 /// `/owner/repo.git/info/refs` or `/owner/repo/git-upload-pack` →
 /// "owner/repo".
@@ -299,6 +324,17 @@ fn respond(out: capnp::Result<(u16, String, Vec<u8>)>, ctx: &str) -> Response<Fu
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn sniff_mime_tells_images_text_and_binary_apart() {
+        assert_eq!(super::sniff_mime(b"\x89PNG\r\n\x1a\nrest"), "image/png");
+        assert_eq!(super::sniff_mime(b"\xff\xd8\xff\xe0"), "image/jpeg");
+        assert_eq!(super::sniff_mime(b"RIFF\x00\x00\x00\x00WEBPVP8 "), "image/webp");
+        assert_eq!(super::sniff_mime(b"%PDF-1.7"), "application/pdf");
+        assert_eq!(super::sniff_mime("fn main() {}\n// \u{e9}".as_bytes()), "text/plain");
+        assert_eq!(super::sniff_mime(b""), "text/plain");
+        assert_eq!(super::sniff_mime(b"\x00\x01\x02"), "application/octet-stream");
+    }
+
     use super::*;
     use capnp::capability::Promise;
     use capnp_rpc::pry;

@@ -250,7 +250,17 @@ impl silverbullet_v1::Server for SilverbulletBridge {
         Promise::from_future(async move {
             let (bytes, meta) = inner.read_file(&path).await?;
             let mut out = results.get();
-            out.set_data(&bytes);
+            {
+                let mut file = out.reborrow().init_file();
+                let mime = if meta.content_type.is_empty() {
+                    "application/octet-stream"
+                } else {
+                    &meta.content_type
+                };
+                file.set_mime_type(mime);
+                file.set_file_name(path.rsplit('/').next().unwrap_or(&path));
+                file.set_data(&bytes);
+            }
             write_meta(&meta, out.init_meta());
             Ok(())
         })
@@ -265,7 +275,7 @@ impl silverbullet_v1::Server for SilverbulletBridge {
         let p = pry!(params.get());
         let path = pry!(pry!(p.get_path()).to_str()).to_string();
         pry!(check_path(&path));
-        let data = pry!(p.get_data()).to_vec();
+        let data = pry!(pry!(p.get_file()).get_data()).to_vec();
         let inner = self.inner.clone();
         Promise::from_future(async move {
             let meta = inner.write_file(&path, data).await?;
