@@ -174,6 +174,121 @@ async fn api_post<T: DeserializeOwned>(
     )))
 }
 
+/// Largest attachment getAttachment hands back (it rides into a model's
+/// context as a blob).
+const MAX_FETCH_BYTES: usize = 20 * 1024 * 1024;
+
+/// The attachment id in `s`: an id itself, or a document link
+/// (`/api/attachments.redirect?id=<id>`, absolute or not).
+fn attachment_id(s: &str) -> String {
+    let s = s.trim();
+    match s.split_once("id=") {
+        Some((_, rest)) => rest.split(['&', ')', ' ', '#']).next().unwrap_or("").to_string(),
+        None => s.to_string(),
+    }
+}
+
+/// The Markdown that embeds an attachment: an image inline, anything
+/// else as a link. Brackets in the label would end it early.
+fn attachment_markdown(url: &str, name: &str, content_type: &str, caption: &str) -> String {
+    let label: String = if caption.trim().is_empty() { name } else { caption }
+        .chars()
+        .filter(|c| !matches!(c, '[' | ']'))
+        .collect();
+    if content_type.starts_with("image/") {
+        format!("![{label}]({url})")
+    } else {
+        format!("[{label}]({url})")
+    }
+}
+
+/// A multipart/form-data body: the text `fields`, then `data` as the
+/// `file` part. Returns (Content-Type header, body).
+fn multipart_body(
+    fields: &serde_json::Map<String, serde_json::Value>,
+    file_name: &str,
+    content_type: &str,
+    data: &[u8],
+) -> (String, Vec<u8>) {
+    let boundary = format!("darude-{:016x}{:08x}", now_millis(), data.len());
+    let quoted = |v: &str| v.replace(['"', '\r', '\n'], "_");
+    let mut body = Vec::with_capacity(data.len() + 1024);
+    for (k, v) in fields {
+        let v = match v {
+            serde_json::Value::String(s) => s.clone(),
+            other => other.to_string(),
+        };
+        body.extend_from_slice(
+            format!(
+                "--{boundary}\r\nContent-Disposition: form-data; name=\"{}\"\r\n\r\n{v}\r\n",
+                quoted(k)
+            )
+            .as_bytes(),
+        );
+    }
+    body.extend_from_slice(
+        format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"{}\"\r\n\
+             Content-Type: {content_type}\r\n\r\n",
+            quoted(file_name)
+        )
+        .as_bytes(),
+    );
+    body.extend_from_slice(data);
+    body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
+    (format!("multipart/form-data; boundary={boundary}"), body)
+}
+
+/// Send `make()`'s request with the principal's token, re-minting it once
+/// on a 401 (the api_post contract, for requests that aren't JSON posts).
+async fn send_authed(
+    inner: &Inner,
+    principal: &str,
+    display: &str,
+    token: &Rc<RefCell<String>>,
+    what: &str,
+    make: impl Fn(&reqwest::Client) -> reqwest::RequestBuilder,
+) -> Result<reqwest::Response, capnp::Error> {
+    for attempt in 0..2 {
+        let tok = token.borrow().clone();
+        let resp = make(&inner.http)
+            .header("Authorization", format!("Bearer {tok}"))
+            .send()
+            .await
+            .map_err(|e| capnp::Error::failed(format!("outline {what}: {e}")))?;
+        if resp.status() == reqwest::StatusCode::UNAUTHORIZED && attempt == 0 {
+            *token.borrow_mut() = mint_token(inner, principal, display).await?;
+            continue;
+        }
+        return Ok(resp);
+    }
+    Err(capnp::Error::failed(format!("outline {what}: unauthorized after token refresh")))
+}
+
+#[derive(Deserialize, Default)]
+struct WireUpload {
+    #[serde(default, rename = "uploadUrl")]
+    upload_url: String,
+    #[serde(default)]
+    form: serde_json::Map<String, serde_json::Value>,
+    #[serde(default)]
+    attachment: WireAttachment,
+}
+
+#[derive(Deserialize, Default)]
+struct WireAttachment {
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    url: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default, rename = "contentType")]
+    content_type: String,
+    #[serde(default)]
+    size: u64,
+}
+
 impl outline_v1::Server for OutlineBridge {
     fn list_collections(
         &mut self,
@@ -517,6 +632,176 @@ impl outline_v1::Server for OutlineBridge {
                 serde_json::json!({ "id": id }),
             )
             .await?;
+            Ok(())
+        })
+    }
+
+    fn upload_attachment(
+        &mut self,
+        params: outline_v1::UploadAttachmentParams,
+        mut results: outline_v1::UploadAttachmentResults,
+    ) -> Promise<(), capnp::Error> {
+        if !self.can_write {
+            return Promise::err(read_only_err("uploadAttachment"));
+        }
+        let p = pry!(params.get());
+        let document_id = pry!(pry!(p.get_document_id()).to_str()).to_string();
+        let embed = p.get_embed();
+        let caption = pry!(pry!(p.get_caption()).to_str()).to_string();
+        let file = pry!(p.get_file());
+        let data = pry!(file.get_data()).to_vec();
+        let mut content_type = pry!(pry!(file.get_mime_type()).to_str()).trim().to_string();
+        if content_type.is_empty() {
+            content_type = "application/octet-stream".into();
+        }
+        let mut name = pry!(pry!(file.get_file_name()).to_str()).trim().to_string();
+        if name.is_empty() {
+            let ext = content_type.split(['/', ';']).nth(1).unwrap_or("bin");
+            name = format!("attachment.{ext}");
+        }
+        if data.is_empty() {
+            return Promise::err(capnp::Error::failed(
+                "outline.v1 uploadAttachment: the file is empty".into(),
+            ));
+        }
+        let (inner, principal, display, token) = self.read_ctx();
+        Promise::from_future(async move {
+            // 1. Register it: Outline answers with where to send the bytes
+            //    and the form fields that authorize that upload.
+            let created: DataEnvelope<WireUpload> = api_post(
+                &inner,
+                &principal,
+                &display,
+                &token,
+                "/api/attachments.create",
+                serde_json::json!({
+                    "name": name,
+                    "documentId": document_id,
+                    "contentType": content_type,
+                    "size": data.len(),
+                    "preset": "documentAttachment",
+                }),
+            )
+            .await?;
+            let up = created.data;
+            // 2. Send the bytes (local storage: POST /api/files.create).
+            let (ctype, body) = multipart_body(&up.form, &name, &content_type, &data);
+            let url = if up.upload_url.starts_with("http") {
+                up.upload_url.clone()
+            } else {
+                format!("{OUTLINE_BASE}{}", up.upload_url)
+            };
+            let resp = send_authed(&inner, &principal, &display, &token, "upload", |http| {
+                http.post(&url).header("Content-Type", ctype.clone()).body(body.clone())
+            })
+            .await?;
+            if !resp.status().is_success() {
+                let status = resp.status();
+                let text = resp.text().await.unwrap_or_default();
+                return Err(capnp::Error::failed(format!(
+                    "outline upload: {status}: {}",
+                    text.chars().take(300).collect::<String>()
+                )));
+            }
+            let a = up.attachment;
+            let content_type =
+                if a.content_type.is_empty() { content_type } else { a.content_type.clone() };
+            let markdown = attachment_markdown(&a.url, &a.name, &content_type, &caption);
+            // 3. Optionally place it at the end of the document.
+            if embed {
+                let _: DataEnvelope<WireDocument> = api_post(
+                    &inner,
+                    &principal,
+                    &display,
+                    &token,
+                    "/api/documents.update",
+                    serde_json::json!({
+                        "id": document_id,
+                        "text": format!("\n\n{markdown}\n"),
+                        "append": true,
+                    }),
+                )
+                .await?;
+            }
+            let mut out = results.get().init_attachment();
+            out.set_id(&a.id);
+            out.set_url(&a.url);
+            out.set_name(&a.name);
+            out.set_content_type(&content_type);
+            out.set_size(if a.size > 0 { a.size } else { data.len() as u64 });
+            out.set_markdown(&markdown);
+            Ok(())
+        })
+    }
+
+    fn get_attachment(
+        &mut self,
+        params: outline_v1::GetAttachmentParams,
+        mut results: outline_v1::GetAttachmentResults,
+    ) -> Promise<(), capnp::Error> {
+        let id = attachment_id(pry!(pry!(pry!(params.get()).get_id()).to_str()));
+        if id.is_empty() {
+            return Promise::err(capnp::Error::failed(
+                "outline.v1 getAttachment: no attachment id".into(),
+            ));
+        }
+        let (inner, principal, display, token) = self.read_ctx();
+        Promise::from_future(async move {
+            // The redirect route answers 302 to the stored file (the client
+            // follows no redirects, so take the hop by hand, same origin).
+            let first = format!("{OUTLINE_BASE}/api/attachments.redirect?id={id}");
+            let mut resp =
+                send_authed(&inner, &principal, &display, &token, "attachment", |http| {
+                    http.get(&first)
+                })
+                .await?;
+            if resp.status().is_redirection() {
+                let loc = resp
+                    .headers()
+                    .get("location")
+                    .and_then(|v| v.to_str().ok())
+                    .unwrap_or("")
+                    .to_string();
+                let next =
+                    if loc.starts_with("http") { loc } else { format!("{OUTLINE_BASE}{loc}") };
+                resp = send_authed(&inner, &principal, &display, &token, "attachment", |http| {
+                    http.get(&next)
+                })
+                .await?;
+            }
+            if !resp.status().is_success() {
+                return Err(capnp::Error::failed(format!(
+                    "outline attachment {id}: {}",
+                    resp.status()
+                )));
+            }
+            let mime = resp
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .unwrap_or("application/octet-stream")
+                .to_string();
+            let file_name = resp
+                .headers()
+                .get("content-disposition")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|d| d.split("filename=").nth(1))
+                .map(|f| f.trim_matches(['"', ';', ' ']).to_string())
+                .unwrap_or_default();
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| capnp::Error::failed(format!("outline attachment {id}: {e}")))?;
+            if bytes.len() > MAX_FETCH_BYTES {
+                return Err(capnp::Error::failed(format!(
+                    "outline attachment {id}: {} bytes is over the {MAX_FETCH_BYTES}-byte limit",
+                    bytes.len()
+                )));
+            }
+            let mut b = results.get().init_file();
+            b.set_mime_type(&mime);
+            b.set_file_name(&file_name);
+            b.set_data(&bytes);
             Ok(())
         })
     }
@@ -928,6 +1213,46 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
     use outline_v1_capnp::outline_v1::ChangeKind;
+
+    #[test]
+    fn attachment_ids_come_from_ids_or_document_links() {
+        let id = "8f0a9d1e-3b2c-4c5d-9e6f-7a8b9c0d1e2f";
+        assert_eq!(attachment_id(id), id);
+        assert_eq!(attachment_id(&format!("/api/attachments.redirect?id={id}")), id);
+        assert_eq!(
+            attachment_id(&format!("https://outline.example/api/attachments.redirect?id={id}&x=1")),
+            id
+        );
+    }
+
+    #[test]
+    fn images_embed_inline_and_other_files_link() {
+        let u = "/api/attachments.redirect?id=a";
+        assert_eq!(
+            attachment_markdown(u, "p.jpg", "image/jpeg", "Panel [left]"),
+            format!("![Panel left]({u})")
+        );
+        assert_eq!(
+            attachment_markdown(u, "manual.pdf", "application/pdf", ""),
+            format!("[manual.pdf]({u})")
+        );
+    }
+
+    #[test]
+    fn multipart_carries_the_fields_then_the_file() {
+        let mut f = serde_json::Map::new();
+        f.insert("key".into(), "uploads/u/a/p.jpg".into());
+        f.insert("maxUploadSize".into(), "100".into());
+        let (ct, body) = multipart_body(&f, "p.jpg", "image/jpeg", b"\xff\xd8bytes");
+        let boundary = ct.strip_prefix("multipart/form-data; boundary=").unwrap();
+        let text = String::from_utf8_lossy(&body);
+        assert!(text.contains("name=\"key\"\r\n\r\nuploads/u/a/p.jpg\r\n"), "{text}");
+        assert!(
+            text.contains("name=\"file\"; filename=\"p.jpg\"\r\nContent-Type: image/jpeg\r\n\r\n")
+        );
+        assert!(body.windows(7).any(|w| w == b"\xff\xd8bytes"));
+        assert!(text.ends_with(&format!("\r\n--{boundary}--\r\n")));
+    }
 
     fn ev(name: &str, doc: &str, at: &str) -> WireEvent {
         WireEvent {

@@ -19,6 +19,8 @@
 # Encoding: document bodies are Markdown (Outline's native format);
 # timestamps are Int64 unix millis; ids are Outline UUIDs as Text.
 
+using Blob = import "/blob.capnp".Blob;
+
 interface OutlineV1 {
   # === Reads (require the `read` right) ===
 
@@ -74,6 +76,18 @@ interface OutlineV1 {
   # Delete a collection AND every document in it — irreversible from
   # here. Move documents out first to keep them.
   deleteCollection @10 (id :Text) -> ();
+
+  # Upload a file (a photo, a PDF) as an attachment of document
+  # `documentId`. With `embed`, it's also appended to the document — an
+  # image inline (`caption` its alt text), anything else as a link;
+  # otherwise place `attachment.markdown` yourself with updateDocument.
+  uploadAttachment @13 (documentId :Text, file :Blob, embed :Bool, caption :Text)
+    -> (attachment :Attachment);
+
+  # Fetch an attachment's bytes — to look at an image a document embeds.
+  # `id` is the attachment id, or the link as it appears in the
+  # document's Markdown (/api/attachments.redirect?id=…). Read-gated.
+  getAttachment @14 (id :Text) -> (file :Blob);
 
   # === Change feed (read) ===
 
@@ -149,6 +163,17 @@ interface OutlineV1 {
     notifyMe @0 :Capability;
     collectionId @1 :Text;      # empty = whole workspace
     sinceMillis @2 :Int64;      # starting cursor; 0 = changes from now
+  }
+
+  struct Attachment {
+    id @0 :Text;
+    url @1 :Text;           # the link Outline documents use for it
+    name @2 :Text;
+    contentType @3 :Text;
+    size @4 :UInt64;
+    # Ready to place in a document: ![caption](url) for an image,
+    # [name](url) otherwise.
+    markdown @5 :Text;
   }
 
   struct Collection {
