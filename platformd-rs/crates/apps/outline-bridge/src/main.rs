@@ -188,6 +188,17 @@ fn attachment_id(s: &str) -> String {
     }
 }
 
+/// `loc` (an upload URL or redirect target) pointed at the local Outline:
+/// Outline builds absolute links on its public URL, which the bridge's
+/// sandbox can't reach, so keep the path and query and ask loopback.
+fn local_url(loc: &str) -> String {
+    let path = match loc.split_once("://") {
+        Some((_, rest)) => rest.find('/').map(|i| &rest[i..]).unwrap_or("/"),
+        None => loc,
+    };
+    format!("{OUTLINE_BASE}{path}")
+}
+
 /// The Markdown that embeds an attachment: an image inline, anything
 /// else as a link. Brackets in the label would end it early.
 fn attachment_markdown(url: &str, name: &str, content_type: &str, caption: &str) -> String {
@@ -696,11 +707,7 @@ impl outline_v1::Server for OutlineBridge {
             let up = created.data;
             // 2. Send the bytes (local storage: POST /api/files.create).
             let (ctype, body) = multipart_body(&up.form, &name, &content_type, &data);
-            let url = if up.upload_url.starts_with("http") {
-                up.upload_url.clone()
-            } else {
-                format!("{OUTLINE_BASE}{}", up.upload_url)
-            };
+            let url = local_url(&up.upload_url);
             let resp = send_authed(&inner, &principal, &display, &token, "upload", |http| {
                 http.post(&url).header("Content-Type", ctype.clone()).body(body.clone())
             })
@@ -772,8 +779,7 @@ impl outline_v1::Server for OutlineBridge {
                     .and_then(|v| v.to_str().ok())
                     .unwrap_or("")
                     .to_string();
-                let next =
-                    if loc.starts_with("http") { loc } else { format!("{OUTLINE_BASE}{loc}") };
+                let next = local_url(&loc);
                 resp = send_authed(&inner, &principal, &display, &token, "attachment", |http| {
                     http.get(&next)
                 })
@@ -1236,6 +1242,15 @@ mod tests {
         assert_eq!(up.data.upload_url, "/api/files.create");
         assert_eq!(up.data.attachment.size, 70);
         assert_eq!(up.data.form["key"], "uploads/u/a/red.png");
+    }
+
+    #[test]
+    fn redirects_stay_on_the_local_outline() {
+        assert_eq!(
+            local_url("https://outline-b8e25701.darude.rmel.io/api/files.get?sig=x.y.z"),
+            format!("{OUTLINE_BASE}/api/files.get?sig=x.y.z")
+        );
+        assert_eq!(local_url("/api/files.create"), format!("{OUTLINE_BASE}/api/files.create"));
     }
 
     #[test]
