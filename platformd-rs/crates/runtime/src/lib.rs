@@ -39,6 +39,9 @@ pub mod tool_names;
 /// result tree (caps become a placeholder). Used by the platform console
 /// to marshal form input and render results.
 pub mod json_value;
+/// Links a capability hands to a person: absolute, on the grain's own
+/// public URL (`DARUDE_GRAIN_URL`), so they work outside the grain.
+pub mod links;
 pub mod multiface;
 
 /// Grain-side ABI v2 machinery: dial `DARUDE_PLATFORM_SOCKET`,

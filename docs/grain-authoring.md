@@ -224,6 +224,13 @@ gets a `SessionContext` (principal, rights, the slot-delivered
   every prompt: keep it a 1–2 sentence caller-facing summary, detail
   below; the build warns past 250 chars):
   `docs/tool-calling-conventions.md`.
+- **Links you return for a person are absolute.** A path like
+  `/doc/abc` means nothing outside your grain: an agent that puts it in
+  a chat reply gets it resolved against the *chat's* host. Join it to
+  your public origin with `darude_runtime::links::grain_url(path)`
+  (built on `DARUDE_GRAIN_URL`). Links that live inside your own
+  content — a page embedding its attachment — stay relative, so they
+  keep working there; say which a field is in its schema comment.
 
 ## 6. Egress
 

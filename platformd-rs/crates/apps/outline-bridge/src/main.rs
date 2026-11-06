@@ -972,7 +972,9 @@ fn write_document(src: &WireDocument, mut dest: outline_v1::document::Builder) {
     dest.set_title(&src.title);
     dest.set_collection_id(src.collection_id.as_deref().unwrap_or(""));
     dest.set_text(&src.text);
-    dest.set_url(&src.url);
+    // An absolute link: a bare /doc/… path in an agent's chat reply would
+    // resolve against the chat's host.
+    dest.set_url(darude_runtime::links::grain_url(&src.url));
     dest.set_updated_at(parse_rfc3339_millis(&src.updated_at));
     dest.set_parent_document_id(src.parent_document_id.as_deref().unwrap_or(""));
 }
