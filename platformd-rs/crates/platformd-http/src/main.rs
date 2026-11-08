@@ -263,8 +263,21 @@ async fn run() -> Result<()> {
     {
         let sup = supervisor.clone();
         tokio::task::spawn_local(async move {
-            if let Err(e) = sup.start_all().await {
-                tracing::error!("supervisor: start_all: {e}");
+            // Boot every installed grain in its own task: the command loop
+            // below carries every wake (HTTP, shell, wake-on-call), and
+            // running it only after the whole serial boot finished left
+            // grains late in the order unreachable for a minute or more
+            // after a restart. start_all seeds the snapshot first, so each
+            // grain is routable (as Stopped) at once and a request to it
+            // wakes it immediately; start_instance's single-flight makes
+            // the boot's own later start of it a no-op.
+            {
+                let sup = sup.clone();
+                tokio::task::spawn_local(async move {
+                    if let Err(e) = sup.start_all().await {
+                        tracing::error!("supervisor: start_all: {e}");
+                    }
+                });
             }
             while let Some(cmd) = rx.recv().await {
                 match cmd {
