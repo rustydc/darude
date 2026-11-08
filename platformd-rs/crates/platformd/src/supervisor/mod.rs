@@ -98,6 +98,37 @@ mod order;
 mod resolvers;
 mod row;
 mod sweeps;
+
+/// The read-mirror row for an instance (see `push_snapshot`).
+fn snapshot_entry(
+    row: &AppInstanceRow,
+    manifest: &Manifest,
+    grain: &GrainConfig,
+    http_socket: Option<PathBuf>,
+    status: InstanceStatus,
+) -> crate::snapshot::SnapshotEntry {
+    // The http-route rights gate (HttpRoute::require), flattened so the
+    // proxy's per-request check reads the snapshot, not the DB.
+    let http_require: Vec<String> = manifest
+        .grain
+        .routes
+        .iter()
+        .filter(|r| r.kind == "http")
+        .flat_map(|r| r.require.iter().cloned())
+        .collect();
+    crate::snapshot::SnapshotEntry {
+        instance_id: row.id.clone(),
+        app_id: manifest.id.clone(),
+        name: row.name.clone(),
+        status,
+        route_host: row.route_host.clone(),
+        http_socket,
+        owner_id: None, // filled in elsewhere from instance_owners
+        http_require,
+        service_worker: grain.service_worker.clone(),
+    }
+}
+
 #[cfg(test)]
 mod tests;
 
@@ -549,27 +580,49 @@ impl Supervisor {
             return;
         }
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
-            // The http-route rights gate (HttpRoute::require), flattened so
-            // the proxy's per-request check reads the snapshot, not the DB.
-            let http_require: Vec<String> = s
-                .manifest
-                .grain
-                .routes
-                .iter()
-                .filter(|r| r.kind == "http")
-                .flat_map(|r| r.require.iter().cloned())
-                .collect();
-            self.snapshot.upsert(crate::snapshot::SnapshotEntry {
-                instance_id: s.row.id.clone(),
-                app_id: s.manifest.id.clone(),
-                name: s.row.name.clone(),
-                status: *s.status.borrow(),
-                route_host: s.row.route_host.clone(),
-                http_socket: s.http_socket_path.clone(),
-                owner_id: None, // filled in elsewhere from instance_owners
-                http_require,
-                service_worker: s.grain.service_worker.clone(),
+            let status = *s.status.borrow();
+            self.snapshot.upsert(snapshot_entry(
+                &s.row,
+                &s.manifest,
+                &s.grain,
+                s.http_socket_path.clone(),
+                status,
+            ));
+        }
+    }
+
+    /// Publish every installed instance that has not launched yet as
+    /// Stopped. The snapshot is what routing, the handoff redeem and
+    /// /api/instances read; without this, a grain is unknown to all of them
+    /// (404 "no such grain", missing from the shell) until `start_all`
+    /// reaches it, which after a platform restart can be over a minute for
+    /// a grain late in the boot order. Listed, a request to it wakes it.
+    pub fn seed_snapshot(&self, rows: &[AppInstanceRow]) {
+        for row in rows {
+            if self.state.borrow().contains_key(&row.id)
+                || self.template_builds.borrow().contains(&row.id)
+            {
+                continue;
+            }
+            let manifest = match self.load_manifest(row) {
+                Ok(m) => m,
+                Err(e) => {
+                    tracing::warn!(instance = %row.name, "snapshot seed: {e:#}");
+                    continue;
+                }
+            };
+            let grain = manifest.grain.clone();
+            // Where start_instance will bind it (launch.rs).
+            let http_socket = grain_has_http(&grain).then(|| {
+                self.data_dir.join("instances").join(&row.id).join("run").join("http.sock")
             });
+            self.snapshot.upsert(snapshot_entry(
+                row,
+                &manifest,
+                &grain,
+                http_socket,
+                InstanceStatus::Stopped,
+            ));
         }
     }
 
@@ -614,6 +667,7 @@ impl Supervisor {
             }
             Ok(out)
         })?;
+        self.seed_snapshot(&rows);
         let ordered = topological_order(&self.db, &rows)?;
         for row in ordered {
             if let Err(e) = self.start_instance(row.clone()).await {

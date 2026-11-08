@@ -1305,3 +1305,53 @@ fn a_stopped_runsc_containers_files_are_cleared_and_only_its_own() {
     assert_eq!(clear_runsc_state_files(&root, mine), 0);
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Every installed grain is published (as Stopped) before the boot loop
+/// reaches it, so routing and /api/instances know it at once and a
+/// request can wake it; a grain already launched keeps its live entry.
+#[test]
+fn seed_snapshot_publishes_unlaunched_grains_as_stopped() {
+    let dir = std::env::temp_dir().join(format!("darude-seed-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("darude.app.yaml"),
+        "id: chat\nname: Chat\nversion: 0.1.0\nruntime:\n  type: image\n  image: \"darude.local/chat\"\n  archive: img.tar\n  command: [\"/chat\"]\nroutes:\n  - path: /\n    type: http\n",
+    )
+    .unwrap();
+    let sup = fresh_supervisor();
+    let row = |id: &str, host: &str| AppInstanceRow {
+        id: id.into(),
+        package_id: "pkg-chat".into(),
+        name: id.into(),
+        state_path: "/tmp".into(),
+        route_path: "/x/".into(),
+        status: "installed".into(),
+        created_at: 0,
+        route_host: Some(host.into()),
+        grain_id: "main".into(),
+    };
+    sup.db
+        .with(|c| {
+            c.execute(
+                "INSERT INTO app_packages (id, source_url, source_ref, resolved_commit, manifest_json, created_at)
+                 VALUES ('pkg-chat', ?1, '', '', '{}', 0)",
+                params![format!("file://{}", dir.display())],
+            )
+        })
+        .unwrap();
+    let live = dummy_state("live", InstanceStatus::Ready, 0, None, None);
+    sup.state.borrow_mut().insert("live".into(), live);
+    sup.seed_snapshot(&[row("tars", "chat-tars"), row("live", "chat-live")]);
+
+    let seeded = sup.snapshot.lookup_route_host("chat-tars").expect("routable before launch");
+    assert_eq!(seeded.instance_id, "tars");
+    assert!(matches!(seeded.status, InstanceStatus::Stopped));
+    assert_eq!(seeded.app_id, "chat");
+    assert_eq!(
+        seeded.http_socket,
+        Some(PathBuf::from("/tmp/darude-test/instances/tars/run/http.sock"))
+    );
+    // The launched grain is left to push_snapshot, not overwritten.
+    assert!(sup.snapshot.lookup_route_host("chat-live").is_none());
+    let _ = std::fs::remove_dir_all(&dir);
+}
