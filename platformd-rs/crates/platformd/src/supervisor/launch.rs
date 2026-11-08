@@ -1233,12 +1233,23 @@ impl Supervisor {
                         instance = %row.id, %cid, code = ?out.status.code(), %stderr,
                         runsc_status = ?status, "gvisor: stale-container reap failed"
                     );
-                    if status.as_deref() == Some("stopped")
-                        && clear_runsc_state_files(std::path::Path::new(&state_root), &cid) > 0
-                    {
+                    let root = std::path::Path::new(&state_root);
+                    // runsc judges "running" by whether the recorded sandbox
+                    // pid exists. Its state lives on the data volume, so after
+                    // a platformd container restart (pids count from 1 again)
+                    // that pid can belong to an unrelated process: runsc then
+                    // reports a dead container as running, refuses to delete
+                    // it, and every launch fails "container already exists".
+                    // No live runsc behind the pid means it is stale.
+                    let stale = match status.as_deref() {
+                        Some("stopped") => true,
+                        Some(_) => !runsc_sandbox_alive(root, &cid),
+                        None => false,
+                    };
+                    if stale && clear_runsc_state_files(root, &cid) > 0 {
                         tracing::warn!(
-                            instance = %row.id, %cid,
-                            "gvisor: removed a stopped container's state files that delete couldn't"
+                            instance = %row.id, %cid, runsc_status = ?status,
+                            "gvisor: removed a dead container's state files that delete couldn't"
                         );
                     }
                 }
@@ -2138,6 +2149,23 @@ pub(super) fn tail_lines<R>(
 /// `<cid>_sandbox:<cid>.state` file and its `.lock`), for a container runsc
 /// reports stopped but `delete --force` couldn't clear. Returns how many
 /// files it removed.
+/// Whether the sandbox process runsc recorded for `cid` is still a live
+/// runsc process (runsc runs in platformd's pid namespace). False when the
+/// state can't be read, the pid is gone, or it now belongs to something
+/// else: a recycled pid must never make a dead container look alive.
+pub(super) fn runsc_sandbox_alive(root: &std::path::Path, cid: &str) -> bool {
+    let state = root.join(format!("{cid}_sandbox:{cid}.state"));
+    let pid = std::fs::read(&state)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+        .and_then(|v| v["sandbox"]["pid"].as_i64())
+        .filter(|p| *p > 0);
+    let Some(pid) = pid else { return false };
+    std::fs::read(format!("/proc/{pid}/cmdline"))
+        .map(|c| String::from_utf8_lossy(&c).contains("runsc"))
+        .unwrap_or(false)
+}
+
 pub(super) fn clear_runsc_state_files(root: &std::path::Path, cid: &str) -> usize {
     let prefix = format!("{cid}_sandbox:");
     let Ok(entries) = std::fs::read_dir(root) else { return 0 };

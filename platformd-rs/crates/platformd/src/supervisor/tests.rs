@@ -1355,3 +1355,40 @@ fn seed_snapshot_publishes_unlaunched_grains_as_stopped() {
     assert!(sup.snapshot.lookup_route_host("chat-live").is_none());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// A runsc "running" record is only trusted while its sandbox pid is a live
+/// runsc process: a recycled pid (another program now holds it), a gone pid
+/// or an unreadable state file all read as dead.
+#[test]
+fn runsc_sandbox_alive_rejects_recycled_and_missing_pids() {
+    let root = std::env::temp_dir().join(format!("darude-runsc-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let record = |cid: &str, pid: u32| {
+        std::fs::write(
+            root.join(format!("{cid}_sandbox:{cid}.state")),
+            format!(r#"{{"id":"{cid}","status":"running","sandbox":{{"pid":{pid}}}}}"#),
+        )
+        .unwrap();
+    };
+    // $0 puts "runsc-sandbox" in the shell's cmdline, as a real sandbox has.
+    let mut sandbox = std::process::Command::new("sh")
+        .args(["-c", "sleep 30; :", "runsc-sandbox"])
+        .spawn()
+        .unwrap();
+    let mut unrelated = std::process::Command::new("sleep").arg("30").spawn().unwrap();
+    record("grain-live", sandbox.id());
+    record("grain-recycled", unrelated.id());
+    // Wait for the shell to exec so /proc shows its final argv.
+    std::thread::sleep(std::time::Duration::from_millis(100));
+    assert!(runsc_sandbox_alive(&root, "grain-live"));
+    assert!(!runsc_sandbox_alive(&root, "grain-recycled"));
+    let _ = sandbox.kill();
+    let _ = sandbox.wait();
+    assert!(!runsc_sandbox_alive(&root, "grain-live"), "pid gone");
+    assert!(!runsc_sandbox_alive(&root, "grain-missing"), "no state file");
+    std::fs::write(root.join("grain-bad_sandbox:grain-bad.state"), "not json").unwrap();
+    assert!(!runsc_sandbox_alive(&root, "grain-bad"));
+    let _ = unrelated.kill();
+    let _ = unrelated.wait();
+    let _ = std::fs::remove_dir_all(&root);
+}
