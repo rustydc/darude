@@ -148,6 +148,95 @@ export function AsyncButton({ onClick, children, busy, class: cls, ...rest }) {
 // Autoscrolls to the newest line unless the user has scrolled up
 // (scrolling back to the bottom re-arms it). Owner-or-admin only —
 // the endpoint 403s otherwise, so callers gate rendering on role.
+// --- ANSI log rendering ------------------------------------------------
+// Grain stdout often carries terminal colour (tracing's dim timestamps,
+// green INFO, and so on). Render SGR colour/weight as styled spans and drop
+// every other escape sequence, so no raw escapes reach the page.
+const ANSI_PALETTE = [
+  "#3b4252", "#e06c75", "#98c379", "#e5c07b", "#61afef", "#c678dd", "#56b6c2", "#d8dee9",
+  "#5c6370", "#ff7b86", "#b5e890", "#ffd88a", "#82c4ff", "#e0a3ff", "#7fdbe6", "#ffffff",
+];
+function ansi256(n) {
+  if (n < 16) return ANSI_PALETTE[n];
+  if (n >= 232) {
+    const v = 8 + (n - 232) * 10;
+    return `rgb(${v},${v},${v})`;
+  }
+  const i = n - 16;
+  const level = (c) => (c ? 55 + c * 40 : 0);
+  return `rgb(${level(Math.floor(i / 36))},${level(Math.floor(i / 6) % 6)},${level(i % 6)})`;
+}
+// CSI (ESC [ … final), OSC (ESC ] … BEL/ST), or a two-byte escape.
+const ANSI_ESCAPE = /\x1b(?:\[([0-9;:?]*)[ -\/]*([@-~])|\][^\x07\x1b]*(?:\x07|\x1b\\)?|[@-Z\\-_]?)/g;
+function applySgr(style, params) {
+  const codes = params === "" ? [0] : params.split(/[;:]/).map((p) => Number(p) || 0);
+  for (let i = 0; i < codes.length; i++) {
+    const c = codes[i];
+    if (c === 0) style = {};
+    else if (c === 1) style = { ...style, bold: true };
+    else if (c === 2) style = { ...style, dim: true };
+    else if (c === 3) style = { ...style, italic: true };
+    else if (c === 4) style = { ...style, underline: true };
+    else if (c === 7) style = { ...style, inverse: true };
+    else if (c === 22) style = { ...style, bold: false, dim: false };
+    else if (c === 23) style = { ...style, italic: false };
+    else if (c === 24) style = { ...style, underline: false };
+    else if (c === 27) style = { ...style, inverse: false };
+    else if ((c >= 30 && c <= 37) || (c >= 90 && c <= 97))
+      style = { ...style, fg: ANSI_PALETTE[c >= 90 ? c - 82 : c - 30] };
+    else if ((c >= 40 && c <= 47) || (c >= 100 && c <= 107))
+      style = { ...style, bg: ANSI_PALETTE[c >= 100 ? c - 92 : c - 40] };
+    else if (c === 39) style = { ...style, fg: undefined };
+    else if (c === 49) style = { ...style, bg: undefined };
+    else if (c === 38 || c === 48) {
+      const key = c === 38 ? "fg" : "bg";
+      if (codes[i + 1] === 5 && i + 2 < codes.length) {
+        style = { ...style, [key]: ansi256(codes[i + 2] & 255) };
+        i += 2;
+      } else if (codes[i + 1] === 2 && i + 4 < codes.length) {
+        const [r, g, b] = codes.slice(i + 2, i + 5).map((v) => v & 255);
+        style = { ...style, [key]: `rgb(${r},${g},${b})` };
+        i += 4;
+      }
+    }
+  }
+  return style;
+}
+function cssOf(style) {
+  let fg = style.fg, bg = style.bg;
+  if (style.inverse) [fg, bg] = [bg || "#16181d", fg || "#d8dee9"];
+  const css = [];
+  if (fg) css.push(`color:${fg}`);
+  if (bg) css.push(`background:${bg}`);
+  if (style.bold) css.push("font-weight:600");
+  if (style.dim) css.push("opacity:.6");
+  if (style.italic) css.push("font-style:italic");
+  if (style.underline) css.push("text-decoration:underline");
+  return css.join(";");
+}
+// Split terminal output into [{text, css}] runs. A bare carriage return
+// rewinds its line (progress bars), so only what was last written shows.
+export function ansiRuns(raw) {
+  const text = raw.replace(/\r\n/g, "\n").replace(/[^\n]*\r/g, "");
+  const runs = [];
+  let style = {}, last = 0;
+  const push = (end) => {
+    if (end > last) runs.push({ text: text.slice(last, end), css: cssOf(style) });
+  };
+  for (const m of text.matchAll(ANSI_ESCAPE)) {
+    push(m.index);
+    if (m[2] === "m") style = applySgr(style, m[1]);
+    last = m.index + m[0].length;
+  }
+  push(text.length);
+  return runs;
+}
+function AnsiText({ text }) {
+  return ansiRuns(text).map((r) =>
+    r.css ? html`<span style=${r.css}>${r.text}</span>` : r.text,
+  );
+}
+
 export function LogPanel({ id, height = 320 }) {
   const [text, setText] = useState("");
   const preRef = useRef(null);
@@ -159,7 +248,14 @@ export function LogPanel({ id, height = 320 }) {
       try {
         const r = JSON.parse(e.data);
         if (r.reset) setText(r.data);
-        else if (r.data) setText((t) => (t + r.data).slice(-256 * 1024));
+        else if (r.data)
+          setText((t) => {
+            const all = t + r.data;
+            if (all.length <= 256 * 1024) return all;
+            // Cut at a line start, never mid-escape-sequence.
+            const cut = all.slice(-256 * 1024);
+            return cut.slice(cut.indexOf("\n") + 1);
+          });
       } catch {
         /* malformed frame; the next chunk resyncs */
       }
@@ -178,7 +274,7 @@ export function LogPanel({ id, height = 320 }) {
       const el = e.target;
       stick.current = el.scrollTop + el.clientHeight >= el.scrollHeight - 8;
     }}
-  >${text || "(no log output yet)"}</pre>`;
+  >${text ? html`<${AnsiText} text=${text} />` : "(no log output yet)"}</pre>`;
 }
 
 // setInterval that always calls the latest callback and cleans up.
