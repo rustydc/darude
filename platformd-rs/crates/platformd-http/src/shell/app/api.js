@@ -70,6 +70,33 @@ async function readJson(r) {
 
 // GET + parse JSON. Throws on a non-2xx so callers can try/catch; most
 // view loaders prefer the softer `send`/`get` variants below.
+// Subscribe to a server-sent event stream: `listeners` maps event names to
+// handlers; returns a function that closes it. EventSource reconnects on
+// its own after a dropped stream, but gives up for good when a reconnect is
+// answered with an error (a proxy 502 while the platform restarts), which
+// would silently freeze every live view. Reopen it, with backoff, instead.
+export function liveEvents(url, listeners) {
+  let es = null, timer = null, closed = false, delay = 1000;
+  const open = () => {
+    es = new EventSource(url);
+    for (const [name, fn] of Object.entries(listeners)) es.addEventListener(name, fn);
+    es.onopen = () => {
+      delay = 1000;
+    };
+    es.onerror = () => {
+      if (closed || es.readyState !== EventSource.CLOSED) return;
+      timer = setTimeout(open, delay);
+      delay = Math.min(delay * 2, 30000);
+    };
+  };
+  open();
+  return () => {
+    closed = true;
+    clearTimeout(timer);
+    es.close();
+  };
+}
+
 export async function getJson(path) {
   const r = await fetch(path);
   if (!r.ok) throw new Error(`${path}: ${r.status}`);

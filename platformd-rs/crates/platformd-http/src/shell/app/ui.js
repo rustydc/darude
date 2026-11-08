@@ -2,7 +2,7 @@
 // tabs: status pills, the capability attribution chain, and small async
 // helpers (a loader hook with reload, and a self-clearing interval).
 import { html, Fragment, useState, useEffect, useRef } from "@app/preact.js";
-import { caches, nameFor } from "@app/api.js";
+import { caches, nameFor, liveEvents } from "@app/api.js";
 
 export function Pill({ kind, children }) {
   return html`<span class="pill ${kind}">${children ?? kind}</span>`;
@@ -243,24 +243,24 @@ export function LogPanel({ id, height = 320 }) {
   const stick = useRef(true);
   useEffect(() => {
     setText("");
-    const es = new EventSource(`/api/events?log=${encodeURIComponent(id)}`);
-    es.addEventListener("log", (e) => {
-      try {
-        const r = JSON.parse(e.data);
-        if (r.reset) setText(r.data);
-        else if (r.data)
-          setText((t) => {
-            const all = t + r.data;
-            if (all.length <= 256 * 1024) return all;
-            // Cut at a line start, never mid-escape-sequence.
-            const cut = all.slice(-256 * 1024);
-            return cut.slice(cut.indexOf("\n") + 1);
-          });
-      } catch {
-        /* malformed frame; the next chunk resyncs */
-      }
+    return liveEvents(`/api/events?log=${encodeURIComponent(id)}`, {
+      log: (e) => {
+        try {
+          const r = JSON.parse(e.data);
+          if (r.reset) setText(r.data);
+          else if (r.data)
+            setText((t) => {
+              const all = t + r.data;
+              if (all.length <= 256 * 1024) return all;
+              // Cut at a line start, never mid-escape-sequence.
+              const cut = all.slice(-256 * 1024);
+              return cut.slice(cut.indexOf("\n") + 1);
+            });
+        } catch {
+          /* malformed frame; the next chunk resyncs */
+        }
+      },
     });
-    return () => es.close();
   }, [id]);
   useEffect(() => {
     const el = preRef.current;
