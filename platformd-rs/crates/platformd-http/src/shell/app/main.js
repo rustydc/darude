@@ -19,6 +19,7 @@ import {
   uploadAvatar,
   removeAvatar,
   installSessionGuard,
+  liveEvents,
 } from "@app/api.js";
 import { useInterval, Avatar, AppIcon, LogPanel } from "@app/ui.js";
 import { AppCtx } from "@app/ctx.js";
@@ -443,32 +444,33 @@ function App() {
         setTick((t) => t + 1);
       }, wait);
     };
-    const es = new EventSource("/api/events");
-    es.addEventListener("instances", (e) => {
-      if (pausedRef.current) return;
-      try {
-        const live = applyInstances(JSON.parse(e.data)).filter((i) => !i.deleted);
-        grainsRef.current = live;
-        setGrains(live);
-        setCurrentGrain((cur) => (cur && live.find((g) => g.id === cur.id)) || cur);
-      } catch {
-        /* malformed frame; the fallback poll covers */
-      }
-      bump();
+    const close = liveEvents("/api/events", {
+      instances: (e) => {
+        if (pausedRef.current) return;
+        try {
+          const live = applyInstances(JSON.parse(e.data)).filter((i) => !i.deleted);
+          grainsRef.current = live;
+          setGrains(live);
+          setCurrentGrain((cur) => (cur && live.find((g) => g.id === cur.id)) || cur);
+        } catch {
+          /* malformed frame; the fallback poll covers */
+        }
+        bump();
+      },
+      apps: () => {
+        if (!pausedRef.current) refreshLists();
+      },
+      shelf: () => {
+        if (!pausedRef.current) refreshLists();
+      },
+      volume: () => {
+        if (!pausedRef.current) refreshLists();
+      },
+      membrane: bump,
     });
-    es.addEventListener("apps", () => {
-      if (!pausedRef.current) refreshLists();
-    });
-    es.addEventListener("shelf", () => {
-      if (!pausedRef.current) refreshLists();
-    });
-    es.addEventListener("volume", () => {
-      if (!pausedRef.current) refreshLists();
-    });
-    es.addEventListener("membrane", bump);
     return () => {
       clearTimeout(bumpTimer);
-      es.close();
+      close();
     };
     // eslint-disable-next-line
   }, [me && me.id]);
@@ -1946,9 +1948,26 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
 function GrainView({ inst, me }) {
   const canManage = me.is_admin || inst.owner_id === me.id;
   const framable = !!inst.route_url;
-  const booting = framable && inst.status !== "ready" && canManage;
+  // The shell's shared event stream normally flips `inst.status`, but the
+  // boot view must not depend on it alone: if that update is missed (the
+  // stream was down across a platform restart, or a menu paused it), the
+  // grain would sit on its log forever. Poll its status while booting too.
+  const [readyId, setReadyId] = useState(null);
+  const booting = framable && inst.status !== "ready" && readyId !== inst.id && canManage;
   useEffect(() => {
     if (booting) post(`/api/instances/${inst.id}/wake`);
+  }, [inst.id, booting]);
+  useEffect(() => {
+    if (!booting) return;
+    const timer = setInterval(async () => {
+      try {
+        const row = (await getJson("/api/instances")).find((i) => i.id === inst.id);
+        if (row && row.status === "ready") setReadyId(inst.id);
+      } catch {
+        /* next tick */
+      }
+    }, 3000);
+    return () => clearInterval(timer);
   }, [inst.id, booting]);
   if (!framable) return html`<${GrainNoUiView} inst=${inst} canManage=${canManage} />`;
   if (booting) {
@@ -2017,9 +2036,7 @@ function Nav({ me, active, onTab }) {
         .then((r) => setPending((r.requests || []).length))
         .catch(() => {});
     load();
-    const es = new EventSource("/api/events");
-    es.addEventListener("powerbox", load);
-    return () => es.close();
+    return liveEvents("/api/events", { powerbox: load });
   }, []);
   return html`<nav id="nav">
     ${tabs.map(

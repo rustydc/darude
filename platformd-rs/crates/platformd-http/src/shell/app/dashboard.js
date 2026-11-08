@@ -16,8 +16,7 @@ import {
   loadUsers,
   loadAgents,
   uploadAgentAvatar,
-  removeAgentAvatar,
-} from "@app/api.js";
+  removeAgentAvatar, liveEvents } from "@app/api.js";
 import { Pill, Chain, descendantsOf, useLoader, AsyncButton, Avatar, AppIcon, LogPanel } from "@app/ui.js";
 import { useApp } from "@app/ctx.js";
 
@@ -135,9 +134,7 @@ function EgressApprovals() {
   }
   useEffect(() => {
     reload();
-    const es = new EventSource("/api/events");
-    es.addEventListener("egress", reload);
-    return () => es.close();
+    return liveEvents("/api/events", { egress: reload });
   }, []);
 
   if (!pending.length) return null;
@@ -762,9 +759,7 @@ function ConsentRequests({ sources }) {
   }
   useEffect(() => {
     reload();
-    const es = new EventSource("/api/events");
-    es.addEventListener("powerbox", reload);
-    return () => es.close();
+    return liveEvents("/api/events", { powerbox: reload });
   }, []);
 
   if (!reqs.length) return null;

@@ -91,10 +91,14 @@ fn shell_asset(name: &str) -> Option<(&'static str, &'static str)> {
     })
 }
 
+// Shell assets are embedded in the binary and change with every deploy;
+// `no-cache` makes a browser revalidate (here: refetch) rather than run a
+// heuristically-cached module from before the deploy.
 fn static_response(content_type: &'static str, body: &'static str) -> Response {
     Response::builder()
         .status(StatusCode::OK)
         .header("content-type", content_type)
+        .header("cache-control", "no-cache")
         .body(Body::from(body))
         .unwrap()
 }
