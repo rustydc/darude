@@ -593,6 +593,32 @@ pub fn grant_self_caps(
     Ok(())
 }
 
+/// Mint the Self grants a grain's manifest asks for but it does not hold.
+/// Install mints them (`grant_self_caps`), but a package updated in place
+/// can add a `self.v1` require later, and without the grant the grain never
+/// receives its Self handle, so it cannot pull its slot bindings. Run on
+/// every launch; idempotent.
+pub fn ensure_self_caps(
+    broker: &darude_broker::Broker,
+    instance_id: &str,
+    grain: &GrainConfig,
+) -> Result<()> {
+    use crate::manifest::Requirement;
+    let held = broker.list_capabilities_for_subject(instance_id)?;
+    let mut missing = grain.clone();
+    missing.requires.retain(|logical, req| {
+        matches!(req, Requirement::Interface { interface, .. } if interface == "self.v1")
+            && !held
+                .iter()
+                .any(|c| c.object_id == instance_id && c.logical.as_deref() == Some(logical))
+    });
+    if missing.requires.is_empty() {
+        return Ok(());
+    }
+    tracing::info!(instance = %instance_id, "minting Self grants added since install");
+    grant_self_caps(broker, instance_id, &missing)
+}
+
 fn slugify_app_id(id: &str) -> String {
     let s: String = id
         .to_ascii_lowercase()
@@ -631,6 +657,48 @@ mod tests {
         assert_eq!(slugify_app_id("Basic.Chat!"), "basic-chat");
         assert_eq!(slugify_app_id("---"), "app");
         assert_eq!(slugify_app_id(""), "app");
+    }
+
+    /// A package updated in place to require `self.v1` gets its Self grant
+    /// on the next launch, once (install only mints it for the manifest
+    /// it saw).
+    #[test]
+    fn ensure_self_caps_mints_a_self_grant_added_after_install() {
+        let tmp = std::env::temp_dir().join(format!("darude-selfcap-{}", Uuid::new_v4()));
+        let db = Db::memory().unwrap();
+        let broker = darude_broker::Broker::new(db.clone()).unwrap();
+        let data_dir = tmp.join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let dir = tmp.join("app");
+        std::fs::create_dir_all(&dir).unwrap();
+        let before = "id: tracker\nname: T\nversion: '0'\n\
+                      runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n";
+        std::fs::write(dir.join("darude.app.yaml"), before).unwrap();
+        let pkg = install_app(&db, &tmp, &dir).unwrap();
+        let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+        let inst = rt
+            .block_on(launch_auto_start_grains(&db, &broker, &pkg, &data_dir, "owner-user"))
+            .unwrap()[0]
+            .instance
+            .instance_id
+            .clone();
+        let selfs = |b: &darude_broker::Broker| {
+            b.list_capabilities_for_subject(&inst)
+                .unwrap()
+                .into_iter()
+                .filter(|c| c.logical.as_deref() == Some("self") && c.object_id == inst)
+                .count()
+        };
+        assert_eq!(selfs(&broker), 0);
+        let after = parse_manifest(&format!(
+            "{before}requires:\n  self: {{ interface: self.v1, rights: [read] }}\n"
+        ))
+        .unwrap();
+        ensure_self_caps(&broker, &inst, &after.grain).unwrap();
+        assert_eq!(selfs(&broker), 1);
+        ensure_self_caps(&broker, &inst, &after.grain).unwrap();
+        assert_eq!(selfs(&broker), 1, "idempotent");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     /// Launch two single-grain packages and wire them the way the

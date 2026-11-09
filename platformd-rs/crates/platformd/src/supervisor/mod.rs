@@ -984,6 +984,16 @@ impl Supervisor {
         // durable rows the receiver projects out of Self.held() in its
         // platform-channel factory, which ran before readiness — the
         // stash is already honoured on every wake.
+        // A grain that requires self.v1 pulls its wiring from Self in its
+        // platform-channel factory. Open that channel now: otherwise a grain
+        // nobody calls over RPC (one that only serves HTTP, like a viewer
+        // reading live status through its slots) never learns its wiring.
+        let pulls_wiring = self.state.borrow().get(instance_id).is_some_and(|s| {
+            s.manifest.grain.requires.values().any(|r| {
+                matches!(r, crate::manifest::Requirement::Interface { interface, .. }
+                    if interface == "self.v1")
+            })
+        });
         let sup = self.clone();
         let id = instance_id.to_string();
         tokio::task::spawn_local(async move {
@@ -994,6 +1004,11 @@ impl Supervisor {
             // now — "store-and-forward for free," zero extra wakes
             // (docs/durable-held-caps.md).
             sup.drain_piggyback_for_target(&id, &starter).await;
+            if pulls_wiring {
+                if let Err(e) = sup.sessions.get_or_open_platform(&id, &starter).await {
+                    tracing::warn!(instance = %id, "open platform channel at readiness: {e:#}");
+                }
+            }
         });
     }
 
