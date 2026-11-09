@@ -170,6 +170,13 @@ impl Supervisor {
         // synthetic build id has no grant rows, so requires resolve to
         // nothing) — the build can only do package-generic init.
         let is_template_build = self.template_builds.borrow().contains(&row.id);
+        // A manifest updated in place may have gained a `self.v1` require
+        // since install; mint its grant so the grain can pull its wiring.
+        if !is_template_build {
+            if let Err(e) = crate::install::ensure_self_caps(&self.broker, &row.id, &grain) {
+                tracing::warn!(instance = %row.id, "ensure Self grants: {e:#}");
+            }
+        }
         let egress = grain_egress(&grain) && !is_template_build;
         // The per-grain egress UDS: bound on the host by the forward
         // proxy (below), bind-mounted into the grain's run dir, reached
