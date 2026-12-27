@@ -176,6 +176,12 @@ echo "dev-setup: stopping any running platformd + grains"
 pkill -9 -f "$BIN" 2>/dev/null || true
 pkill -9 -f /darude/bin/ 2>/dev/null || true
 sleep 1
+# runsc leaves its null-netns bind-mounted under the data dir; rm can't
+# unlink a mountpoint.
+NULL_NETNS="$DATA_DIR/runsc/null-netns"
+if grep -qF " $(realpath -m "$NULL_NETNS") " /proc/self/mountinfo; then
+  umount "$NULL_NETNS"
+fi
 rm -rf "$DATA_DIR" "$COOKIES"
 echo "dev-setup: wiped $DATA_DIR"
 

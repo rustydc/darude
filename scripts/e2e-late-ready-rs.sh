@@ -38,7 +38,8 @@ if [ ! -x "$BIN" ]; then
   (cd platformd-rs && cargo build --release --bin platformd) || { echo "FAIL: cargo build"; exit 1; }
 fi
 
-rm -rf "$DATA_DIR" "$COOKIES"
+e2e_rm_data_dir "$DATA_DIR"
+rm -f "$COOKIES"
 # Anchored: a bare -f "$BIN" also matches THIS script's own shell when
 # BIN was passed on the command line (env assignment in the cmdline).
 pkill -9 -f "^$BIN" 2>/dev/null || true

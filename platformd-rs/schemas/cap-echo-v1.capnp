@@ -8,6 +8,7 @@
 # text — so a successful round trip proves the whole delegation chain.
 
 using Llm = import "llm-chat-v1.capnp";
+using Trigger = import "trigger-v1.capnp";
 
 interface CapEcho {
   # Call `llm.chat({user: prompt})` through the passed-in cap and return
@@ -69,4 +70,17 @@ interface CapEcho {
   # e2e assert delivery landed after approval, and that a denied
   # request delivers nothing.
   receivedCount @7 () -> (count :UInt32);
+}
+
+# A second, separately offered interface on the same test grain. Its own
+# interface rather than another CapEcho method: a chat holding two echo
+# caps sits right at agent-core's lazy-tool threshold, so growing
+# CapEcho would change what the subagent e2e sees.
+interface SessionTriggerSource {
+  # Mint a trigger that only lives as long as this session: it serves
+  # no Recreatable, so saving it must fail.
+  #
+  # Exercises the refusal path of consumers that need a durable
+  # callback (subagent.v1 start) with a cap of the right interface.
+  mint @0 () -> (trigger :Trigger.Trigger);
 }

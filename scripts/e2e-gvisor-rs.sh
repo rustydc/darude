@@ -96,7 +96,8 @@ done
 IMG_TOOLS=1
 for t in skopeo umoci; do command -v "$t" >/dev/null 2>&1 || IMG_TOOLS=0; done
 
-rm -rf "$DATA_DIR" "$COOKIES"
+e2e_rm_data_dir "$DATA_DIR"
+rm -f "$COOKIES"
 pkill -9 -f "$BIN" 2>/dev/null || true
 pkill -9 -f "$RUNSC" 2>/dev/null || true
 pkill -9 -f /darude/bin/ 2>/dev/null || true

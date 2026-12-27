@@ -38,7 +38,7 @@ LOG=${LOG:-/tmp/darude-rs-wave.log}
 ACOOK=$(mktemp)
 BIN=${BIN:-platformd-rs/target/release/platformd}
 
-rm -rf "$DATA_DIR"
+e2e_rm_data_dir "$DATA_DIR"
 e2e_reset "$ACOOK"
 
 DARUDE_DATA_DIR="$DATA_DIR" DARUDE_PORT="$PORT" \

@@ -43,10 +43,12 @@ FAKE_ID=$(launch_fake_llm "$COOKIES" "$PORT")
 [ -n "$FAKE_ID" ] || { echo "FAIL: couldn't launch llm-fake"; tail -50 "$LOG"; exit 1; }
 CHAT_ID=$(launch_basic_chat "$COOKIES" "$PORT" "$FAKE_ID")
 [ -n "$CHAT_ID" ] || { echo "FAIL: couldn't launch chat"; tail -50 "$LOG"; exit 1; }
-echo "PASS: launched llm-fake + chat"
+ECHO_ID=$(launch_app "$COOKIES" "$PORT" cap-echo echo-tool)
+[ -n "$ECHO_ID" ] || { echo "FAIL: couldn't launch cap-echo"; tail -50 "$LOG"; exit 1; }
+echo "PASS: launched llm-fake + chat + cap-echo"
 
-e2e_wait_ready 2
-echo "PASS: both instances ready"
+e2e_wait_ready 3
+echo "PASS: all three instances ready"
 
 # --- keep-spawn a worker (the child we then drive asynchronously) ---
 REPLY=$(send_turn 'spawn a kept worker
@@ -154,11 +156,18 @@ EOF
 echo "PASS: child transcript has the async task + its reply"
 
 # --- a non-durable done cap is refused ------------------------------
-# cap://subagent is the parent's in-process subagent-mgr tool cap — it
-# has no Persistent.save, so the child's save() fails and start() must
-# refuse rather than detach a run whose completion would silently die.
+# cap-echo's session_trigger_source.v1 mints a real trigger.v1 that serves no
+# Recreatable, so it passes the dispatch-time interface check but the
+# child's save() fails — start() must refuse rather than detach a run
+# whose completion would silently die. (Offered only now: it
+# isn't part of the durable path above.)
+api -X POST -H 'content-type: application/json' \
+  --data "{\"target\":\"$CHAT_ID\",\"source\":\"$ECHO_ID\",\"interface\":\"session_trigger_source.v1\",\"label\":\"mortal\"}" \
+  "http://localhost:$PORT/api/powerbox/offer" >/dev/null \
+  || { echo "FAIL: offer trigger source"; exit 1; }
 REPLY3=$(send_turn 'try a bogus callback
-!tool worker_start {"task": "doomed", "done": "cap://subagent"}')
+!tool mortal_mint {}
+!tool worker_start {"task": "doomed", "done": "cap://trigger_v1"}')
 echo "$REPLY3" | grep -q 'not durable' \
   || { echo "FAIL: non-durable done trigger was not refused: $REPLY3"; exit 1; }
 echo "PASS: non-durable done trigger is refused loudly"
