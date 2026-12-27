@@ -1,0 +1,16 @@
+id: whiteboard
+name: Whiteboard
+version: 0.5.0
+icon: icon.svg
+rights: [edit, view]
+runtime:
+  type: image
+  image: "darude.local/whiteboard"
+  archive: "img.tar"
+  command: ["/whiteboard"]
+routes:
+  - path: /
+    type: http
+api: whiteboard.v1
+requires:
+  self: { interface: self.v1, rights: [read] }

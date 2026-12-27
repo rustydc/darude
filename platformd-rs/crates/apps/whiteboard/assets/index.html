@@ -1,0 +1,68 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+  <meta name="theme-color" content="#fafaf8">
+  <title>Whiteboard</title>
+  <link rel="icon" href="/icon.svg">
+  <link rel="stylesheet" href="/board.css">
+  <script defer src="/art.js"></script>
+  <script defer src="/draw.js"></script>
+  <script defer src="/diagram.js"></script>
+  <script defer src="/interactions.js"></script>
+  <script defer src="/cursors.js"></script>
+  <script defer src="/board.js"></script>
+</head>
+<body>
+  <canvas id="board" tabindex="0" aria-label="Whiteboard drawing surface"></canvas>
+  <canvas id="live" aria-hidden="true"></canvas>
+  <div id="peers" aria-hidden="true"></div>
+  <div id="nib" hidden aria-hidden="true"></div>
+  <div id="editing" hidden>
+    <div id="font-controls"></div>
+    <div id="label-controls" hidden></div>
+    <textarea id="writer" aria-label="Edit text" spellcheck="true" maxlength="4000"></textarea>
+    <div id="edit-actions"><button id="nextNote" title="Next note (Alt + Enter)" hidden>Next note</button><button id="cancelText">Cancel</button><button id="doneText" class="primary">Done</button></div>
+  </div>
+  <header>
+    <div class="panel" id="project">
+      <button id="menu" aria-label="Board menu" aria-haspopup="true">
+        <img width="31" height="31" src="/icon.svg" alt="">
+        <span id="name">Whiteboard</span><i data-i="down"></i>
+      </button>
+      <b class="divider"></b>
+      <button id="sync" aria-label="Saved" class="icon"></button>
+    </div>
+    <div id="history" class="panel">
+      <button id="undo" class="icon" title="Undo (Ctrl Z)" aria-label="Undo"><i data-i="undo"></i></button>
+      <button id="redo" class="icon" title="Redo (Ctrl Shift Z)" aria-label="Redo"><i data-i="redo"></i></button>
+    </div>
+    <div class="spacer"></div>
+    <button id="people" class="panel" aria-haspopup="true" hidden></button>
+    <span id="readonly" class="panel" hidden><i data-i="lock"></i>View only</span>
+    <button id="export" class="primary" aria-haspopup="true" aria-label="Export"><i data-i="download"></i><span>Export</span><i data-i="down"></i></button>
+  </header>
+  <section id="context" class="panel" aria-label="Selection actions" hidden></section>
+  <button id="toolLock" class="panel" aria-label="Lock tool" title="Lock tool (Q)" hidden><i data-i="lock"></i><span>Lock tool</span></button>
+  <div id="bottom">
+    <nav id="zoom" class="panel" aria-label="Zoom">
+      <button class="icon" id="out" title="Zoom out" aria-label="Zoom out"><i data-i="minus"></i></button>
+      <button id="percent" aria-label="Zoom options"></button>
+      <button class="icon" id="in" title="Zoom in" aria-label="Zoom in"><i data-i="plus"></i></button>
+      <b class="divider"></b>
+      <button class="icon" id="fit" title="Zoom to fit (Shift 1)" aria-label="Zoom to fit"><i data-i="fit"></i></button>
+    </nav>
+    <nav id="dock" class="panel" aria-label="Drawing tools"></nav>
+    <button class="panel icon" id="help" aria-label="Help" title="Keyboard and gesture guide"><i data-i="help"></i></button>
+  </div>
+  <div id="popup" class="panel" hidden></div>
+  <div id="notice" role="status" aria-live="polite" hidden></div>
+  <dialog id="modal"><form id="dialogform">
+    <div class="heading"><h2 id="heading"></h2><button type="button" class="icon" id="close" aria-label="Close"><i data-i="x"></i></button></div>
+    <div id="inside"></div><footer id="actions"></footer>
+  </form></dialog>
+  <input id="photo" type="file" accept="image/png,image/jpeg,image/webp" hidden>
+  <input id="upload" type="file" accept=".json,.board,application/json" hidden>
+</body>
+</html>

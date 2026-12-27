@@ -20,6 +20,7 @@ members = [
     "crates/apps/llm-router",
     "crates/apps/static-site",
     "crates/apps/basic-chat",
+    "crates/apps/whiteboard",
     "crates/apps/grist-bridge",
     "crates/apps/ha-bridge",
     "crates/apps/rms-bridge",

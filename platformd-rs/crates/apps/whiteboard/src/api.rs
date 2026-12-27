@@ -1,0 +1,242 @@
+use super::{whiteboard_v1_capnp::whiteboard_v1 as wb, *};
+use capnp::{
+    capability::{FromClientHook, Promise},
+    Error,
+};
+use capnp_rpc::pry;
+use darude_runtime::{
+    sessions::{serve_sessions, SessionContext, SessionFactory, SessionProvides},
+    watch::{Hit, WatchSet},
+};
+
+const SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/whiteboard.schema.bin"));
+
+pub(super) fn serve(doc: Shared) {
+    let watches: WatchSet<()> =
+        WatchSet::load("whiteboard.changed", darude_runtime::watch::default_run_dir());
+    let board = doc.clone();
+    tokio::task::spawn_local(watches.clone().poll_loop(
+        std::time::Duration::from_secs(1),
+        move |(), cursor| {
+            let now = board.borrow().board.rev as i64;
+            async move { Ok((now > cursor).then(|| Hit::cursor(now))) }
+        },
+    ));
+    tokio::task::spawn_local(async move {
+        let factory: SessionFactory = Rc::new(move |mut ctx: SessionContext| {
+            let doc = doc.clone();
+            let watches = watches.clone();
+            Box::pin(async move {
+                if ctx.is_platform {
+                    if let Some(me) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
+                        watches.rearm_from_self(&me).await;
+                    }
+                }
+                let edit = allows(&ctx.rights, "edit");
+                let view = edit || allows(&ctx.rights, "view");
+                let client: wb::Client =
+                    capnp_rpc::new_client(BoardApi { doc, watches, edit, view });
+                Ok(SessionProvides::new().add_with_schema(
+                    "whiteboard.v1",
+                    client.into_client_hook(),
+                    <wb::Client as capnp::traits::HasTypeId>::TYPE_ID,
+                    SCHEMA.to_vec(),
+                ))
+            })
+        });
+        if let Err(e) = serve_sessions(factory).await {
+            eprintln!("whiteboard: {e}");
+        }
+    });
+}
+
+struct BoardApi {
+    doc: Shared,
+    watches: WatchSet<()>,
+    view: bool,
+    edit: bool,
+}
+
+impl wb::Server for BoardApi {
+    fn snapshot(
+        &mut self,
+        _: wb::SnapshotParams,
+        mut results: wb::SnapshotResults,
+    ) -> Promise<(), Error> {
+        if !self.view {
+            return Promise::err(Error::failed("View access required".into()));
+        }
+        let board = &self.doc.borrow().board;
+        let mut out = results.get();
+        out.set_title(&board.title);
+        out.set_revision(board.rev);
+        let mut list = out.init_items(board.items.len() as u32);
+        for (i, s) in board.items.iter().enumerate() {
+            let mut a = list.reborrow().get(i as u32);
+            a.set_id(&s.id);
+            a.set_kind(format!("{:?}", s.kind).to_lowercase());
+            a.set_text(if matches!(s.kind, Kind::Sketch) { &s.art } else { &s.text });
+            a.set_x(s.x);
+            a.set_y(s.y);
+            a.set_width(s.w);
+            a.set_height(s.h);
+            a.set_rotation(s.r);
+            a.set_font(&s.font);
+            if let Some(b) = &s.from {
+                a.set_from_id(&b.id);
+            }
+            if let Some(b) = &s.to {
+                a.set_to_id(&b.id);
+            }
+            a.set_route(&s.route);
+            a.set_rough(s.rough);
+            a.set_hatch(s.hatch);
+            if s.supports_label() {
+                a.set_text_align(if s.text_align.is_empty() { "center" } else { &s.text_align });
+                a.set_vertical_align(if s.vertical_align.is_empty() {
+                    "middle"
+                } else {
+                    &s.vertical_align
+                });
+            }
+        }
+        Promise::ok(())
+    }
+    fn add_note(
+        &mut self,
+        params: wb::AddNoteParams,
+        mut results: wb::AddNoteResults,
+    ) -> Promise<(), Error> {
+        if !self.edit {
+            return Promise::err(Error::failed("Edit access required".into()));
+        }
+        let p = pry!(params.get());
+        let text = pry!(pry!(p.get_text()).to_str()).trim();
+        if text.is_empty() || text.chars().count() > 500 {
+            return Promise::err(Error::failed("Use 1–500 characters".into()));
+        }
+        let color = match pry!(pry!(p.get_color()).to_str()) {
+            "mint" => "#bdefda",
+            "pink" => "#ffc6dc",
+            "lilac" => "#dbccff",
+            "yellow" | "" => "#ffea8e",
+            _ => return Promise::err(Error::failed("Choose yellow, mint, pink or lilac".into())),
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let edit = Edit {
+            base: self.doc.borrow().board.rev,
+            remove: vec![],
+            title: None,
+            order: None,
+            put: vec![Item {
+                id: id.clone(),
+                kind: Kind::Note,
+                x: p.get_x(),
+                y: p.get_y(),
+                w: 192.,
+                h: 180.,
+                r: 0.,
+                color: "#232634".into(),
+                fill: color.into(),
+                size: 30.,
+                angle: None,
+                text: text.into(),
+                text_align: String::new(),
+                vertical_align: String::new(),
+                from: None,
+                to: None,
+                route: String::new(),
+                rough: false,
+                hatch: false,
+                font: "hand".into(),
+                art: String::new(),
+                p: vec![],
+                src: String::new(),
+            }],
+        };
+        let rev =
+            pry!(self.doc.borrow_mut().commit(edit).map_err(|s| Error::failed(s.to_string())));
+        let mut out = results.get();
+        out.set_id(&id);
+        out.set_revision(rev);
+        Promise::ok(())
+    }
+    fn watch(
+        &mut self,
+        params: wb::WatchParams,
+        mut results: wb::WatchResults,
+    ) -> Promise<(), Error> {
+        if !self.view {
+            return Promise::err(Error::failed("View access required".into()));
+        }
+        let notify = pry!(pry!(params.get())
+            .get_notify_me()
+            .get_as_capability::<darude_runtime::cap_v1::Client>());
+        let watches = self.watches.clone();
+        let cursor = self.doc.borrow().board.rev as i64;
+        Promise::from_future(async move {
+            let token = watches.register(notify.into_client_hook(), (), cursor).await?;
+            results.get().set_watch(capnp_rpc::new_client(Watch { token, watches }));
+            Ok(())
+        })
+    }
+}
+struct Watch {
+    token: String,
+    watches: WatchSet<()>,
+}
+impl wb::watch::Server for Watch {
+    fn stop(&mut self, _: wb::watch::StopParams, _: wb::watch::StopResults) -> Promise<(), Error> {
+        let watches = self.watches.clone();
+        let token = self.token.clone();
+        Promise::from_future(async move {
+            watches.stop(&token).await;
+            Ok(())
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn capability_checks_rights_and_shares_the_canvas() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = crate::tests::Fixture::new();
+                let doc = Document::open(dir.0.clone()).unwrap();
+                let client = |view, edit| -> wb::Client {
+                    capnp_rpc::new_client(BoardApi {
+                        doc: doc.clone(),
+                        watches: WatchSet::load("whiteboard.changed", dir.0.clone()),
+                        view,
+                        edit,
+                    })
+                };
+                let blocked = client(false, false);
+                assert!(blocked.snapshot_request().send().promise.await.is_err());
+                assert!(blocked.watch_request().send().promise.await.is_err());
+                let viewer = client(true, false);
+                let mut req = viewer.add_note_request();
+                req.get().set_text("Not allowed");
+                assert!(req.send().promise.await.is_err());
+                let editor = client(true, true);
+                let mut req = editor.add_note_request();
+                req.get().set_text("Field notes");
+                req.get().set_color("mint");
+                req.get().set_x(55.);
+                let response = req.send().promise.await.unwrap();
+                let result = response.get().unwrap();
+                assert_eq!(result.get_revision(), 1);
+                let snapshot = viewer.snapshot_request().send().promise.await.unwrap();
+                let items = snapshot.get().unwrap().get_items().unwrap();
+                let note = items.get(items.len() - 1);
+                assert_eq!(note.get_id().unwrap(), result.get_id().unwrap());
+                assert_eq!(note.get_text().unwrap().to_str().unwrap(), "Field notes");
+                assert_eq!(note.get_x(), 55.);
+                assert_eq!(doc.borrow().board.items.last().unwrap().fill, "#bdefda");
+            })
+            .await;
+    }
+}

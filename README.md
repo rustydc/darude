@@ -91,6 +91,10 @@ First-party grains (`platformd-rs/crates/apps/`):
   tool for follow-up tasks (with per-thread context, attachments, and
   a hold that survives hibernation on both ends) until its grant is
   severed (`docs/subagents.md`).
+- [**Whiteboard**](platformd-rs/crates/apps/whiteboard/) is a shared drawing
+  canvas with pressure-sensitive ink, notes, shapes, touch navigation and
+  image export. Its `whiteboard.v1` capability lets other grains read the
+  layout, add notes and subscribe to changes.
 - **basic-chat** — pure `llm.chat.v1` consumer; HTTP UI; SQLite-durable
   history with auto-compaction; no egress, no LLM SDK. Doubles as the
   subagent body: it provides `subagent.v1` (`run(task)` over capnp), so
