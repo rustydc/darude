@@ -180,21 +180,28 @@ struct Book {
 }
 
 // A v0.5 file stays untouched until the first successful edit.
+// Not an untagged enum: those buffer the input, and buffered floats fail to
+// parse when another workspace crate enables serde_json/arbitrary_precision.
 #[derive(Deserialize)]
-#[serde(untagged)]
-enum Stored {
-    Book(Book),
-    Single { rev: u64, title: String, items: Vec<Item> },
+struct Stored {
+    rev: u64,
+    tabs: Option<Vec<Tab>>,
+    title: Option<String>,
+    items: Option<Vec<Item>>,
 }
 
 impl Book {
     fn load(bytes: &[u8]) -> Result<Self> {
-        let book = match serde_json::from_slice(bytes).context("Invalid board file")? {
-            Stored::Book(book) => book,
-            Stored::Single { rev, title, items } => {
-                Self { rev, tabs: vec![Tab { id: "main".into(), title, items, updated: rev }] }
+        let stored: Stored = serde_json::from_slice(bytes).context("Invalid board file")?;
+        let rev = stored.rev;
+        let tabs = match (stored.tabs, stored.title, stored.items) {
+            (Some(tabs), _, _) => tabs,
+            (None, Some(title), Some(items)) => {
+                vec![Tab { id: "main".into(), title, items, updated: rev }]
             }
+            _ => anyhow::bail!("Invalid board file"),
         };
+        let book = Self { rev, tabs };
         let mut ids = std::collections::HashSet::new();
         anyhow::ensure!(
             !book.tabs.is_empty() && book.tabs.iter().all(|t| valid_id(&t.id) && ids.insert(&t.id)),
