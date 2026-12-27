@@ -202,7 +202,7 @@ has access, using the access they already have:
    grant.
 4. Egress consent, by target class: public name → the grain's first
    CONNECT parks a prompt-mode approval card for the owner; LAN IP →
-   an admin `private_egress` grant from the shell's egress tab.
+   an admin `private_egress` grant from **Access → Network**.
 5. First successful connection records the host-key fingerprint
    (TOFU); the UI displays it for out-of-band comparison against
    `ssh-keygen -lf` on the host.

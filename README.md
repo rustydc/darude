@@ -65,7 +65,7 @@ third-party apps.
 | Caretakers (interface-blind `GenericCaretaker`, typed `llm.chat.v1` override, `Persistent.save`, `Taggable.withTag`) | `crates/platformd/src/rpc/generic_caretaker.rs` |
 | Supervisor (spawns grains under gVisor/runsc or crun, the capnp-rpc bootstrap handshake, readiness gating, hibernation) | `crates/platformd/src/supervisor/` |
 | Sandbox (the OCI bundle spec builder both launchers consume; the `trust class → runtime` resolver) | `crates/sandbox/src/lib.rs` |
-| HTTP server, shell UI, per-grain reverse proxy | `crates/platformd/src/http.rs`, `crates/platformd/src/shell/` |
+| HTTP server, shell UI, per-grain reverse proxy | `crates/platformd-http/src/http.rs`, `crates/platformd-http/src/shell/` |
 | Powerbox offer, spawn, scheduled triggers | `crates/platformd/src/rpc/{offer,spawner,schedule}.rs` |
 | Runtime schema reflection (OpaqueCap ↔ dynamic capnp ↔ LLM tools / Python) | `crates/runtime/src/introspect.rs` |
 | Filesystem caps (`fs.v1` over platform volumes, the FUSE bridge for grain-served mounts) | `crates/fs`, `crates/platformd/src/rpc/volume.rs`, `crates/platformd/src/supervisor/fs_bridge.rs` |
@@ -299,7 +299,7 @@ are still REST-only / reporting-only).
     intercepts that reserved path and serves the image itself (uploaded
     bytes, else generated initials), so the grain process never receives
     the request. Users manage their avatar from the shell; an agent's is
-    set by its owner from the agents tab (agents can never log in), and
+    set by its owner from **Agents** (agents can never log in), and
     flows through the same paths — the family agent gets a face on the
     board like everyone else. Storage is in the control plane, never an
     external URL (which would leak the viewer's IP and the grain's
@@ -316,7 +316,7 @@ are still REST-only / reporting-only).
 - **Sharing is a capability.** A share grants a user a capability over an
   instance, **chained under the sharer's own cap** — so revoking the
   sharer's access severs everything they passed on, at any depth. Sever
-  it from the shell's capabilities tab and the next request fails — the
+  it from **Access → Permissions** and the next request fails — the
   same broker machinery as app-to-app caps.
 - **Asking is a capability, too** (`docs/powerbox.md`). A grain that
   wasn't wired with some interface can *request* it
@@ -384,12 +384,12 @@ npm run e2e
 #   → http://127.0.0.1:7777/shell/   (the shell, after login)
 ```
 
-Launch the **Agent** from the shell, open its OpenAI provider grain
-("Agent (OpenAI)"), paste an OpenAI key, and chat — the bundled model
-router fans the chat across the OpenAI and Anthropic provider grains by
-model id, and more providers can be powerbox-offered into the router's
-`providers` slot at runtime. For a key-free demo, launch a grain wired
-to **llm-fake**.
+Open **App library** to launch an app. Each launch creates a grain with
+its own state. **My grains** shows your workspace. Use the ••• button
+on a grain to share, manage or back it up. **Access** collects requests
+for services and network connections. **Activity** shows the audit log.
+See the [shell guide](platformd-rs/crates/platformd-http/src/shell/README.md)
+for keyboard shortcuts and page paths.
 
 For a one-command local dev loop — wipe `data/`, build, boot, mint an
 admin, launch the agent cluster (plus a key-free fake chat), populate
@@ -404,9 +404,9 @@ cp .env.example .env && $EDITOR .env   # optional: add your API keys
 scripts/dev-setup.sh                   # -y to skip the wipe prompt
 ```
 
-The shell lists your grains, the membrane's live capabilities (with a
-sever button) grouped into an app forest, and the audit log. A grain's
-own UI is at `/app/<instance-id>/`.
+The dev setup creates **Agent Chat** and wires its providers and tools.
+Open it from **My grains** or press **Ctrl+K** (⌘K on macOS) to find
+it. Use **Access → Connect grains** for additional connections.
 
 ### Configuration
 

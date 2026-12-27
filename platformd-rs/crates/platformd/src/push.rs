@@ -298,7 +298,7 @@ impl PushCtx {
 pub struct Notification<'a> {
     pub title: &'a str,
     pub body: &'a str,
-    /// Shell path to open on tap (e.g. "/shell/powerbox").
+    /// Shell path to open on tap (e.g. "/shell/access").
     pub url: &'a str,
     /// Coalescing key — same tag replaces, not stacks.
     pub tag: &'a str,
@@ -448,7 +448,7 @@ pub async fn watch_powerbox(state: AppState, ctx: Arc<PushCtx>) {
         for (_, owner, interface) in new {
             let title = "Capability request";
             let body = format!("A grain is asking for {interface} — open the shell to decide.");
-            let note = Notification { title, body: &body, url: "/shell/powerbox", tag: "powerbox" };
+            let note = Notification { title, body: &body, url: "/shell/access", tag: "powerbox" };
             if let Err(e) = send_to_user(&ctx, &state.db, &owner, &note).await {
                 tracing::warn!("push: powerbox ping: {e:#}");
             }
@@ -516,7 +516,7 @@ pub async fn watch_egress(state: AppState, ctx: Arc<PushCtx>) {
         for (_, owner, label) in new {
             let title = "Egress approval";
             let body = format!("{label} — open the shell to allow or block it.");
-            let note = Notification { title, body: &body, url: "/shell/instances", tag: "egress" };
+            let note = Notification { title, body: &body, url: "/shell/access", tag: "egress" };
             if let Err(e) = send_to_user(&ctx, &state.db, &owner, &note).await {
                 tracing::warn!("push: egress ping: {e:#}");
             }

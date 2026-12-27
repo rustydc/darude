@@ -49,6 +49,8 @@ const APP_PREACT_JS: &str = include_str!("shell/app/preact.js");
 const APP_API_JS: &str = include_str!("shell/app/api.js");
 const APP_UI_JS: &str = include_str!("shell/app/ui.js");
 const APP_CTX_JS: &str = include_str!("shell/app/ctx.js");
+const APP_WORKSPACE_JS: &str = include_str!("shell/app/workspace.js");
+const APP_NAV_JS: &str = include_str!("shell/app/nav.js");
 const APP_DASHBOARD_JS: &str = include_str!("shell/app/dashboard.js");
 const APP_CONSOLE_JS: &str = include_str!("shell/app/console.js");
 const VENDOR_PREACT_JS: &str = include_str!("shell/vendor/preact.module.js");
@@ -77,11 +79,14 @@ fn shell_asset(name: &str) -> Option<(&'static str, &'static str)> {
         "login.html" => (CT_HTML, LOGIN_HTML),
         "signup.html" => (CT_HTML, SIGNUP_HTML),
         "setup.html" => (CT_HTML, SETUP_HTML),
+        "shell.css" => ("text/css; charset=utf-8", include_str!("shell/shell.css")),
         "app/main.js" => (CT_JS, APP_MAIN_JS),
         "app/preact.js" => (CT_JS, APP_PREACT_JS),
         "app/api.js" => (CT_JS, APP_API_JS),
         "app/ui.js" => (CT_JS, APP_UI_JS),
         "app/ctx.js" => (CT_JS, APP_CTX_JS),
+        "app/workspace.js" => (CT_JS, APP_WORKSPACE_JS),
+        "app/nav.js" => (CT_JS, APP_NAV_JS),
         "app/dashboard.js" => (CT_JS, APP_DASHBOARD_JS),
         "app/console.js" => (CT_JS, APP_CONSOLE_JS),
         "vendor/preact.module.js" => (CT_JS, VENDOR_PREACT_JS),

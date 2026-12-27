@@ -230,9 +230,9 @@ another grain, same shape.
 2. Open its UI (shell → the grain's route `/`). Read the banner. Paste a
    Tailscale auth key (or set a Headscale control URL + key). Connect.
    Confirm the status line shows `connected as 100.x.y.z`.
-3. In the shell's **egress tab**, set another grain's *"routed through ▾"*
+3. In **Access → Network → Routing**, set another grain’s route
    to this grain. That grain's egress now goes over your tailnet.
-4. To sever: clear the route (egress tab) — the consumer drops back to its
+4. Clear the route to disconnect. The consumer returns to its
    own egress on its next launch.
 
 ## Validation ceiling (honest edges)

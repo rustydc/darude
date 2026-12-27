@@ -373,15 +373,8 @@ export function ConsoleTab() {
   else if (grainId && methods.length === 0 && methodsData != null) notice = "this grain provides no introspectable methods";
 
   return html`<section>
-    <h2>console — invoke a grain method</h2>
-    <p class="status">
-      Pick one of your grains, an interface it provides, and a method; the
-      platform builds a form from the capnp schema and dispatches the call
-      under your identity (audited like any caretaker call). Only interfaces
-      the platform has a schema for appear. Capability-typed parameters offer
-      your matching grains; binary (Blob) parameters take a file upload, and
-      Blob results render as image previews / downloads.
-    </p>
+    <h1>Console</h1>
+    <p class="intro">Run a grain method now or schedule it for later. Calls use your permissions and appear in Activity.</p>
     <div class="powerbox-form">
       <label>grain</label>
       <select value=${grainId} onChange=${(e) => setGrainId(e.target.value)}>
