@@ -58,6 +58,29 @@ def tabs(browser, url):
     until(viewer, "tabList.length===2 && activeTab==='main'")
     expect(p.locator("#people")).to_be_hidden()
     expect(viewer.locator(".peer")).to_have_count(1)
+
+    # Exercise the same advisory frames delivered by the cursor socket.
+    viewer.emulate_media(reduced_motion="reduce")
+    before = viewer.evaluate("JSON.stringify(doc)")
+    viewer.evaluate("""() => {
+        const pos = world(viewport());
+        const item = {id: "draft", kind: "rect", ...pos, w: 90, h: 40, size: 3,
+                      color: "#232634", text: "Draft", fill: "#ffea8e"};
+        previewAgent({base: saved.rev, duration: 6000, created: false,
+                      tab: activeTab, title: doc.title, items: [item]});
+    }""")
+    expect(viewer.locator("#agentPointer span")).to_be_visible()
+    expect(viewer.locator(".peer")).to_have_count(1)
+    expect(viewer.locator("#agentMini")).to_be_hidden()
+    viewer.evaluate("""() => previewAgent({...drawingDraft, created: true, tab: "new"})""")
+    expect(viewer.locator("#agentMini")).to_be_visible()
+    expect(viewer.locator("#agentPointer span")).to_be_hidden()
+    assert viewer.evaluate("JSON.stringify(doc)") == before
+    viewer.evaluate("previewAgent(null)")
+    expect(viewer.locator("#agentAction")).to_be_hidden()
+    viewer.emulate_media(reduced_motion="no-preference")
+    print("PASS agent preview, new-tab inset and cancellation leave the board untouched")
+
     menu(p, "Rename tab")
     p.get_by_label("Tab name").fill("Ideas")
     click(p, "Rename")

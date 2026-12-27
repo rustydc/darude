@@ -3,10 +3,9 @@
 using Blob = import "/blob.capnp".Blob;
 
 interface WhiteboardV1 {
-  # Read the current title, revision and item layout. Coordinates are
-  # world units from each item's top left before rotation. Re-read this
-  # snapshot after a change notification. No image bytes or stroke data.
-  # Empty tabId selects the first tab. Revisions and watches span the grain.
+  # Read the tab directory, revision and layout. Empty tabId selects the
+  # first tab. Coordinates start at each item's top left before rotation.
+  # Use render to see images and strokes. Revisions span all tabs.
   snapshot @0 (tabId :Text) -> (title :Text, revision :UInt64, items :List(Item), tabId :Text, tabs :List(Tab));
 
   struct Tab {
@@ -27,18 +26,9 @@ interface WhiteboardV1 {
     # End this subscription and forget the saved callback.
     stop @0 ();
   }
-  # Draw, label or arrange up to 128 objects in one atomic, undoable action.
-  # First snapshot the board and pass its exact revision. Specify tabId, or
-  # newTab with a title and no tabId to create and populate a new tab.
-  # Use op=create and a unique short id per object. Coordinates are absolute
-  # board units, x right and y down. Use kind rect, ellipse, diamond, text,
-  # note, arrow, line, ink, marker or calligraphy. For a diagram create nodes
-  # first with x,y,width,height,text, then arrows with fromId,toId and optional
-  # text and route (straight, curve, elbow). Use points [{x,y,pressure}] for
-  # freehand strokes or two points for a free line or arrow. Colors are #rrggbb.
-  # Edit by id with op move (absolute x,y), resize (width,height), or label
-  # (text). For op align pass ids and mode left/center/right/top/middle/bottom.
-  # For distribute use ids and mode horizontal/vertical. On conflict re-read.
+  # Draw or arrange up to 128 objects in one undoable edit. Pass the exact
+  # snapshot revision and either tabId or a newTab title. Create nodes before
+  # arrows. Re-read on conflict. Use render to check the layout.
   compose @3 (revision :UInt64, tabId :Text, newTab :Text, operations :List(Operation))
       -> (revision :UInt64, tabId :Text, changedIds :List(Text));
 
@@ -55,23 +45,40 @@ interface WhiteboardV1 {
   }
 
   struct Operation {
+    # create, move, resize, label, align or distribute. For unused fields
+    # supply empty strings or lists, zero sizes and false flags.
     op @0 :Text;
+    # Unique new ID for create, existing ID for move, resize or label.
+    # Use letters, digits, underscores or hyphens. For layout use ids instead.
     id @1 :Text;
+    # Create a rect, ellipse, diamond, text, note, arrow, line, ink, marker
+    # or calligraphy object. Shapes and connectors accept text labels.
     kind @2 :Text;
+    # Absolute top left for create or move, x right and y down.
     x @3 :Float64;
     y @4 :Float64;
     width @5 :Float64;
     height @6 :Float64;
     text @7 :Text;
+    # Stroke or text color. Use #rrggbb for color and fill.
     color @8 :Text;
     fill @9 :Text;
+    # Stroke width, or font size for text and notes. Zero uses defaults.
     size @10 :Float64;
+    # Bind an arrow with both fromId and toId. Leave points empty.
     fromId @11 :Text;
     toId @12 :Text;
+    # Use straight, curve or elbow for a connector.
     route @13 :Text;
+    # Absolute coordinates. Use two points for an unbound line or arrow,
+    # or up to 2048 samples with pressure from 0 to 1 for freehand strokes.
     points @14 :List(Point);
+    # Objects to arrange together with align or distribute.
     ids @15 :List(Text);
+    # Align left, center, right, top, middle or bottom.
+    # Distribute horizontal or vertical.
     mode @16 :Text;
+    # Optional hand, print or sans lettering.
     font @17 :Text;
     rough @18 :Bool;
     hatch @19 :Bool;

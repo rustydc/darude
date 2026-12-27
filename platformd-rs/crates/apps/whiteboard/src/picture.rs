@@ -126,16 +126,12 @@ impl Canvas {
         let dy = v - y;
         let d = (dx * dx + dy * dy).max(0.001);
         let r = (width * self.scale / 2.0).max(0.8);
-        self.pixels(
-            (x.min(u) - r, y.min(v) - r),
-            (x.max(u) + r, y.max(v) + r),
-            |px, py, pixel| {
-                let t = (((px - x) * dx + (py - y) * dy) / d).clamp(0.0, 1.0);
-                if (px - x - dx * t).hypot(py - y - dy * t) <= r {
-                    *pixel = ink;
-                }
-            },
-        )
+        self.pixels((x.min(u) - r, y.min(v) - r), (x.max(u) + r, y.max(v) + r), |px, py, pixel| {
+            let t = (((px - x) * dx + (py - y) * dy) / d).clamp(0.0, 1.0);
+            if (px - x - dx * t).hypot(py - y - dy * t) <= r {
+                *pixel = ink;
+            }
+        })
     }
 
     fn connector(&mut self, s: &Item, ink: Color) -> Result<()> {
@@ -267,9 +263,8 @@ impl Canvas {
             return Ok(());
         }
         let longest = lines.iter().map(Vec::len).max().unwrap_or(1) as f64;
-        let unit = (font / 10.0)
-            .min(size.0 / (6.0 * longest))
-            .min(size.1 / (10 * lines.len()) as f64);
+        let unit =
+            (font / 10.0).min(size.0 / (6.0 * longest)).min(size.1 / (10 * lines.len()) as f64);
         let height = unit * (lines.len() * 10 - 3) as f64;
         let align = |key: &str, room: f64| match key {
             "top" | "left" => 0.0,

@@ -43,7 +43,7 @@ function updateAgent() {
   $("agentProgress").hidden = !draft;
   $("agentDismiss").hidden = !!draft;
   $("agentOpen").hidden = !!draft || current?.tab === activeTab;
-  $("agentUndo").hidden = !!draft || !edit;
+  $("agentUndo").hidden = !!draft || !edit || (current?.created && tabList.length === 1);
   const status = draft
     ? "Drawing · " + draft.title
     : current.tab !== activeTab
@@ -61,8 +61,9 @@ function updateAgent() {
     if (current.tab === activeTab && (doc !== saved || editor)) {
       return notice("This tab has newer edits");
     }
-    await changeTab(current.tab, "undoagent", { undoRevision: current.revision });
-    if (!lastDrawing && saved.rev > current.revision) notice("Drawing undone");
+    if (await changeTab(current.tab, "undoagent", { undoRevision: current.revision })) {
+      notice("Drawing undone");
+    }
   };
 }
 

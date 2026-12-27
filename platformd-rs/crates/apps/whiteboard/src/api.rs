@@ -281,6 +281,26 @@ impl wb::watch::Server for Watch {
 mod tests {
     use super::*;
 
+    #[test]
+    fn agent_discovers_typed_operations_and_a_shared_image_blob() {
+        use darude_runtime::{introspect::SchemaCache, tool_schema::lower_struct};
+        let cache = SchemaCache::new();
+        cache.load(SCHEMA).unwrap();
+        let id = <wb::Client as capnp::traits::HasTypeId>::TYPE_ID;
+        let info = cache.interface(id).unwrap();
+        let compose = info.method("compose").unwrap();
+        let params = cache.struct_schema(compose.param_type_id).unwrap();
+        let schema = lower_struct(params, Some(&cache)).unwrap();
+        let fields = &schema["properties"]["operations"]["items"]["properties"];
+        let kind = fields["kind"]["description"].as_str().unwrap();
+        assert!(kind.contains("calligraphy"));
+        assert_eq!(fields["points"]["type"], "array");
+        let render = info.method("render").unwrap();
+        let result = cache.struct_schema(render.result_type_id).unwrap();
+        let schema = lower_struct(result, Some(&cache)).unwrap();
+        assert_eq!(schema["properties"]["image"]["x-blob"], true);
+    }
+
     fn session(doc: &Shared, path: &std::path::Path, edit: bool) -> wb::Client {
         capnp_rpc::new_client(BoardApi {
             doc: doc.clone(),
@@ -356,6 +376,70 @@ mod tests {
                 assert_eq!(doc.borrow().book.tabs.len(), 1);
                 assert_eq!(doc.borrow().book.rev, 2);
                 assert!(doc.borrow().agent.is_none());
+            })
+            .await;
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn arrange_existing_nodes_and_guard_undo() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let dir = crate::tests::Fixture::new();
+                let doc = Document::open(dir.0.clone()).unwrap();
+                let editor = session(&doc, &dir.0, true);
+                let mut req = editor.compose_request();
+                let names = ["start", "check", "finish"];
+                let mut ops = req.get().init_operations(3);
+                for (i, name) in names.into_iter().enumerate() {
+                    let mut op = ops.reborrow().get(i as u32);
+                    op.set_id(name);
+                    op.set_kind("diamond");
+                    op.set_x(i as f64 * 200.0);
+                    op.set_y(i as f64 * 100.0);
+                }
+                req.send().promise.await.unwrap();
+                let mut req = editor.compose_request();
+                req.get().set_revision(1);
+                let mut ops = req.get().init_operations(5);
+                let mut op = ops.reborrow().get(0);
+                op.set_op("move");
+                op.set_id("finish");
+                op.set_x(800.0);
+                let mut op = ops.reborrow().get(1);
+                op.set_op("resize");
+                op.set_id("check");
+                op.set_width(100.0);
+                op.set_height(100.0);
+                let mut op = ops.reborrow().get(2);
+                op.set_op("label");
+                op.set_id("check");
+                op.set_text("Ready?");
+                for (i, action, mode) in [(3, "align", "top"), (4, "distribute", "horizontal")] {
+                    let mut op = ops.reborrow().get(i);
+                    op.set_op(action);
+                    op.set_mode(mode);
+                    let mut ids = op.init_ids(3);
+                    for (j, name) in names.into_iter().enumerate() {
+                        ids.set(j as u32, name);
+                    }
+                }
+                req.send().promise.await.unwrap();
+                let mut board = doc.borrow_mut();
+                let check = board.book.tabs[0].items.iter().find(|s| s.id == "check").unwrap();
+                assert_eq!((check.x, check.y), (440.0, 0.0));
+                assert_eq!(check.text, "Ready?");
+                let undo = |rev| Edit {
+                    base: 2,
+                    tab: "main".into(),
+                    action: Some(Action::UndoAgent),
+                    undo_revision: Some(rev),
+                    ..Edit::default()
+                };
+                assert_eq!(board.commit(undo(1)), Err(StatusCode::CONFLICT));
+                board.commit(undo(2)).unwrap();
+                let node = board.book.tabs[0].items.iter().find(|s| s.id == "check").unwrap();
+                assert_eq!((node.x, node.y, node.w), (200.0, 100.0, 180.0));
+                assert!(node.text.is_empty());
             })
             .await;
     }

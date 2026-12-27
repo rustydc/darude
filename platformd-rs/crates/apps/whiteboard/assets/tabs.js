@@ -188,8 +188,12 @@ async function changeTab(tab, action, extra = {}) {
       const op = { tab, action, ...extra };
       view = offline ? localAction(op) : await changeDirectory(op);
       if (!view) return;
+      if (action === "undoagent" && source !== tab && source !== view.tab) {
+        view = await read(null, source);
+      }
     }
     enterTab(view);
+    return true;
   } catch {
     notice(offline ? "Couldn't save tabs on this device" : "Couldn't open that tab. Try again.");
   } finally {

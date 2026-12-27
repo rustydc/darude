@@ -330,10 +330,8 @@ fn create(op: wb::operation::Reader<'_>, id: &str) -> Result<Item> {
         s.to = Some(Binding { id: to, point: None });
         s.p = vec![[0.0, 0.0, 1.0], [1.0, 1.0, 1.0]];
     } else if !points.is_empty() {
-        let samples: Vec<_> = points
-            .iter()
-            .map(|p| [p.get_x(), p.get_y(), p.get_pressure()])
-            .collect();
+        let samples: Vec<_> =
+            points.iter().map(|p| [p.get_x(), p.get_y(), p.get_pressure()]).collect();
         set_points(&mut s, &samples)?;
     }
     if kind == "calligraphy" {
