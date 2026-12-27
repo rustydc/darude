@@ -1,11 +1,10 @@
 // Shell entry point: the App component wires together routing, the
 // sidebar, the top bar, the framed-grain view and the dashboard tabs,
 // then mounts into #app. State that the whole shell shares (current user,
-// navigation, the share dialog, the 5s refresh tick) lives here and is
+// navigation, the share dialog, the refresh tick) lives here and is
 // handed to the tabs through AppCtx.
 import { html, render, useState, useEffect, useRef } from "@app/preact.js";
 import {
-  caches,
   loadMe,
   loadInstances,
   applyInstances,
@@ -15,30 +14,17 @@ import {
   send,
   del,
   confirmDeleteInstance,
-  short,
   uploadAvatar,
   removeAvatar,
   installSessionGuard,
   liveEvents,
 } from "@app/api.js";
-import { useInterval, Avatar, AppIcon, LogPanel } from "@app/ui.js";
-import { AppCtx } from "@app/ctx.js";
-import {
-  InstancesTab,
-  AppsTab,
-  CapabilitiesTab,
-  AuditTab,
-  ShareLinksTab,
-  AgentsTab,
-  PowerboxTab,
-  UsersTab,
-  IsolationTab,
-  EgressTab,
-  ShareDialog,
-} from "@app/dashboard.js";
-import { ConsoleTab } from "@app/console.js";
-
-const SHELL_TABS = ["instances", "apps", "agents", "capabilities", "audit", "share-links", "powerbox", "console", "users", "isolation", "egress"];
+import { useInterval, useLoader, Avatar, AppIcon, Icon, LogPanel, NameDialog, Feedback } from "@app/ui.js";
+import { AppCtx, useApp } from "@app/ctx.js";
+import { ProfileDialog } from "@app/agents.js";
+import { ShareDialog } from "@app/dashboard.js";
+import { Nav, Page, Switcher, parsePath, routeToPath, pageFor } from "@app/nav.js";
+import { GrainDetails, visibleGrains } from "@app/workspace.js";
 
 // PWA: the service worker makes the shell installable and receives Web
 // Push. Registration is idempotent; failure just means no push.
@@ -46,26 +32,6 @@ if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register("/sw.js").catch((e) => console.warn("sw register:", e));
 }
 
-const TAB_COMPONENTS = {
-  instances: InstancesTab,
-  apps: AppsTab,
-  agents: AgentsTab,
-  capabilities: CapabilitiesTab,
-  audit: AuditTab,
-  "share-links": ShareLinksTab,
-  powerbox: PowerboxTab,
-  console: ConsoleTab,
-  users: UsersTab,
-  isolation: IsolationTab,
-  egress: EgressTab,
-};
-
-// Admin-only dashboard tabs (hidden from the nav for non-admins).
-// Egress is deliberately NOT here: per-grain egress (mode, domains
-// contacted, approve/block) is the grain OWNER's authority — the tab
-// scopes itself to the caller's grains, and only the private-egress
-// (LAN) grant controls inside it are admin-gated.
-const ADMIN_TABS = ["users", "isolation"];
 // Platform-served interfaces the platform grants at launch; never a
 // slot the launcher fills (mirrors rpc::PLATFORM_SYNTH server-side; a
 // platformd-http test fails if the two drift).
@@ -94,21 +60,6 @@ const REFRESH_MS = 30000;
 // for a dashboard tab) so reload and deep links land on the same view.
 // The server serves index.html for any /shell/* path.
 
-function routeToPath(route) {
-  if (route.type === "grain") return "/shell/grain/" + encodeURIComponent(route.id);
-  if (route.tab && route.tab !== "instances") return "/shell/" + route.tab;
-  return "/shell/";
-}
-
-function parsePath() {
-  const p = location.pathname;
-  if (p === "/" || p === "/shell" || p === "/shell/") return { type: "tab", tab: "instances" };
-  const rest = p.replace(/^\/shell\/?/, "").replace(/\/$/, "");
-  if (rest.startsWith("grain/")) return { type: "grain", id: decodeURIComponent(rest.slice("grain/".length)) };
-  if (SHELL_TABS.includes(rest)) return { type: "tab", tab: rest };
-  return { type: "tab", tab: "instances" };
-}
-
 // mode: "push" (default) | "replace" | "none"
 function setUrl(route, mode) {
   if (mode === "none") return;
@@ -124,7 +75,7 @@ function setUrl(route, mode) {
 
 function App() {
   const [me, setMe] = useState(null);
-  const [route, setRoute] = useState({ type: "tab", tab: "instances" });
+  const [route, setRoute] = useState({ type: "tab", tab: "" });
   const [currentGrain, setCurrentGrain] = useState(null);
   const [grains, setGrains] = useState([]); // all live grains for the sidebar forest
   const [apps, setApps] = useState([]); // installed packages (dashboard tabs)
@@ -133,77 +84,87 @@ function App() {
   const [shelfManage, setShelfManage] = useState(null); // shelf id whose manage dialog is open
   const [volumes, setVolumes] = useState([]); // /api/volumes: named file trees, owned or shared
   const [volumeManage, setVolumeManage] = useState(null); // volume id whose manage dialog is open
+  const [switching, setSwitching] = useState(false);
+  const [detailsId, setDetailsId] = useState(null);
+  const [profileId, editProfile] = useState(null);
+  const [agentId, selectAgent] = useState(null);
+  const [editor, editName] = useState(null);
+  const [notice, setNotice] = useState(null);
+  const noticeId = useRef(0);
+  const homeView = useRef({ filter: "All", scroll: 0, helpers: false });
+  function notify(message, undo) {
+    setNotice({ id: ++noticeId.current, message, undo });
+  }
+  const [listError, setListError] = useState("");
+  const [loaded, setLoaded] = useState(false);
+  const [failed, setFailed] = useState(false);
+  // The access page and inbox share these queues. A failed read
+  // must never render as an empty inbox.
+  const requests = useLoader(() => me && getJson("/api/powerbox/requests"), [me?.id]);
+  const domains = useLoader(() => me && getJson("/api/egress/pending"), [me?.id]);
+  const pending = (requests.data?.requests?.length || 0) + (domains.data?.pending?.length || 0);
+  const inboxError = !!(requests.error || domains.error);
   const [tick, setTick] = useState(0);
-  const [share, setShare] = useState({ open: false, id: null, name: "" });
+  const [share, setShare] = useState(null);
   const [launchDialog, setLaunchDialog] = useState(null); // {packageId, app, slots} | null
   // Optimistic "starting" placeholders, one per in-flight launch. The
   // launch request blocks while any state templates build (the build
   // runs an invisible grain), so no real row exists yet — these give
   // the sidebar something to show until the grain arrives.
   const [launching, setLaunching] = useState([]);
-  // Mobile: whether the sidebar drawer is slid open (no effect on
+  // Mobile: whether the sidebar drawer is open (no effect on
   // desktop, where the sidebar is static and #nav-btn is hidden).
   const [navOpen, setNavOpen] = useState(false);
 
   const grainsRef = useRef([]);
   grainsRef.current = grains;
   const pausedRef = useRef(false); // gates auto-refresh during inline edits/menus/dialogs
-  const lastTabRef = useRef("instances");
+  const lastTabRef = useRef("");
 
   function setPaused(b) {
     pausedRef.current = b;
   }
 
-  // Reload the sidebar's grains + apps (also refreshes the name caches).
+  // Load independent collections concurrently. Retain the last good
+  // value for any endpoint that fails and expose a retry in the shell.
   async function refreshLists() {
-    try {
-      const arr = await loadInstances();
-      // The sidebar groups all live grains into an app forest; every one
-      // of them opens (GrainView frames the routed ones and shows the
-      // log for the rest).
-      const live = arr.filter((i) => !i.deleted);
-      grainsRef.current = live;
-      setGrains(live);
-      // Keep the framed grain's row fresh too — GrainView swaps its
-      // boot-log view for the iframe when `status` flips to ready, so
-      // a stale snapshot here would leave a booted grain stuck on the
-      // log view. (A grain that vanished keeps its last snapshot; the
-      // delete flow navigates home itself.)
-      setCurrentGrain((cur) => (cur && live.find((g) => g.id === cur.id)) || cur);
-    } catch {
-      /* keep last good list */
+    const failures = [];
+    async function load(label, task) {
+      try {
+        await task();
+      } catch {
+        failures.push(label);
+      }
     }
-    try {
-      const a = await getJson("/api/apps");
-      setApps(a.filter((x) => !x.hidden));
-    } catch {
-      /* ignore */
-    }
-    try {
-      // The shelf drives the sidebar: entry order, per-user labels,
-      // hidden flags, and the launchable factories.
-      const sh = await getJson("/api/shelf");
-      setShelf(sh.entries || []);
-    } catch {
-      /* keep last good shelf */
-    }
-    try {
-      // Named shelves: curated collections, owned or shared to me.
-      const ns = await getJson("/api/shelves");
-      setNamedShelves(ns.shelves || []);
-    } catch {
-      /* keep last good list */
-    }
-    try {
-      // Volumes: shareable file trees (docs/fs-caps.md).
-      const vs = await getJson("/api/volumes");
-      setVolumes(vs.volumes || []);
-    } catch {
-      /* keep last good list */
-    }
+    await Promise.all([
+      load("grains", async () => updateGrains(await loadInstances())),
+      load("app library", async () => setApps((await getJson("/api/apps")).filter(a => !a.hidden))),
+      load("launch permissions", async () => setShelf((await getJson("/api/shelf")).entries || [])),
+      load("shelves", async () => setNamedShelves((await getJson("/api/shelves")).shelves || [])),
+      load("volumes", async () => setVolumes((await getJson("/api/volumes")).volumes || [])),
+    ]);
+    setListError(failures.join(", "));
+  }
+
+  // Keep the open grain's status fresh so the boot log turns into its
+  // iframe as soon as it is ready. Deletion handles navigation separately.
+  function updateGrains(rows) {
+    const live = rows.filter(i => !i.deleted);
+    grainsRef.current = live;
+    setGrains(live);
+    setCurrentGrain(cur => (cur && live.find(g => g.id === cur.id)) || cur);
   }
 
   function navigate(r, mode = "push") {
+    setNavOpen(false);
+    setPaused(false);
+    setSwitching(false);
+    setDetailsId(null);
+    editProfile(null);
+    setShare(null);
+    editName(null);
+    setNotice(null);
+    if (r.type === "tab" && r.tab) homeView.current = { filter: "All", scroll: 0, helpers: false };
     setRoute(r);
     setUrl(r, mode);
   }
@@ -213,7 +174,8 @@ function App() {
   // the top bar's rename/restart/stop/delete.
   function openGrain(inst, mode = "push") {
     if (!inst) return;
-    setCurrentGrain(inst);
+    // A card may carry a personal label. Management must use the real name.
+    setCurrentGrain(grainsRef.current.find(g => g.id === inst.id) || inst);
     navigate({ type: "grain", id: inst.id }, mode);
     // Viewing the grain acknowledges its notifications on THIS device
     // (zero-cost local close; cross-device retraction is the grain's
@@ -224,7 +186,7 @@ function App() {
   function goTab(tab, mode = "push") {
     setCurrentGrain(null);
     navigate({ type: "tab", tab }, mode);
-    if (tab === "powerbox") closeLocalNotifications((n) => n.tag === "powerbox");
+    if (tab === "access") closeLocalNotifications((n) => n.tag === "powerbox" || n.tag === "egress");
   }
 
   function goHome() {
@@ -244,7 +206,7 @@ function App() {
         }
       }
       if (inst) openGrain(inst, mode);
-      else goTab("instances", mode);
+      else goTab("", mode);
       return;
     }
     goTab(r.tab, mode);
@@ -252,11 +214,11 @@ function App() {
 
   function openShare(id, name) {
     setPaused(true);
-    setShare({ open: true, id, name });
+    setShare({ id, name });
   }
   function closeShare() {
     setPaused(false);
-    setShare((s) => ({ ...s, open: false }));
+    setShare(null);
   }
 
   // Unbound singular requires of a package: interface-typed, not
@@ -280,7 +242,10 @@ function App() {
   async function doLaunch(packageId, bindings) {
     const f = shelf.find((e) => e.kind === "factory" && e.refId === packageId);
     const app = apps.find((a) => a.id === packageId);
-    const ph = { key: `launching:${packageId}:${Date.now()}`, name: (f && f.label) || (app && app.name) || packageId };
+    const ph = {
+      id: packageId, key: `launching:${packageId}:${Date.now()}`,
+      name: f?.label || app?.name || packageId,
+    };
     setLaunching((l) => [...l, ph]);
     try {
       const r = await post(`/api/apps/${packageId}/launch`, {});
@@ -305,7 +270,10 @@ function App() {
       await refreshLists();
       const inst = grainsRef.current.find((i) => i.id === r.data.instanceId);
       if (inst) openGrain(inst);
-      else goTab("instances");
+      else goTab("");
+    } catch (err) {
+      alert("Couldn’t complete launch. " + err.message);
+      await refreshLists();
     } finally {
       setLaunching((l) => l.filter((p) => p.key !== ph.key));
     }
@@ -336,26 +304,14 @@ function App() {
     return true;
   }
 
-  async function createShelf() {
-    const name = prompt("New shelf name:");
-    if (!name || !name.trim()) return;
-    const r = await post("/api/shelves", { name: name.trim() });
-    if (!r.ok) {
-      alert(r.data.error || "create failed");
-      return;
-    }
-    await refreshLists();
-  }
-
-  async function createVolume() {
-    const name = prompt("New volume name:");
-    if (!name || !name.trim()) return;
-    const r = await post("/api/volumes", { name: name.trim() });
-    if (!r.ok) {
-      alert(r.data.error || "create failed");
-      return;
-    }
-    await refreshLists();
+  function createCollection(volume) {
+    editName({
+      title: volume ? "New volume" : "New shelf",
+      hint: volume ? "Store files here and choose which grains can use them."
+        : "Group grains together. You can share the shelf later.",
+      label: volume ? "Volume name" : "Shelf name", submit: "Create",
+      save: name => post(volume ? "/api/volumes" : "/api/shelves", { name }),
+    });
   }
 
   // Adding a grain to a shelf shares it with every holder — say so
@@ -379,7 +335,8 @@ function App() {
   // one implementation.
   async function grainActionFor(inst, path, method = "POST") {
     if (!inst) return;
-    await fetch(`/api/instances/${inst.id}${path}`, { method });
+    const r = await send(method, `/api/instances/${inst.id}${path}`);
+    if (!r.ok) alert(r.data.error || "Action failed");
     await refreshLists();
   }
   const grainAction = (path, method) => grainActionFor(currentGrain, path, method);
@@ -392,11 +349,13 @@ function App() {
   }
   const deleteGrain = () => deleteGrainFor(currentGrain);
 
-  // Menu-driven rename: a prompt, not the inline editor — the inline
-  // editor stays on double-click; this one works from anywhere.
   function promptRename(inst) {
-    const name = prompt("Rename grain:", inst.name);
-    if (name && name.trim() && name.trim() !== inst.name) rename(inst, name.trim());
+    const grain = grainsRef.current.find(g => g.id === inst.id) || inst;
+    editName({
+      title: "Rename grain", label: "Grain name", initial: grain.name,
+      hint: "Changes the name for everyone. Personal labels stay the same.",
+      save: name => post(`/api/instances/${grain.id}/rename`, { name }),
+    });
   }
 
   // Bootstrap: identity, admin user map, sidebar, then the initial route.
@@ -413,8 +372,9 @@ function App() {
       }
       setMe(m);
       await refreshLists();
-      await applyRoute(parsePath(), "replace");
-    })();
+      await applyRoute(parsePath(m), "replace");
+      setLoaded(true);
+    })().catch(() => setFailed(true));
   }, []);
 
   // Track the last dashboard tab so "home" returns where you left off.
@@ -429,7 +389,7 @@ function App() {
   // tick (throttled) so whichever tab is open reloads its own data.
   // EventSource reconnects itself, and each reconnect re-sends the
   // full instances payload, so a dropped stream self-heals. Paused
-  // (open dialog/menu) skips applying, same as the old 5s tick — the
+  // (open dialog/menu) skips applying, same as the fallback tick — the
   // fallback interval catches up after.
   useEffect(() => {
     if (!me) return;
@@ -448,10 +408,7 @@ function App() {
       instances: (e) => {
         if (pausedRef.current) return;
         try {
-          const live = applyInstances(JSON.parse(e.data)).filter((i) => !i.deleted);
-          grainsRef.current = live;
-          setGrains(live);
-          setCurrentGrain((cur) => (cur && live.find((g) => g.id === cur.id)) || cur);
+          updateGrains(applyInstances(JSON.parse(e.data)));
         } catch {
           /* malformed frame; the fallback poll covers */
         }
@@ -466,6 +423,8 @@ function App() {
       volume: () => {
         if (!pausedRef.current) refreshLists();
       },
+      powerbox: requests.reload,
+      egress: () => { domains.reload(); bump(); },
       membrane: bump,
     });
     return () => {
@@ -477,29 +436,66 @@ function App() {
 
   // Browser back/forward: re-render the path without pushing a new entry.
   useEffect(() => {
-    const onpop = () => applyRoute(parsePath(), "none");
+    if (!me) return;
+    const onpop = () => applyRoute(parsePath(me), "none");
     window.addEventListener("popstate", onpop);
     return () => window.removeEventListener("popstate", onpop);
-  }, []);
+  }, [me?.id]);
 
   // Fallback auto-refresh (see REFRESH_MS): reload the sidebar and bump
   // the tick the tabs watch. Paused during inline edits, open menus and
   // dialogs so they aren't yanked away. The console/powerbox tabs
   // ignore tick (interactive forms).
   useInterval(() => {
-    if (pausedRef.current) return;
+    if (!me || pausedRef.current) return;
+    requests.reload();
+    domains.reload();
     refreshLists();
     setTick((t) => t + 1);
   }, REFRESH_MS);
 
-  if (!me) return null;
+  const page = me && route.type === "tab" ? pageFor(route.tab, me) : null;
+  useEffect(() => {
+    document.title = (page?.label || currentGrain?.name || "Shell") + " · Darude";
+  }, [page, currentGrain?.name]);
+  useEffect(() => {
+    function onKey(e) {
+      if (e.key === "Escape" && !document.querySelector("dialog[open]")) setNavOpen(false);
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        if (!document.querySelector("dialog[open]")) {
+          setNavOpen(false);
+          setSwitching(true);
+        }
+      }
+    }
+    const desktop = matchMedia("(min-width: 781px)");
+    const resetDrawer = () => setNavOpen(false);
+    desktop.addEventListener("change", resetDrawer);
+    window.addEventListener("keydown", onKey);
+    return () => {
+      desktop.removeEventListener("change", resetDrawer);
+      window.removeEventListener("keydown", onKey);
+    };
+  }, []);
+  if (failed) return html`<div class="loading" role="alert">
+    Couldn’t open Darude. <button onClick=${() => location.reload()}>Try again</button>
+  </div>`;
+  if (!me || !loaded) return html`<div class="loading" role="status">Opening Darude…</div>`;
 
-  // `refresh` lets a tab that mutates the grain set (the instances
-  // tab's delete) update the sidebar at once instead of waiting for the
-  // next poll.
-  const ctx = { me, tick, openGrain: (i) => openGrain(i), goTab, openShare, launch, setPaused, refresh: refreshLists };
+  const details = grains.find(i => i.id === detailsId);
+  const profile = grains.find(i => i.id === profileId && i.embodied && (me.is_admin || i.owner_id === me.id));
+  const ctx = {
+    me, tick, page, goTab, openGrain: i => openGrain(i), openShare, launch, setPaused,
+    refresh: refreshLists, grains, apps, shelf, namedShelves, launching,
+    visible: visibleGrains(grains, shelf), requests, domains, pending, inboxError,
+    inspect: setDetailsId, promptRename, addToShelf, grainActionFor, deleteGrainFor,
+    editName, notify, homeView, editProfile, agentId, selectAgent,
+    manageAgent: id => { selectAgent(id); goTab("agents"); },
+    switchTo: () => setSwitching(true),
+  };
 
-  // Any sidebar navigation closes the mobile drawer.
+  // The backdrop dismisses the mobile drawer without navigating.
   const closeNav = () => setNavOpen(false);
 
   return html`<${AppCtx.Provider} value=${ctx}>
@@ -509,30 +505,18 @@ function App() {
         open=${navOpen}
         grains=${grains}
         launching=${launching}
-        apps=${apps}
-        shelf=${shelf}
         namedShelves=${namedShelves}
         currentId=${route.type === "grain" ? route.id : null}
-        onOpen=${(i) => {
-          closeNav();
-          openGrain(i);
-        }}
+        onOpen=${(i) => openGrain(i)}
         onRename=${rename}
-        onLaunch=${(...a) => {
-          closeNav();
-          launch(...a);
-        }}
-        onHome=${() => {
-          closeNav();
-          goHome();
-        }}
-        onCreateShelf=${createShelf}
+        onHome=${() => goTab("")}
+        onCreateShelf=${() => createCollection(false)}
         onManageShelf=${(s) => {
           setPaused(true);
           setShelfManage(s.id);
         }}
         volumes=${volumes}
-        onCreateVolume=${createVolume}
+        onCreateVolume=${() => createCollection(true)}
         onManageVolume=${(v) => {
           setPaused(true);
           setVolumeManage(v.id);
@@ -545,7 +529,7 @@ function App() {
         setPaused=${setPaused}
       />
       ${navOpen ? html`<div id="nav-backdrop" onClick=${closeNav} />` : null}
-      <main>
+      <main inert=${navOpen}>
         <${Topbar}
           me=${me}
           onMe=${setMe}
@@ -561,16 +545,27 @@ function App() {
           onDelete=${deleteGrain}
           setPaused=${setPaused}
         />
+        ${listError && html`<div class="load-error" role="alert">Couldn’t refresh ${listError}.
+          <button onClick=${refreshLists}>Retry</button>
+        </div>`}
         ${route.type === "grain" && currentGrain
           ? html`<section id="tab-grain"><${GrainView} inst=${currentGrain} me=${me} /></section>`
-          : html`<div id="tabviews">
-              <${Nav} me=${me} active=${route.tab} onTab=${(t) => goTab(t)} />
-              <${ActiveTab} tab=${route.tab} />
-            </div>`}
+          : html`<${Page} />`}
       </main>
     </div>
-    <${ShareDialog}
-      open=${share.open}
+    ${switching && html`<${Switcher} close=${() => setSwitching(false)} />`}
+    ${details && html`<${GrainDetails} key=${details.id} grain=${details} close=${() => setDetailsId(null)} />`}
+    ${profile && html`<${ProfileDialog} key=${profile.id} grain=${profile} close=${() => editProfile(null)} />`}
+    ${editor && html`<${NameDialog} ...${editor} close=${() => editName(null)}
+      save=${async name => {
+        const r = await editor.save(name);
+        if (r.ok) await refreshLists();
+        return r;
+      }} />`}
+    ${notice && html`<${Feedback} key=${notice.id} notice=${notice}
+      close=${() => setNotice(current => current === notice ? null : current)} />`}
+    ${share && html`<${ShareDialog}
+      key=${share.id}
       instanceId=${share.id}
       instanceName=${share.name}
       roles=${(grains.find((g) => g.id === share.id)?.permissions || []).filter((p) => p !== "owner")}
@@ -579,7 +574,7 @@ function App() {
         refreshLists();
         setTick((t) => t + 1);
       }}
-    />
+    />`}
     <${LaunchDialog}
       dialog=${launchDialog}
       grains=${grains}
@@ -652,8 +647,8 @@ function LaunchDialog({ dialog, grains, onClose, onLaunch }) {
       </div>`;
     })}
     <div class="row">
-      <button onClick=${onClose}>cancel</button>
-      <button class="primary" disabled=${!ready} onClick=${() => onLaunch(picks)}>launch</button>
+      <button onClick=${onClose}>Cancel</button>
+      <button class="primary" disabled=${!ready} onClick=${() => onLaunch(picks)}>Launch</button>
     </div>
   </div></dialog>`;
 }
@@ -702,24 +697,16 @@ function buildForest(grains, shelfIdx) {
   return { childrenOf, roots, nameCounts };
 }
 
-function Sidebar({ me, open, grains, launching, apps, shelf, namedShelves, currentId, onOpen, onRename, onLaunch, onHome, onCreateShelf, onManageShelf, volumes, onCreateVolume, onManageVolume, onShareGrain, onAddToShelf, onPromptRename, onGrainAction, onDeleteGrain, setPaused }) {
-  // The shelf is the home surface: it orders the grain forest, hides
-  // what the user hid, relabels what they relabeled, and lists the
-  // factories the launch policy grants them. `grains` (the live
-  // instances view) still supplies status/routes for each row.
-  const entries = shelf || [];
-  const meta = new Map(entries.map((e) => [e.entryId, e]));
-  const shelfIdx = new Map(entries.map((e, n) => [e.entryId, n]));
-  const visible = grains
-    .filter((i) => {
-      const m = meta.get("g:" + i.id);
-      return !(m && m.hidden);
-    })
-    .map((i) => {
-      const m = meta.get("g:" + i.id);
-      return m && m.label && m.label !== i.name ? { ...i, name: m.label } : i;
-    });
-  const factories = entries.filter((e) => e.kind === "factory" && !e.hidden);
+function Sidebar({ me, open, grains, launching, namedShelves, currentId, onOpen, onRename, onHome, onCreateShelf, onManageShelf, volumes, onCreateVolume, onManageVolume, onShareGrain, onAddToShelf, onPromptRename, onGrainAction, onDeleteGrain, setPaused }) {
+  const { visible, shelf, inspect } = useApp();
+  const drawer = useRef(null);
+  useEffect(() => {
+    if (!open) return;
+    const trigger = document.getElementById("nav-btn");
+    drawer.current.querySelector(".sidebar-logo").focus();
+    return () => trigger?.focus();
+  }, [open]);
+  const shelfIdx = new Map(shelf.map((e, n) => [e.entryId, n]));
   const { childrenOf, roots, nameCounts } = buildForest(visible, shelfIdx);
   const pending = launching || [];
   // Right-click context menu on any grain row: {inst, x, y} | null.
@@ -735,10 +722,26 @@ function Sidebar({ me, open, grains, launching, apps, shelf, namedShelves, curre
     setPaused(false);
     setCtxMenu(null);
   }
-  return html`<aside id="sidebar" class=${open ? "open" : ""}>
-    <a class="sidebar-logo" title="Darude dashboard" onClick=${onHome}>Darude</a>
+  return html`<aside ref=${drawer} id="sidebar" class=${open ? "open" : ""}>
+    <button class="sidebar-logo" onClick=${onHome}>
+      <svg width="30" height="30" viewBox="0 0 32 32" aria-hidden="true">
+        <path fill="currentColor" d="M4 2H14a14 14 0 1 1 0 28H4l5-8h5a6 6 0 1 0 0-12H4Z"/>
+        <path fill="currentColor" opacity=".55" d="M4 13h10l-10 15z" />
+      </svg>Darude
+    </button>
     <div class="sidebar-scroll">
-      <div class="sidebar-head">grains</div>
+      <${Nav} />
+      <div class="sidebar-head">Shelves
+        <button class="icon-btn" aria-label="New shelf" title="New shelf" onClick=${onCreateShelf}><${Icon} name="plus" /></button>
+      </div>
+      ${namedShelves.map(
+        s => html`<${ShelfSection} key=${s.id} shelf=${s} grains=${grains}
+          currentId=${currentId} onOpen=${onOpen} onCtx=${openCtx} onManage=${onManageShelf} />`)}
+      ${!namedShelves.length && html`<button class="sidebar-empty" onClick=${onCreateShelf}>
+        <${Icon} name="stack" size=${16} />Create a shelf</button>`}
+      <${VolumesSection} volumes=${volumes} onManage=${onManageVolume} onCreate=${onCreateVolume} />
+      ${(roots.length || pending.length) > 0 && html`<details class="tree" open=${!!currentId || pending.length > 0}>
+      <summary>Grain tree <${Icon} name="down" size=${14} /></summary>
       <ul id="grain-list">
         ${roots.length === 0 && pending.length === 0
           ? html`<li class="empty">no running grains</li>`
@@ -771,30 +774,12 @@ function Sidebar({ me, open, grains, launching, apps, shelf, namedShelves, curre
               ),
             ]}
       </ul>
-      ${(namedShelves || []).map(
-        (s) => html`<${ShelfSection}
-          key=${s.id}
-          shelf=${s}
-          grains=${grains}
-          currentId=${currentId}
-          onOpen=${onOpen}
-          onCtx=${openCtx}
-          onManage=${onManageShelf}
-        />`,
-      )}
-      <div class="shelf-new"><a onClick=${onCreateShelf}>+ new shelf</a></div>
-      <${VolumesSection} volumes=${volumes} onManage=${onManageVolume} onCreate=${onCreateVolume} />
-      <div class="sidebar-head">apps</div>
-      <ul id="app-list">
-        ${factories.length === 0
-          ? html`<li class="empty">no apps</li>`
-          : factories.map(
-              (e) => html`<${AppRow} key=${e.refId} app=${{ id: e.refId, name: e.label }} onLaunch=${onLaunch} />`,
-            )}
-      </ul>
+      </details>`}
     </div>
+    <${Nav} utility />
     <${GrainMenu}
       menu=${ctxMenu}
+      inspect=${inspect}
       me=${me}
       shelves=${namedShelves}
       onClose=${closeCtx}
@@ -812,7 +797,7 @@ function Sidebar({ me, open, grains, launching, apps, shelf, namedShelves, curre
 // actions, reachable without framing the grain first. Fixed-position
 // at the pointer, clamped to the viewport; dismissed by outside
 // click, Escape, or picking an action.
-function GrainMenu({ menu, me, shelves, onClose, onOpen, onShare, onAddToShelf, onRename, onAction, onDelete }) {
+function GrainMenu({ menu, inspect, me, shelves, onClose, onOpen, onShare, onAddToShelf, onRename, onAction, onDelete }) {
   useEffect(() => {
     if (!menu) return;
     const ondoc = () => onClose();
@@ -850,15 +835,16 @@ function GrainMenu({ menu, me, shelves, onClose, onOpen, onShare, onAddToShelf, 
     style=${`left:${x}px;top:${Math.max(y, 8)}px`}
     onClick=${(e) => e.stopPropagation()}
   >
-    <button onClick=${() => run(() => onOpen(inst))}>open</button>
+    <button onClick=${() => run(() => onOpen(inst))}>Open</button>
     ${routed
       ? html`<button onClick=${() => run(() => window.open(inst.route_url, "_blank", "noopener"))}>
           open in new tab ↗
         </button>`
       : null}
     ${canManage && routed
-      ? html`<button onClick=${() => run(() => onShare(inst))}>share</button>`
+      ? html`<button onClick=${() => run(() => onShare(inst))}>Share</button>`
       : null}
+    <button onClick=${() => run(() => inspect(inst.id))}>Grain details</button>
     ${addable.map(
       (s) => html`<button key=${s.id} onClick=${() => run(() => onAddToShelf(s, inst))}>
         add to “${s.name}”
@@ -866,10 +852,10 @@ function GrainMenu({ menu, me, shelves, onClose, onOpen, onShare, onAddToShelf, 
     )}
     ${canManage
       ? html`
-          <button onClick=${() => run(() => onRename(inst))}>rename</button>
-          <button onClick=${() => run(() => onAction(inst, "/restart"))}>restart</button>
-          <button onClick=${() => run(() => onAction(inst, "/stop"))}>stop</button>
-          <button class="danger" onClick=${() => run(() => onDelete(inst))}>delete</button>
+          <button onClick=${() => run(() => onRename(inst))}>Rename</button>
+          <button onClick=${() => run(() => onAction(inst, "/restart"))}>Restart</button>
+          <button onClick=${() => run(() => onAction(inst, "/stop"))}>Stop</button>
+          <button class="danger" onClick=${() => run(() => onDelete(inst))}>Delete</button>
         `
       : null}
   </div>`;
@@ -884,18 +870,21 @@ function ShelfSection({ shelf, grains, currentId, onOpen, onCtx, onManage }) {
   const [open, setOpen] = useState(true);
   const items = shelf.items || [];
   return html`<div class="shelf-section">
-    <div class="sidebar-head shelf-head">
-      <span class="caret" onClick=${() => setOpen(!open)}>${open ? "▾" : "▸"}</span>
-      <span class="shelf-name" title=${shelf.name}>${shelf.name}</span>
-      ${shelf.role !== "owner" && shelf.ownerHandle
-        ? html`<span class="shelf-owner" title=${`shared by @${shelf.ownerHandle}`}>@${shelf.ownerHandle}</span>`
-        : null}
-      <button class="shelf-gear" title="manage shelf" onClick=${() => onManage(shelf)}>⚙</button>
+    <div class="shelf-head">
+      <button class="shelf-label" aria-expanded=${open} onClick=${() => setOpen(!open)}>
+        <${Icon} name="stack" size=${16} />
+        <span class="shelf-name" title=${shelf.name}>${shelf.name}</span>
+        ${shelf.role !== "owner" && shelf.ownerHandle && html`<small>@${shelf.ownerHandle}</small>`}
+        <${Icon} name="down" size=${14} />
+      </button>
+      <button class="icon-btn" aria-label=${"Manage " + shelf.name} title="Manage shelf" onClick=${() => onManage(shelf)}>
+        <${Icon} name="more" />
+      </button>
     </div>
     ${open
       ? html`<ul class="shelf-items">
           ${items.length === 0
-            ? html`<li class="empty">empty — use a grain's menu to add it</li>`
+            ? html`<li class="empty">Add grains from My grains.</li>`
             : items.map((it) => {
                 const inst = grains.find((g) => g.id === it.instanceId);
                 const status = (inst && inst.status) || it.status || "stopped";
@@ -909,6 +898,7 @@ function ShelfSection({ shelf, grains, currentId, onOpen, onCtx, onManage }) {
                 return html`<li key=${it.id}>
                   <a
                     class=${it.instanceId === currentId ? "active" : ""}
+                    href=${"/shell/grain/" + it.instanceId}
                     title=${it.label}
                     onClick=${(e) => {
                       e.preventDefault();
@@ -1051,7 +1041,7 @@ function ShelfDialog({ shelf, grains, onClose, onChanged }) {
       ? html`
           <h3>
             ${shelf.name}
-            ${isOwner ? html` <button class="shelf-inline" onClick=${renameShelf}>rename</button>` : null}
+            ${isOwner ? html` <button class="shelf-inline" onClick=${renameShelf}>Rename</button>` : null}
           </h3>
           <p class="status">
             ${shelf.role === "owner"
@@ -1107,7 +1097,7 @@ function ShelfDialog({ shelf, grains, onClose, onChanged }) {
                     />
                     can edit
                   </label>
-                  <button class="primary" onClick=${share}>share</button>
+                  <button class="primary" onClick=${share}>Share</button>
                 </div>
                 <div class="row">
                   <select value=${shareGrain} onChange=${(e) => setShareGrain(e.target.value)}>
@@ -1124,7 +1114,7 @@ function ShelfDialog({ shelf, grains, onClose, onChanged }) {
                     />
                     can edit
                   </label>
-                  <button class="primary" disabled=${!shareGrain} onClick=${shareWithGrain}>share</button>
+                  <button class="primary" disabled=${!shareGrain} onClick=${shareWithGrain}>Share</button>
                 </div>
                 ${msg ? html`<p class="status">${msg}</p>` : null}
               `
@@ -1155,38 +1145,18 @@ function fmtBytes(n) {
 // file trees. A row opens the manage dialog — the file browser,
 // sharing and quota all live there; there's no grain to frame.
 function VolumesSection({ volumes, onManage, onCreate }) {
-  const [open, setOpen] = useState(true);
-  const vols = volumes || [];
   return html`<div class="shelf-section">
-    <div class="sidebar-head shelf-head">
-      <span class="caret" onClick=${() => setOpen(!open)}>${open ? "▾" : "▸"}</span>
-      <span class="shelf-name">volumes</span>
+    <div class="sidebar-head">Volumes
+      <button class="icon-btn" title="New volume" aria-label="New volume" onClick=${onCreate}><${Icon} name="plus" /></button>
     </div>
-    ${open
-      ? html`
-          <ul class="shelf-items">
-            ${vols.length === 0
-              ? html`<li class="empty">no volumes</li>`
-              : vols.map(
-                  (v) => html`<li key=${v.id}>
-                    <a title=${v.name} onClick=${(e) => {
-                      e.preventDefault();
-                      onManage(v);
-                    }}>
-                      <span class="caret"></span>
-                      <span class="vol-icon">▤</span>
-                      <span class="grain-name">${v.name}</span>
-                      ${v.role !== "owner" && v.ownerHandle
-                        ? html`<span class="shelf-owner" title=${`shared by @${v.ownerHandle}`}>@${v.ownerHandle}</span>`
-                        : null}
-                      ${v.role === "read" ? html`<span class="grain-hint">ro</span>` : null}
-                    </a>
-                  </li>`,
-                )}
-          </ul>
-          <div class="shelf-new"><a onClick=${onCreate}>+ new volume</a></div>
-        `
-      : null}
+    ${!volumes.length && html`<button class="sidebar-empty" onClick=${onCreate}>
+      <${Icon} name="folder" size=${16} />Create a volume</button>`}
+    ${volumes.map(v => html`<button key=${v.id} class="shelf-label" title=${v.name} onClick=${() => onManage(v)}>
+      <${Icon} name="folder" size=${16} />
+      <span class="shelf-name">${v.name}</span>
+      ${v.role !== "owner" && v.ownerHandle && html`<small>@${v.ownerHandle}</small>`}
+      ${v.role === "read" && html`<small>Read only</small>`}
+    </button>`)}
   </div>`;
 }
 
@@ -1386,7 +1356,7 @@ function VolumeDialog({ volume, grains, onClose, onChanged }) {
       ? html`
           <h3>
             ▤ ${volume.name}
-            ${isOwner ? html` <button class="shelf-inline" onClick=${renameVolume}>rename</button>` : null}
+            ${isOwner ? html` <button class="shelf-inline" onClick=${renameVolume}>Rename</button>` : null}
           </h3>
           <p class="status">
             ${volume.role === "owner"
@@ -1433,7 +1403,7 @@ function VolumeDialog({ volume, grains, onClose, onChanged }) {
                             >${e.name}</a>`}
                         <span class="status vol-size">${e.kind === "dir" ? "" : fmtBytes(e.sizeBytes)}</span>
                         ${canWrite
-                          ? html`<button class="shelf-inline danger" onClick=${() => removeEntry(e)}>delete</button>`
+                          ? html`<button class="shelf-inline danger" onClick=${() => removeEntry(e)}>Delete</button>`
                           : null}
                       </li>`,
                     )}
@@ -1470,7 +1440,7 @@ function VolumeDialog({ volume, grains, onClose, onChanged }) {
                     />
                     can write
                   </label>
-                  <button class="primary" onClick=${share}>share</button>
+                  <button class="primary" onClick=${share}>Share</button>
                 </div>
                 <div class="row">
                   <select value=${shareGrain} onChange=${(e) => setShareGrain(e.target.value)}>
@@ -1494,7 +1464,7 @@ function VolumeDialog({ volume, grains, onClose, onChanged }) {
                     value=${grainSlot}
                     onInput=${(e) => setGrainSlot(e.target.value)}
                   />
-                  <button class="primary" disabled=${!shareGrain} onClick=${shareWithGrain}>share</button>
+                  <button class="primary" disabled=${!shareGrain} onClick=${shareWithGrain}>Share</button>
                 </div>
                 ${msg ? html`<p class="status">${msg}</p>` : null}
               `
@@ -1540,7 +1510,7 @@ function AppNode(props) {
   const [value, setValue] = useState(node.name);
   function begin() {
     if (!canManage) return;
-    setValue(node.name);
+    setValue(node.originalName || node.name);
     setEditing(true);
     setPaused(true);
   }
@@ -1549,7 +1519,7 @@ function AppNode(props) {
     setEditing(false);
     setPaused(false);
     const name = value.trim();
-    if (commit && name && name !== node.name) await onRename(node, name);
+    if (commit && name && name !== (node.originalName || node.name)) await onRename(node, name);
   }
 
   let label = depth > 0 ? shortGrainName(node.name, appName) : node.name;
@@ -1627,7 +1597,7 @@ function GrainRow({ inst, depth, appName, me, active, onOpen, onRename, onCtx, s
 
   function begin() {
     if (!canManage) return;
-    setValue(inst.name);
+    setValue(inst.originalName || inst.name);
     setEditing(true);
     setPaused(true);
   }
@@ -1636,7 +1606,7 @@ function GrainRow({ inst, depth, appName, me, active, onOpen, onRename, onCtx, s
     setEditing(false);
     setPaused(false);
     const name = value.trim();
-    if (commit && name && name !== inst.name) await onRename(inst, name);
+    if (commit && name && name !== (inst.originalName || inst.name)) await onRename(inst, name);
   }
 
   if (editing) {
@@ -1667,6 +1637,7 @@ function GrainRow({ inst, depth, appName, me, active, onOpen, onRename, onCtx, s
   const label = depth > 0 ? shortGrainName(inst.name, appName) : inst.name;
   return html`<li>
     <a
+      href=${"/shell/grain/" + encodeURIComponent(inst.id)}
       class=${(active ? "active" : "") + (framable ? "" : " infra")}
       style=${pad}
       title=${canManage
@@ -1690,35 +1661,14 @@ function GrainRow({ inst, depth, appName, me, active, onOpen, onRename, onCtx, s
   </li>`;
 }
 
-function AppRow({ app, onLaunch }) {
-  const [busy, setBusy] = useState(false);
-  const label = app.name || app.app_id;
-  return html`<li>
-    <${AppIcon} packageId=${app.id} size=${14} />
-    <span class="app-name" title=${label}>${label}</span>
-    <button
-      class="app-add"
-      title=${`Launch ${label}`}
-      disabled=${busy}
-      onClick=${async () => {
-        setBusy(true);
-        try {
-          await onLaunch(app.id);
-        } finally {
-          setBusy(false);
-        }
-      }}
-    >${busy ? "…" : "+"}</button>
-  </li>`;
-}
-
 // --- top bar ----------------------------------------------------------
 
 function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, onAddToShelf, onRestart, onStop, onDelete, setPaused }) {
+  const { pending, inboxError, goTab, inspect, switchTo } = useApp();
   const canManage = grain && (grain.owner_id === me.id || me.is_admin);
   // A grain with no HTTP route (a package's router/providers/tools) now
   // opens too, showing its log. It has no tab to pop out to and nothing
-  // to hand a share link to — the same reason the instances table gates
+  // to hand a share link to — the same reason the grain details dialog gates
   // its share button on route_path. The rest of the menu applies.
   const routed = !!(grain && grain.route_url);
   const [renaming, setRenaming] = useState(false);
@@ -1760,14 +1710,29 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
   useEffect(() => {
     if (!menuOpen) return;
     const ondoc = (e) => {
-      if (menuWrap.current && !menuWrap.current.contains(e.target)) setMenuOpen(false);
+      if (!menuWrap.current?.contains(e.target)) {
+        setMenuOpen(false);
+        setPaused(false);
+      }
     };
     document.addEventListener("click", ondoc);
     return () => document.removeEventListener("click", ondoc);
   }, [menuOpen]);
 
+  useEffect(() => {
+    if (!acctOpen && !menuOpen) return;
+    function dismiss(e) {
+      if (e.key !== "Escape") return;
+      setAcctOpen(false);
+      if (menuOpen) runMenu(() => {});
+    }
+    document.addEventListener("keydown", dismiss);
+    return () => document.removeEventListener("keydown", dismiss);
+  }, [acctOpen, menuOpen]);
+
   // Leaving the grain view drops any half-open edit/menu.
   useEffect(() => {
+    if (renaming || menuOpen) setPaused(false);
     setRenaming(false);
     setMenuOpen(false);
   }, [grain && grain.id]);
@@ -1792,6 +1757,7 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
 
   function toggleMenu(e) {
     e.stopPropagation();
+    setAcctOpen(false);
     const next = !menuOpen;
     setMenuOpen(next);
     setPaused(next);
@@ -1839,8 +1805,11 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
   }
 
   return html`<header id="topbar">
-    <button id="nav-btn" title="menu" aria-label="toggle navigation" onClick=${onNav}>☰</button>
-    ${grain && renaming
+    <button id="nav-btn" class="icon-btn" aria-controls="sidebar" aria-label="Toggle navigation" onClick=${onNav}><${Icon} name="menu" /></button>
+    ${!grain ? html`<button class="jump" onClick=${switchTo}>
+      <${Icon} name="search" /><span>Find a grain or page</span><kbd>${/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K"}</kbd>
+    </button>` : html`<button class="icon-btn" title="Back to workspace" aria-label="Back to workspace" onClick=${onHome}><${Icon} name="back" /></button>`}
+    ${grain && (renaming
       ? html`<input
           class="grain-title-input"
           value=${value}
@@ -1862,17 +1831,18 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
           title=${grain ? (canManage ? "Click to rename" : "") : ""}
           style=${grain && canManage ? "cursor:pointer" : "cursor:default"}
           onClick=${() => grain && beginRename()}
-        >${grain ? grain.name : "Dashboard"}</span>`}
+        >${grain.name}</span>`)}
     <div class="right">
       ${routed
-        ? html`<a class="grain-popout" href=${grain.route_url} target="_blank" rel="noopener">open in new tab ↗</a>`
+        ? html`<a class="grain-popout" href=${grain.route_url} target="_blank" rel="noopener" title="Open in new tab" aria-label="Open in new tab"><${Icon} name="external" /></a>`
         : null}
       ${canManage
         ? html`<div class="grain-menu-wrap" ref=${menuWrap}>
-            <button class="grain-menu-btn" title="grain actions" aria-haspopup="true" onClick=${toggleMenu}>☰</button>
+            <button class="icon-btn" title="Grain actions" aria-label="Grain actions" aria-haspopup="true" onClick=${toggleMenu}><${Icon} name="more" /></button>
             ${menuOpen
               ? html`<div class="grain-menu">
-                  ${routed ? html`<button onClick=${() => runMenu(onShare)}>share</button>` : null}
+                  ${routed ? html`<button onClick=${() => runMenu(onShare)}>Share</button>` : null}
+                  <button onClick=${() => runMenu(() => inspect(grain.id))}>Details & logs</button>
                   ${(shelves || [])
                     .filter((s) => (s.role === "owner" || s.role === "edit")
                       && !(s.items || []).some((it) => it.instanceId === grain.id))
@@ -1881,39 +1851,46 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
                         add to “${s.name}”
                       </button>`,
                     )}
-                  <button onClick=${() => runMenu(onRestart)}>restart</button>
-                  <button onClick=${() => runMenu(onStop)}>stop</button>
-                  <button class="danger" onClick=${() => runMenu(onDelete)}>delete</button>
+                  <button onClick=${() => runMenu(onRestart)}>Restart</button>
+                  <button onClick=${() => runMenu(onStop)}>Stop</button>
+                  <button class="danger" onClick=${() => runMenu(onDelete)}>Delete</button>
                 </div>`
               : null}
           </div>`
         : null}
+      <button class="icon-btn inbox" title="Access requests"
+        aria-label=${inboxError ? "Access requests, count unavailable" : "Access requests, " + pending + " pending"}
+        onClick=${() => goTab("access")}><${Icon} name="inbox" size=${20} />
+        ${(pending > 0 || inboxError) && html`<span class="nav-badge">${inboxError ? "!" : pending}</span>`}
+      </button>
       <div class="acct-wrap" ref=${acctWrap}>
         <button
           class="avatar-btn"
-          title=${who}
+          title=${who} aria-label="Account menu" aria-expanded=${acctOpen}
           aria-haspopup="true"
           onClick=${(e) => {
             e.stopPropagation();
+            if (menuOpen) runMenu(() => {});
             setAcctOpen((o) => !o);
           }}
-        ><${Avatar} user=${me} size=${26} /></button>
+        ><${Avatar} user=${me} size=${30} /><span>${me.display_name || me.handle}</span><${Icon} name="down" size=${14} /></button>
         ${acctOpen
           ? html`<div class="grain-menu acct-menu">
               <div class="acct-who">${who}</div>
               <button onClick=${() => {
                 setAcctOpen(false);
                 fileRef.current && fileRef.current.click();
-              }}>change avatar…</button>
+              }}>Change avatar…</button>
               ${me.avatar_updated_at
-                ? html`<button onClick=${onRemoveAvatar}>remove avatar</button>`
+                ? html`<button onClick=${onRemoveAvatar}>Remove avatar</button>`
                 : null}
               ${pushOn !== null
                 ? html`<button disabled=${pushBusy} onClick=${togglePush}>
-                    ${pushOn ? "disable notifications" : "enable notifications…"}
+                    ${pushOn ? "Disable notifications" : "Enable notifications…"}
                   </button>`
                 : null}
-              ${pushOn ? html`<button onClick=${testPush}>test notification</button>` : null}
+              ${pushOn ? html`<button onClick=${testPush}>Test notification</button>` : null}
+              <button onClick=${logout}>Sign out</button>
             </div>`
           : null}
       </div>
@@ -1924,7 +1901,6 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
         style="display:none"
         onChange=${onPickAvatar}
       />
-      <button onClick=${logout}>logout</button>
     </div>
   </header>`;
 }
@@ -1938,7 +1914,7 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
 // The framed-grain area. While the grain is booting (anything but
 // ready), owners/admins see its live log instead of a stalled iframe —
 // the slow-startup story (migrations, initdb) plays out in front of
-// them, and the frame swaps in the moment the 5s status refresh flips
+// them, and the frame swaps in the moment a status refresh flips
 // to ready. Non-managers keep the old behavior (the iframe request
 // itself blocks on wake-on-call). Mounting the log view also kicks an
 // explicit wake: with no iframe request in flight, nothing else would
@@ -2021,38 +1997,6 @@ function GrainFrame({ inst }) {
     };
   }, [inst.id]);
   return html`<iframe id="grain-frame" title="grain" src=${src || undefined}></iframe>`;
-}
-
-// --- dashboard nav + active tab ---------------------------------------
-
-function Nav({ me, active, onTab }) {
-  const tabs = me.is_admin ? SHELL_TABS : SHELL_TABS.filter((t) => !ADMIN_TABS.includes(t));
-  // Pending-consent badge on the powerbox tab: a grain waiting on the
-  // owner's decision should be visible without opening the tab.
-  const [pending, setPending] = useState(0);
-  useEffect(() => {
-    const load = () =>
-      getJson("/api/powerbox/requests")
-        .then((r) => setPending((r.requests || []).length))
-        .catch(() => {});
-    load();
-    return liveEvents("/api/events", { powerbox: load });
-  }, []);
-  return html`<nav id="nav">
-    ${tabs.map(
-      (t) => html`<a key=${t} class=${active === t ? "active" : ""} onClick=${() => onTab(t)}
-        >${t}${t === "powerbox" && pending > 0
-          ? html`<span class="nav-badge">${pending}</span>`
-          : null}</a
-      >`,
-    )}
-  </nav>`;
-}
-
-function ActiveTab({ tab }) {
-  const C = TAB_COMPONENTS[tab] || InstancesTab;
-  // Key by tab so switching remounts the view (fresh loader run).
-  return html`<${C} key=${tab} />`;
 }
 
 // --- web push (client half; server half is push.rs) -------------------

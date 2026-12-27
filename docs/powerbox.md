@@ -29,7 +29,7 @@ Three properties make it safe:
 - **A human decides, asynchronously.** `request()` records a pending
   row and returns immediately; it never blocks on consent. The owner
   resolves it whenever they get to the shell (the request is
-  SSE-pushed, badged on the powerbox tab).
+  pushed over SSE to **Access → Requests** and counted in the inbox).
 - **Approval is just an offer.** It runs the exact `offer_cap` path a
   user-driven powerbox offer runs: a broker grant chained under the
   approver's *own* access to the source (revoke their access and the
@@ -49,7 +49,7 @@ Three properties make it safe:
 | Launch-time grant (self-referenced, severable alone) | `install::grant_powerbox_caps` |
 | Resolver branch (serves the cap at handshake) | `supervisor/resolvers.rs` (`powerbox_request.v1`) |
 | Consent API (list / approve / deny) | `http.rs` (`/api/powerbox/requests…`) |
-| Shell: consent cards + nav badge | `shell/app/dashboard.js` (`ConsentRequests`), `main.js` (`Nav`) |
+| Shell: consent cards and inbox | `shell/app/dashboard.js` (`ConsentRequests`), `main.js` (`Topbar`) |
 | Launch-time slot picker (the pre-launch face) | `shell/app/main.js` (`LaunchDialog`) |
 | Requester+receiver test grain | `crates/apps/cap-echo` (`requestCap` / `receivedCount`) |
 | End-to-end proof | `scripts/e2e-powerbox-rs.sh` |
@@ -61,9 +61,8 @@ A capability an app needs can be supplied at two moments:
 - **Before launch** — the shell's `LaunchDialog` detects a package's
   unbound singular requires (interface-typed, not `many:`, no sibling
   `from:` wiring, not platform-synthesized) and makes the launcher pick
-  a grain for each slot. The cap is wired before the process boots.
-  This is what finally makes basic-chat launchable from the UI (its
-  `llm` slot was unbound).
+  a grain for each slot. After launch the shell sends the selected
+  connections as ordinary offers to the new grain.
 - **At runtime** — a running grain calls `powerbox_request.request()`
   and the owner approves later. The cap arrives on the accept channel
   (or a `many:` slot) mid-life.

@@ -20,8 +20,8 @@ gets stamped is the instance's **egress mode**:
 - **prompt**: the same flow with a human in the loop. A host that
   would be allowed *only because the manifest says "any host"* is
   refused (`403 Egress Approval Pending`) and parked as pending; the
-  instance's **owner** gets a consent card on the shell's instances
-  tab and a Web Push ping (same machinery as powerbox consent
+  instance's **owner** gets a consent card in **Access → Requests**
+  and a Web Push ping (same machinery as powerbox consent
   requests). Approving adds the host to the grain's effective
   allowlist — honored on the next connection; blocking answers no.
   Hosts the manifest allowlists (author-declared, installer-accepted:
@@ -49,8 +49,8 @@ you want surfaced), and blocks:
 - **Per instance, not per package** — same shape as `private_egress`
   grants: two users' instances of one app have separate ledgers and
   separate modes.
-- **Blockable.** Any entry can be flipped to *blocked* from the shell's
-  egress tab or an approval card (`POST /api/egress/block`,
+- **Blockable.** Any entry can be flipped to *blocked* from
+  **Access → Network** or an approval card (`POST /api/egress/block`,
   owner-or-admin) — blocking is also the "no" answer to a prompt.
   Blocks are consulted live per connection, so a block cuts the
   grain's *next* connection to that host — the capability-sever
@@ -74,13 +74,13 @@ block/approve entries land on the same row.
 Per-grain egress is the grain **owner's** authority, and the surfaces
 are scoped accordingly (admins see every instance):
 
-- Pending prompts appear as an approval card on the shell's
-  **instances** tab (allow / block per host), live over SSE, plus a Web
+- Pending prompts appear as an approval card in **Access → Requests**
+  (allow / block per host), live over SSE, plus a Web
   Push ping when a new prompt lands and a dismiss when the queue
   empties.
-- The **egress** tab — visible to every user, scoped to the grains
+- **Access → Network** — visible to every user, scoped to the grains
   they manage — carries the per-grain mode toggle and the full ledger
-  under "domains contacted": grain, host, allowed/denied counts,
+  under **Domain history**. It shows grain, host, allowed/denied counts,
   approval provenance, last contact, and approve/block/unblock
   actions, with a form for pre-emptive blocks. The tab's private-egress
   (LAN) section is the one admin-only control in it: owners see grants

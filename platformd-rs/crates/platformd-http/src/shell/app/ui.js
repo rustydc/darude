@@ -1,7 +1,7 @@
 // Shared presentational bits and data hooks used across the dashboard
 // tabs: status pills, the capability attribution chain, and small async
 // helpers (a loader hook with reload, and a self-clearing interval).
-import { html, Fragment, useState, useEffect, useRef } from "@app/preact.js";
+import { html, Fragment, useState, useEffect, useLayoutEffect, useRef } from "@app/preact.js";
 import { caches, nameFor, liveEvents } from "@app/api.js";
 
 export function Pill({ kind, children }) {
@@ -98,7 +98,7 @@ export function Chain({ cap }) {
 
 // Run an async loader and expose { loading, data, error, reload }. Re-runs
 // whenever `deps` change; `reload()` forces a fresh run (e.g. after a
-// mutation, or on the 5s auto-refresh tick passed in via deps).
+// mutation, or on the live refresh tick passed in via deps).
 export function useLoader(loader, deps = []) {
   const [tick, setTick] = useState(0);
   const [state, setState] = useState({ loading: true, data: null, error: null });
@@ -122,11 +122,11 @@ export function useLoader(loader, deps = []) {
 // A button that disables itself and shows `busy` text while its async
 // onClick runs. Replaces the old "btn.disabled = true; btn.textContent =
 // '…'" dance repeated across launch/restart/etc.
-export function AsyncButton({ onClick, children, busy, class: cls, ...rest }) {
+export function AsyncButton({ onClick, children, busy, class: cls, disabled, ...rest }) {
   const [running, setRunning] = useState(false);
   return html`<button
     class=${cls}
-    disabled=${running}
+    disabled=${running || disabled}
     ...${rest}
     onClick=${async () => {
       setRunning(true);
@@ -137,6 +137,79 @@ export function AsyncButton({ onClick, children, busy, class: cls, ...rest }) {
       }
     }}
   >${running && busy ? busy : children}</button>`;
+}
+
+// For dialogs mounted only while open. Close before unmounting to return
+// focus to the trigger, including when editing a name inside grain details.
+export function useModal() {
+  const ref = useRef(null);
+  useLayoutEffect(() => {
+    const dialog = ref.current;
+    dialog.showModal();
+    return () => dialog.close();
+  }, []);
+  return ref;
+}
+
+export function NameDialog({ title, label, hint, initial = "", reset, submit = "Save", save, close }) {
+  const ref = useModal();
+  const [value, setValue] = useState(initial);
+  const [error, setError] = useState("");
+  const [busy, setBusy] = useState(false);
+  useLayoutEffect(() => { ref.current.querySelector("input").select(); }, []);
+  async function commit(name) {
+    if (busy) return;
+    setBusy(true);
+    setError("");
+    try {
+      const r = await save(name);
+      if (r.ok) close();
+      else setError(r.data.error || "Couldn’t save changes. Try again.");
+    } catch {
+      setError("Couldn’t reach Darude. Check your connection and try again.");
+    } finally {
+      setBusy(false);
+    }
+  }
+  return html`<dialog ref=${ref} aria-label=${title} onCancel=${e => busy && e.preventDefault()} onClose=${close}>
+    <form class="body" onSubmit=${e => { e.preventDefault(); if (value.trim()) commit(value.trim()); }}>
+      <h3>${title}</h3>
+      ${hint && html`<p class="status">${hint}</p>`}
+      <label for="name-input">${label}</label>
+      <input id="name-input" value=${value} required autofocus autocomplete="off" disabled=${busy}
+        onInput=${e => setValue(e.currentTarget.value)} />
+      ${error && html`<p role="alert" class="err">${error}</p>`}
+      <div class="row">
+        ${reset && html`<button class="reset-label" type="button" disabled=${busy}
+          onClick=${() => commit("")}>Use original name</button>`}
+        <button type="button" disabled=${busy} onClick=${close}>Cancel</button>
+        <button class="primary" disabled=${busy || !value.trim() || value.trim() === initial}>
+          ${busy ? "Saving…" : submit}</button>
+      </div>
+    </form>
+  </dialog>`;
+}
+
+// Keep Undo available while the notification is focused or hovered.
+export function Feedback({ notice, close }) {
+  const [hover, setHover] = useState(false);
+  const [focus, setFocus] = useState(false);
+  const [error, setError] = useState(false);
+  useEffect(() => {
+    if (hover || focus || error) return;
+    const timer = setTimeout(close, notice.undo ? 8000 : 4000);
+    return () => clearTimeout(timer);
+  }, [hover, focus, error, notice]);
+  return html`<div class="feedback" onMouseEnter=${() => setHover(true)} onMouseLeave=${() => setHover(false)}
+    onFocusIn=${() => setFocus(true)} onFocusOut=${() => setFocus(false)}>
+    <${Icon} name=${error ? "warning" : "check"} />
+    <span role="status">${error ? "Couldn’t undo. Please try again." : notice.message}</span>
+    ${notice.undo && html`<${AsyncButton} busy="Undoing…" onClick=${async () => {
+      try { await notice.undo(); close(); }
+      catch { setError(true); }
+    }}>Undo<//>`}
+    <button class="icon-btn" aria-label="Dismiss" onClick=${close}><${Icon} name="close" size=${16} /></button>
+  </div>`;
 }
 
 // Live tail of a grain's log (data/instances/<id>/log on the server),
@@ -285,4 +358,56 @@ export function useInterval(cb, ms) {
     const id = setInterval(() => ref.current(), ms);
     return () => clearInterval(id);
   }, [ms]);
+}
+
+// Local line icons. Controls supply the accessible name.
+const paths = {
+  home: "M3 10 12 3 21 10V20H15V14H9V20H3Z",
+  apps: "M3 3H10V10H3Z M14 3H21V10H14Z M3 14H10V21H3Z M14 14H21V21H14Z",
+  agents: "M12 7V3M10 3H14 M6 7H18Q21 7 21 10V17Q21 20 18 20H6Q3 20 3 17V10Q3 7 6 7 M8 12V15 M16 12V15 M1 12V15 M23 12V15",
+  access: "M12 2 21 6V11Q21 18 12 22Q3 18 3 11V6Z M8 12 11 15 16 9",
+  activity: "M2 12H7L10 4 14 20 17 12H22",
+  terminal: "M4 5 11 12 4 19 M13 19H21",
+  admin: "M3 6H7M11 6H21 M3 18H13M17 18H21 M9 3V9M15 15V21 M3 12H16M20 12H21 M18 10V14",
+  search: "M17 10A7 7 0 1 1 3 10A7 7 0 1 1 17 10 M15 15 21 21",
+  inbox: "M3 13 6 4H18L21 13V20H3Z M3 13H8L10 16H14L16 13H21",
+  plus: "M12 5V19M5 12H19",
+  close: "M6 6 18 18 M18 6 6 18",
+  list: "M4 6H5M9 6H20M4 12H5M9 12H20M4 18H5M9 18H20",
+  more: "M5 12a.7.7 0 1 0 .01 0 M12 12a.7.7 0 1 0 .01 0 M19 12a.7.7 0 1 0 .01 0",
+  menu: "M3 6H21M3 12H21M3 18H21",
+  down: "M6 9 12 15 18 9",
+  right: "M5 12H19 M13 6 19 12 13 18",
+  folder: "M2 7Q2 5 4 5H10L12 7H20Q22 7 22 9V18Q22 20 20 20H4Q2 20 2 18Z",
+  stack: "M2 7 12 2 22 7 12 12Z M2 12 12 17 22 12 M2 17 12 22 22 17",
+  upload: "M12 16V3 M6 9 12 3 18 9 M3 16V21H21V16",
+  back: "M20 12H4 M10 6 4 12 10 18",
+  external: "M14 3H21V10 M21 3 11 13 M10 5H4V20H19V14",
+  check: "M4 12 9 17 20 6",
+  warning: "M12 3 2 21H22Z M12 10V14 M12 17V17.2",
+  edit: "M4 16 16 4Q18 2 20 4Q22 6 20 8L8 20 3 21Z M14 6 18 10",
+  arrange: "M4 7 8 3 12 7 M8 3V20 M12 17 16 21 20 17 M16 21V4",
+  up: "M5 11 12 4 19 11 M12 4V20",
+  moveDown: "M5 13 12 20 19 13 M12 20V4",
+  grip: "M9 5V5.8 M15 5V5.8 M9 12V12.8 M15 12V12.8 M9 19V19.8 M15 19V19.8",
+  copy: "M9 9H20V21H9Z M15 6V3H4V15H6",
+  link: "M9 15 15 9 M10 7 13 4A5 5 0 0 1 20 11L17 14 M14 17 11 20A5 5 0 0 1 4 13L7 10",
+};
+export function Icon({ name, size = 18 }) {
+  return html`<svg width=${size} height=${size} viewBox="0 0 24 24" fill="none"
+    stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"
+    aria-hidden="true"><path d=${paths[name]} /></svg>`;
+}
+
+export function Search({ label, value, onChange }) {
+  return html`<label class="search"><${Icon} name="search" size=${16} />
+    <input type="search" aria-label=${label} placeholder=${label} value=${value}
+      onInput=${e => onChange(e.currentTarget.value)} />
+  </label>`;
+}
+
+export function Empty({ icon, title, children }) {
+  return html`<div class="empty-state">
+    <${Icon} name=${icon} size=${28} /><strong>${title}</strong>${children}
+  </div>`;
 }

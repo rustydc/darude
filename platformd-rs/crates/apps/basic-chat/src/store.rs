@@ -71,6 +71,10 @@ pub struct StepRow {
     pub tool_name: String,
     #[serde(rename = "toolArgs")]
     pub tool_args: String,
+    #[serde(rename = "toolLabel")]
+    pub tool_label: String,
+    #[serde(rename = "durationMs")]
+    pub duration_ms: u32,
     pub content: String,
     #[serde(rename = "inputTokens")]
     pub input_tokens: i64,
@@ -102,6 +106,16 @@ pub struct ContextRow {
     pub data: serde_json::Value,
     #[serde(rename = "createdAt")]
     pub created_at: i64,
+}
+
+pub struct TaskRow {
+    pub id: String,
+    pub owner: String,
+    pub conversation: String,
+    pub request: usize,
+    pub reply: Option<usize>,
+    pub status: String,
+    pub updated_at: i64,
 }
 
 pub struct Store {
@@ -169,6 +183,15 @@ impl Store {
                created_at      INTEGER NOT NULL,
                PRIMARY KEY (user_id, conversation_id, message_idx)
              );
+             CREATE TABLE IF NOT EXISTS tasks (
+               id TEXT PRIMARY KEY, owner TEXT NOT NULL, conversation TEXT NOT NULL,
+               request_idx INTEGER NOT NULL, reply_idx INTEGER,
+               status TEXT NOT NULL, updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS tasks_by_reply ON tasks(conversation,reply_idx,owner);
+             CREATE INDEX IF NOT EXISTS tasks_by_time ON tasks(updated_at DESC);
+             CREATE TABLE IF NOT EXISTS task_events (task TEXT NOT NULL, data TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS task_events_by_task ON task_events(task);
              CREATE TABLE IF NOT EXISTS settings (
                user_id     TEXT NOT NULL PRIMARY KEY,
                personality TEXT NOT NULL
@@ -212,6 +235,8 @@ impl Store {
         // creation timestamp (0 = stored before the column existed;
         // the UI hides the time for those).
         for stmt in [
+            "ALTER TABLE steps ADD COLUMN tool_label TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE steps ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE steps ADD COLUMN blobs TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE messages ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE messages ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
@@ -234,6 +259,83 @@ impl Store {
             }
         }
         Ok(Self { conn: RefCell::new(conn) })
+    }
+
+    pub fn start_task(
+        &self,
+        id: &str,
+        owner: &str,
+        conversation: &str,
+        request: usize,
+    ) -> rusqlite::Result<()> {
+        self.conn.borrow().execute(
+            "INSERT INTO tasks (id,owner,conversation,request_idx,status,updated_at)
+             VALUES (?1,?2,?3,?4,'running',?5)",
+            params![id, owner, conversation, request as i64, now_millis() as i64],
+        )?;
+        Ok(())
+    }
+
+    // A started call without a finish must stay unconfirmed across restarts.
+    pub fn log_call(&self, task: &str, data: &serde_json::Value) -> rusqlite::Result<()> {
+        self.conn
+            .borrow()
+            .execute("INSERT INTO task_events VALUES (?1,?2)", params![task, data.to_string()])?;
+        Ok(())
+    }
+
+    pub fn call_log(&self, task: &str) -> rusqlite::Result<Vec<serde_json::Value>> {
+        let conn = self.conn.borrow();
+        let mut s = conn.prepare("SELECT data FROM task_events WHERE task=?1 ORDER BY rowid")?;
+        let rows = s.query_map([task], |r| {
+            let data: String = r.get(0)?;
+            Ok(serde_json::json!({"t":"tool","d":serde_json::from_str::<serde_json::Value>(&data).unwrap_or_default()}))
+        })?;
+        rows.collect()
+    }
+
+    pub fn finish_task(&self, id: &str, status: &str, reply: usize) -> rusqlite::Result<()> {
+        let mut conn = self.conn.borrow_mut();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE tasks SET status=?1,reply_idx=?2,updated_at=?3 WHERE id=?4",
+            params![status, reply as i64, now_millis() as i64, id],
+        )?;
+        tx.execute("DELETE FROM task_events WHERE task=?1", [id])?;
+        tx.commit()
+    }
+
+    pub fn tasks(&self) -> rusqlite::Result<Vec<TaskRow>> {
+        fn message_index(column: usize, value: i64) -> rusqlite::Result<usize> {
+            usize::try_from(value)
+                .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
+        }
+
+        let conn = self.conn.borrow();
+        let mut s = conn.prepare(
+            "SELECT id,owner,conversation,request_idx,reply_idx,status,updated_at FROM tasks
+             WHERE status='running' OR id IN (SELECT id FROM tasks WHERE status!='running'
+               ORDER BY updated_at DESC, rowid DESC LIMIT 60)
+             ORDER BY (status='running') DESC, updated_at DESC, rowid DESC",
+        )?;
+        let rows = s.query_map([], |r| {
+            Ok(TaskRow {
+                id: r.get(0)?,
+                owner: r.get(1)?,
+                conversation: r.get(2)?,
+                request: message_index(3, r.get(3)?)?,
+                reply: r.get::<_, Option<i64>>(4)?.map(|v| message_index(4, v)).transpose()?,
+                status: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn owns_reply(&self, user: &str, conversation: &str, reply: usize) -> bool {
+        self.conn.borrow().query_row(
+            "SELECT EXISTS (SELECT 1 FROM tasks WHERE owner=?1 AND conversation=?2 AND reply_idx=?3)",
+            params![user,conversation,reply as i64],|r|r.get(0)).unwrap_or(false)
     }
 
     /// The user's selected model id and recently-used model ids (most
@@ -319,9 +421,8 @@ impl Store {
 
     /// Load a user's conversations (newest first) with their messages
     /// and current (latest) summary, and the next conversation seq to
-    /// mint. Ordering by `seq` desc reproduces the in-memory "new
-    /// conversations at the front" behavior; the initial conversation
-    /// has the lowest seq and so sorts last. `next_id` is
+    /// mint. The directory uses this same descending sequence order.
+    /// The room reverses it on load to make new conversations append-only. `next_id` is
     /// `max(seq) + 1`, or 1 for a new user.
     pub fn load_user(&self, user_id: &str) -> rusqlite::Result<(Vec<Conversation>, u32)> {
         let conn = self.conn.borrow();
@@ -423,8 +524,7 @@ impl Store {
         Ok(())
     }
 
-    /// Update a conversation's title (set once, when the first user
-    /// message replaces the "new chat" placeholder).
+    /// Save an automatic first-message title or a collaborator's edit.
     pub fn update_title(&self, user_id: &str, conv_id: &str, title: &str) -> rusqlite::Result<()> {
         self.conn.borrow().execute(
             "UPDATE conversations SET title = ?3 WHERE user_id = ?1 AND id = ?2",
@@ -478,8 +578,8 @@ impl Store {
                 "INSERT OR REPLACE INTO steps
                    (user_id, conversation_id, message_idx, step_idx, kind,
                     tool_name, tool_args, content, input_tokens, output_tokens, blobs,
-                    cache_read_tokens, cache_write_tokens)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    cache_read_tokens, cache_write_tokens, tool_label, duration_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     user_id,
                     conv_id,
@@ -494,6 +594,8 @@ impl Store {
                     blobs,
                     s.cache_read_tokens as i64,
                     s.cache_write_tokens as i64,
+                    s.tool_label,
+                    s.duration_ms,
                 ],
             )?;
         }
@@ -578,7 +680,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT message_idx, step_idx, kind, tool_name, tool_args,
                     content, input_tokens, output_tokens, blobs,
-                    cache_read_tokens, cache_write_tokens
+                    cache_read_tokens, cache_write_tokens, tool_label, duration_ms
              FROM steps WHERE user_id = ?1 AND conversation_id = ?2
                AND message_idx >= ?3 AND message_idx < ?4
              ORDER BY message_idx ASC, step_idx ASC",
@@ -596,6 +698,8 @@ impl Store {
                 output_tokens: r.get(7)?,
                 cache_read_tokens: r.get(9)?,
                 cache_write_tokens: r.get(10)?,
+                tool_label: r.get(11)?,
+                duration_ms: r.get(12)?,
                 blobs: serde_json::from_str(&blobs).unwrap_or_default(),
             })
         })?;
@@ -762,6 +866,8 @@ mod tests {
             kind: kind.into(),
             tool_name: tool.into(),
             tool_args: args.into(),
+            tool_label: "Web".into(),
+            duration_ms: 245,
             content: content.into(),
             input_tokens: 1,
             output_tokens: 2,
@@ -769,6 +875,18 @@ mod tests {
             cache_write_tokens: 4,
             blobs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn task_indices_round_trip_and_reject_negative_values() {
+        let store = Store::open(None).unwrap();
+        store.start_task("task", "owner", "c1", 2).unwrap();
+        let running = store.tasks().unwrap().pop().unwrap();
+        assert_eq!((running.request, running.reply), (2, None));
+        store.finish_task("task", "completed", 3).unwrap();
+        assert_eq!(store.tasks().unwrap()[0].reply, Some(3));
+        store.conn.borrow().execute("UPDATE tasks SET reply_idx = -1", []).unwrap();
+        assert!(matches!(store.tasks(), Err(rusqlite::Error::IntegralValueOutOfRange(4, -1))));
     }
 
     #[test]
@@ -945,6 +1063,8 @@ mod tests {
         assert_eq!(steps[0].cache_read_tokens, 3);
         assert_eq!(steps[0].cache_write_tokens, 4);
         assert_eq!(steps[1].tool_name, "web_fetch");
+        assert_eq!(steps[1].tool_label, "Web");
+        assert_eq!(steps[1].duration_ms, 245);
         assert_eq!(steps[1].tool_args, "{\"url\":\"x\"}");
     }
 

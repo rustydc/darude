@@ -65,7 +65,7 @@ third-party apps.
 | Caretakers (interface-blind `GenericCaretaker`, typed `llm.chat.v1` override, `Persistent.save`, `Taggable.withTag`) | `crates/platformd/src/rpc/generic_caretaker.rs` |
 | Supervisor (spawns grains under gVisor/runsc or crun, the capnp-rpc bootstrap handshake, readiness gating, hibernation) | `crates/platformd/src/supervisor/` |
 | Sandbox (the OCI bundle spec builder both launchers consume; the `trust class → runtime` resolver) | `crates/sandbox/src/lib.rs` |
-| HTTP server, shell UI, per-grain reverse proxy | `crates/platformd/src/http.rs`, `crates/platformd/src/shell/` |
+| HTTP server, shell UI, per-grain reverse proxy | `crates/platformd-http/src/http.rs`, `crates/platformd-http/src/shell/` |
 | Powerbox offer, spawn, scheduled triggers | `crates/platformd/src/rpc/{offer,spawner,schedule}.rs` |
 | Runtime schema reflection (OpaqueCap ↔ dynamic capnp ↔ LLM tools / Python) | `crates/runtime/src/introspect.rs` |
 | Filesystem caps (`fs.v1` over platform volumes, the FUSE bridge for grain-served mounts) | `crates/fs`, `crates/platformd/src/rpc/volume.rs`, `crates/platformd/src/supervisor/fs_bridge.rs` |
@@ -91,6 +91,10 @@ First-party grains (`platformd-rs/crates/apps/`):
   tool for follow-up tasks (with per-thread context, attachments, and
   a hold that survives hibernation on both ends) until its grant is
   severed (`docs/subagents.md`).
+- [**Whiteboard**](platformd-rs/crates/apps/whiteboard/) supports multiple
+  shared canvases in one grain, with pressure-sensitive ink, notes, shapes,
+  touch navigation and image export. Its `whiteboard.v1` capability lets other
+  grains list tabs, read a layout, add notes and subscribe to changes.
 - **basic-chat** — pure `llm.chat.v1` consumer; HTTP UI; SQLite-durable
   history with auto-compaction; no egress, no LLM SDK. Doubles as the
   subagent body: it provides `subagent.v1` (`run(task)` over capnp), so
@@ -299,7 +303,7 @@ are still REST-only / reporting-only).
     intercepts that reserved path and serves the image itself (uploaded
     bytes, else generated initials), so the grain process never receives
     the request. Users manage their avatar from the shell; an agent's is
-    set by its owner from the agents tab (agents can never log in), and
+    set by its owner from **Agents** (agents can never log in), and
     flows through the same paths — the family agent gets a face on the
     board like everyone else. Storage is in the control plane, never an
     external URL (which would leak the viewer's IP and the grain's
@@ -316,7 +320,7 @@ are still REST-only / reporting-only).
 - **Sharing is a capability.** A share grants a user a capability over an
   instance, **chained under the sharer's own cap** — so revoking the
   sharer's access severs everything they passed on, at any depth. Sever
-  it from the shell's capabilities tab and the next request fails — the
+  it from **Access → Permissions** and the next request fails — the
   same broker machinery as app-to-app caps.
 - **Asking is a capability, too** (`docs/powerbox.md`). A grain that
   wasn't wired with some interface can *request* it
@@ -333,7 +337,10 @@ are still REST-only / reporting-only).
   its owning user's root. Only humans are roots of authority — an
   agent's entire authority is, by construction, a visible, severable
   subtree of its owner's. Agents have no credentials and can never log
-  in.
+  in. In **Agents**, create an identity, bind a chat or automation,
+  choose its tools and review recent calls. Owners can revoke their
+  agent's direct grain shares. A chat's instructions and pinned notes
+  stay with the grain when unbound. See the [shell guide](platformd-rs/crates/platformd-http/src/shell/README.md#working-with-agents).
 - **Embodiment.** Binding a grain to an agent ("acts as" — itself a
   severable cap under the agent's root) is what makes share-to-agent
   *do* something: every cap shared with the agent is delivered to its
@@ -354,9 +361,10 @@ are still REST-only / reporting-only).
 - **Delegation tags.** A grant carries an optional `display_tag`
   ("agent", "automation"); the audit log shows it inline, and tagged
   children are severable independently of the parent.
-- **Powerbox introduction.** A grain advertising `accept_cap.v1` can
-  receive a cap the user offers it from another grain — wrapped in a
-  caretaker first, so audit/sever/save all apply.
+- **Powerbox introduction.** A grain can receive a capability from
+  another grain through a matching slot or discover it through
+  `Self.held()`. A caretaker wraps the capability for auditing,
+  revocation and persistence.
 
 ## Quickstart
 
@@ -384,12 +392,12 @@ npm run e2e
 #   → http://127.0.0.1:7777/shell/   (the shell, after login)
 ```
 
-Launch the **Agent** from the shell, open its OpenAI provider grain
-("Agent (OpenAI)"), paste an OpenAI key, and chat — the bundled model
-router fans the chat across the OpenAI and Anthropic provider grains by
-model id, and more providers can be powerbox-offered into the router's
-`providers` slot at runtime. For a key-free demo, launch a grain wired
-to **llm-fake**.
+Open **App library** to launch an app. Each launch creates a grain with
+its own state. **My grains** shows your workspace. Use the ••• button
+on a grain to share, manage or back it up. **Access** collects requests
+for services and network connections. **Activity** shows the audit log.
+See the [shell guide](platformd-rs/crates/platformd-http/src/shell/README.md)
+for keyboard shortcuts and page paths.
 
 For a one-command local dev loop — wipe `data/`, build, boot, mint an
 admin, launch the agent cluster (plus a key-free fake chat), populate
@@ -404,9 +412,9 @@ cp .env.example .env && $EDITOR .env   # optional: add your API keys
 scripts/dev-setup.sh                   # -y to skip the wipe prompt
 ```
 
-The shell lists your grains, the membrane's live capabilities (with a
-sever button) grouped into an app forest, and the audit log. A grain's
-own UI is at `/app/<instance-id>/`.
+The dev setup creates **Agent Chat** and wires its providers and tools.
+Open it from **My grains** or press **Ctrl+K** (⌘K on macOS) to find
+it. Use **Access → Connect grains** for additional connections.
 
 ### Configuration
 

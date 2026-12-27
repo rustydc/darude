@@ -11,7 +11,7 @@
 >
 > The `egress-filter` grain is **deleted** too: its whole value was a
 > runtime-editable, severable allowlist, which is precisely what an
-> attenuated capability is. Edit a grain's scope in the shell's egress tab
+> attenuated capability is. Edit a grain's scope in **Access → Network**
 > instead.
 >
 > `egress-tailscale` survives as a **transport** — the one kind of provider

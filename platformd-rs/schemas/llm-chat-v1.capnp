@@ -207,6 +207,13 @@ interface LlmChatV1 {
     # which vendors reject alongside explicit reasoning. Relays
     # (enforcer, router) pass the field through untouched.
     reasoningEffort @8 :Text;
+    # Interactive turns put grants here INSTEAD OF tools. A provider
+    # predating controls then receives no usable grants in its tools
+    # list. Controlled dispatch needs a live event sink.
+    controlledTools @9 :List(Intro.OpaqueCap);
+    # For a single failed operation, execute exactly this call and
+    # return its trace without asking the model to plan another batch.
+    retryTool @10 :ToolCall;
   }
 
   struct AgentResponse {
@@ -265,6 +272,10 @@ interface LlmChatV1 {
     # reports no cache usage.
     cacheReadTokens  @7 :UInt32;
     cacheWriteTokens @8 :UInt32;
+    # For tool results, elapsed dispatch time (rounded up, 0 if
+    # unreported) and the resource label as it was at dispatch time.
+    durationMs @9 :UInt32;
+    toolLabel @10 :Text;
   }
 
   enum StepKind {
@@ -274,10 +285,15 @@ interface LlmChatV1 {
 
   # Live tool-call event stream for agentStream (see the `events`
   # param there). One `started` per dispatched tool call, one
-  # `finished` when it completes. Purely advisory: the canonical
-  # record is still AgentResponse.steps.
+  # `finished` when it completes. AgentResponse.steps is the canonical
+  # record. For controlled tools the started event must be acknowledged
+  # before dispatch so the controller can recover interrupted actions.
   interface AgentEventSink {
     toolEvent @0 (ev :ToolEvent) -> ();
+    # Positive consent required before each controlled capability call.
+    authorize @1 (ev :ToolEvent, interfaceId :UInt64, method :Text) -> (allow :Bool);
+    # Check for new user directions before planning and before acting.
+    checkpoint @2 (finalReply :Bool) -> (instruction :Text);
   }
 
   enum ToolEventPhase {
@@ -300,5 +316,11 @@ interface LlmChatV1 {
     # On `finished`: binary payloads the result carried (mirrors
     # Step.blobs), so a live UI can render them as they land.
     blobs    @6 :List(Blob);
+    # Same fields as the saved step. Duration is set on finish only.
+    durationMs @7 :UInt32;
+    toolLabel @8 :Text;
+    # One-based tool ordinal in the response trace, across all model
+    # turns. Older providers send zero. Calls may finish out of order.
+    toolIndex @9 :UInt32;
   }
 }

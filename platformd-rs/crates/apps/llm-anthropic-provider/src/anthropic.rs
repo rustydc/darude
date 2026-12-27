@@ -95,26 +95,36 @@ pub async fn post_stream(
     // Content blocks accumulate by index; text blocks stream, tool_use
     // blocks collect their input JSON fragments.
     let mut blocks: Vec<BlockAcc> = Vec::new();
+    let mut stopped = false;
     let mut input_tokens: u64 = 0;
     let mut output_tokens: u64 = 0;
     let mut cache_read_tokens: u64 = 0;
     let mut cache_write_tokens: u64 = 0;
 
-    let mut buf = String::new();
+    let mut buf = Vec::new();
     let mut stream = res.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| anyhow!("anthropic stream: {e}"))?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(nl) = buf.find('\n') {
-            let line = buf[..nl].trim().to_string();
-            buf.drain(..=nl);
+        buf.extend_from_slice(&bytes);
+        while let Some(line) = agent_core::next_sse_line(&mut buf)? {
             let Some(data) = line.strip_prefix("data:") else {
                 continue; // skip `event:` lines and blanks
             };
-            let Ok(ev) = serde_json::from_str::<Value>(data.trim()) else {
+            if data.trim().is_empty() {
                 continue;
-            };
+            }
+            let ev: Value = serde_json::from_str(data.trim())
+                .map_err(|e| anyhow!("anthropic stream parse: {e}"))?;
             match ev.get("type").and_then(Value::as_str) {
+                Some("error") => {
+                    return Err(anyhow!(
+                        "anthropic stream error: {}",
+                        ev.pointer("/error/message")
+                            .and_then(Value::as_str)
+                            .unwrap_or("request interrupted")
+                    ))
+                }
+                Some("message_stop") => stopped = true,
                 Some("message_start") => {
                     input_tokens = ev
                         .pointer("/message/usage/input_tokens")
@@ -135,6 +145,7 @@ pub async fn post_stream(
                     let idx = ev.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                     ensure(&mut blocks, idx);
                     let cb = ev.get("content_block");
+                    blocks[idx].initial_input = cb.and_then(|c| c.get("input")).cloned();
                     blocks[idx].kind = cb
                         .and_then(|c| c.get("type"))
                         .and_then(Value::as_str)
@@ -202,11 +213,14 @@ pub async fn post_stream(
         }
     }
 
+    if !stopped && blocks.iter().any(|b| b.kind == "tool_use") {
+        return Err(anyhow!("anthropic stream ended before tool calls completed"));
+    }
     let content: Vec<Value> = blocks
         .into_iter()
         .map(|b| match b.kind.as_str() {
             "tool_use" => {
-                let input: Value = serde_json::from_str(&b.json).unwrap_or_else(|_| json!({}));
+                let input = b.tool_input();
                 json!({ "type": "tool_use", "id": b.id, "name": b.name, "input": input })
             }
             "thinking" => {
@@ -235,6 +249,7 @@ struct BlockAcc {
     name: String,
     text: String,
     json: String,
+    initial_input: Option<Value>,
     signature: String,
     data: String,
 }
@@ -243,4 +258,27 @@ fn ensure(blocks: &mut Vec<BlockAcc>, idx: usize) {
     while blocks.len() <= idx {
         blocks.push(BlockAcc::default());
     }
+}
+
+impl BlockAcc {
+    // Empty start input is valid for a no-argument method. Once deltas
+    // arrive, never fall back to that placeholder on broken JSON.
+    fn tool_input(&self) -> Value {
+        if self.json.is_empty() {
+            self.initial_input.clone().unwrap_or(Value::Null)
+        } else {
+            serde_json::from_str(&self.json).unwrap_or(Value::Null)
+        }
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn broken_arguments_do_not_revert_to_an_empty_request() {
+    let mut block = BlockAcc { initial_input: Some(json!({})), ..Default::default() };
+    assert_eq!(block.tool_input(), json!({}));
+    block.json = "{".into();
+    assert!(block.tool_input().is_null());
+    block.json = r#"{"name":"ok"}"#.into();
+    assert_eq!(block.tool_input()["name"], "ok");
 }

@@ -60,7 +60,26 @@ pub async fn post(client: &reqwest::Client, api_key: &str, body: &Value) -> Resu
     if let Some(err) = j.get("error") {
         return Err(anyhow!("openrouter error: {}", error_detail(err)));
     }
+    if j.pointer("/choices/0/message/tool_calls")
+        .and_then(Value::as_array)
+        .is_some_and(|v| !v.is_empty())
+    {
+        check_tool_completion(j.pointer("/choices/0/finish_reason").and_then(Value::as_str), true)?;
+    }
     Ok(j)
+}
+
+// A tool call can fit in the same event as its finish reason. Check
+// after collecting all fragments, before any are handed to the loop.
+fn check_tool_completion(reason: Option<&str>, done: bool) -> Result<()> {
+    match reason {
+        Some(why @ ("error" | "length" | "content_filter")) => {
+            Err(anyhow!("openrouter stopped before tool calls completed ({why})"))
+        }
+        Some("tool_calls") => Ok(()),
+        _ if done => Ok(()),
+        _ => Err(anyhow!("openrouter stream ended before tool calls completed")),
+    }
 }
 
 /// Streaming POST. `body` should set `"stream": true` (the caller also
@@ -81,33 +100,40 @@ pub async fn post_stream(
             .await?;
 
     let mut acc = StreamAcc::default();
+    let mut done = false;
+    let mut finish_reason = None;
 
     // SSE frames can split across byte chunks, so buffer and only act
     // on complete `\n`-terminated lines. OpenRouter also interleaves
     // `: OPENROUTER PROCESSING` comment lines as keepalives; those
     // fall out with everything else that isn't a `data:` line.
-    let mut buf = String::new();
+    let mut buf = Vec::new();
     let mut stream = res.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| anyhow!("openrouter stream: {e}"))?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(nl) = buf.find('\n') {
-            let line = buf[..nl].trim().to_string();
-            buf.drain(..=nl);
+        buf.extend_from_slice(&bytes);
+        while let Some(line) = agent_core::next_sse_line(&mut buf)? {
             let Some(data) = line.strip_prefix("data:") else {
                 continue;
             };
             let data = data.trim();
             if data == "[DONE]" {
+                done = true;
                 continue;
             }
-            let Ok(event) = serde_json::from_str::<Value>(data) else {
+            if data.is_empty() {
                 continue;
-            };
+            }
+            let event: Value =
+                serde_json::from_str(data).map_err(|e| anyhow!("openrouter stream parse: {e}"))?;
             // Mid-stream failures arrive as an `error` object on an
             // otherwise-normal chunk.
             if let Some(err) = event.get("error") {
                 return Err(anyhow!("openrouter stream error: {}", error_detail(err)));
+            }
+            if let Some(reason) = event.pointer("/choices/0/finish_reason").and_then(Value::as_str)
+            {
+                finish_reason = Some(reason.to_string());
             }
             for text in acc.absorb(&event) {
                 if !text.is_empty() {
@@ -117,6 +143,9 @@ pub async fn post_stream(
         }
     }
 
+    if !acc.tool_calls.is_empty() {
+        check_tool_completion(finish_reason.as_deref(), done)?;
+    }
     Ok(acc.into_response())
 }
 
@@ -264,6 +293,14 @@ impl StreamAcc {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_incomplete_tool_fragments_even_with_a_done_marker() {
+        assert!(check_tool_completion(Some("length"), true).is_err());
+        assert!(check_tool_completion(None, false).is_err());
+        assert!(check_tool_completion(Some("tool_calls"), false).is_ok());
+        assert!(check_tool_completion(None, true).is_ok());
+    }
 
     #[test]
     fn stream_acc_reassembles_text_tool_calls_and_usage() {

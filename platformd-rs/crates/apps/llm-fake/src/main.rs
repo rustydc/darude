@@ -350,9 +350,12 @@ impl llm_chat_v1::Server for FakeLlm {
         // Demo-script mode: a matching scripted turn drives the REAL
         // agent loop (real tool dispatch, real membrane crossings, real
         // badges) with scripted text — the key-free rehearsal path.
-        if let Some((calls, say)) = load_demo_turn(&last_user) {
-            let mut input =
-                pry!(agent_core::read_agent_request(pry!(pry!(params.get()).get_req())));
+        // A retry is driven entirely by the stored tool call. It does not
+        // need a demo-script match for the generated retry request.
+        if let Some((calls, say)) =
+            req.has_retry_tool().then(Default::default).or_else(|| load_demo_turn(&last_user))
+        {
+            let mut input = pry!(agent_core::read_agent_request(req));
             let steps_needed = calls.len() as u32 + 1;
             input.max_steps = input.max_steps.max(steps_needed);
             let client = ScriptClient { calls, say };

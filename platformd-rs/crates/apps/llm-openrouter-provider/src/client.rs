@@ -290,7 +290,7 @@ fn parse_response(j: &Value) -> ModelTurn {
                 args_json: c
                     .pointer("/function/arguments")
                     .and_then(Value::as_str)
-                    .unwrap_or("{}")
+                    .unwrap_or_default()
                     .to_string(),
             });
         }

@@ -49,6 +49,9 @@ const APP_PREACT_JS: &str = include_str!("shell/app/preact.js");
 const APP_API_JS: &str = include_str!("shell/app/api.js");
 const APP_UI_JS: &str = include_str!("shell/app/ui.js");
 const APP_CTX_JS: &str = include_str!("shell/app/ctx.js");
+const APP_WORKSPACE_JS: &str = include_str!("shell/app/workspace.js");
+const APP_AGENTS_JS: &str = include_str!("shell/app/agents.js");
+const APP_NAV_JS: &str = include_str!("shell/app/nav.js");
 const APP_DASHBOARD_JS: &str = include_str!("shell/app/dashboard.js");
 const APP_CONSOLE_JS: &str = include_str!("shell/app/console.js");
 const VENDOR_PREACT_JS: &str = include_str!("shell/vendor/preact.module.js");
@@ -77,11 +80,15 @@ fn shell_asset(name: &str) -> Option<(&'static str, &'static str)> {
         "login.html" => (CT_HTML, LOGIN_HTML),
         "signup.html" => (CT_HTML, SIGNUP_HTML),
         "setup.html" => (CT_HTML, SETUP_HTML),
+        "shell.css" => ("text/css; charset=utf-8", include_str!("shell/shell.css")),
         "app/main.js" => (CT_JS, APP_MAIN_JS),
         "app/preact.js" => (CT_JS, APP_PREACT_JS),
         "app/api.js" => (CT_JS, APP_API_JS),
         "app/ui.js" => (CT_JS, APP_UI_JS),
         "app/ctx.js" => (CT_JS, APP_CTX_JS),
+        "app/workspace.js" => (CT_JS, APP_WORKSPACE_JS),
+        "app/agents.js" => (CT_JS, APP_AGENTS_JS),
+        "app/nav.js" => (CT_JS, APP_NAV_JS),
         "app/dashboard.js" => (CT_JS, APP_DASHBOARD_JS),
         "app/console.js" => (CT_JS, APP_CONSOLE_JS),
         "vendor/preact.module.js" => (CT_JS, VENDOR_PREACT_JS),
@@ -4672,6 +4679,12 @@ async fn route_share_instance(
         Ok(Some(u)) => u,
         _ => return err(StatusCode::BAD_REQUEST, "no such user"),
     };
+    if target.is_agent() {
+        match darude_platformd_lib::users::user_root_cap_id(&state.db, &target.id) {
+            Ok(Some(root)) if !state.broker.is_severed(&root) => {}
+            _ => return err(StatusCode::BAD_REQUEST, "agent is unavailable or suspended"),
+        }
+    }
     // Where the new grant chains: under the caller's own access cap by
     // default, or — viaAgent — under the named agent's cap on this
     // instance, with permissions capped to a subset of that cap's
@@ -4822,6 +4835,8 @@ async fn route_api_service_accounts_get(
             v["suspended"] = serde_json::json!(state.broker.is_severed(&root_cap_id));
             v["owner_id"] = serde_json::json!(owner_id);
             v["bound"] = serde_json::json!(bound);
+            v["grain_grants"] =
+                serde_json::json!(agent_grant_ids(&state, &u.id).unwrap_or_default());
             v
         })
         .collect();
@@ -4864,6 +4879,39 @@ async fn route_api_service_account_suspend(
         return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string());
     }
     json(StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
+// Only ordinary direct shares on live grains may be relinquished here.
+// Ownership, account roots, other principals' grants and infrastructure
+// capabilities remain outside this endpoint, even for an administrator.
+fn agent_grant_ids(state: &AppState, agent_id: &str) -> Result<Vec<String>> {
+    Ok(darude_platformd_lib::users::agent_instance_shares(&state.broker, &state.db, agent_id)?
+        .into_iter()
+        .filter(|cap| cap.logical.is_none())
+        .map(|cap| cap.id)
+        .collect())
+}
+
+async fn route_api_service_account_revoke(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path((agent_id, grant_id)): axum::extract::Path<(String, String)>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if let Err(resp) = authorize_sa_action(&state, &user, &agent_id) {
+        return resp;
+    }
+    match agent_grant_ids(&state, &agent_id) {
+        Ok(ids) if ids.contains(&grant_id) => {}
+        Ok(_) => return err(StatusCode::NOT_FOUND, "no active grain grant for this agent"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
+    match state.broker.sever(&grant_id, &format!("agent access revoked by {}", user.handle)) {
+        Ok(_) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
+    }
 }
 
 // --- embodiment: bind a grain to act as a service account ---------------
@@ -4972,9 +5020,8 @@ async fn deliver_to_bound_grain(
         // declared set. Either way the whole delivery stays severable
         // via the agent's share cap.
         interface: None,
-        // Auto-route: lands in the bound grain's matching many: slot if
-        // unambiguous, else its accept_cap.v1 channel (where the chat
-        // surfaces it as a tool). The agent isn't picking a slot.
+        // Auto-route to a matching slot or a durable grant the chat
+        // discovers through Self.held(). The agent isn't picking a slot.
         slot: None,
         label: None,
         parent_id: parent_cap,
@@ -5014,28 +5061,19 @@ async fn route_api_service_account_bind(
     if access.is_none() && !user.is_admin {
         return err(StatusCode::FORBIDDEN, "no access to instance");
     }
-    // The grain must be able to receive caps, or the binding could never
-    // deliver anything — refuse early with a clear error. Two receiving
-    // shapes qualify: a self.v1 require (the grain projects stash grants
-    // out of Self.held() — the tool channel, e.g. the chat) or a typed
-    // `many:` requires slot the powerbox can auto-route into (the
-    // workspace's `repos`).
-    let accepts = darude_platformd_lib::rpc::offer::read_manifest_for_instance(&state.db, &body.instance_id)
-        .ok()
-        .map(|manifest| {
-            let grain = &manifest.grain;
-            grain.requires.iter().any(|(_, r)| {
-                matches!(r, darude_platformd_lib::manifest::Requirement::Interface { many: true, .. })
-                    || matches!(r, darude_platformd_lib::manifest::Requirement::Interface { interface, .. }
-                        if interface == "self.v1")
-            })
-        })
-        .unwrap_or(false);
+    // Keep the picker and the server's receiving-shape check in sync.
+    let accepts =
+        darude_platformd_lib::rpc::offer::read_manifest_for_instance(&state.db, &body.instance_id)
+            .is_ok_and(|manifest| {
+                let (tools, slots) = darude_platformd_lib::reqctx::agent_receiver(
+                    &state,
+                    &body.instance_id,
+                    &manifest.grain,
+                );
+                tools || !slots.is_empty()
+            });
     if !accepts {
-        return err(
-            StatusCode::BAD_REQUEST,
-            "grain accepts no capabilities (no self.v1 require to pull stash grants, no `many:` requires slot) — it could never receive the agent's caps",
-        );
+        return err(StatusCode::BAD_REQUEST, "this grain cannot receive the agent’s permissions");
     }
     let cap_id = match darude_platformd_lib::users::bind_agent_grain(
         &state.broker,
@@ -5104,16 +5142,9 @@ async fn route_api_service_account_unbind(
     }
 }
 
-#[allow(dead_code)]
 fn is_owner(state: &AppState, user_id: &str, instance_id: &str) -> bool {
-    state.db.with(|c| {
-        c.query_row(
-            "SELECT 1 FROM instance_owners WHERE user_id = ?1 AND instance_id = ?2",
-            rusqlite::params![user_id, instance_id],
-            |_| Ok(true),
-        )
-        .unwrap_or(false)
-    })
+    darude_platformd_lib::owners::get_owner(&state.db, instance_id).ok().flatten().as_deref()
+        == Some(user_id)
 }
 
 /// GET /api/instances/:id/profile — the grain principal's persona
@@ -6718,6 +6749,10 @@ pub fn build_router(state: AppState) -> Router {
             get(route_api_service_accounts_get).post(route_api_service_accounts_post),
         )
         .route("/api/service-accounts/:id/suspend", post(route_api_service_account_suspend))
+        .route(
+            "/api/service-accounts/:id/grants/:grant_id",
+            axum::routing::delete(route_api_service_account_revoke),
+        )
         .route("/api/service-accounts/:id/bind", post(route_api_service_account_bind))
         .route("/api/service-accounts/:id/unbind", post(route_api_service_account_unbind))
         .route(
@@ -7740,6 +7775,152 @@ mod tests {
              api: llm.chat.v1\n",
         );
         assert_eq!(delivery_rights_for(&st.db, "prov", &["complete".into()]), None);
+    }
+
+    #[tokio::test]
+    async fn agent_owner_can_drop_only_their_agents_direct_grain_share() {
+        use darude_platformd_lib::users::{create_service_account, user_root_cap_id};
+        let state = test_state();
+        stage_instance(&state, "pkg", "forge", FORGE_LIKE);
+        let owner = create_user(&state.db, "owner", "Owner", "hunter2hunter2", false).unwrap();
+        let peer = create_user(&state.db, "peer", "Peer", "hunter2hunter2", false).unwrap();
+        let agent = create_service_account(&state.broker, &owner.id, "reader", "Reader").unwrap();
+        let other = create_service_account(&state.broker, &owner.id, "writer", "Writer").unwrap();
+        let grant = |subject: &str, parent: Option<String>, logical: Option<&str>| {
+            state
+                .broker
+                .grant_capability(&darude_broker::GrantParams {
+                    subject_id: subject.into(),
+                    object_id: "forge".into(),
+                    rights: vec!["read".into()],
+                    parent_id: parent,
+                    logical: logical.map(Into::into),
+                    display_tag: None,
+                    offerer_username: None,
+                    offer_label: None,
+                    offer_interface: None,
+                })
+                .unwrap()
+        };
+        darude_platformd_lib::owners::set_owner(&state.broker, "forge", &owner.id, &[]).unwrap();
+        let session = create_session(&state.db, &owner.id, None).unwrap();
+        let share_to_agent = || {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/api/instances/forge/share")
+                .header("cookie", format!("{SESSION_COOKIE_NAME}={}", session.id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"handle":"reader","permissions":["read"]}"#))
+                .unwrap();
+            build_router(state.clone()).oneshot(req)
+        };
+        let resp = share_to_agent().await.unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+        let data: serde_json::Value = serde_json::from_slice(&body).unwrap();
+        let share = data["capabilityId"].as_str().unwrap().to_string();
+        assert_eq!(agent_grant_ids(&state, &agent.id).unwrap(), vec![share.clone()]);
+        let delivered = grant("bound-grain", Some(share.clone()), Some("tools"));
+        let different = grant(&other.id, None, None);
+        let root = user_root_cap_id(&state.db, &agent.id).unwrap().unwrap();
+        let own = grant(&agent.id, None, Some("owner"));
+        let request = |user: &UserRow, id: &str| {
+            let session = create_session(&state.db, &user.id, None).unwrap();
+            let req = Request::builder()
+                .method("DELETE")
+                .uri(format!("/api/service-accounts/{}/grants/{id}", agent.id))
+                .header("cookie", format!("{SESSION_COOKIE_NAME}={}", session.id))
+                .body(Body::empty())
+                .unwrap();
+            build_router(state.clone()).oneshot(req)
+        };
+        assert_eq!(request(&peer, &share).await.unwrap().status(), StatusCode::FORBIDDEN);
+        for id in [&different, &root, &own, &delivered] {
+            assert_eq!(request(&owner, id).await.unwrap().status(), StatusCode::NOT_FOUND);
+            assert!(!state.broker.is_severed(id));
+        }
+        assert_eq!(request(&owner, &share).await.unwrap().status(), StatusCode::OK);
+        assert!(state.broker.is_severed(&share));
+        assert!(state.broker.is_severed(&delivered));
+        assert!(!state.broker.is_severed(&different));
+        assert!(!state.broker.is_severed(&root));
+        assert_eq!(request(&owner, &share).await.unwrap().status(), StatusCode::NOT_FOUND);
+        darude_platformd_lib::users::suspend_user(&state.broker, &state.db, &agent.id).unwrap();
+        assert_eq!(share_to_agent().await.unwrap().status(), StatusCode::BAD_REQUEST);
+        assert!(agent_grant_ids(&state, &agent.id).unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn agent_profile_edits_require_grain_ownership_and_preserve_pinned_notes() {
+        let state = test_state();
+        stage_instance(&state, "chat-pkg", "chat", FORGE_LIKE);
+        let owner = create_user(&state.db, "owner", "Owner", "hunter2hunter2", false).unwrap();
+        let peer = create_user(&state.db, "peer", "Peer", "hunter2hunter2", false).unwrap();
+        darude_platformd_lib::owners::set_owner(&state.broker, "chat", &owner.id, &[]).unwrap();
+        state.broker.set_principal_notes("chat", "Pinned by the chat.").unwrap();
+        let edit = |user: &UserRow| {
+            let session = create_session(&state.db, &user.id, None).unwrap();
+            let req = Request::builder()
+                .method("PUT")
+                .uri("/api/instances/chat/profile")
+                .header("cookie", format!("{SESSION_COOKIE_NAME}={}", session.id))
+                .header("content-type", "application/json")
+                .body(Body::from(r#"{"persona":"Ask before edits.","notes":"Overwrite"}"#))
+                .unwrap();
+            build_router(state.clone()).oneshot(req)
+        };
+        assert_eq!(edit(&peer).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(edit(&owner).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            state.broker.principal_profile("chat").unwrap(),
+            ("Ask before edits.".into(), "Pinned by the chat.".into())
+        );
+    }
+
+    #[tokio::test]
+    async fn agent_binding_accepts_self_and_runtime_slots_but_not_plain_sources() {
+        let state = test_state();
+        let admin = create_user(&state.db, "admin", "Admin", "hunter2hunter2", true).unwrap();
+        let agent = darude_platformd_lib::users::create_service_account(
+            &state.broker,
+            &admin.id,
+            "assistant",
+            "Assistant",
+        )
+        .unwrap();
+        let session = create_session(&state.db, &admin.id, None).unwrap();
+        stage_instance(
+            &state,
+            "chat-pkg",
+            "chat",
+            &format!("{FORGE_LIKE}requires:\n  self: {{ interface: self.v1, rights: [read] }}\n"),
+        );
+        stage_instance(&state, "forge-pkg", "forge", FORGE_LIKE);
+        let bind = |id: &str| {
+            let req = Request::builder()
+                .method("POST")
+                .uri(format!("/api/service-accounts/{}/bind", agent.id))
+                .header("cookie", format!("{SESSION_COOKIE_NAME}={}", session.id))
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({"instanceId": id}).to_string()))
+                .unwrap();
+            build_router(state.clone()).oneshot(req)
+        };
+        assert_eq!(bind("chat").await.unwrap().status(), StatusCode::OK);
+        assert_eq!(bind("forge").await.unwrap().status(), StatusCode::BAD_REQUEST);
+        state
+            .broker
+            .record_slot_claim(
+                "forge",
+                &darude_broker::SlotClaim {
+                    name: "tools".into(),
+                    many: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(bind("forge").await.unwrap().status(), StatusCode::OK);
+        assert_eq!(bind("forge").await.unwrap().status(), StatusCode::BAD_REQUEST);
     }
 
     /// viaAgent chains the share under the AGENT's cap and enforces

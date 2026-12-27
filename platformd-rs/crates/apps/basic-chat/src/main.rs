@@ -31,6 +31,8 @@
 
 mod notify;
 mod store;
+mod tasks;
+use tasks::Task;
 
 use anyhow::Result;
 use base64::prelude::*;
@@ -222,13 +224,17 @@ struct SummaryState {
 /// model turn or a dispatched tool call with its args + result.
 /// Captured from `AgentResponse.steps` and persisted so the tool
 /// inputs/outputs stay inspectable in the UI.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct Step {
     kind: String,
     #[serde(rename = "toolName")]
     tool_name: String,
     #[serde(rename = "toolArgs")]
     tool_args: String,
+    #[serde(rename = "toolLabel", default)]
+    tool_label: String,
+    #[serde(rename = "durationMs", default)]
+    duration_ms: u32,
     content: String,
     #[serde(rename = "inputTokens")]
     input_tokens: u32,
@@ -275,11 +281,33 @@ struct Conversation {
 /// [`UserPrefs`].
 #[derive(Default)]
 struct RoomState {
+    // Append only. A turn may hold an index across awaits (including
+    // compaction and streamed replies) while another client opens a chat.
+    // Reverse the iteration for the newest-first HTTP directory.
     conversations: Vec<Conversation>,
     next_id: u32,
 }
 
 impl RoomState {
+    fn create(&mut self, store: &Store, title: &str) -> rusqlite::Result<String> {
+        let conversation = self.fresh(title);
+        store.insert_conversation(ROOM_KEY, &conversation)?;
+        let id = conversation.id.clone();
+        self.conversations.push(conversation);
+        Ok(id)
+    }
+
+    fn rename(&mut self, store: &Store, id: &str, title: &str) -> Result<()> {
+        let conversation = self
+            .conversations
+            .iter_mut()
+            .find(|c| c.id == id)
+            .ok_or_else(|| anyhow::anyhow!("Conversation not found"))?;
+        store.update_title(ROOM_KEY, id, title)?;
+        conversation.title = title.to_string();
+        Ok(())
+    }
+
     fn fresh(&mut self, title: &str) -> Conversation {
         let id = format!("c{}", self.next_id);
         self.next_id += 1;
@@ -362,6 +390,8 @@ struct AppCtx {
     prefs: Rc<RefCell<HashMap<String, UserPrefs>>>,
     /// Live message-stream subscribers, for collaborator live updates.
     subscribers: Rc<RefCell<Vec<Subscriber>>>,
+    /// Browser-initiated runs and their pending decisions, by conversation.
+    tasks: Rc<RefCell<HashMap<String, Rc<Task>>>>,
     /// Each conversation's turn in progress, as the `progress` events
     /// so far (`{"t":"chunk","d":text}` / `{"t":"tool","d":toolEvent}`).
     /// Served with the conversation so a tab that loads (or lost its
@@ -445,6 +475,33 @@ struct AppCtx {
 }
 
 impl AppCtx {
+    fn new(store: Rc<Store>, depth: u32, compact_tokens: usize, keep_recent: usize) -> Self {
+        Self {
+            room: Rc::new(RefCell::new(RoomState::default())),
+            prefs: Rc::new(RefCell::new(HashMap::new())),
+            subscribers: Rc::new(RefCell::new(Vec::new())),
+            tasks: Rc::new(RefCell::new(HashMap::new())),
+            inflight: Rc::new(RefCell::new(HashMap::new())),
+            compacting: Rc::new(RefCell::new(HashSet::new())),
+            turn_slots: Rc::new(RefCell::new(HashMap::new())),
+            llm: Rc::new(RefCell::new(None)),
+            spawner: Rc::new(RefCell::new(None)),
+            delegate_cap: Rc::new(RefCell::new(None)),
+            requires_gen: Rc::new(Cell::new(0)),
+            self_cap: Rc::new(RefCell::new(None)),
+            principal: Rc::new(RefCell::new(None)),
+            notify_cap: Rc::new(RefCell::new(None)),
+            notified: Rc::new(Cell::new(false)),
+            depth,
+            tagged: Rc::new(RefCell::new(HashMap::new())),
+            stash: Rc::new(RefCell::new(Vec::new())),
+            store,
+            compact_tokens,
+            keep_recent,
+            models: Rc::new(RefCell::new(None)),
+        }
+    }
+
     /// Ensure the shared conversation space is in the in-memory cache,
     /// loading from the store on first access, and that there's at
     /// least one conversation (minting + persisting one if not). Shared
@@ -458,8 +515,12 @@ impl AppCtx {
                 (Vec::new(), 1)
             });
             let mut room = self.room.borrow_mut();
-            room.conversations = conversations;
+            room.conversations = conversations.into_iter().rev().collect();
             room.next_id = next_id;
+            drop(room);
+            if let Err(e) = self.recover_tasks() {
+                tracing::warn!("could not recover interrupted tasks: {e}");
+            }
         }
         // Mint an initial conversation if there are none. Done outside
         // the borrow so the store write doesn't nest.
@@ -518,8 +579,6 @@ impl AppCtx {
         slot.lock_owned().await
     }
 
-    /// The conversation's current position (indices shift as chats are
-    /// created), if it still exists.
     fn conv_index(&self, conv_id: &str) -> Option<usize> {
         self.room.borrow().conversations.iter().position(|c| c.id == conv_id)
     }
@@ -553,8 +612,8 @@ impl AppCtx {
 
     /// The turn's reply is persisted (or failed): stop serving it as
     /// in flight. Call before broadcasting the final message.
-    fn turn_end(&self, conv_id: &str) {
-        self.inflight.borrow_mut().remove(conv_id);
+    fn turn_end(&self, conv_id: &str) -> Vec<serde_json::Value> {
+        self.inflight.borrow_mut().remove(conv_id).unwrap_or_default()
     }
 
     /// Broadcast one message to a conversation's live watchers. `idx`
@@ -1206,17 +1265,8 @@ impl AppCtx {
         }
         validate_attachments(&mut attachments)?;
         let conv_id = if continue_conv.is_empty() {
-            let (conv_id, conv) = {
-                let mut room = self.room.borrow_mut();
-                let title: String = task.chars().take(40).collect();
-                let c = room.fresh(&title);
-                room.conversations.insert(0, c.clone());
-                (c.id.clone(), c)
-            };
-            if let Err(e) = self.store.insert_conversation(ROOM_KEY, &conv) {
-                tracing::warn!("chat store: insert subagent conversation failed: {e}");
-            }
-            conv_id
+            let title: String = task.chars().take(40).collect();
+            self.room.borrow_mut().create(&self.store, &title).map_err(|e| e.to_string())?
         } else {
             let room = self.room.borrow();
             room.conversations
@@ -1253,19 +1303,10 @@ impl AppCtx {
             .borrow()
             .clone()
             .ok_or_else(|| "llm not bound (spawned without an llm grant?)".to_string())?;
-        // Indices are re-resolved by id around every await —
-        // concurrent run()s (or a collaborator's /new) shift
-        // positions under us.
-        let idx_of = |id: &str| -> Result<usize, String> {
-            self.room
-                .borrow()
-                .conversations
-                .iter()
-                .position(|c| c.id == id)
-                .ok_or_else(|| "subagent conversation vanished".to_string())
-        };
-        let context_msgs = self.build_context(&llm, idx_of(conv_id)?, "").await;
-        let expanded = self.expanded_handles(idx_of(conv_id)?);
+        let idx =
+            self.conv_index(conv_id).ok_or_else(|| "subagent conversation vanished".to_string())?;
+        let context_msgs = self.build_context(&llm, idx, "").await;
+        let expanded = self.expanded_handles(idx);
         // The child may recurse if the platform granted it a spawner
         // of its own (depth-gated in subagent_mgr_tool).
         let extra: Vec<StashedCap> =
@@ -1275,7 +1316,6 @@ impl AppCtx {
         // parent's own budget rides its own turns, not the child's.
         match send_agent(&llm, &self.stash, &extra, &context_msgs, model, &expanded, 0).await {
             Ok((text, reported_model, _inp, _out, steps)) => {
-                let idx = idx_of(conv_id)?;
                 let reply = Message::assistant(text.as_str(), reported_model, turn_start);
                 let mi = self.push_message(idx, reply.clone());
                 self.record_steps(idx, mi, &steps);
@@ -1284,10 +1324,7 @@ impl AppCtx {
                 Ok((text, steps.len() as u32))
             }
             Err(e) => {
-                self.push_message(
-                    idx_of(conv_id)?,
-                    Message::text("assistant", format!("[error] {e}"), "", ""),
-                );
+                self.push_message(idx, Message::text("assistant", format!("[error] {e}"), "", ""));
                 Err(e)
             }
         }
@@ -1305,16 +1342,10 @@ impl AppCtx {
             return;
         };
         self.ensure_prefs_loaded(&rem.user_id);
-        if self.room.borrow().conversations.is_empty() {
+        let Some(idx) = self.conv_index(&rem.conversation_id) else {
+            tracing::warn!(memo_id, "fired trigger: conversation not found");
             return;
-        }
-        let idx = self
-            .room
-            .borrow()
-            .conversations
-            .iter()
-            .position(|c| c.id == rem.conversation_id)
-            .unwrap_or(0);
+        };
         let prompt = format!("[notification] {}\n{}", rem.memo, describe_payloads(payloads));
         let umi = self.push_message(
             idx,
@@ -1690,11 +1721,16 @@ impl AppCtx {
             let mut room = self.room.borrow_mut();
             let conv = &mut room.conversations[idx];
             if conv.title == "new chat" {
-                conv.title = if first_user_msg.trim().is_empty() {
-                    "(attachment)".to_string()
-                } else {
-                    first_user_msg.chars().take(40).collect()
-                };
+                conv.title = first_user_msg
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .chars()
+                    .take(60)
+                    .collect();
+                if conv.title.is_empty() {
+                    conv.title = "Attachment".to_string();
+                }
                 Some((conv.id.clone(), conv.title.clone()))
             } else {
                 None
@@ -2551,6 +2587,8 @@ fn collect_steps(
             kind,
             tool_name: text_of(s.get_tool_name()),
             tool_args: text_of(s.get_tool_args()),
+            tool_label: text_of(s.get_tool_label()),
+            duration_ms: s.get_duration_ms(),
             content: text_of(s.get_text()),
             input_tokens: it,
             output_tokens: ot,
@@ -2923,11 +2961,58 @@ async fn summarize(
     }
 }
 
-/// TextWriter::Server bound to an mpsc Sender. Each .append() pushes
-/// one chunk of model output into the channel; the HTTP body
-/// drains it.
+/// If the provider drops the RPC before returning its trace, a follow-up
+/// still needs to know which writes were attempted and which completed.
+fn interrupted_steps(events: Vec<serde_json::Value>) -> Vec<Step> {
+    let mut steps: Vec<Step> = Vec::new();
+    let mut pending = HashMap::new();
+    for mut event in events {
+        if event["t"] != "tool" {
+            continue;
+        }
+        let ev = &mut event["d"];
+        let key = (
+            ev["toolIndex"].as_u64().unwrap_or(0),
+            ev["callId"].as_str().unwrap_or_default().to_string(),
+        );
+        match ev["phase"].as_str() {
+            Some("started") => {
+                pending.insert(key, steps.len());
+                steps.push(Step {
+                    kind: "toolResult".into(),
+                    tool_name: ev["toolName"].as_str().unwrap_or_default().to_string(),
+                    tool_label: ev["toolLabel"].as_str().unwrap_or_default().to_string(),
+                    tool_args: ev["args"].as_str().unwrap_or_default().to_string(),
+                    content: serde_json::json!({
+                        "outcomeUnknown": true,
+                        "error": "The connection was lost before the result arrived. Check whether the action took effect before trying again."
+                    }).to_string(),
+                    ..Default::default()
+                });
+            }
+            Some("finished") => {
+                let Some(i) = pending.remove(&key) else { continue };
+                let step = &mut steps[i];
+                step.content = ev["result"].as_str().unwrap_or_default().to_string();
+                step.duration_ms = ev["durationMs"].as_u64().unwrap_or(0) as u32;
+                step.blobs = serde_json::from_value(ev["blobs"].take()).unwrap_or_default();
+            }
+            _ => {}
+        }
+    }
+    steps
+}
+
+/// Both kinds of callback write to the same channel synchronously.
+/// A forwarding task for text could reorder a chunk after the next
+/// tool call, or even after the final reply on a collaborator's tab.
+#[derive(Clone)]
 struct StreamSink {
-    tx: tokio::sync::mpsc::UnboundedSender<String>,
+    task: Option<Rc<Task>>,
+    active: std::rc::Weak<()>,
+    tx: tokio::sync::mpsc::UnboundedSender<Bytes>,
+    ctx: AppCtx,
+    conv_id: String,
 }
 
 impl text_writer::Server for StreamSink {
@@ -2936,11 +3021,12 @@ impl text_writer::Server for StreamSink {
         params: text_writer::AppendParams,
         _results: text_writer::AppendResults,
     ) -> Promise<(), capnp::Error> {
+        if self.active.upgrade().is_none() {
+            return Promise::ok(());
+        }
         let text = pry!(pry!(pry!(params.get()).get_text()).to_str()).to_string();
-        // If the receiver was dropped (client disconnected) we
-        // ignore the error — the upstream LLM call will eventually
-        // return; we drop chunks for a closed connection.
-        let _ = self.tx.send(text);
+        let _ = self.tx.send(sse_chunk(&text));
+        self.ctx.turn_progress(&self.conv_id, serde_json::json!({"t": "chunk", "d": text}));
         Promise::ok(())
     }
 }
@@ -2950,18 +3036,35 @@ impl text_writer::Server for StreamSink {
 /// relay each as an `event: tool` SSE frame so the chat UI can show a
 /// live status badge per call (multiple may be in flight at once —
 /// the UI correlates on callId).
-struct ToolEventSink {
-    tx: tokio::sync::mpsc::UnboundedSender<Bytes>,
-    ctx: AppCtx,
-    conv_id: String,
-}
+impl llm_chat_v1::agent_event_sink::Server for StreamSink {
+    fn authorize(
+        &mut self,
+        params: llm_chat_v1::agent_event_sink::AuthorizeParams,
+        results: llm_chat_v1::agent_event_sink::AuthorizeResults,
+    ) -> Promise<(), capnp::Error> {
+        self.check_call(params, results)
+    }
 
-impl llm_chat_v1::agent_event_sink::Server for ToolEventSink {
+    fn checkpoint(
+        &mut self,
+        params: llm_chat_v1::agent_event_sink::CheckpointParams,
+        mut results: llm_chat_v1::agent_event_sink::CheckpointResults,
+    ) -> Promise<(), capnp::Error> {
+        let note = pry!(self.checkpoint_task(pry!(params.get()).get_final_reply()));
+        results.get().set_instruction(note);
+        Promise::ok(())
+    }
+
     fn tool_event(
         &mut self,
         params: llm_chat_v1::agent_event_sink::ToolEventParams,
         _results: llm_chat_v1::agent_event_sink::ToolEventResults,
     ) -> Promise<(), capnp::Error> {
+        if self.active.upgrade().is_none()
+            || self.task.as_ref().is_some_and(|task| task.stopped.get())
+        {
+            return Promise::err(capnp::Error::failed("Task ended".into()));
+        }
         let ev = pry!(pry!(params.get()).get_ev());
         let phase = match ev.get_phase() {
             Ok(llm_chat_v1::ToolEventPhase::Started) => "started",
@@ -2982,12 +3085,21 @@ impl llm_chat_v1::agent_event_sink::Server for ToolEventSink {
         let data = serde_json::json!({
             "callId": text_of(ev.get_call_id()),
             "toolName": text_of(ev.get_tool_name()),
+            "toolIndex": ev.get_tool_index(),
+            "toolLabel": text_of(ev.get_tool_label()),
+            "durationMs": ev.get_duration_ms(),
+            "at": now_millis(),
             "phase": phase,
             "args": text_of(ev.get_args()),
             "result": text_of(ev.get_result()),
             "isError": ev.get_is_error(),
             "blobs": blobs,
         });
+        if let Some(task) = &self.task {
+            if let Err(e) = self.ctx.store.log_call(&task.id, &data) {
+                return Promise::err(capnp::Error::failed(format!("Task log unavailable: {e}")));
+            }
+        }
         // Closed receiver (client disconnected) is fine — drop the event.
         let _ = self.tx.send(sse_event("tool", &data.to_string()));
         self.ctx.turn_progress(&self.conv_id, serde_json::json!({"t": "tool", "d": data}));
@@ -3069,7 +3181,6 @@ fn start_streaming_send(
     user_id: String,
     idx: usize,
     conv_id: String,
-    user_content: String,
     llm: llm_chat_v1::Client,
     stash: Rc<RefCell<Vec<StashedCap>>>,
     extra: Vec<StashedCap>,
@@ -3079,49 +3190,36 @@ fn start_streaming_send(
     prompt_snapshot: String,
     turn_start: std::time::Instant,
     slot: tokio::sync::OwnedMutexGuard<()>,
+    task: Option<Rc<Task>>,
 ) -> Response<ChatBody> {
     ctx.turn_begin(&conv_id);
+    if task.is_some() {
+        ctx.tasks_changed();
+    }
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
-    let tx_chunks = tx.clone();
-    let chunk_sink_tx = {
-        // Separate channel for raw text chunks → we transform each
-        // into an SSE frame before pushing to `tx`. Keeps the body
-        // stream's type uniform (Bytes only).
-        let (text_tx, mut text_rx) = tokio::sync::mpsc::unbounded_channel::<String>();
-        let chunks_tx = tx_chunks.clone();
-        let (pctx, pconv) = (ctx.clone(), conv_id.clone());
-        tokio::task::spawn_local(async move {
-            while let Some(chunk) = text_rx.recv().await {
-                // The sender may be gone; keep recording for everyone else.
-                let _ = chunks_tx.send(sse_chunk(&chunk));
-                pctx.turn_progress(&pconv, serde_json::json!({"t": "chunk", "d": chunk}));
-            }
-        });
-        text_tx
-    };
-
     // Spawn the agent_stream call. Built-in retries / errors land
     // as SSE error events; the channel drops trigger the body to
     // close.
     let agent_done_tx = tx.clone();
     let ctx_done = ctx.clone();
     let user_id_done = user_id.clone();
-    let user_content_done = user_content.clone();
     let conv_id_done = conv_id.clone();
     let tool_event_tx = tx.clone();
     tokio::task::spawn_local(async move {
         // The conversation's turn slot rides with the turn and frees when
         // it ends — after the reply is stored and broadcast.
         let _slot = slot;
-        let sink_impl = StreamSink { tx: chunk_sink_tx };
-        let sink: text_writer::Client = capnp_rpc::new_client(sink_impl);
-        // Live per-tool-call status events, relayed as `event: tool`
-        // SSE frames for the badge UI.
-        let events: llm_chat_v1::agent_event_sink::Client = capnp_rpc::new_client(ToolEventSink {
+        // Ignore callbacks on a retained sink after its turn ends.
+        let active = Rc::new(());
+        let stream = StreamSink {
+            task: task.clone(),
+            active: Rc::downgrade(&active),
             tx: tool_event_tx,
             ctx: ctx_done.clone(),
             conv_id: conv_id_done.clone(),
-        });
+        };
+        let sink: text_writer::Client = capnp_rpc::new_client(stream.clone());
+        let events: llm_chat_v1::agent_event_sink::Client = capnp_rpc::new_client(stream);
 
         // Build the agent_stream request. Prior turns' attachments
         // replay by reference (SeedBlob); only the newest message's
@@ -3138,7 +3236,18 @@ fn start_streaming_send(
             // Tools from the stash plus per-turn extras (the subagent
             // manager), same as send_agent.
             let s = stash.borrow();
-            let mut tools_b = req_b.reborrow().init_tools((s.len() + extra.len()) as u32);
+            let count = (s.len() + extra.len()) as u32;
+            let mut tools_b = if let Some(task) = &task {
+                if let Some(retry) = &task.retry {
+                    let mut call = req_b.reborrow().init_retry_tool();
+                    call.set_id(&task.id);
+                    call.set_name(&retry.tool_name);
+                    call.set_args_json(&retry.tool_args);
+                }
+                req_b.reborrow().init_controlled_tools(count)
+            } else {
+                req_b.reborrow().init_tools(count)
+            };
             for (i, sc) in s.iter().chain(extra.iter()).enumerate() {
                 let mut oc = tools_b.reborrow().get(i as u32);
                 oc.set_interface_id(sc.iface_id);
@@ -3154,7 +3263,18 @@ fn start_streaming_send(
         req.get().set_sink(sink);
         req.get().set_events(events);
 
-        match req.send().promise.await {
+        let response = if let Some(task) = &task {
+            tokio::select! {
+                biased;
+                _ = task.stop.notified() => Err(capnp::Error::failed("Task stopped".into())),
+                result = req.send().promise => result,
+            }
+        } else {
+            req.send().promise.await
+        };
+        drop(active);
+        let progress = ctx_done.turn_end(&conv_id_done);
+        match response {
             Ok(resp) => {
                 let r = resp.get().ok();
                 let inner = r.as_ref().and_then(|r| r.get_resp().ok());
@@ -3193,6 +3313,9 @@ fn start_streaming_send(
                 // surface it as an SSE error so the sender's tab also
                 // renders it inline immediately.
                 if text.is_empty() {
+                    if steps.is_empty() {
+                        steps = interrupted_steps(progress);
+                    }
                     let surfaced = if !err_text.is_empty() {
                         err_text
                     } else {
@@ -3203,20 +3326,34 @@ fn start_streaming_send(
                         reported_model.as_str(),
                         turn_start,
                     );
-                    ctx_done.turn_end(&conv_id_done);
                     let mi = ctx_done.push_message(idx, reply.clone());
                     ctx_done.record_steps(idx, mi, &steps);
                     ctx_done.record_context(idx, mi, &prompt_snapshot);
+                    if task.is_some() {
+                        ctx_done.finish_task(&conv_id_done, mi, "failed");
+                    }
                     ctx_done.broadcast_message(&conv_id_done, "", &reply, mi);
                     let _ = agent_done_tx.send(sse_event("error", &surfaced));
                 } else {
                     let reply =
                         Message::assistant(text.as_str(), reported_model.as_str(), turn_start);
-                    ctx_done.turn_end(&conv_id_done);
                     let mi = ctx_done.push_message(idx, reply.clone());
-                    ctx_done.maybe_title(idx, &user_content_done);
                     ctx_done.record_steps(idx, mi, &steps);
                     ctx_done.record_context(idx, mi, &prompt_snapshot);
+                    if task.is_some() {
+                        let status = if text.contains(agent_core::STEP_LIMIT_NOTE) {
+                            "paused"
+                        } else if steps.iter().any(|s| {
+                            s.kind == "toolResult"
+                                && serde_json::from_str(&s.content)
+                                    .is_ok_and(|v| agent_core::result_is_error(&v))
+                        }) {
+                            "issues"
+                        } else {
+                            "completed"
+                        };
+                        ctx_done.finish_task(&conv_id_done, mi, status);
+                    }
                     ctx_done.note_model_used(&user_id_done, &model);
                     // Fan the completed reply out to EVERY watcher,
                     // the sender's tab included: its send-stream may
@@ -3241,12 +3378,29 @@ fn start_streaming_send(
                 // Transport-level failure (the agentStream call itself
                 // died). Same treatment: persist the record, then tell
                 // the streaming tab.
-                let reply = Message::assistant(format!("[error] {e}"), "", turn_start);
-                ctx_done.turn_end(&conv_id_done);
+                let stopped = task.as_ref().is_some_and(|t| t.stopped.get());
+                let text = if stopped {
+                    "Task stopped. Actions already taken may still have effects.".to_string()
+                } else {
+                    format!("[error] {e}")
+                };
+                let reply = Message::assistant(text, "", turn_start);
                 let mi = ctx_done.push_message(idx, reply.clone());
+                ctx_done.record_steps(idx, mi, &interrupted_steps(progress));
                 ctx_done.record_context(idx, mi, &prompt_snapshot);
+                if task.is_some() {
+                    ctx_done.finish_task(
+                        &conv_id_done,
+                        mi,
+                        if stopped { "stopped" } else { "failed" },
+                    );
+                }
                 ctx_done.broadcast_message(&conv_id_done, "", &reply, mi);
-                let _ = agent_done_tx.send(sse_event("error", &e.to_string()));
+                let _ = agent_done_tx.send(if stopped {
+                    sse_event("done", "{}")
+                } else {
+                    sse_event("error", &e.to_string())
+                });
             }
         }
         // Drop the sender so the body stream sees EOF.
@@ -3347,6 +3501,7 @@ fn json_resp<T: Serialize>(status: StatusCode, body: &T) -> Response<ChatBody> {
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
+        .header("cache-control", "private, no-store")
         .body(full_body(body))
         .unwrap()
 }
@@ -3423,6 +3578,7 @@ fn step_api_json(conv_id: &str, s: &store::StepRow) -> serde_json::Value {
     serde_json::json!({
         "messageIdx": s.message_idx, "stepIdx": s.step_idx, "kind": s.kind,
         "toolName": s.tool_name, "toolArgs": s.tool_args, "content": s.content,
+        "toolLabel": s.tool_label, "durationMs": s.duration_ms,
         "inputTokens": s.input_tokens, "outputTokens": s.output_tokens,
         "blobs": blobs,
     })
@@ -3497,6 +3653,9 @@ fn serve_blob(ctx: &AppCtx, conv_id: &str, spec: &str) -> Response<ChatBody> {
 }
 
 const INDEX_HTML: &str = include_str!("../assets/index.html");
+const CHAT_CSS: &str = include_str!("../assets/chat.css");
+const CHAT_JS: &str = include_str!("../assets/chat.js");
+const TASKS_JS: &str = include_str!("../assets/tasks.js");
 // Vendored, dependency-free UMD builds (no frontend build step):
 // marked renders markdown, DOMPurify sanitizes the resulting HTML
 // before it touches innerHTML (model output is untrusted).
@@ -3522,16 +3681,19 @@ async fn handle(
             .unwrap());
     }
     if method == Method::GET {
-        let js = match path.as_str() {
-            "/assets/marked.min.js" => Some(MARKED_JS),
-            "/assets/purify.min.js" => Some(PURIFY_JS),
+        let asset = match path.as_str() {
+            "/assets/chat.css" => Some(("text/css", CHAT_CSS)),
+            "/assets/chat.js" => Some(("text/javascript", CHAT_JS)),
+            "/assets/tasks.js" => Some(("text/javascript", TASKS_JS)),
+            "/assets/marked.min.js" => Some(("text/javascript", MARKED_JS)),
+            "/assets/purify.min.js" => Some(("text/javascript", PURIFY_JS)),
             _ => None,
         };
-        if let Some(js) = js {
+        if let Some((mime, source)) = asset {
             return Ok(Response::builder()
                 .status(200)
-                .header("content-type", "text/javascript; charset=utf-8")
-                .body(full_body(js))
+                .header("content-type", format!("{mime}; charset=utf-8"))
+                .body(full_body(source))
                 .unwrap());
         }
     }
@@ -3558,6 +3720,34 @@ async fn handle(
 
     ctx.ensure_room_loaded();
     ctx.ensure_prefs_loaded(&u.user_id);
+
+    if method == Method::GET && path == "/api/tasks" {
+        return Ok(match ctx.list_tasks(&u) {
+            Ok(tasks) => json_resp(StatusCode::OK, &tasks),
+            Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Cannot load tasks."),
+        });
+    }
+    if method == Method::POST {
+        if let Some(id) = path.strip_prefix("/api/tasks/") {
+            if !u.has_write() {
+                return Ok(err_resp(StatusCode::FORBIDDEN, "Read-only access"));
+            }
+            if req
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_none_or(|mime| mime.split(';').next() != Some("application/json"))
+            {
+                return Ok(err_resp(StatusCode::UNSUPPORTED_MEDIA_TYPE, "JSON required"));
+            }
+            let action =
+                req.collect().await.ok().and_then(|b| serde_json::from_slice(&b.to_bytes()).ok());
+            return Ok(match action {
+                Some(action) => ctx.control_task(&u, id, action),
+                None => err_resp(StatusCode::BAD_REQUEST, "Invalid task action."),
+            });
+        }
+    }
 
     // User-configurable personality prompt. GET is open; PUT needs
     // write access (it's a per-user setting, but viewers can't chat
@@ -3610,6 +3800,18 @@ async fn handle(
         // delegation) has no slot diff to poke us, and the model's
         // per-turn pull shouldn't be the only fresh reader.
         ctx.sync_stash_from_self().await;
+        // In a particular conversation the agent can also use per-turn
+        // tools (reminders, pinned notes, subagents). Use the same order
+        // as the model, including handle allocation. No tools are invoked.
+        let query = req.uri().query().map(url_decode_query).unwrap_or_default();
+        if let Some((_, id)) = query.iter().find(|(key, _)| key == "conversation") {
+            if ctx.conv_index(id).is_none() {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "Conversation not found"));
+            }
+            let extra = ctx.agent_extra_tools(id, &u.user_id, &u.display_name).await;
+            let tools = tools_json_from(ctx.stash.borrow().iter().chain(extra.iter()));
+            return Ok(json_resp(StatusCode::OK, &tools));
+        }
         return Ok(json_resp(StatusCode::OK, &stash_tools_json(&ctx.stash)));
     }
 
@@ -3631,7 +3833,10 @@ async fn handle(
         };
         return Ok(json_resp(
             StatusCode::OK,
-            &serde_json::json!({ "models": models, "selected": selected, "recents": recents }),
+            &serde_json::json!({
+                "models": models, "selected": selected, "recents": recents,
+                "connected": ctx.llm.borrow().is_some(),
+            }),
         ));
     }
     // Page Visibility report: {clientId, visible}. Flipping a tab to
@@ -3709,16 +3914,63 @@ async fn handle(
         }
     }
 
+    if method == Method::PUT {
+        if let Some(id) =
+            path.strip_prefix("/api/conversations/").and_then(|p| p.strip_suffix("/title"))
+        {
+            if !u.has_write() {
+                return Ok(err_resp(StatusCode::FORBIDDEN, "read-only access"));
+            }
+            if ctx.conv_index(id).is_none() {
+                return Ok(err_resp(StatusCode::NOT_FOUND, "Conversation not found"));
+            }
+            #[derive(Deserialize)]
+            struct Rename {
+                title: String,
+            }
+            let body = match req.collect().await {
+                Ok(b) => b.to_bytes(),
+                Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &e.to_string())),
+            };
+            let Ok(Rename { title }) = serde_json::from_slice(&body) else {
+                return Ok(err_resp(StatusCode::BAD_REQUEST, "A title is required"));
+            };
+            let title = title.trim();
+            if title.is_empty()
+                || title.chars().count() > 100
+                || title.chars().any(char::is_control)
+            {
+                return Ok(err_resp(
+                    StatusCode::BAD_REQUEST,
+                    "Use 1–100 characters on a single line",
+                ));
+            }
+            if let Err(e) = ctx.room.borrow_mut().rename(&ctx.store, id, title) {
+                tracing::warn!("chat store: rename failed: {e}");
+                return Ok(err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not rename conversation",
+                ));
+            }
+            let result = serde_json::json!({ "title": title });
+            ctx.broadcast(id, "", "title", &result.to_string());
+            return Ok(json_resp(StatusCode::OK, &result));
+        }
+    }
+
     let mut room = ctx.room.borrow_mut();
 
     if method == Method::GET && path == "/api/conversations" {
         let summary: Vec<_> = room
             .conversations
             .iter()
+            .rev()
             .map(|c| {
                 serde_json::json!({
                     "id": c.id, "title": c.title,
                     "messageCount": c.messages.len(), "createdAt": c.created_at,
+                    "updatedAt": c.messages.last().map_or(c.created_at as u64, |m| m.created_at),
+                    "inFlight": ctx.inflight.borrow().contains_key(&c.id),
                 })
             })
             .collect();
@@ -3743,6 +3995,13 @@ async fn handle(
                     q.iter().find(|(qk, _)| qk == k).and_then(|(_, v)| v.parse::<usize>().ok())
                 };
                 let (before, limit) = (qnum("before"), qnum("limit"));
+                let step_json = |s: &store::StepRow| {
+                    let mut data = step_api_json(id, s);
+                    if ctx.can_retry(&u, id, s) {
+                        data["canRetry"] = serde_json::json!(true);
+                    }
+                    data
+                };
                 if before.is_some() || limit.is_some() {
                     return Ok(match room.conversations.iter().find(|c| c.id == id) {
                         Some(c) => {
@@ -3760,7 +4019,7 @@ async fn handle(
                                 .steps_in_range(ROOM_KEY, id, start, end)
                                 .unwrap_or_default()
                                 .iter()
-                                .map(|s| step_api_json(id, s))
+                                .map(step_json)
                                 .collect();
                             json_resp(
                                 StatusCode::OK,
@@ -3771,7 +4030,7 @@ async fn handle(
                                     // the log; all of them, so any window
                                     // can place its own.
                                     "summaries": ctx.store.all_summaries(ROOM_KEY, id).unwrap_or_default(),
-                                    "inFlight": ctx.inflight.borrow().get(id).cloned(),
+                                    "inFlight": ctx.inflight.borrow().get(id).cloned(), "serverTime": now_millis(),
                                     "compacting": ctx.compacting.borrow().contains(id),
                                 }),
                             )
@@ -3792,7 +4051,7 @@ async fn handle(
                             .all_steps(ROOM_KEY, id)
                             .unwrap_or_default()
                             .iter()
-                            .map(|s| step_api_json(id, s))
+                            .map(step_json)
                             .collect();
                         let summaries = ctx.store.all_summaries(ROOM_KEY, id).unwrap_or_default();
                         let contexts = ctx.store.all_contexts(ROOM_KEY, id).unwrap_or_default();
@@ -3802,7 +4061,7 @@ async fn handle(
                                 "id": c.id, "title": c.title, "createdAt": c.created_at as u64,
                                 "messages": messages, "summaries": summaries,
                                 "steps": steps, "contexts": contexts,
-                                "inFlight": ctx.inflight.borrow().get(id).cloned(),
+                                "inFlight": ctx.inflight.borrow().get(id).cloned(), "serverTime": now_millis(),
                                 "compacting": ctx.compacting.borrow().contains(id),
                             }),
                         )
@@ -3843,18 +4102,54 @@ async fn handle(
                 };
                 #[derive(Deserialize)]
                 struct SendBody {
+                    #[serde(default)]
+                    interactive: bool,
+                    retry: Option<tasks::Retry>,
                     content: Option<String>,
                     #[serde(rename = "clientId")]
                     client_id: Option<String>,
                     #[serde(default)]
                     attachments: Vec<Attachment>,
                 }
-                let body = serde_json::from_slice::<SendBody>(&body_bytes).ok();
-                let content = body.as_ref().and_then(|s| s.content.clone()).unwrap_or_default();
-                // Originating browser tab, so we don't echo its own
-                // message back to it over the live stream.
-                let client_id = body.as_ref().and_then(|s| s.client_id.clone()).unwrap_or_default();
-                let mut attachments = body.map(|s| s.attachments).unwrap_or_default();
+                let Ok(body) = serde_json::from_slice::<SendBody>(&body_bytes) else {
+                    return Ok(err_resp(StatusCode::BAD_REQUEST, "Invalid send request."));
+                };
+                if ctx.tasks.borrow().contains_key(id)
+                    || (body.interactive && ctx.inflight.borrow().contains_key(id))
+                {
+                    return Ok(err_resp(
+                        StatusCode::CONFLICT,
+                        "Another turn is active in this conversation.",
+                    ));
+                }
+                let interactive = body.interactive && wants_stream;
+                if body.interactive
+                    && (!wants_stream || u.user_id.is_empty() || u.user_id == "anonymous")
+                {
+                    return Ok(err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "Interactive tasks require a signed-in streaming session.",
+                    ));
+                }
+                let client_id = body.client_id.unwrap_or_default();
+                let mut attachments = body.attachments;
+                let mut content = body.content.unwrap_or_default();
+                let retry = if let Some(target) = body.retry {
+                    if !interactive || !attachments.is_empty() || !content.is_empty() {
+                        return Ok(err_resp(
+                            StatusCode::BAD_REQUEST,
+                            "Retry a single failed step.",
+                        ));
+                    }
+                    let Some(step) = ctx.retry_step(&u, id, target) else {
+                        return Ok(err_resp(StatusCode::CONFLICT, "This call cannot be retried."));
+                    };
+                    content =
+                        format!("Retry the failed {} call on {}.", step.tool_name, step.tool_label);
+                    Some(step)
+                } else {
+                    None
+                };
                 if content.trim().is_empty() && attachments.is_empty() {
                     return Ok(err_resp(StatusCode::BAD_REQUEST, "empty"));
                 }
@@ -3865,6 +4160,23 @@ async fn handle(
                 // Push user message (cache + store), attributed to the
                 // sender's display name, and fan it out to the other
                 // collaborators watching this conversation.
+                // Refuse before recording the message so a retry after wiring
+                // the model cannot duplicate the user's text or attachments.
+                if ctx.llm.borrow().is_none() {
+                    return Ok(err_resp(StatusCode::SERVICE_UNAVAILABLE, "llm not bound"));
+                }
+                let task = if interactive {
+                    let request_idx = ctx.room.borrow().conversations[idx].messages.len();
+                    let Ok(task) = ctx.begin_task(&u, id, request_idx, retry) else {
+                        return Ok(err_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Could not save the task.",
+                        ));
+                    };
+                    Some(task)
+                } else {
+                    None
+                };
                 let user_msg = Message {
                     role: "user".into(),
                     content: content.clone(),
@@ -3878,6 +4190,9 @@ async fn handle(
                     tool_results: Vec::new(),
                 };
                 let umi = ctx.push_message(idx, user_msg.clone());
+                if umi == 0 {
+                    ctx.maybe_title(idx, &content);
+                }
                 ctx.broadcast_message(id, &client_id, &user_msg, umi);
                 // Turn timing starts here: everything from context
                 // build (compaction included) through the model loop
@@ -3896,12 +4211,44 @@ async fn handle(
                     u.clone(),
                     idx,
                     id.to_string(),
-                    content,
                     wants_stream,
                     turn_start,
+                    task.clone(),
                 );
+                let ctx = ctx.clone();
+                let conv_id = id.to_string();
                 tokio::task::spawn_local(async move {
-                    let _ = resp_tx.send(turn.await);
+                    let response = if let Some(task) = task {
+                        let result = tokio::select! {
+                            biased;
+                            _ = task.stop.notified() => None,
+                            result = turn => Some(result),
+                        };
+                        match result {
+                            Some(resp) if resp.status().is_success() => resp,
+                            other => {
+                                let (status, text) = if other.is_some() {
+                                    (
+                                        "failed",
+                                        "The agent could not start. Check the model connection.",
+                                    )
+                                } else {
+                                    ("stopped", "Task stopped.")
+                                };
+                                let reply = Message::assistant(text, "", turn_start);
+                                let mi = ctx.push_message(idx, reply.clone());
+                                if ctx.compacting.borrow_mut().remove(&conv_id) {
+                                    ctx.broadcast(&conv_id, "", "compaction_failed", "{}");
+                                }
+                                ctx.finish_task(&conv_id, mi, status);
+                                ctx.broadcast_message(&conv_id, "", &reply, mi);
+                                json_resp(StatusCode::OK, &serde_json::json!({"reply":text}))
+                            }
+                        }
+                    } else {
+                        turn.await
+                    };
+                    let _ = resp_tx.send(response);
                 });
                 return Ok(resp_rx.await.unwrap_or_else(|_| {
                     err_resp(
@@ -3917,12 +4264,16 @@ async fn handle(
         if !u.has_write() {
             return Ok(err_resp(StatusCode::FORBIDDEN, "read-only access"));
         }
-        let new = room.fresh("new chat");
-        let id = new.id.clone();
-        if let Err(e) = ctx.store.insert_conversation(ROOM_KEY, &new) {
-            tracing::warn!("chat store: insert conversation failed: {e}");
-        }
-        room.conversations.insert(0, new);
+        let id = match room.create(&ctx.store, "new chat") {
+            Ok(id) => id,
+            Err(e) => {
+                tracing::warn!("chat store: create failed: {e}");
+                return Ok(err_resp(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "Could not create conversation",
+                ));
+            }
+        };
         return Ok(json_resp(StatusCode::OK, &serde_json::json!({ "id": id })));
     }
 
@@ -3939,15 +4290,12 @@ async fn run_send_turn(
     u: HeaderUser,
     idx: usize,
     id: String,
-    content: String,
     wants_stream: bool,
     turn_start: std::time::Instant,
+    task: Option<Rc<Task>>,
 ) -> Response<ChatBody> {
-    // Queue behind a turn already running in this conversation; the
-    // message is stored and shown already. Positions may have moved
-    // while waiting.
+    // The room only appends, so idx stays valid while queued or streaming.
     let slot = ctx.turn_slot(&id).await;
-    let idx = ctx.conv_index(&id).unwrap_or(idx);
     let Some(root_llm) = ctx.llm.borrow().clone() else {
         return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "llm not bound");
     };
@@ -3959,10 +4307,16 @@ async fn run_send_turn(
     // then build the (possibly summarized) message list the
     // model actually sees. The stored transcript is
     // untouched — this only chooses context.
-    let mut context_msgs = ctx.build_context(&llm, idx, &ctx.selected_model(&u.user_id)).await;
-    // Lead with the user's personality prompt, if any.
-    ctx.prepend_personality(&u.user_id, &mut context_msgs);
-    ctx.prepend_principal_profile(&mut context_msgs).await;
+    let context_msgs = if task.as_ref().is_some_and(|t| t.retry.is_some()) {
+        // Retrying uses the stored call and fresh approval. No model
+        // planning, history compaction or personal context is needed.
+        Vec::new()
+    } else {
+        let mut msgs = ctx.build_context(&llm, idx, &ctx.selected_model(&u.user_id)).await;
+        ctx.prepend_personality(&u.user_id, &mut msgs);
+        ctx.prepend_principal_profile(&mut msgs).await;
+        msgs
+    };
     // The user's chosen model (empty = upstream default);
     // the router picks the provider from it.
     let req_model = ctx.selected_model(&u.user_id);
@@ -3979,7 +4333,6 @@ async fn run_send_turn(
             u.user_id.clone(),
             idx,
             id.clone(),
-            content.clone(),
             llm,
             ctx.stash.clone(),
             extra_tools,
@@ -3989,6 +4342,7 @@ async fn run_send_turn(
             snapshot,
             turn_start,
             slot,
+            task,
         );
     }
     // Branch: if the user has offered any caps into this
@@ -4030,7 +4384,6 @@ async fn run_send_turn(
     };
     let reply_msg = Message::assistant(text.as_str(), model.as_str(), turn_start);
     let mi = ctx.push_message(idx, reply_msg.clone());
-    ctx.maybe_title(idx, &content);
     ctx.record_steps(idx, mi, &steps);
     ctx.record_context(idx, mi, &snapshot);
     ctx.note_model_used(&u.user_id, &req_model);
@@ -4096,37 +4449,14 @@ fn main() -> Result<()> {
             .and_then(|v| v.get("depth").and_then(|d| d.as_u64()))
             .unwrap_or(0) as u32;
 
-        let stash: Rc<RefCell<Vec<StashedCap>>> = Rc::new(RefCell::new(Vec::new()));
-        let ctx = AppCtx {
-            room: Rc::new(RefCell::new(RoomState::default())),
-            prefs: Rc::new(RefCell::new(HashMap::new())),
-            subscribers: Rc::new(RefCell::new(Vec::new())),
-            inflight: Rc::new(RefCell::new(HashMap::new())),
-            compacting: Rc::new(RefCell::new(HashSet::new())),
-            turn_slots: Rc::new(RefCell::new(HashMap::new())),
-            llm: Rc::new(RefCell::new(None)),
-            spawner: Rc::new(RefCell::new(None)),
-            delegate_cap: Rc::new(RefCell::new(None)),
-            requires_gen: Rc::new(Cell::new(0)),
-            self_cap: Rc::new(RefCell::new(None)),
-            principal: Rc::new(RefCell::new(None)),
-            notify_cap: Rc::new(RefCell::new(None)),
-            notified: Rc::new(Cell::new(false)),
-            depth,
-            tagged: Rc::new(RefCell::new(HashMap::new())),
-            stash: stash.clone(),
-            store,
-            compact_tokens,
-            keep_recent,
-            models: Rc::new(RefCell::new(None)),
-        };
+        let ctx = AppCtx::new(store, depth, compact_tokens, keep_recent);
 
         // SessionBootstrap server: requires bindings land in AppCtx on
         // each platform handshake, and the tool stash SYNCS from
         // Self.held() — the pull-primary path (docs/self-discovery.md
         // step 5); there is no accept_cap push channel anymore.
         let ctx_for_factory = ctx.clone();
-        let stash_for_factory = stash.clone();
+        let stash_for_factory = ctx.stash.clone();
         let factory: darude_runtime::sessions::SessionFactory =
             Rc::new(move |sctx: SessionContext| {
                 let ctx_for_factory = ctx_for_factory.clone();
@@ -4312,12 +4642,140 @@ fn main() -> Result<()> {
 mod tests {
     use super::*;
 
+    // A local provider releases the reply only after the test opens
+    // a second chat. This exercises the production stream and store.
+    struct DelayedReply(Rc<tokio::sync::Notify>);
+
+    impl llm_chat_v1::Server for DelayedReply {
+        fn agent_stream(
+            &mut self,
+            params: llm_chat_v1::AgentStreamParams,
+            mut results: llm_chat_v1::AgentStreamResults,
+        ) -> Promise<(), capnp::Error> {
+            let ready = self.0.clone();
+            let sink = pry!(pry!(params.get()).get_sink());
+            let events = pry!(pry!(params.get()).get_events());
+            let input = pry!(agent_core::read_agent_request(pry!(pry!(params.get()).get_req())));
+            Promise::from_future(async move {
+                let mut chunk = sink.append_request();
+                chunk.get().set_text("First");
+                chunk.send().promise.await?;
+                ready.notified().await;
+                let model = agent_core::FakeClient {
+                    script: vec![
+                        agent_core::ModelTurn {
+                            text: "First".into(),
+                            tool_calls: vec![agent_core::ToolCall {
+                                id: "a".into(),
+                                name: "self_notify_notifyMe".into(),
+                                args_json: r#"{"memo":"test","wake":"immediate"}"#.into(),
+                            }],
+                            ..Default::default()
+                        },
+                        agent_core::ModelTurn { text: "First reply".into(), ..Default::default() },
+                    ],
+                };
+                let out = agent_core::run_agent(&model, input, None, Some(events)).await;
+                agent_core::write_agent_response(results.get().init_resp(), out);
+                Ok(())
+            })
+        }
+    }
+
+    #[test]
+    fn opening_and_renaming_chats_during_stream_preserves_reply_and_context() {
+        run(async {
+            let ctx = AppCtx::new(Rc::new(Store::open(None).unwrap()), 0, 60_000, 6);
+            ctx.ensure_room_loaded();
+            ctx.ensure_prefs_loaded("user");
+            let ready = Rc::new(tokio::sync::Notify::new());
+            *ctx.llm.borrow_mut() = Some(capnp_rpc::new_client(DelayedReply(ready.clone())));
+            let user = HeaderUser {
+                user_id: "user".into(),
+                username: "guest".into(),
+                display_name: "Sam".into(),
+                permissions: vec!["edit".into()],
+                share_tag: None,
+            };
+            let idx = ctx.conv_index("c1").unwrap();
+            ctx.push_message(idx, Message::text("user", "Hello", "Sam", "user"));
+            let response = run_send_turn(
+                ctx.clone(),
+                user,
+                idx,
+                "c1".into(),
+                true,
+                std::time::Instant::now(),
+                None,
+            )
+            .await;
+            let mut stream = response.into_body();
+            let chunk = stream.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert_eq!(chunk, sse_chunk("First"));
+            {
+                let mut room = ctx.room.borrow_mut();
+                room.create(&ctx.store, "Second thread").unwrap();
+                room.rename(&ctx.store, "c1", "First thread").unwrap();
+            }
+            ready.notify_one();
+            let mut duration = 0;
+            for phase in ["started", "finished"] {
+                let frame = stream.frame().await.unwrap().unwrap().into_data().unwrap();
+                let payload = std::str::from_utf8(&frame)
+                    .unwrap()
+                    .strip_prefix("event: tool\ndata: ")
+                    .unwrap();
+                let data: serde_json::Value = serde_json::from_str(payload).unwrap();
+                assert_eq!(data["phase"], phase);
+                assert_eq!(data["toolIndex"], 1);
+                assert_eq!(data["toolLabel"], "self_notify");
+                assert_eq!(data["isError"], false, "{data}");
+                if phase == "finished" {
+                    duration = data["durationMs"].as_u64().unwrap();
+                    assert!(duration > 0);
+                }
+            }
+            let done = stream.frame().await.unwrap().unwrap().into_data().unwrap();
+            assert!(done.starts_with(b"event: done"));
+            let trace = ctx.store.all_steps(ROOM_KEY, "c1").unwrap();
+            assert_eq!(trace.len(), 3);
+            assert_eq!(trace[1].tool_label, "self_notify");
+            assert_eq!(trace[1].duration_ms as u64, duration);
+            assert!(ctx.inflight.borrow().is_empty());
+            let (saved, _) = ctx.store.load_user(ROOM_KEY).unwrap();
+            assert_eq!(saved[0].title, "Second thread");
+            assert!(saved[0].messages.is_empty());
+            assert_eq!(saved[1].title, "First thread");
+            assert_eq!(saved[1].messages[1].content, "First reply");
+            assert_eq!(ctx.store.all_contexts(ROOM_KEY, "c1").unwrap().len(), 1);
+            assert!(ctx.store.all_contexts(ROOM_KEY, "c2").unwrap().is_empty());
+        });
+    }
+
+    #[test]
+    fn provider_disconnect_preserves_completed_and_uncertain_operations() {
+        use serde_json::json;
+        let steps = interrupted_steps(vec![
+            json!({"t":"chunk","d":"Starting"}),
+            json!({"t":"tool","d":{"toolIndex":1,"phase":"started","callId":"a","toolName":"board_create","args":"{}"}}),
+            json!({"t":"tool","d":{"toolIndex":2,"phase":"started","callId":"b","toolName":"board_list","args":"{}"}}),
+            json!({"t":"tool","d":{"toolIndex":2,"phase":"finished","callId":"b","durationMs":375,"result":"[]"}}),
+        ]);
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[0].tool_name, "board_create");
+        assert!(steps[0].content.contains("outcomeUnknown"));
+        assert_eq!(steps[1].content, "[]");
+        assert_eq!(steps[1].duration_ms, 375);
+    }
+
     fn tool_step(message_idx: i64, blobs: Vec<Attachment>) -> store::StepRow {
         store::StepRow {
             message_idx,
             step_idx: 0,
             kind: "toolResult".into(),
             tool_name: "photoprism_getThumbnail".into(),
+            tool_label: "Photos".into(),
+            duration_ms: 815,
             tool_args: "{}".into(),
             content: String::new(),
             input_tokens: 0,
@@ -4706,6 +5164,8 @@ mod tests {
             step_idx: 1,
             kind: "toolResult".into(),
             tool_name: "photoprism_getThumbnail".into(),
+            tool_label: "Photos".into(),
+            duration_ms: 815,
             tool_args: "{}".into(),
             content: "{\"blob\":\"blob://1\"}".into(),
             input_tokens: 1,
@@ -4721,6 +5181,8 @@ mod tests {
         // The step's own trace fields still ride inline — only the
         // binary payload moved behind a URL.
         assert_eq!(v["toolName"], "photoprism_getThumbnail");
+        assert_eq!(v["toolLabel"], "Photos");
+        assert_eq!(v["durationMs"], 815);
         assert_eq!(v["content"], "{\"blob\":\"blob://1\"}");
     }
 

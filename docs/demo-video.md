@@ -86,7 +86,7 @@ Then just… use it, quick cuts, args-preview badges streaming:
 > `self_notify` tool mints a `schedule.v1` trigger; jump-cut to
 > Wednesday, the reminder fires back into the conversation.
 
-**The gesture** (5 seconds): flip to the audit tab. Every answer it
+**The gesture** (5 seconds): open **Activity**. Every answer it
 just gave is a row — tool, grain, timestamp, `@tars`. "It works for
 me, and it writes everything down."
 
@@ -112,7 +112,7 @@ recipes; "add candy to the list" gets a polite refusal — rights come
 from the grant), and its token budget is a hard ceiling in its own
 enforcer grain.
 
-**The gesture**: the capabilities tab, zoomed on the forest — CASE's
+**The gesture**: open **Access → Permissions** and expand CASE's grant. CASE's
 authority is a subtree of the kid's, the kid's a subtree of yours.
 "Only humans are roots of authority. That's structure, not policy."
 
@@ -229,7 +229,7 @@ Ordered by demo-criticality:
    (`run_fired_turn` in `basic-chat`). For filming, mint the trigger
    a minute out rather than days; still worth one live rehearsal
    with a key.
-5. **Sever-on-camera path** — confirm the capabilities tab labels the
+5. **Sever-on-camera path** — confirm **Access → Permissions** labels the
    agent's Photos grant recognizably (delegation `display_tag`
    helps), and that the agent surfaces the post-sever error as a
    polite sentence, not a stack trace.

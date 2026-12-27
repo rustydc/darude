@@ -78,6 +78,37 @@ pub fn require_subtree_manager(
     Ok(user)
 }
 
+/// Share the shell's receiver discovery with the bind handler. In addition
+/// to manifest slots, a running grain can register multi-value slots.
+pub fn agent_receiver(
+    state: &AppState,
+    instance_id: &str,
+    grain: &crate::manifest::GrainConfig,
+) -> (bool, Vec<serde_json::Value>) {
+    use crate::manifest::Requirement;
+    let mut tools = grain.embodied;
+    let mut slots = Vec::new();
+    for (logical, req) in &grain.requires {
+        if let Requirement::Interface { interface, rights, many, .. } = req {
+            tools |= interface == "self.v1";
+            if *many {
+                slots.push(serde_json::json!({
+                    "logical": logical, "interface": interface, "rights": rights,
+                }));
+            }
+        }
+    }
+    // As in offer::merge_slot_claims, the manifest wins a name collision.
+    for claim in state.broker.list_slot_claims(instance_id).unwrap_or_default() {
+        if claim.many && !grain.requires.contains_key(&claim.name) {
+            slots.push(serde_json::json!({
+                "logical": claim.name, "interface": claim.interface, "rights": claim.rights,
+            }));
+        }
+    }
+    (tools, slots)
+}
+
 pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Value> {
     let snap = state.snapshot.list();
     let allowed: Option<std::collections::HashSet<String>> = if user.is_admin {
@@ -147,30 +178,9 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
                     g.exports().into_iter().map(|i| (i, serde_json::json!(roles))).collect()
                 })
                 .unwrap_or_default();
-            // Open `many:` requires slots, so the powerbox UI can offer
-            // "bind into <slot>" alongside (or instead of) the opaque
-            // tool channel when the source interface matches.
-            let slots: Vec<serde_json::Value> = mani
+            let (accepts_tools, slots) = mani
                 .as_ref()
-                .map(|m| {
-                    m.grain
-                        .requires
-                        .iter()
-                        .filter_map(|(logical, req)| match req {
-                            crate::manifest::Requirement::Interface {
-                                interface,
-                                rights,
-                                many: true,
-                                ..
-                            } => Some(serde_json::json!({
-                                "logical": logical,
-                                "interface": interface,
-                                "rights": rights,
-                            })),
-                            _ => None,
-                        })
-                        .collect()
-                })
+                .map(|m| agent_receiver(state, &e.instance_id, &m.grain))
                 .unwrap_or_default();
             // The grain's declared roles (grain-level `rights:`) — the ONE
             // vocabulary the share dialog offers, minus `owner` (conferred
@@ -194,6 +204,9 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
                     "{}://{}.{}/", state.public_scheme, h, state.public_host
                 )),
                 "provides": provides,
+                "primary_interface": mani.as_ref().and_then(|m| m.grain.api.as_deref()),
+                "embodied": mani.as_ref().is_some_and(|m| m.grain.embodied),
+                "accepts_tools": accepts_tools,
                 "provides_rights": provides_rights,
                 "permissions": permissions,
                 "slots": slots,

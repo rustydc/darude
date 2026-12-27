@@ -75,14 +75,12 @@ pub async fn post_stream(
     // complete `\n`-terminated lines. Every Responses stream event also
     // carries its type inside the JSON payload, so `event:` lines can
     // be skipped.
-    let mut buf = String::new();
+    let mut buf = Vec::new();
     let mut stream = res.bytes_stream();
     while let Some(chunk) = stream.next().await {
         let bytes = chunk.map_err(|e| anyhow!("openai stream: {e}"))?;
-        buf.push_str(&String::from_utf8_lossy(&bytes));
-        while let Some(nl) = buf.find('\n') {
-            let line = buf[..nl].trim().to_string();
-            buf.drain(..=nl);
+        buf.extend_from_slice(&bytes);
+        while let Some(line) = agent_core::next_sse_line(&mut buf)? {
             let Some(data) = line.strip_prefix("data:") else {
                 continue;
             };
@@ -158,6 +156,12 @@ fn finished_response(j: Value) -> Result<Value> {
                 .pointer("/incomplete_details/reason")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown");
+            if j["output"]
+                .as_array()
+                .is_some_and(|items| items.iter().any(|item| item["type"] == "function_call"))
+            {
+                return Err(anyhow!("openai response incomplete ({reason}). Tool calls in this response were not run."));
+            }
             // Incomplete (e.g. max_output_tokens hit) still carries the
             // partial output; log and hand it back rather than erroring.
             tracing::warn!("openai response incomplete: {reason}");
@@ -171,6 +175,17 @@ fn finished_response(j: Value) -> Result<Value> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn incomplete_responses_never_dispatch_partial_calls() {
+        assert!(
+            finished_response(json!({"status":"incomplete","output":[{"type":"message"}]})).is_ok()
+        );
+        assert!(finished_response(
+            json!({"status":"incomplete","output":[{"type":"function_call","arguments":"{}"}]})
+        )
+        .is_err());
+    }
 
     #[test]
     fn stream_error_detail_reads_both_shapes() {

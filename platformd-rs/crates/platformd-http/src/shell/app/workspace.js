@@ -1,0 +1,468 @@
+// Home, grain management and the launchable app library.
+import { html, useState, useLayoutEffect, useRef } from "@app/preact.js";
+import { useApp } from "@app/ctx.js";
+import { short, send, post } from "@app/api.js";
+import { AppIcon, AsyncButton, LogPanel, Icon, Search, Empty, useModal } from "@app/ui.js";
+
+function roleOf(inst, me) {
+  if (inst.owner_id === me.id) return "owner";
+  if (inst.owner_id == null) return me.is_admin ? "platform" : "shared";
+  return "shared";
+}
+
+// Navigate-to-download: the endpoint answers with Content-Disposition:
+// attachment, so the browser saves the stream without leaving the page.
+function downloadFile(url) {
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = "";
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+}
+
+// Pick a package .tgz and POST it as the raw request body to the
+// app-upload endpoint (admin; self-contained image packages only —
+// the server rejects anything else). Resolves when the round-trip
+// finishes so AsyncButton's busy state tracks the actual upload.
+function uploadPackage() {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".tgz,.gz,.tar,application/gzip";
+    input.addEventListener("cancel", () => resolve());
+    input.onchange = async () => {
+      const f = input.files && input.files[0];
+      if (!f) return resolve();
+      try {
+        const r = await fetch("/api/apps/upload", { method: "POST", body: f });
+        if (!r.ok) {
+          let msg = `HTTP ${r.status}`;
+          try {
+            msg = (await r.json()).error || msg;
+          } catch {}
+          alert(`upload failed: ${msg}`);
+        }
+      } catch (e) {
+        alert(`upload failed: ${e}`);
+      }
+      resolve();
+    };
+    input.click();
+  });
+}
+
+// Pick a .grain.tgz and POST it as the raw request body (same
+// no-multipart convention as the app-upload endpoint). Resolves when
+// the restore round-trip finishes (or the picker is cancelled) so
+// AsyncButton's busy state tracks the actual work.
+function restoreGrain(inst) {
+  return new Promise((resolve) => {
+    const input = document.createElement("input");
+    input.type = "file";
+    input.accept = ".tgz,.gz,.tar,application/gzip";
+    input.addEventListener("cancel", () => resolve());
+    input.onchange = async () => {
+      const f = input.files && input.files[0];
+      if (!f) return resolve();
+      if (
+        !confirm(
+          `Replace ALL data in "${inst.name}" with this backup?\n\n` +
+            "The grain is stopped for the swap and restarted after. " +
+            "Its previous state is kept server-side as a one-slot undo " +
+            "(state.pre-restore) until the next restore.",
+        )
+      )
+        return resolve();
+      try {
+        const r = await fetch(`/api/instances/${inst.id}/restore`, {
+          method: "POST",
+          body: f,
+        });
+        if (!r.ok) {
+          let msg = `HTTP ${r.status}`;
+          try {
+            msg = (await r.json()).error || msg;
+          } catch {}
+          alert(`restore failed: ${msg}`);
+        }
+      } catch (e) {
+        alert(`restore failed: ${e}`);
+      }
+      resolve();
+    };
+    input.click();
+  });
+}
+
+
+// Personal labels and order come from the shelf. Use live instance rows
+// for status, routes and management, including new arrivals before a shelf event.
+export function visibleGrains(grains, shelf, hiddenOnly = false) {
+  const byId = new Map(grains.map(i => [i.id, i]));
+  const visible = [];
+  for (const entry of shelf) {
+    if (entry.kind !== "grain") continue;
+    const grain = byId.get(entry.refId);
+    if (!grain) continue;
+    byId.delete(entry.refId);
+    if (!!entry.hidden === hiddenOnly) visible.push({
+      ...grain, name: entry.label || grain.name, originalName: grain.name, entryId: entry.entryId,
+    });
+  }
+  return hiddenOnly ? visible : [...visible, ...byId.values()];
+}
+
+// Each app has a stable contour pattern, independent of grain name or
+// position. The lines are decorative and never encode status.
+function Contours({ seed }) {
+  let n = 0;
+  for (const ch of seed) n = (n * 31 + ch.charCodeAt(0)) >>> 0;
+  const h = n % 27;
+  return html`<svg class="contours" viewBox="0 0 170 92" aria-hidden="true"
+    fill="none" stroke="currentColor" stroke-width="1" style=${{ color: `var(--ink${n % 5})` }}>
+    ${Array.from({ length: 14 }, (_, i) => html`
+      <path d=${`M${4 + i * 3} 98 C57 ${35 + h + i * 4} 114 ${97 - h + i} 176 ${5 + i * 5}`} />`)}
+  </svg>`;
+}
+
+function Grain({ grain }) {
+  const { me, openGrain, inspect, apps, grains } = useApp();
+  const pkg = apps.find(a => a.app_id === grain.app_id);
+  const parent = grains.find(i => i.id === grain.parent_id);
+  const label = parent?.name || pkg?.name || grain.app_id;
+  const shared = grain.owner_id !== me.id;
+  return html`<article class="grain">
+    <${Contours} seed=${grain.app_id || grain.id} />
+    <a class="grain-open" href=${"/shell/grain/" + encodeURIComponent(grain.id)}
+      title=${grain.name + " · " + short(grain.id)}
+      onClick=${e => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+        e.preventDefault();
+        openGrain(grain);
+      }}>
+      <${AppIcon} instanceId=${grain.id} size=${40} />
+      <span class="grain-info">
+        <strong>${grain.name}</strong>
+        <span class="metadata">
+          <span class="state"><span class=${"dot " + grain.status}></span>${grain.status}</span>
+          ${shared && html`<span>${roleOf(grain, me) === "platform" ? "Platform" : "Shared"}</span>`}
+          ${label && label !== grain.name && html`<span>${label}</span>`}
+        </span>
+      </span>
+    </a>
+    <button class="icon-btn grain-more" aria-label=${"Manage " + grain.name} title="Grain details"
+      onClick=${() => inspect(grain.id)}><${Icon} name="more" /></button>
+  </article>`;
+}
+
+function GrainList({ rows, layout }) {
+  return html`<div class=${"grains " + layout}>
+    ${rows.map(g => html`<${Grain} key=${g.id} grain=${g} />`)}
+  </div>`;
+}
+
+export function Home() {
+  const { me, goTab, visible, grains, shelf, pending, inboxError, launching, homeView } = useApp();
+  const view = homeView.current;
+  const [filter, setFilter] = useState(view.filter);
+  const [arranging, setArranging] = useState(false);
+  const section = useRef(null);
+  useLayoutEffect(() => {
+    const pane = section.current.closest("#tabviews");
+    pane.scrollTop = view.scroll;
+    const remember = () => { view.scroll = pane.scrollTop; };
+    pane.addEventListener("scroll", remember);
+    return () => pane.removeEventListener("scroll", remember);
+  }, []);
+  const [layout, setLayout] = useState(() => {
+    try { return localStorage.getItem("darude.layout") === "list" ? "list" : "grid"; }
+    catch { return "grid"; }
+  });
+  const hidden = grains.length - visible.length;
+  const rows = filter === "Hidden" ? visibleGrains(grains, shelf, true)
+    : visible.filter(g => filter === "All" || (filter === "Mine" ? g.owner_id === me.id : g.owner_id !== me.id));
+  const primary = rows.filter(g => g.route_url);
+  const helpers = rows.filter(g => !g.route_url);
+  const movable = primary.filter(g => g.entryId);
+  function chooseFilter(next) {
+    view.filter = next;
+    setFilter(next);
+  }
+
+  return html`<section ref=${section}>
+    <div class="heading"><h1>My grains</h1>
+      ${grains.length > 0 && html`<button class="primary" onClick=${() => goTab("library")}><${Icon} name="plus" />New grain</button>`}
+    </div>
+    ${(pending > 0 || inboxError) && html`<button class="notice" onClick=${() => goTab("access")}>
+      <${Icon} name=${inboxError ? "warning" : "inbox"} size=${20} />
+      <span>${inboxError ? "Couldn’t check all access requests. Open Access to retry."
+        : `${pending} access request${pending === 1 ? "" : "s"} waiting for review`}</span>
+      <${Icon} name="right" />
+    </button>`}
+    ${launching.map(p => html`<p role="status" key=${p.key}>Starting ${p.name}…</p>`)}
+    ${!grains.length ? html`<${Welcome} />` : html`
+      <div class="toolbar">
+        <div class="filters" role="group" aria-label="Filter grains">
+          ${["All", "Mine", "Shared", ...(hidden || filter === "Hidden" ? ["Hidden"] : [])].map(f =>
+            html`<button aria-pressed=${f === filter} onClick=${() => chooseFilter(f)}>${f}</button>`)}
+        </div>
+        <div class="display-options">
+        ${filter === "All" && movable.length > 1 && html`<button class="arrange-btn"
+          title="Arrange grains" aria-label="Arrange grains" onClick=${() => setArranging(true)}>
+          <${Icon} name="arrange" size=${16} /><span>Arrange</span>
+        </button>`}
+        <div class="view-toggle" role="group" aria-label="Layout">
+          ${["grid", "list"].map(v => html`<button class="icon-btn" title=${v + " view"}
+            aria-label=${v + " view"} aria-pressed=${layout === v} onClick=${() => {
+              setLayout(v);
+              try { localStorage.setItem("darude.layout", v); } catch { /* optional */ }
+            }}><${Icon} name=${v === "grid" ? "apps" : "list"} size=${16} /></button>`)}
+        </div>
+        </div>
+      </div>
+      ${arranging && html`<${Arrange} grains=${movable} close=${() => setArranging(false)} />`}
+      ${!rows.length && html`<${Empty} icon="stack" title=${filter === "Shared" ? "No grains shared with you" : "No grains in this view"}>
+        ${hidden > 0 && filter !== "Hidden" && html`<button onClick=${() => chooseFilter("Hidden")}>View hidden grains</button>`}
+      <//>`}
+      ${primary.length > 0 && html`<${GrainList} rows=${primary} layout=${layout} />`}
+      ${helpers.length > 0 && html`<details class="helpers" open=${!primary.length || view.helpers}
+        onToggle=${e => { if (primary.length) view.helpers = e.currentTarget.open; }}>
+        <summary>Background services <span>${helpers.length}</span><${Icon} name="down" size=${16} /></summary>
+        <${GrainList} rows=${helpers} layout="list" />
+      </details>`}
+    `}
+  </section>`;
+}
+
+// Reorder only the visible, routed grains. Keep hidden entries, helpers and
+// app factories in their existing slots, even if the shelf is interleaved.
+function Arrange({ grains, close }) {
+  const { shelf, refresh, notify } = useApp();
+  const dialog = useModal();
+  const list = useRef(null);
+  const [original] = useState(grains);
+  const [order, setOrder] = useState(original);
+  const [drag, setDrag] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const [announcement, announce] = useState("");
+  const stale = original.length !== grains.length || original.some((g, i) => g.entryId !== grains[i].entryId);
+  const changed = order.some((g, i) => g !== original[i]);
+  function move(grain, to, control) {
+    const from = order.indexOf(grain);
+    if (from === to || to < 0 || to >= order.length || busy) return;
+    const next = order.slice();
+    next.splice(from, 1);
+    next.splice(to, 0, grain);
+    setOrder(next);
+    announce(`${grain.name}, position ${to + 1} of ${order.length}`);
+    if (control) requestAnimationFrame(() => {
+      control.focus({ preventScroll: true });
+      control.closest("li")?.scrollIntoView({ block: "nearest" });
+    });
+  }
+  function dragTo(e) {
+    if (!drag || e.pointerId !== drag.pointer) return;
+    const el = list.current;
+    const rect = el.getBoundingClientRect();
+    if (e.clientY < rect.top + 24) el.scrollTop -= 12;
+    if (e.clientY > rect.bottom - 24) el.scrollTop += 12;
+    const y = e.clientY - rect.top + el.scrollTop;
+    move(drag.grain, Math.max(0, Math.min(order.length - 1, Math.floor(y / el.firstElementChild.offsetHeight))));
+  }
+  async function save() {
+    if (stale || busy || !changed) return;
+    setBusy(true);
+    setError("");
+    const ids = new Set(order.map(g => g.entryId));
+    let slot = 0;
+    const entryIds = shelf.map(e => ids.has(e.entryId) ? order[slot++].entryId : e.entryId);
+    try {
+      const r = await post("/api/shelf/reorder", { entryIds });
+      if (!r.ok) return setError(r.data.error || "Couldn’t save the order. Try again.");
+      await refresh();
+      close();
+      notify("Grain order saved.");
+    } catch {
+      setError("Couldn’t reach Darude. Check your connection and try again.");
+    } finally { setBusy(false); }
+  }
+  return html`<dialog class="arrange-dialog" aria-label="Arrange grains" ref=${dialog}
+    onCancel=${e => busy && e.preventDefault()} onClose=${close}>
+    <div class="body">
+      <h3>Arrange grains</h3>
+      <p class="status">Drag the handles or use the arrows to change the order on your home screen.</p>
+      <ol ref=${list} onPointerMove=${dragTo} onLostPointerCapture=${() => setDrag(null)}>
+        ${order.map((g, i) => html`<li key=${g.id} class=${drag?.grain === g ? "moving" : ""}>
+          <span class="grip" aria-hidden="true" onPointerDown=${e => {
+            if (!e.isPrimary || e.button !== 0 || busy) return;
+            list.current.setPointerCapture(e.pointerId);
+            setDrag({ grain: g, pointer: e.pointerId });
+          }}><${Icon} name="grip" /></span>
+          <${AppIcon} instanceId=${g.id} size=${26} />
+          <span class="grain-name" title=${g.name}>${g.name}</span>
+          ${[-1, 1].map(delta => html`<button class="icon-btn" disabled=${busy}
+            aria-label=${"Move " + g.name + (delta < 0 ? " up" : " down")}
+            aria-disabled=${i + delta < 0 || i + delta >= order.length}
+            onClick=${e => move(g, i + delta, e.currentTarget)}>
+            <${Icon} name=${delta < 0 ? "up" : "moveDown"} size=${16} />
+          </button>`)}
+        </li>`)}
+      </ol>
+      <span class="sr-only" role="status">${announcement}</span>
+      ${!busy && (stale || error) && html`<p role="alert" class="err">
+        ${stale ? "Your grains changed. Close and reopen Arrange to see the new list." : error}
+      </p>`}
+      <div class="row">
+        <button disabled=${busy} onClick=${close}>Cancel</button>
+        <button class="primary" disabled=${!changed || busy || stale} onClick=${save}>
+          ${busy ? "Saving…" : "Save order"}</button>
+      </div>
+    </div>
+  </dialog>`;
+}
+
+function Welcome() {
+  const { me, goTab, shelf } = useApp();
+  const canLaunch = shelf.some(e => e.kind === "factory" && !e.hidden);
+  return html`<div class="welcome">
+    <svg viewBox="0 0 500 240" preserveAspectRatio="xMaxYMax slice" aria-hidden="true">
+      <circle cx="364" cy="100" r="44" fill="#ffcb79"/>
+      <path d="M15 240Q130 195 210 154T360 136T500 96V240Z" fill="#9bbfff"/>
+      <path d="M0 240Q90 165 190 178T384 145T500 126V240Z" fill="#648ff7"/>
+      <path d="M90 240Q210 177 330 185T500 140V240Z" fill="#3c65ce"/>
+      <path d="M190 240Q280 227 362 200T500 186V240Z" fill="#203fa0"/>
+    </svg>
+    <div><h2>${canLaunch ? "Start your first grain" : "Your workspace is ready"}</h2>
+      <p>${canLaunch ? "A grain is your own copy of an app. Pick one to get started, then share it with people or agents."
+        : me.is_admin ? "Upload an app package to the library to create your first grain."
+        : "Ask someone to share a grain with you or give you access to an app."}</p>
+      <button class="primary" onClick=${() => goTab("library")}>Explore app library <${Icon} name="right" size=${16} /></button>
+    </div>
+  </div>`;
+}
+
+export function GrainDetails({ grain, close }) {
+  const app = useApp();
+  const { me, openShare, openGrain, namedShelves, shelf, editName, notify } = app;
+  const dialog = useModal();
+  const [logs, setLogs] = useState(false);
+  const [error, setError] = useState("");
+  const manage = me.is_admin || grain.owner_id === me.id;
+  const entry = shelf.find(e => e.entryId === "g:" + grain.id);
+  const addable = namedShelves.filter(s => ["owner", "edit"].includes(s.role)
+    && !(s.items || []).some(it => it.instanceId === grain.id));
+  const path = "/api/instances/" + grain.id;
+  const label = entry?.label || grain.name;
+  const patch = changes => send("PATCH", "/api/shelf/" + encodeURIComponent(entry.entryId), changes);
+  function personalize() {
+    editName({
+      title: "Edit personal label", label: "Personal label", initial: label, reset: label !== grain.name,
+      hint: `This changes the label on your shelf. The grain’s name stays “${grain.name}”.`,
+      save: value => patch({ label: value === grain.name ? "" : value }),
+    });
+  }
+  async function toggleHidden() {
+    setError("");
+    try {
+      const r = await patch({ hidden: !entry.hidden });
+      if (!r.ok) return setError(r.data.error || "Couldn’t update your shelf.");
+      await app.refresh();
+      close();
+      notify(entry.hidden ? `Restored “${label}” to home.` : `Hid “${label}” from home.`, async () => {
+        const result = await patch({ hidden: !!entry.hidden });
+        if (!result.ok) throw new Error();
+        await app.refresh();
+      });
+    } catch { setError("Couldn’t reach Darude. Check your connection and try again."); }
+  }
+  return html`<dialog class="wide grain-details" ref=${dialog} onClose=${close} aria-label="Grain details">
+    <div class="body">
+      <div class="heading">
+        <${AppIcon} instanceId=${grain.id} size=${38} />
+        <div class="detail-name">
+          <div class="label-row"><h3>${label}</h3>
+            ${entry && html`<button class="icon-btn" title="Edit personal label" aria-label="Edit personal label"
+              onClick=${personalize}><${Icon} name="edit" size=${15} /></button>`}
+          </div>
+          ${label !== grain.name && html`<small>Original name · ${grain.name}</small>`}
+          <span class="metadata"><span class="state"><span class=${"dot " + grain.status}></span>${grain.status}</span>
+            <span>${roleOf(grain, me)}</span><code title=${grain.id}>${short(grain.id)}</code></span>
+        </div>
+        <button class="icon-btn" autofocus onClick=${close} aria-label="Close"><${Icon} name="close" /></button>
+      </div>
+      <div class="row-actions">
+        <button class="primary" onClick=${() => { close(); openGrain(grain); }}>${grain.route_url ? "Open" : "View service"}</button>
+        ${manage && grain.route_url && html`<button onClick=${() => { close(); openShare(grain.id, grain.name); }}>Share & access</button>`}
+        ${manage && grain.embodied && html`<button onClick=${() => app.editProfile(grain.id)}>Instructions & notes</button>`}
+        ${manage && html`<button onClick=${() => app.promptRename(grain)}>Rename</button>`}
+        ${entry && html`<${AsyncButton} onClick=${toggleHidden} busy="Saving…">${entry.hidden ? "Show on home" : "Hide from home"}<//>`}
+      </div>
+      ${error && html`<p class="err" role="alert">${error}</p>`}
+      ${addable.length > 0 && html`<h2>Add to shelf</h2><div class="row-actions">
+        ${addable.map(s => html`<button key=${s.id} onClick=${() => app.addToShelf(s, grain)}>${s.name}</button>`)}
+      </div>`}
+      ${manage && html`<h2>Service</h2>
+        <div class="row-actions">
+          <button aria-expanded=${logs} onClick=${() => setLogs(!logs)}>${logs ? "Hide logs" : "View logs"}</button>
+          <${AsyncButton} onClick=${() => app.grainActionFor(grain, "/restart")}>Restart<//>
+          <${AsyncButton} onClick=${() => app.grainActionFor(grain, "/stop")}>Stop<//>
+        </div>
+        ${logs && html`<${LogPanel} id=${grain.id} />`}
+        <h2>Data & package</h2>
+        <p class="status">A backup briefly pauses the grain. Restoring replaces its current data.</p>
+        <div class="row-actions">
+          <button onClick=${() => downloadFile(path + "/backup")}>Back up data</button>
+          <${AsyncButton} busy="Restoring…" onClick=${async () => { await restoreGrain(grain); await app.refresh(); }}>Restore backup<//>
+          <button onClick=${() => downloadFile(path + "/package")}>Download app</button>
+        </div>
+        <div class="danger-zone"><button class="danger" onClick=${() => app.deleteGrainFor(grain)}>Delete grain</button></div>
+      `}
+    </div>
+  </dialog>`;
+}
+
+export function Library() {
+  const { apps, shelf, me, launch, refresh, launching } = useApp();
+  const [text, setText] = useState("");
+  const query = text.trim().toLowerCase();
+  const packages = new Map(apps.map(a => [a.id, a]));
+  // /api/apps is the installed inventory. Only the factories projected
+  // into this user's shelf authorize launch.
+  const rows = shelf.filter(e => e.kind === "factory" && !e.hidden && packages.has(e.refId))
+    .map(e => ({ ...packages.get(e.refId), label: e.label }))
+    .filter(a => [a.label, a.name, a.app_id, ...(a.provides || [])].join(" ").toLowerCase().includes(query));
+  return html`<section>
+    <div class="heading"><h1>App library</h1>
+      ${me.is_admin && html`<${AsyncButton} busy="Uploading…" onClick=${async () => { await uploadPackage(); await refresh(); }}>
+        <${Icon} name="upload" size=${16} />Upload app<//>`}
+    </div>
+    <p class="intro">Launch an app to create a new grain with its own data and permissions.</p>
+    <div class="toolbar"><${Search} label="Search available apps" value=${text} onChange=${setText} /></div>
+    ${!rows.length && html`<${Empty} icon="apps" title=${query ? "No matching apps" : "No apps available"}>
+      ${query ? html`<button onClick=${() => setText("")}>Clear search</button>`
+        : me.is_admin ? "Upload a .app.tgz package to get started." : "Ask an administrator for access to an app."}
+    <//>`}
+    <div class="catalog">${rows.map(a => html`<article class="package" key=${a.id}>
+      <div class="package-title">
+        <${AppIcon} packageId=${a.id} size=${40} />
+        <div><strong>${a.label || a.name}</strong>
+          <div class="status">${a.app_id}${a.version ? " · " + a.version : ""}</div></div>
+        <${AsyncButton} class="launch" busy="Starting…" disabled=${launching.some(p => p.id === a.id)}
+          onClick=${() => launch(a.id)}>Launch<//>
+      </div>
+      <details><summary>Package details <${Icon} name="down" size=${14} /></summary>
+        <dl>
+          <dt>Package</dt><dd><code>${a.id}</code></dd>
+          <dt>Provides</dt><dd>${(a.provides || []).join(", ") || "None"}</dd>
+          <dt>Requires</dt>
+          <dd>${Object.entries(a.requires || {}).map(([key, req]) =>
+            html`<div>${key} · ${req.interface || (req.egress ? "Network enabled" : "Network disabled")}</div>`)}
+            ${!Object.keys(a.requires || {}).length && "None"}</dd>
+        </dl>
+        ${me.is_admin && html`<button onClick=${() => downloadFile(`/api/apps/${a.id}/download`)}>Download app</button>`}
+      </details>
+    </article>`)}</div>
+  </section>`;
+}

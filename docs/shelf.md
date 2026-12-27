@@ -82,10 +82,10 @@ apps unless the parent explicitly delegates a tool that can.
 
 ## The shell is just another client
 
-The sidebar renders from `GET /api/shelf` — the same projection
+**My grains**, **App library** and the grain tree use `GET /api/shelf` — the same projection
 `shelf.v1 list()` serves, one function underneath. Entry order, label
 overrides, hidden flags, and the launchable app list all come from the
-shelf; the instances view only supplies live status per row. Mutations
+shelf. The instances feed supplies live status and routes. Mutations
 (`PATCH /api/shelf/:entryId`, `POST /api/shelf/reorder`) poke the SSE
 bus (`shelf` event), so every open tab converges.
 
