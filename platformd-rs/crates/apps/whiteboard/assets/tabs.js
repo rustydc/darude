@@ -78,6 +78,7 @@ function viewBoard(view) {
 }
 function directory(view) {
   tabList = view.tabs;
+  lastDrawing = view.agent || null;
   for (const id of tabMemory.keys()) if (!tabList.some((t) => t.id === id)) tabMemory.delete(id);
 }
 function enterTab(view, initial = false) {
@@ -158,6 +159,7 @@ async function changeDirectory(op) {
     const view = await read();
     const same = view.tab === activeTab;
     accept(view);
+    if (op.action === "undoagent") break;
     const target = tabList.find((t) => t.id === op.tab);
     // A stroke in another tab shouldn't interrupt a structural action.
     // Never retry deletion after someone has changed the targeted board.
@@ -186,8 +188,12 @@ async function changeTab(tab, action, extra = {}) {
       const op = { tab, action, ...extra };
       view = offline ? localAction(op) : await changeDirectory(op);
       if (!view) return;
+      if (action === "undoagent" && source !== tab && source !== view.tab) {
+        view = await read(null, source);
+      }
     }
     enterTab(view);
+    return true;
   } catch {
     notice(offline ? "Couldn't save tabs on this device" : "Couldn't open that tab. Try again.");
   } finally {

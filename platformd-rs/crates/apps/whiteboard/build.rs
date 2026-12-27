@@ -5,6 +5,8 @@ fn main() {
         .join("whiteboard.schema.bin");
     capnpc::CompilerCommand::new()
         .file(schema)
+        .import_path("../../../schemas")
+        .crate_provides("darude_wire", [0x88958d009b0f5516u64])
         .raw_code_generator_request_path(&bytes)
         .run()
         .expect("compile whiteboard schema");

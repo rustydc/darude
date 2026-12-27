@@ -1886,18 +1886,21 @@ dependencies = [
 
 [[package]]
 name = "darude-whiteboard"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "anyhow",
+ "base64",
  "capnp",
  "capnp-rpc",
  "capnpc",
  "darude-runtime",
  "darude-schema-docs",
+ "darude-wire",
  "futures",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "image",
  "serde",
  "serde_json",
  "tokio",

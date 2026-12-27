@@ -102,14 +102,66 @@ The grain can hold 100 tabs and up to 24 MiB in total, with up to 6,000 objects
 per tab. Older single-board files open as the first tab. The first accepted
 edit writes the new format. The editable JSON export remains a single board.
 
-Other grains can request `whiteboard.v1`. The interface exposes `snapshot`
-(title, revision, object layout, text, font, connected object IDs, route and
-sketch styles), `addNote` (edit access), and `watch` (a coalesced revision signal
-for a durable Trigger). A snapshot includes the tab directory and omits image
-data and pen samples. Pass `tabId` to `snapshot` or `addNote` to target a tab
-by stable ID. Both methods default to the first tab. Revisions and change
-notifications cover all tabs.
-See [the schema](whiteboard-v1.capnp) for details.
+## Drawing with an agent
+
+Grant the agent access to this Whiteboard grain. With **view** access it can
+read the tab directory and inspect a board. Give it **edit** access to draw.
+Review tool calls in chat as usual. Try asking it to
+
+> Draw our sign-in flow on a new tab called Authentication. Connect the
+> browser, identity provider and API with labeled arrows. Check the result
+> and fix any overlapping labels.
+
+With live cursors enabled, a teal Agent pointer previews the drawing on the
+current canvas. New tabs and offscreen drawings appear in a small preview.
+Select **Open** to visit a new tab. Preview frames are temporary and can be
+skipped for large drawings. They never change saved content.
+
+**Undo drawing** restores the tab before the most recent agent action. If
+the agent created a tab, undo removes it, provided another tab remains.
+Editors share this one undo record. It expires when the target tab changes,
+another agent action succeeds or the grain restarts. The drawing itself is
+saved normally.
+
+### Whiteboard API
+
+Other grains can request [`whiteboard.v1`](whiteboard-v1.capnp).
+
+- `snapshot` returns the tab directory, revision, title, object layout, text,
+  styles and bindings. It omits image data and pen samples.
+- `render` returns a PNG overview and its world bounds for visual inspection
+  without an open browser. Fonts, stickers and strokes are approximate.
+  Use the snapshot for exact labels and IDs.
+- `compose` applies up to 128 operations as a single edit. Use `tabId` for an
+  existing tab or `newTab` for a new tab. Pass the latest snapshot revision.
+  If anyone edits the grain before the drawing is saved, read it again and
+  reconsider the layout. Invalid batches leave the board untouched.
+- `addNote` adds one sticky note with edit access.
+- `watch` notifies a durable Trigger when the grain changes. Revisions and
+  change notifications cover all tabs. An empty tab ID selects the first tab
+  unless creating a new one.
+
+For example, given a snapshot at revision 12, this `compose` call creates a
+new tab with two editable nodes and a bound arrow. Unused fields are omitted
+for readability.
+
+```json
+{
+  "revision": 12, "tabId": "", "newTab": "Login",
+  "operations": [
+    {"op": "create", "id": "web", "kind": "rect", "x": 0, "y": 0, "text": "Browser"},
+    {"op": "create", "id": "api", "kind": "ellipse", "x": 400, "y": 0, "text": "API"},
+    {"op": "create", "id": "request", "kind": "arrow", "fromId": "web", "toId": "api", "text": "Sign in"}
+  ]
+}
+```
+
+Use `move`, `resize` or `label` with an object ID to revise an existing drawing.
+Use `align` or `distribute` with an array of IDs to arrange nodes together.
+Bound arrows follow the nodes. Ink, marker and calligraphy strokes accept
+absolute points with optional pressure between 0 and 1.
+
+## Collaborator cursors
 
 **Live cursors** uses a separate same-origin WebSocket at `/api/cursors`.
 Editors share their Darude display names and pointer positions. Viewers can

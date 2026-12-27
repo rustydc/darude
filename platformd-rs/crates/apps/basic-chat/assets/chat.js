@@ -437,6 +437,8 @@ function resultSummary(text, files, isError) {
   if (isError || data?.ok === false || (error != null && error !== false && error !== "")) return ["err", "Failed"];
   const count = (n, word) => n + " " + word + (n === 1 ? "" : word === "match" ? "es" : "s");
   if (data?.truncated === true) return ["ok", "Partial result"];
+  if (typeof data?.tabId === "string" && Array.isArray(data.changedIds))
+    return ["ok", count(data.changedIds.length, "object") + " changed"];
   if (files?.length) return ["ok", count(files.length, "file")];
   if (Number.isSafeInteger(data?.matches) && data.matches >= 0) return ["ok", count(data.matches, "match")];
   if (Array.isArray(data)) return ["ok", count(data.length, "result")];

@@ -122,6 +122,16 @@ function reviewTask(task) {
     element("p", "resource-name", review.label || task.title),
     element("p", "hint", task.summary),
     element("code", "method", review.name));
+  // Keep the full operation list below, including every point and label.
+  if (review.name.endsWith("_compose")) {
+    let args;
+    try { args = JSON.parse(review.args); } catch { /* raw input below */ }
+    if (Array.isArray(args?.operations) && typeof args.newTab === "string" && typeof args.tabId === "string") {
+      const n = args.operations.length;
+      const target = args.newTab ? "new tab “" + args.newTab + "”" : args.tabId ? "tab " + args.tabId : "first tab";
+      body.append(element("p", "hint", n + (n === 1 ? " operation on " : " operations on ") + target));
+    }
+  }
   // Show the precise submitted values, never interpreted as HTML.
   body.append(element("span", "tag", "Input"), element("pre", "", review.args || "{}"));
   const more = review.count > 1 ? " " + (review.count - 1) + " more waiting." : "";

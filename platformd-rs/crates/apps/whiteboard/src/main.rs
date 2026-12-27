@@ -10,8 +10,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::{cell::RefCell, convert::Infallible, path::PathBuf, rc::Rc};
 
+mod agent;
 mod api;
 mod cursors;
+mod picture;
 #[allow(unused_parens, dead_code, clippy::all)]
 pub mod whiteboard_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/whiteboard_v1_capnp.rs"));
@@ -22,7 +24,7 @@ const START: &str = include_str!("../assets/camp.json");
 type Shared = Rc<RefCell<Document>>;
 type Body = Full<Bytes>;
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 enum Kind {
     Ink,
@@ -220,7 +222,7 @@ impl Book {
 
     // Return just the requested canvas and a lightweight directory. Long polls
     // for changes elsewhere need only the directory and the new revision.
-    fn view(&self, index: usize, after: Option<u64>) -> Vec<u8> {
+    fn view(&self, index: usize, after: Option<u64>, agent: Option<&agent::Undo>) -> Vec<u8> {
         let tab = &self.tabs[index];
         #[derive(Serialize)]
         struct Summary<'a> {
@@ -245,6 +247,7 @@ impl Book {
             tab: &'a str,
             title: &'a str,
             tabs: Vec<Summary<'a>>,
+            agent: Option<&'a agent::Undo>,
             #[serde(skip_serializing_if = "Option::is_none")]
             items: Option<&'a [Item]>,
         }
@@ -253,8 +256,8 @@ impl Book {
         } else {
             Some(tab.items.as_slice())
         };
-        serde_json::to_vec(&View { rev: self.rev, tab: &tab.id, title: &tab.title, tabs, items })
-            .unwrap()
+        let view = View { rev: self.rev, tab: &tab.id, title: &tab.title, tabs, items, agent };
+        serde_json::to_vec(&view).unwrap()
     }
 }
 
@@ -263,6 +266,7 @@ impl Book {
 enum Action {
     Create,
     Duplicate,
+    UndoAgent,
     Delete,
     Move,
 }
@@ -273,6 +277,8 @@ struct Edit {
     #[serde(default)]
     tab: String,
     action: Option<Action>,
+    #[serde(rename = "undoRevision")]
+    undo_revision: Option<u64>,
     index: Option<usize>,
     title: Option<String>,
     #[serde(default)]
@@ -286,6 +292,8 @@ struct Document {
     book: Book,
     path: PathBuf,
     changed: tokio::sync::watch::Sender<u64>,
+    agent: Option<agent::Undo>,
+    previews: agent::Previews,
 }
 impl Document {
     fn open(dir: PathBuf) -> Result<Shared> {
@@ -297,7 +305,8 @@ impl Document {
             Err(e) => return Err(e.into()),
         };
         let (changed, _) = tokio::sync::watch::channel(book.rev);
-        Ok(Rc::new(RefCell::new(Self { book, path, changed })))
+        let previews = tokio::sync::watch::Sender::new(None);
+        Ok(Rc::new(RefCell::new(Self { book, path, changed, agent: None, previews })))
     }
 
     // Validate and commit one revision before publishing it to either transport.
@@ -339,6 +348,26 @@ impl Document {
                     Tab { id: uuid::Uuid::new_v4().to_string(), title, items, updated: next.rev },
                 );
                 i + 1
+            }
+            Some(Action::UndoAgent) => {
+                let action = self.agent.as_ref().ok_or(StatusCode::CONFLICT)?;
+                if action.tab != edit.tab
+                    || action.revision != tabs[i].updated
+                    || edit.undo_revision != Some(action.revision)
+                {
+                    return Err(StatusCode::CONFLICT);
+                }
+                if let Some(previous) = &action.previous {
+                    tabs[i] = previous.clone();
+                    tabs[i].updated = next.rev;
+                    i
+                } else {
+                    if tabs.len() == 1 {
+                        return Err(bad);
+                    }
+                    tabs.remove(i);
+                    i.min(tabs.len() - 1)
+                }
             }
             Some(Action::Delete) => {
                 if tabs.len() <= 1 || edit.title.is_some() {
@@ -386,7 +415,12 @@ impl Document {
                 i
             }
         };
-        let bytes = serde_json::to_vec(&next).map_err(|_| bad)?;
+        self.publish(next)?;
+        Ok(selected)
+    }
+
+    fn publish(&mut self, next: Book) -> Result<(), StatusCode> {
+        let bytes = serde_json::to_vec(&next).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
         if bytes.len() > MAX {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
         }
@@ -399,9 +433,14 @@ impl Document {
             std::fs::rename(tmp, &self.path)
         };
         save().map_err(|_| StatusCode::INSUFFICIENT_STORAGE)?;
+        if let Some(a) = &self.agent {
+            if !next.tabs.iter().any(|t| t.id == a.tab && t.updated == a.revision) {
+                self.agent = None;
+            }
+        }
         self.book = next;
         self.changed.send_replace(self.book.rev);
-        Ok(selected)
+        Ok(())
     }
 }
 
@@ -428,6 +467,7 @@ async fn handle(req: Request<Incoming>, doc: Shared, room: cursors::Room) -> Res
             "/board.js" => ("text/javascript", include_bytes!("../assets/board.js")),
             "/cursors.js" => ("text/javascript", include_bytes!("../assets/cursors.js")),
             "/draw.js" => ("text/javascript", include_bytes!("../assets/draw.js")),
+            "/agent.js" => ("text/javascript", include_bytes!("../assets/agent.js")),
             "/diagram.js" => ("text/javascript", include_bytes!("../assets/diagram.js")),
             "/interactions.js" => ("text/javascript", include_bytes!("../assets/interactions.js")),
             "/art.js" => ("text/javascript", include_bytes!("../assets/art.js")),
@@ -468,7 +508,8 @@ async fn handle(req: Request<Incoming>, doc: Shared, room: cursors::Room) -> Res
     if path == "/api/cursors" {
         let doc = doc.borrow();
         let Some(index) = doc.book.index(requested) else { return error(StatusCode::NOT_FOUND) };
-        return cursors::upgrade(req, room, can_edit, doc.book.tabs[index].id.clone());
+        let tab = doc.book.tabs[index].id.clone();
+        return cursors::upgrade(req, room, can_edit, tab, doc.previews.subscribe());
     }
     if path != "/api/board" {
         return error(StatusCode::NOT_FOUND);
@@ -491,7 +532,7 @@ async fn handle(req: Request<Incoming>, doc: Shared, room: cursors::Room) -> Res
             let mut res = response(
                 StatusCode::OK,
                 "application/json",
-                doc.book.view(index.unwrap_or(0), since),
+                doc.book.view(index.unwrap_or(0), since, doc.agent.as_ref()),
             );
             res.headers_mut().insert("x-edit", if can_edit { "1" } else { "0" }.parse().unwrap());
             res
@@ -516,7 +557,8 @@ async fn handle(req: Request<Incoming>, doc: Shared, room: cursors::Room) -> Res
             let mut doc = doc.borrow_mut();
             match doc.commit(edit) {
                 Ok(index) if structural => {
-                    response(StatusCode::OK, "application/json", doc.book.view(index, None))
+                    let bytes = doc.book.view(index, None, doc.agent.as_ref());
+                    response(StatusCode::OK, "application/json", bytes)
                 }
                 Ok(_) => response(
                     StatusCode::OK,

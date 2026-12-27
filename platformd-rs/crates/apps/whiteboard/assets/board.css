@@ -804,7 +804,7 @@ kbd {
    They never intercept input or become part of an exported canvas. */
 #nib,
 #peers,
-.peer {
+:is(.peer, .agent-pointer) {
   position: absolute;
   left: 0;
   top: 0;
@@ -848,10 +848,10 @@ kbd {
   transform: rotate(-35deg);
   border-radius: 1px;
 }
-.peer {
+:is(.peer, .agent-pointer) {
   transition: transform 55ms linear;
 }
-.peer svg {
+:is(.peer, .agent-pointer) svg {
   position: absolute;
   left: -3px;
   top: -3px;
@@ -861,7 +861,7 @@ kbd {
   stroke-width: 1.65;
   filter: drop-shadow(0 1px 2px #24243d29);
 }
-.peer span {
+:is(.peer, .agent-pointer) span {
   position: absolute;
   left: 14px;
   top: 17px;
@@ -877,12 +877,12 @@ kbd {
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.peer.left span {
+:is(.peer, .agent-pointer).left span {
   left: auto;
   right: 5px;
   border-radius: 9px 3px 9px 9px;
 }
-.peer.above span {
+:is(.peer, .agent-pointer).above span {
   top: auto;
   bottom: 4px;
   border-radius: 9px;
@@ -931,7 +931,7 @@ kbd {
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .peer {
+  :is(.peer, .agent-pointer) {
     transition: none;
   }
 }
@@ -1147,5 +1147,89 @@ body.pending {
   }
   #people .avatar + .avatar ~ .mobile-count {
     display: none;
+  }
+}
+
+/* Agent drafts share the drawing surface. New tabs preview in the corner. */
+#agentPointer {
+  color: #087969;
+  transition: none;
+}
+#agentPointer span {
+  background: #087969;
+}
+#agentAction {
+  position: absolute;
+  right: var(--right);
+  top: calc(var(--top) + 62px);
+  max-width: calc(100% - var(--left) - var(--right));
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
+  overflow: hidden;
+  padding: 4px 6px;
+  border-color: #c9e5de;
+}
+.agent-row {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  min-width: 0;
+}
+.agent-row > svg {
+  color: #087969;
+  flex: none;
+  width: 19px;
+  height: 19px;
+  margin-left: 5px;
+}
+#agentStatus {
+  min-width: 0;
+  max-width: 180px;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  font-weight: 600;
+  margin-right: 4px;
+}
+#agentAction.drawing {
+  pointer-events: none;
+  min-height: 44px;
+  justify-content: center;
+}
+#agentAction button {
+  min-height: 34px;
+  padding: 0 9px;
+  font-size: 12px;
+}
+#agentDismiss {
+  width: 32px;
+}
+#agentOpen, #agentUndo {
+  background: #e7f6f1;
+  color: #056754;
+}
+#agentProgress {
+  background: #11947f;
+  height: 3px;
+  border-radius: 2px;
+  transform-origin: left;
+}
+#agentMini {
+  width: min(280px, 65vw);
+  max-height: 26vh;
+  object-fit: contain;
+  background: #fafaf8;
+  border-radius: 11px;
+}
+@media (max-width: 1080px) {
+  body:has(#context:not([hidden]), #toolLock:not([hidden])) #agentAction {
+    top: calc(var(--top) + 115px);
+  }
+}
+@media (pointer: coarse) {
+  #agentAction button {
+    min-height: 40px;
   }
 }
