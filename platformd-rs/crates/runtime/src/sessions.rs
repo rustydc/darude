@@ -373,7 +373,10 @@ pub struct GrainProfile {
 /// grain_needs_rpc); running without it is a packaging error (the v1
 /// session ABI is retired), reported as such instead of a silent
 /// no-serve.
+///
+/// Also makes a grain running as its sandbox's PID 1 exit on SIGTERM.
 pub async fn serve_grain(factory: SessionFactory, profile: GrainProfile) -> Result<()> {
+    crate::shutdown::exit_on_sigterm_as_pid1();
     let platform_sock = std::env::var("DARUDE_PLATFORM_SOCKET").map_err(|_| {
         anyhow!(
             "serve_grain: DARUDE_PLATFORM_SOCKET not set — the platform binds it \

@@ -212,6 +212,38 @@ echo "$BODY" | grep -q "$MARKER" \
   || { echo "FAIL: ingress didn't reach busybox (got: $BODY)"; tail -40 "$LOG"; exit 1; }
 echo "PASS: live HTTP ingress — http.sock → bridge → busybox httpd (host-kernel crun)"
 
+# Graceful stop of a native grain. Launched directly by crun it is PID 1 of
+# its pid namespace, where an unhandled SIGTERM is dropped — the runtime's
+# handler must exit it, not the sweep's SIGKILL after the grace period.
+if [ -f platformd-rs/crates/apps/llm-fake/img.tar ]; then
+  FAKE=$(launch_app "$COOKIES" "$PORT" llm-fake)
+  fake_status() {
+    curl -s -b "$COOKIES" "http://localhost:$PORT/api/instances" \
+      | python3 -c "import sys,json;print([i['status'] for i in json.load(sys.stdin) if i['id']=='$FAKE'][0])"
+  }
+  wait_fake() { # <status> <seconds>
+    for _ in $(seq 1 "$2"); do
+      [ "$(fake_status)" = "$1" ] && return 0
+      sleep 1
+    done
+    return 1
+  }
+  wait_fake ready 60 || { echo "FAIL: llm-fake never reached ready"; tail -40 "$LOG"; exit 1; }
+  python3 - "$DATA_DIR/instances/$FAKE/run/oci-bundle/config.json" <<'PY' || { echo "FAIL: llm-fake is not PID 1"; exit 1; }
+import json, sys
+assert json.load(open(sys.argv[1]))["process"]["args"] == ["/llm-fake"]
+PY
+  curl -sf -b "$COOKIES" -X POST "http://localhost:$PORT/api/instances/$FAKE/stop" >/dev/null
+  # Long enough for the SIGKILL escalation, so a regression is seen as one.
+  wait_fake stopped 40 || { echo "FAIL: llm-fake did not stop"; tail -40 "$LOG"; exit 1; }
+  if loggrep 'SIGTERM ignored'; then
+    echo "FAIL: native grain ignored SIGTERM and was killed"; exit 1
+  fi
+  echo "PASS: native grain (PID 1) exits on SIGTERM"
+else
+  echo "SKIP: graceful-stop check (run scripts/pack-first-party.sh)"
+fi
+
 kill -TERM $PLATFORMD_PID 2>/dev/null || true
 wait $PLATFORMD_PID 2>/dev/null || true
 echo
