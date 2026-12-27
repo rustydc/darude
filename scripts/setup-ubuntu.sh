@@ -123,7 +123,6 @@ need_sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y \
   redis-server \
   openjdk-8-jre-headless \
   openjdk-21-jdk-headless \
-  libvips42 \
   python3 \
   python3-pip \
   python3-venv

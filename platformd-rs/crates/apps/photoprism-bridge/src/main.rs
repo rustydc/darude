@@ -180,7 +180,8 @@ struct WirePhoto {
     uid: String,
     #[serde(default, rename = "Title")]
     title: String,
-    #[serde(default, rename = "Description")]
+    // Upstream renamed Description to Caption.
+    #[serde(default, rename = "Caption")]
     description: String,
     #[serde(default, rename = "TakenAt")]
     taken_at: String,
@@ -198,10 +199,20 @@ struct WirePhoto {
     hash: String,
     #[serde(default, rename = "FileName")]
     file_name: String,
-    #[serde(default, rename = "Files")]
+    #[serde(default, rename = "Files", deserialize_with = "null_as_default")]
     files: Vec<WireFile>,
-    #[serde(default, rename = "Labels")]
+    #[serde(default, rename = "Labels", deserialize_with = "null_as_default")]
     labels: Vec<WirePhotoLabel>,
+}
+
+/// Go marshals a nil slice as `null` (unmerged search results carry
+/// `"Files":null`), which `default` alone doesn't cover.
+fn null_as_default<'de, D, T>(d: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default,
+{
+    Ok(Option::deserialize(d)?.unwrap_or_default())
 }
 
 #[derive(Deserialize, Default)]
@@ -474,12 +485,16 @@ impl photoprism_v1::Server for PhotoprismBridge {
         }
         let inner = self.inner.clone();
         Promise::from_future(async move {
+            // The *Src fields mark the text as user-entered; without them
+            // PhotoPrism treats it as generated and replaces it.
             let mut body = serde_json::Map::new();
             if mask.iter().any(|s| s == "title") {
                 body.insert("Title".into(), title.into());
+                body.insert("TitleSrc".into(), "manual".into());
             }
             if mask.iter().any(|s| s == "description") {
-                body.insert("Description".into(), description.into());
+                body.insert("Caption".into(), description.into());
+                body.insert("CaptionSrc".into(), "manual".into());
             }
             if mask.iter().any(|s| s == "favorite") {
                 body.insert("Favorite".into(), favorite.into());
@@ -889,7 +904,8 @@ mod tests {
                 "/api/v1/photos",
                 r#"[{"UID":"pqbcd1","Title":"Beach","TakenAt":"2024-06-01T12:00:00Z",
                     "Type":"image","Width":4000,"Height":3000,"Hash":"abc123",
-                    "FileName":"2024/06/IMG_1.jpg","Favorite":true}]"#,
+                    "FileName":"2024/06/IMG_1.jpg","Favorite":true,
+                    "Caption":"Low tide","Files":null}]"#,
             )]);
             let client = bridge_against(&mock.addr, &tmpdir("search"), false);
             let mut req = client.search_photos_request();
@@ -904,6 +920,7 @@ mod tests {
             let p = photos.get(0);
             assert_eq!(p.get_uid().unwrap().to_str().unwrap(), "pqbcd1");
             assert_eq!(p.get_title().unwrap().to_str().unwrap(), "Beach");
+            assert_eq!(p.get_description().unwrap().to_str().unwrap(), "Low tide");
             assert_eq!(p.get_hash().unwrap().to_str().unwrap(), "abc123");
             assert!(p.get_favorite());
             assert_eq!(p.get_width(), 4000);

@@ -10,12 +10,15 @@ bundled CPU libtensorflow, so the whole app fits in one grain.
 ## Setup
 
 ```sh
-apps/photoprism/fetch.sh   # downloads upstream's prebuilt package (~400 MB)
+apps/photoprism/fetch.sh   # pulls upstream's pinned image (~1 GB)
                            # and packs img.tar
 ```
 
-The package comes from `https://dl.photoprism.app/pkg/linux/<arch>.tar.gz`
-(amd64/arm64; glibc >= 2.35). Nothing is built and nothing is patched.
+PhotoPrism comes from the official `photoprism/photoprism` Docker Hub image,
+pinned by release tag and digest in `fetch.sh` (amd64/arm64). Upstream's
+`dl.photoprism.app` tarball is not used because it is only ever "latest", so a
+checksum on it breaks with every release. Nothing is built and nothing is
+patched. To upgrade, change `PINNED_VERSION` and `PINNED_DIGEST` together.
 
 ## Packaging
 
@@ -24,17 +27,13 @@ The package comes from `https://dl.photoprism.app/pkg/linux/<arch>.tar.gz`
 grain binds **no host `/usr`** and runs under gVisor with nothing
 host-specific. What goes in the image:
 
-- `bin/photoprism` **plus its full `ldd` closure** at the paths the loader
-  looks for. That closure is what carries `libvips` (`libvips42`, installed by
-  `scripts/setup-ubuntu.sh`) and its transitive deps — photoprism won't start
-  without it, and it used to arrive through the sandbox's read-only `/usr`
-  bind. The build host still needs libvips installed; the difference is that
-  the bytes are now copied in at pack time instead of borrowed at runtime.
-- the bundled `lib/` (libtensorflow) and `assets/` from upstream's tarball
+- `bin/photoprism` and `bin/ffmpeg`, the bundled `lib/` (libtensorflow,
+  onnxruntime) and `assets/`
+- `syslib/` + the ELF interpreter: the shared-lib closure of both binaries
+  (glibc, `libvips`, codecs), **from the pinned image rather than the build
+  host**, whose glibc may be older than the one PhotoPrism was built against
 - `photoprism-bridge` (the `photoprism.v1` capnp sidecar) when it's been built
 - a static busybox `/bin/sh` for `start.sh`
-- `ffmpeg` + its closure, **when the build host has it** — video transcoding is
-  the one optional feature worth carrying
 
 **Known gap:** `exiftool`, `darktable` and `rawtherapee` are **not** bundled.
 The old command grain probed them on the host `/usr`; an image would have to
