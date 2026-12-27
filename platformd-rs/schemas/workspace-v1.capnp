@@ -406,6 +406,10 @@ interface WorkspaceV1 {
     # toolchain the portable route is a prebuilt tarball unpacked under
     # $HOME with ~/.local/bin on PATH — that also survives hibernation,
     # whereas anything written outside $HOME does not.
+    #
+    # `darude-publish DIR` submits an app built here to this Darude
+    # server, new or as an update; an admin then decides. Run it with
+    # --help for what DIR holds. (Not every provider has it.)
     argv @0 :List(Text);
     # Working directory. Empty → the grain's HOME; a nonexistent cwd
     # fails the launch.

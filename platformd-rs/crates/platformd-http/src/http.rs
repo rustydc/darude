@@ -3026,32 +3026,19 @@ async fn route_install_app(
     resp
 }
 
-/// POST /api/apps/upload — install a self-contained image package uploaded as
-/// a tar(.gz) of its app dir (the `darude.app.yaml` + the `runtime.archive`
-/// OCI image + any state templates, at the tar root). Admin-only. The body is
-/// streamed to disk (so a multi-GB dev image doesn't buffer in memory),
-/// extracted into the platform's data dir, and installed from there — no
-/// control-plane registry egress, and the image digest is still verified
-/// against the manifest pin at launch.
-async fn route_upload_app(
-    State(state): State<AppState>,
-    headers: HeaderMap,
+/// Stream an uploaded package tar to disk and extract it into a directory of
+/// its own under the platform's package store, which nothing writes again.
+async fn receive_package(
+    state: &AppState,
     req: axum::extract::Request,
-) -> Response {
+) -> Result<std::path::PathBuf, Response> {
     use futures::StreamExt;
     use tokio::io::AsyncWriteExt;
-
-    let Some(user) = session_user(&state, &headers) else {
-        return err(StatusCode::UNAUTHORIZED, "not logged in");
-    };
-    if !user.is_admin {
-        return err(StatusCode::FORBIDDEN, "admin only");
-    }
 
     let id = uuid::Uuid::new_v4().to_string();
     let uploads = state.data_dir.join("uploads");
     if let Err(e) = tokio::fs::create_dir_all(&uploads).await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir uploads: {e}"));
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir uploads: {e}")));
     }
     let tar_path = uploads.join(format!("{id}.tar"));
 
@@ -3059,7 +3046,9 @@ async fn route_upload_app(
     {
         let mut file = match tokio::fs::File::create(&tar_path).await {
             Ok(f) => f,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("create temp: {e}")),
+            Err(e) => {
+                return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("create temp: {e}")))
+            }
         };
         let mut stream = req.into_body().into_data_stream();
         while let Some(chunk) = stream.next().await {
@@ -3067,18 +3056,18 @@ async fn route_upload_app(
                 Ok(b) => {
                     if let Err(e) = file.write_all(&b).await {
                         let _ = tokio::fs::remove_file(&tar_path).await;
-                        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("write: {e}"));
+                        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("write: {e}")));
                     }
                 }
                 Err(e) => {
                     let _ = tokio::fs::remove_file(&tar_path).await;
-                    return err(StatusCode::BAD_REQUEST, format!("read body: {e}"));
+                    return Err(err(StatusCode::BAD_REQUEST, format!("read body: {e}")));
                 }
             }
         }
         if let Err(e) = file.flush().await {
             let _ = tokio::fs::remove_file(&tar_path).await;
-            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("flush: {e}"));
+            return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("flush: {e}")));
         }
     }
 
@@ -3088,7 +3077,7 @@ async fn route_upload_app(
     let dest = state.data_dir.join("packages").join(&id);
     if let Err(e) = tokio::fs::create_dir_all(&dest).await {
         let _ = tokio::fs::remove_file(&tar_path).await;
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir dest: {e}"));
+        return Err(err(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir dest: {e}")));
     }
     let status = tokio::process::Command::new("tar")
         .arg("--no-same-owner")
@@ -3103,17 +3092,400 @@ async fn route_upload_app(
         Ok(s) if s.success() => {}
         _ => {
             let _ = tokio::fs::remove_dir_all(&dest).await;
-            return err(
+            return Err(err(
                 StatusCode::BAD_REQUEST,
                 "tar extract failed (upload a .tar/.tgz of the app dir)",
-            );
+            ));
         }
     }
     if !dest.join("darude.app.yaml").exists() {
         let _ = tokio::fs::remove_dir_all(&dest).await;
-        return err(StatusCode::BAD_REQUEST, "package has no darude.app.yaml at the tar root");
+        return Err(err(StatusCode::BAD_REQUEST, "package has no darude.app.yaml at the tar root"));
     }
+    Ok(dest)
+}
 
+/// POST /api/apps/:package_id/releases — publish a new version of an
+/// uploaded app (the same tar body as /api/apps/upload). Admin-only, and the
+/// app is named by the URL: a package that merely claims an app's id can
+/// only ever install as an app of its own. Changes no running grain; their
+/// owners are offered the update.
+async fn route_publish_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(package_id): axum::extract::Path<String>,
+    req: axum::extract::Request,
+) -> Response {
+    use darude_platformd_lib::releases;
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    match releases::current(&state.db, &package_id) {
+        Ok(Some(_)) => {}
+        Ok(None) => return err(StatusCode::NOT_FOUND, "no such app"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    }
+    if releases::updates_itself(&state.db, &package_id).unwrap_or(true) {
+        return err(StatusCode::CONFLICT, "this app ships with Darude and updates with it");
+    }
+    let dest = match receive_package(&state, req).await {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
+    match publish_release(&state, &package_id, &dest, &user.id) {
+        Ok((release, new)) => json(
+            StatusCode::OK,
+            serde_json::json!({
+                "ok": true, "new": new, "releaseId": release.id,
+                "version": release.version, "digest": release.digest,
+            }),
+        ),
+        Err(e) => {
+            let _ = tokio::fs::remove_dir_all(&dest).await;
+            err(StatusCode::BAD_REQUEST, format!("{e:#}"))
+        }
+    }
+}
+
+/// Make the package in `dest` the current release of an uploaded app. On
+/// success `dest` is the release's to keep, unless it held a release the app
+/// already had.
+fn publish_release(
+    state: &AppState,
+    package_id: &str,
+    dest: &std::path::Path,
+    user_id: &str,
+) -> anyhow::Result<(darude_platformd_lib::releases::Release, bool)> {
+    use darude_platformd_lib::releases;
+    let current =
+        releases::current(&state.db, package_id)?.ok_or_else(|| anyhow::anyhow!("no such app"))?;
+    if releases::updates_itself(&state.db, package_id)? {
+        anyhow::bail!("this app ships with Darude and updates with it");
+    }
+    let c = releases::read_candidate(dest)?;
+    let app = current.manifest()?.id;
+    if c.manifest.id != app {
+        anyhow::bail!("that package is `{}`, but this app is `{app}`", c.manifest.id);
+    }
+    if c.image_digest.is_none() {
+        anyhow::bail!("the package does not contain its app image");
+    }
+    let (release, new) = releases::record(&state.db, package_id, dest, &c, Some(user_id))?;
+    if !new {
+        let _ = std::fs::remove_dir_all(dest);
+    }
+    state.events.send(darude_platformd_lib::events::BusEvent::Apps);
+    state.events.send(darude_platformd_lib::events::BusEvent::Instances);
+    Ok((release, new))
+}
+
+/// GET /api/publish/requests — packages grains have submitted, for an admin
+/// to publish or deny. Empty for anyone else: it isn't theirs to decide.
+async fn route_api_publish_requests(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    use darude_platformd_lib::submissions;
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return json(StatusCode::OK, serde_json::json!({ "requests": [] }));
+    }
+    match submissions::pending(&state.db) {
+        Ok(rows) => {
+            let views: Vec<_> = rows.iter().map(|s| submission_view(&state, s)).collect();
+            json(StatusCode::OK, serde_json::json!({ "requests": views }))
+        }
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    }
+}
+
+fn submission_view(
+    state: &AppState,
+    s: &darude_platformd_lib::submissions::Submission,
+) -> serde_json::Value {
+    use darude_platformd_lib::{releases, submissions};
+    let (from, grains): (Option<String>, i64) = state.db.with(|c| {
+        let name = "SELECT name FROM app_instances WHERE id = ?1";
+        let count =
+            "SELECT COUNT(*) FROM app_instances WHERE package_id = ?1 AND deleted_at IS NULL";
+        (
+            c.query_row(name, [&s.instance_id], |r| r.get(0)).ok(),
+            c.query_row(count, [&s.package_id], |r| r.get(0)).unwrap_or(0),
+        )
+    });
+    let mut view = serde_json::json!({
+        "id": s.id, "instanceId": s.instance_id, "instanceName": from,
+        "appId": s.app_id, "appName": s.app_id, "packageId": s.package_id,
+        "note": s.note, "createdAt": s.created_at, "grains": grains,
+        "access": [],
+    });
+    // The files can only have changed by going missing; still show the card,
+    // so it can be denied.
+    let detail = (|| -> anyhow::Result<()> {
+        let c = releases::read_candidate(&submissions::dir(&state.data_dir, &s.id))?;
+        let access = match &s.package_id {
+            Some(p) => {
+                let current = releases::current(&state.db, p)?
+                    .ok_or_else(|| anyhow::anyhow!("the app it updates is gone"))?;
+                let was = current.manifest()?;
+                view["currentName"] = was.name.into();
+                view["currentVersion"] = current.version.into();
+                releases::added_access(&was.grain, &c.manifest.grain)
+            }
+            None => releases::all_access(&c.manifest.grain),
+        };
+        view["appName"] = c.manifest.name.into();
+        view["version"] = c.manifest.version.into();
+        view["digest"] = c.digest.into();
+        view["access"] = serde_json::json!(access);
+        Ok(())
+    })();
+    if let Err(e) = detail {
+        view["problem"] = format!("{e:#}").into();
+    }
+    view
+}
+
+/// POST /api/publish/requests/:id/approve — publish it: a release of the app
+/// it updates, or a new app with a first grain for the admin, exactly as if
+/// they had uploaded the package themselves. Admin-only.
+async fn route_api_publish_approve(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    use darude_platformd_lib::submissions;
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    let s = match submissions::claim(&state.db, &id) {
+        Ok(s) => s,
+        Err(e) => return err(StatusCode::CONFLICT, format!("{e:#}")),
+    };
+    let from = submissions::dir(&state.data_dir, &s.id);
+    let packages = state.data_dir.join("packages");
+    let dest = packages.join(&s.id);
+    let moved = match tokio::fs::create_dir_all(&packages).await {
+        Ok(()) => tokio::fs::rename(&from, &dest).await,
+        Err(e) => Err(e),
+    };
+    let resp = match moved {
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("take the package: {e}")),
+        Ok(()) => match &s.package_id {
+            Some(package_id) => match publish_release(&state, package_id, &dest, &user.id) {
+                Ok((r, _)) => json(
+                    StatusCode::OK,
+                    serde_json::json!({ "ok": true, "packageId": package_id, "version": r.version }),
+                ),
+                Err(e) => err(StatusCode::BAD_REQUEST, format!("{e:#}")),
+            },
+            None => install_and_launch(&state, &dest, user.id.clone(), true, true).await,
+        },
+    };
+    let ok = resp.status().is_success();
+    // An install that got as far as recording the app keeps its files; the
+    // submission is spent either way then.
+    let taken = ok || {
+        let path = format!("file://{}", dest.display());
+        state.db.with(|c| {
+            c.query_row(
+                "SELECT EXISTS (SELECT 1 FROM app_packages WHERE source_url = ?1)",
+                [path],
+                |r| r.get(0),
+            )
+            .unwrap_or(false)
+        })
+    };
+    let settled = if taken {
+        submissions::resolve(&state.db, &s.id, "published", &user.id)
+    } else {
+        let _ = tokio::fs::rename(&dest, &from).await;
+        submissions::release(&state.db, &s.id)
+    };
+    if let Err(e) = settled {
+        tracing::warn!(id = %s.id, "record a publish decision: {e:#}");
+    }
+    if ok {
+        tracing::info!(id = %s.id, app = %s.app_id, by = %user.handle, "submission published");
+    }
+    state.events.send(darude_platformd_lib::events::BusEvent::Powerbox);
+    state.events.send(darude_platformd_lib::events::BusEvent::Apps);
+    resp
+}
+
+/// POST /api/publish/requests/:id/deny — turn it down and drop its files.
+async fn route_api_publish_deny(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(id): axum::extract::Path<String>,
+) -> Response {
+    use darude_platformd_lib::submissions;
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    let denied = submissions::claim(&state.db, &id)
+        .and_then(|s| submissions::resolve(&state.db, &s.id, "denied", &user.id));
+    if let Err(e) = denied {
+        return err(StatusCode::CONFLICT, format!("{e:#}"));
+    }
+    let _ = tokio::fs::remove_dir_all(submissions::dir(&state.data_dir, &id)).await;
+    state.events.send(darude_platformd_lib::events::BusEvent::Powerbox);
+    json(StatusCode::OK, serde_json::json!({ "ok": true }))
+}
+
+/// GET /api/instances/:id/release — the version a grain runs, the update it
+/// is offered and what that would newly allow, and whether the last one can
+/// be undone. Owner-or-admin.
+async fn route_api_instance_release(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(resp) =
+        darude_platformd_lib::reqctx::require_instance_manager(&state, &headers, &instance_id)
+    {
+        return resp;
+    }
+    match release_view(&state, &instance_id) {
+        Ok(Some(v)) => json(StatusCode::OK, v),
+        Ok(None) => err(StatusCode::NOT_FOUND, "no version on record for this grain"),
+        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    }
+}
+
+fn release_view(state: &AppState, instance_id: &str) -> anyhow::Result<Option<serde_json::Value>> {
+    let row: Option<(String, String)> = state.db.with(|c| {
+        c.query_row(
+            "SELECT state_path, package_id FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
+            rusqlite::params![instance_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .ok()
+    });
+    let Some((state_path, package_id)) = row else { return Ok(None) };
+    let view = darude_platformd_lib::supervisor::update::describe(
+        &state.db,
+        &state.broker,
+        instance_id,
+        &state_path,
+    )?;
+    let Some(mut view) = view else { return Ok(None) };
+    view["packageId"] = package_id.clone().into();
+    view["updatesItself"] =
+        darude_platformd_lib::releases::updates_itself(&state.db, &package_id)?.into();
+    Ok(Some(view))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UpdateInstancePayload {
+    release_id: String,
+    /// The `addedAccess` lines the owner was shown and agreed to.
+    #[serde(default)]
+    accept_access: Vec<String>,
+}
+
+/// POST /api/instances/:id/update — move a grain to its app's current
+/// release. The caller names the release and the new access it reviewed; if
+/// either has moved on since, nothing happens. Owner-or-admin.
+async fn route_api_instance_update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+    Json(body): Json<UpdateInstancePayload>,
+) -> Response {
+    if let Err(resp) =
+        darude_platformd_lib::reqctx::require_instance_manager(&state, &headers, &instance_id)
+    {
+        return resp;
+    }
+    let view = match release_view(&state, &instance_id) {
+        Ok(Some(v)) => v,
+        Ok(None) => return err(StatusCode::NOT_FOUND, "no version on record for this grain"),
+        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("{e:#}")),
+    };
+    let offered = &view["available"];
+    if offered["releaseId"].as_str() != Some(&body.release_id) {
+        return err(StatusCode::CONFLICT, "that is no longer the current version; look again");
+    }
+    if offered["addedAccess"] != serde_json::json!(body.accept_access) {
+        return err(StatusCode::CONFLICT, "this update asks for new access; review it first");
+    }
+    supervise(&state, |respond| darude_platformd_lib::state::SupervisorCmd::UpdateInstance {
+        instance_id,
+        release_id: body.release_id,
+        respond,
+    })
+    .await
+}
+
+/// POST /api/instances/:id/rollback — undo the last update, data included.
+/// Owner-or-admin.
+async fn route_api_instance_rollback(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+) -> Response {
+    if let Err(resp) =
+        darude_platformd_lib::reqctx::require_instance_manager(&state, &headers, &instance_id)
+    {
+        return resp;
+    }
+    supervise(&state, |respond| darude_platformd_lib::state::SupervisorCmd::RollbackInstance {
+        instance_id,
+        respond,
+    })
+    .await
+}
+
+/// Send the supervisor a command and answer with its outcome.
+async fn supervise(
+    state: &AppState,
+    cmd: impl FnOnce(
+        tokio::sync::oneshot::Sender<Result<(), String>>,
+    ) -> darude_platformd_lib::state::SupervisorCmd,
+) -> Response {
+    let (tx, rx) = tokio::sync::oneshot::channel();
+    if state.supervisor_tx.as_ref().is_none_or(|s| s.send(cmd(tx)).is_err()) {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running");
+    }
+    match rx.await {
+        Ok(Ok(())) => json(StatusCode::OK, serde_json::json!({ "ok": true })),
+        Ok(Err(e)) => err(StatusCode::CONFLICT, e),
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "supervisor dropped"),
+    }
+}
+
+/// POST /api/apps/upload — install a self-contained image package uploaded as
+/// a tar(.gz) of its app dir (the `darude.app.yaml` + the `runtime.archive`
+/// OCI image + any state templates, at the tar root). Admin-only. The body is
+/// streamed to disk (so a multi-GB dev image doesn't buffer in memory),
+/// extracted into the platform's data dir, and installed from there — no
+/// control-plane registry egress, and the image digest is still verified
+/// against the manifest pin at launch.
+async fn route_upload_app(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    req: axum::extract::Request,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    let dest = match receive_package(&state, req).await {
+        Ok(d) => d,
+        Err(resp) => return resp,
+    };
     let resp = install_and_launch(&state, &dest, user.id.clone(), true, true).await;
     state.events.send(darude_platformd_lib::events::BusEvent::Apps);
     resp
@@ -3373,11 +3745,20 @@ async fn route_api_admin_isolation_get(
     if !user.is_admin {
         return err(StatusCode::FORBIDDEN, "admin only");
     }
-    let rows: Vec<(String, Option<String>, i64)> = match state.db.with(|c| {
+    let rows: Vec<(String, Option<String>, i64, Option<String>)> = match state.db.with(|c| {
         let mut stmt = c.prepare(
-            "SELECT id, content_digest, created_at FROM app_packages ORDER BY created_at ASC",
+            // Every app's current release, plus any older one that still
+            // holds a grant: a grain may be running it, or roll back to it.
+            "SELECT p.id, p.content_digest, p.created_at, NULL FROM app_packages p
+             UNION ALL
+             SELECT r.package_id, r.digest, r.created_at, r.version
+             FROM app_releases r JOIN app_packages p ON p.id = r.package_id
+             WHERE r.id != p.current_release_id AND EXISTS (
+               SELECT 1 FROM privileged_isolation g
+               WHERE g.content_digest = r.digest AND g.revoked_at IS NULL)
+             ORDER BY 3 ASC",
         )?;
-        let it = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+        let it = stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
         it.collect::<Result<Vec<_>, _>>()
     }) {
         Ok(v) => v,
@@ -3387,7 +3768,7 @@ async fn route_api_admin_isolation_get(
         darude_sandbox::gvisor_default(std::env::var("DARUDE_DEFAULT_ISOLATION").ok().as_deref());
     let mut packages = Vec::new();
     let mut privileged_count = 0;
-    for (id, digest, created_at) in rows {
+    for (id, digest, created_at, older_version) in rows {
         let manifest =
             darude_platformd_lib::rpc::offer::read_manifest_for_package(&state.db, &id).ok();
         let name = match &manifest {
@@ -3409,6 +3790,8 @@ async fn route_api_admin_isolation_get(
         packages.push(serde_json::json!({
             "packageId": id,
             "name": name,
+            // Set on a superseded release; null on the current one.
+            "olderVersion": older_version,
             "contentDigest": digest,
             "grantedTier": granted,
             "createdAt": created_at,
@@ -6781,6 +7164,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/apps", get(route_api_apps_list).post(route_install_app))
         .route("/api/apps/upload", post(route_upload_app))
         .route("/api/apps/:package_id/launch", post(route_api_apps_launch))
+        .route("/api/apps/:package_id/releases", post(route_publish_release))
         .route("/api/apps/:package_id/icon", get(route_api_app_icon))
         .route("/api/instances/:id/icon", get(route_api_instance_icon))
         .route("/api/share-links", get(route_api_share_links_get))
@@ -6789,6 +7173,9 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/instances/:instance_id/wake", post(route_api_instance_wake))
         .route("/api/instances/:instance_id/rename", post(route_api_instance_rename))
         .route("/api/instances/:instance_id/stop", post(route_api_instance_stop))
+        .route("/api/instances/:instance_id/release", get(route_api_instance_release))
+        .route("/api/instances/:instance_id/update", post(route_api_instance_update))
+        .route("/api/instances/:instance_id/rollback", post(route_api_instance_rollback))
         .route("/api/instances/:instance_id", axum::routing::delete(route_api_instance_delete))
         // Grain backup/restore (backup.rs): download the packed state
         // dir; upload one back into an existing grain.
@@ -6820,6 +7207,9 @@ pub fn build_router(state: AppState) -> Router {
         // Powerbox-offer: the receiver-grain's frontend POSTs here
         // when the user picks a source grain to introduce.
         .route("/api/powerbox/offer", post(route_api_powerbox_offer))
+        .route("/api/publish/requests", get(route_api_publish_requests))
+        .route("/api/publish/requests/:id/approve", post(route_api_publish_approve))
+        .route("/api/publish/requests/:id/deny", post(route_api_publish_deny))
         .route("/api/powerbox/requests", get(route_api_powerbox_requests))
         .route(
             "/api/powerbox/requests/:request_id/approve",
@@ -7432,6 +7822,58 @@ mod tests {
         assert!(out.headers().get("set-cookie").is_none());
     }
 
+    /// Only an admin sees or decides what grains have submitted.
+    #[tokio::test]
+    async fn publish_requests_are_for_admins() {
+        let state = test_state();
+        state
+            .db
+            .with(|c| {
+                c.execute_batch(
+                    "INSERT INTO app_packages (id, source_url, source_ref, resolved_commit,
+                                               manifest_json, created_at)
+                     VALUES ('ws', 'file:///nonexistent', '', '', '{}', 0);
+                     INSERT INTO app_instances (id, package_id, name, state_path, route_path,
+                                                status, created_at)
+                     VALUES ('me', 'ws', 'Workspace', '', '', 'x', 0);
+                     INSERT INTO app_submissions (id, instance_id, app_id, note, status, created_at)
+                     VALUES ('s', 'me', 'notes', '', 'pending', 0);",
+                )
+            })
+            .unwrap();
+        let call = |cookie: Option<String>, method: &'static str, path: &'static str| {
+            let app = build_router(state.clone());
+            async move {
+                let mut req = Request::builder().method(method).uri(path);
+                if let Some(c) = cookie {
+                    req = req.header("cookie", c);
+                }
+                let resp = app.oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+                let status = resp.status().as_u16();
+                let body = to_bytes(resp.into_body(), usize::MAX).await.unwrap();
+                (status, String::from_utf8_lossy(&body).into_owned())
+            }
+        };
+        let login = |name: &str, admin: bool| {
+            let u = create_user(&state.db, name, name, "password1234", admin).unwrap();
+            let s = darude_platformd_lib::auth::create_session(&state.db, &u.id, None).unwrap();
+            Some(format!("darude_session={}", s.id))
+        };
+        let (user, admin) = (login("bob", false), login("alice", true));
+        let list = "/api/publish/requests";
+        assert_eq!(call(None, "GET", list).await.0, 401);
+        assert_eq!(call(user.clone(), "GET", list).await.1, r#"{"requests":[]}"#);
+        assert!(call(admin.clone(), "GET", list).await.1.contains(r#""appId":"notes""#));
+        for act in ["/api/publish/requests/s/approve", "/api/publish/requests/s/deny"] {
+            assert_eq!(call(None, "POST", act).await.0, 401);
+            assert_eq!(call(user.clone(), "POST", act).await.0, 403);
+        }
+        // Its files are missing, so it can't be published; it can be denied, once.
+        assert_ne!(call(admin.clone(), "POST", "/api/publish/requests/s/approve").await.0, 200);
+        assert_eq!(call(admin.clone(), "POST", "/api/publish/requests/s/deny").await.0, 200);
+        assert_eq!(call(admin, "POST", "/api/publish/requests/s/deny").await.0, 409);
+    }
+
     #[tokio::test]
     async fn setup_flow_creates_first_admin() {
         let state = test_state();
@@ -7775,6 +8217,67 @@ mod tests {
              api: llm.chat.v1\n",
         );
         assert_eq!(delivery_rights_for(&st.db, "prov", &["complete".into()]), None);
+    }
+
+    /// Updating is for whoever manages the grain, and publishing for admins;
+    /// an update must name the current release and exactly what it adds.
+    #[tokio::test]
+    async fn updates_check_who_asks_and_what_they_reviewed() {
+        let state = test_state();
+        stage_instance(&state, "pkg", "forge", FORGE_LIKE);
+        let release = |id: &str, extra: &str| {
+            state.db.with(|c| {
+                c.execute(
+                    "INSERT INTO app_releases (id, package_id, digest, image_digest, manifest_yaml,
+                                               version, app_dir, created_at)
+                     VALUES (?1, 'pkg', ?1, 'sha256:x', ?2, ?1, '/nonexistent', 0)",
+                    rusqlite::params![id, format!("{FORGE_LIKE}{extra}")],
+                )
+                .unwrap();
+            });
+        };
+        release("r1", "");
+        release("r2", "caps: [CAP_CHOWN]\n");
+        state.db.with(|c| {
+            c.execute_batch(
+                "UPDATE app_packages SET current_release_id = 'r2', origin = 'upload';
+                 UPDATE app_instances SET release_id = 'r1';",
+            )
+            .unwrap();
+        });
+        let user = |n: &str, admin| create_user(&state.db, n, n, "hunter2hunter2", admin).unwrap();
+        let (owner, peer, _admin) = (user("owner", false), user("peer", false), user("root", true));
+        darude_platformd_lib::owners::set_owner(&state.broker, "forge", &owner.id, &[]).unwrap();
+        let call = |who: &UserRow, method: &str, path: &str, body: &str| {
+            let session = create_session(&state.db, &who.id, None).unwrap();
+            let req = Request::builder()
+                .method(method)
+                .uri(path.to_string())
+                .header("cookie", format!("{SESSION_COOKIE_NAME}={}", session.id))
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            build_router(state.clone()).oneshot(req)
+        };
+        let at = |what: &str| format!("/api/instances/forge/{what}");
+        let good = r#"{"releaseId":"r2","acceptAccess":["Extra privileges inside its sandbox (CAP_CHOWN)"]}"#;
+
+        for (method, what, body) in
+            [("GET", "release", ""), ("POST", "update", good), ("POST", "rollback", "")]
+        {
+            let resp = call(&peer, method, &at(what), body).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::FORBIDDEN, "{what}");
+        }
+        let publish = call(&owner, "POST", "/api/apps/pkg/releases", "").await.unwrap();
+        assert_eq!(publish.status(), StatusCode::FORBIDDEN, "owning a grain isn't owning its app");
+
+        for stale in [r#"{"releaseId":"r1"}"#, r#"{"releaseId":"r2"}"#] {
+            let resp = call(&owner, "POST", &at("update"), stale).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::CONFLICT, "{stale}");
+        }
+        // Everything in order: it gets as far as the (absent) supervisor.
+        let resp = call(&owner, "POST", &at("update"), good).await.unwrap();
+        assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
     #[tokio::test]

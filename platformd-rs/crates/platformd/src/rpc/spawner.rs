@@ -885,7 +885,11 @@ async fn do_spawn(
     //    "llm-enforcer"; row ids are per-install uuids no manifest can
     //    know). Resolved before the gate so authorization sees both
     //    identities and the ledger records the real row.
-    let (package_id, pkg_manifest) = resolve_package_ref(&db, &package_id)?;
+    let (package_id, _) = resolve_package_ref(&db, &package_id)?;
+    if let Err(e) = crate::releases::sync(&db, &broker, &package_id) {
+        tracing::warn!(%package_id, "look for a new release: {e:#}");
+    }
+    let pkg_manifest = crate::rpc::offer::read_manifest_for_package(&db, &package_id)?;
     let app_id = pkg_manifest.id.clone();
 
     // 0.5 Authorization + governance, all before any row exists, all

@@ -132,13 +132,7 @@ fn flatten_ownership(dir: &Path) -> Result<()> {
     // grant, exec-restricted to the deploying user) for exactly this;
     // prefer it, fall back to plain `unshare` for hosts without the
     // restriction. DARUDE_UNSHARE overrides both.
-    let unshare = std::env::var("DARUDE_UNSHARE").unwrap_or_else(|_| {
-        if std::path::Path::new("/usr/local/bin/darude-unshare").exists() {
-            "/usr/local/bin/darude-unshare".into()
-        } else {
-            "unshare".into()
-        }
-    });
+    let unshare = unshare_binary();
     let status = std::process::Command::new(&unshare)
         .args(["--map-root-user", "--map-auto", "chown", "-Rh", "--", "0:0"])
         .arg(dir)
@@ -156,6 +150,17 @@ fn flatten_ownership(dir: &Path) -> Result<()> {
         ));
     }
     Ok(())
+}
+
+/// The `unshare` that can build a mapped user namespace on this host.
+pub fn unshare_binary() -> String {
+    std::env::var("DARUDE_UNSHARE").unwrap_or_else(|_| {
+        if std::path::Path::new("/usr/local/bin/darude-unshare").exists() {
+            "/usr/local/bin/darude-unshare".into()
+        } else {
+            "unshare".into()
+        }
+    })
 }
 
 /// FICLONE (reflink) one file, falling back to a byte copy on any
@@ -226,6 +231,7 @@ async fn run_build(
         created_at: crate::auth::wall_clock_millis(),
         route_host: None,
         grain_id: grain_id.to_string(),
+        release_id: crate::releases::current(&sup.db(), package_id)?.map(|r| r.id),
     };
 
     sup.register_template_build(&build_id);

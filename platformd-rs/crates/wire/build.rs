@@ -40,6 +40,7 @@ fn main() {
         "session.capnp",
         "shelf.capnp",
         "powerbox-request.capnp",
+        "publish-v1.capnp",
         "spawn.capnp",
         "subagent.capnp",
         "text-writer.capnp",

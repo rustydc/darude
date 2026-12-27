@@ -81,6 +81,7 @@ pub use darude_wire::fs_v1_capnp::fs_v1;
 pub use darude_wire::introspectable_capnp::opaque_cap;
 pub use darude_wire::llm_chat_v1_capnp::llm_chat_v1;
 pub use darude_wire::observer_v1_capnp::{exercise, observer};
+pub use darude_wire::publish_v1_capnp::publisher;
 /// The reflective self-discovery handle (`requires: self`), re-exported
 /// so a grain using only darude_runtime can take the binding — e.g. the
 /// pull-first watch re-arm (`WatchSet::rearm_from_self`).

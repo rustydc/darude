@@ -276,6 +276,22 @@ impl crate::rpc::session_pool::RequiresResolver for SupervisorRequiresResolver {
                     });
                     continue;
                 }
+                if interface == "publish.v1" {
+                    use capnp::capability::FromClientHook;
+                    let client = crate::rpc::publish::client(
+                        self.sup.broker.clone(),
+                        self.sup.data_dir.clone(),
+                        grain_id.to_string(),
+                        cap.id.clone(),
+                        self.sup.snapshot.bus().cloned(),
+                    );
+                    out.push(crate::rpc::session_pool::RequiredCap {
+                        logical,
+                        label,
+                        hook: client.into_client_hook(),
+                    });
+                    continue;
+                }
                 if interface == "user-notify.v1" {
                     use capnp::capability::FromClientHook;
                     use darude_wire::user_notify_v1_capnp::user_notify_v1;

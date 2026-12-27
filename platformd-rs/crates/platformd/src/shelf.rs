@@ -336,6 +336,9 @@ pub async fn spawn_from_package(
     if !may_launch_package(broker, user, package_id) {
         return Err(SpawnError { status: 403, msg: "not authorized to launch this app".into() });
     }
+    if let Err(e) = crate::releases::sync(db, broker, package_id) {
+        tracing::warn!(%package_id, "look for a new release: {e:#}");
+    }
     let manifest = crate::rpc::offer::read_manifest_for_package(db, package_id)
         .map_err(|e| SpawnError { status: 404, msg: e.to_string() })?;
     // app_dir resolves the package's on-disk artifacts (a grain's sealed

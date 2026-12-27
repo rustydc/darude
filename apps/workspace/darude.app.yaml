@@ -84,6 +84,9 @@ requires:
   # The reflective self-discovery handle: the pull-first watch re-arm
   # re-derives saved-token Triggers via Self.restore (docs/self-discovery.md).
   self: { interface: self.v1, rights: [read] }
+  # Submit apps for an admin to publish (`darude-publish` in the shell;
+  # docs/grain-updates.md). Asking is all it allows.
+  publish: { interface: publish.v1 }
   # The git connections (`repos`, forgejo.v1 many:) are code-declared
   # by workspace-init at registration (the manifest exit) and offered
   # in via the powerbox — read → clone, read+write → push. Served at

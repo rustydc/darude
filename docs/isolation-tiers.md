@@ -124,8 +124,11 @@ ALTER TABLE app_packages ADD COLUMN content_digest TEXT;  -- sha256 of the
 ```
 
 A privileged grant references `content_digest`, not `app_packages.id` and
-not the manifest `id`. When a package updates, its digest changes, so it
-**falls off** the grant until re-approved (see ops trade-offs).
+not the manifest `id`. The digest is a **release** digest: it covers the
+manifest and the image (docs/grain-updates.md). When an uploaded package
+updates, its digest changes, so it **falls off** the grant until re-approved
+(see ops trade-offs). Apps that ship with Darude keep their grant across
+releases: whoever can change those can change the platform itself.
 
 ## Control plane: a privileged-isolation grant table
 
@@ -162,7 +165,7 @@ on the concrete `Runtime`:
 // Only the explicit legacy opt-out (DARUDE_DEFAULT_ISOLATION=bwrap) makes
 // everything HostKernel. Fail safe: absent/unknown grant => Gvisor.
 let class = if darude_sandbox::gvisor_default(env) {
-    let digest  = broker.content_digest_for_package(&pkg)?;
+    let digest  = /* the digest of the release this grain runs */;
     let granted = broker.privileged_tier_for_digest(digest.as_deref())?;
     TrustClass::from_grant(granted.as_deref())
 } else {
@@ -201,7 +204,7 @@ A new admin-only panel (`user.is_admin`, as the existing admin routes in
 
 ## Ops trade-offs (decide deliberately)
 
-- **Update = re-approval.** Digest-keyed grants mean a package *falls off*
+- **Update = re-approval** (uploaded packages). Digest-keyed grants mean a package *falls off*
   the list when it updates. This is a feature (privileged packages get
   re-reviewed on every change) with a friction cost (admin toil). Lean into
   it; make re-approval one click and show a "was granted at digest X, now
@@ -281,7 +284,7 @@ deploy image, the catalog e2es run under it, and only the explicit
 
 1. ✅ `content_digest` on `app_packages` — migration 0022 + broker
    `set_package_content_digest` / `content_digest_for_package`, **computed at
-   install** (`install::manifest_content_digest`, unit-tested).
+   install**, now as `releases::release_digest`.
 2. ✅ `privileged_isolation` table (migration 0023) + broker
    `grant_/revoke_/privileged_tier_for_digest` with audit emission, mirroring
    the capabilities-grant code (unit-tested).

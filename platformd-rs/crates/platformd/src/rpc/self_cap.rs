@@ -464,6 +464,17 @@ impl SelfImpl {
                     });
                 c.into_client_hook()
             }
+            "publish.v1" => {
+                let ctx = self.synth.as_ref()?;
+                super::publish::client(
+                    self.broker.clone(),
+                    ctx.data_dir.clone(),
+                    self.subject_id.clone(),
+                    auth,
+                    ctx.events.clone(),
+                )
+                .into_client_hook()
+            }
             "shelf.v1" => {
                 let ctx = self.synth.as_ref()?;
                 let c: darude_wire::shelf_capnp::shelf::Client =

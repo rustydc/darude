@@ -28,7 +28,7 @@ use std::sync::Arc;
 //                  maintenance/quiesce, stop/delete, ensure_running,
 //                  mark_ready, manifest/app-dir resolution
 
-use anyhow::{anyhow, Context, Result};
+use anyhow::{anyhow, bail, Context, Result};
 use darude_broker::{Broker, Db};
 use rusqlite::params;
 use std::cell::RefCell;
@@ -98,6 +98,7 @@ mod order;
 mod resolvers;
 mod row;
 mod sweeps;
+pub mod update;
 
 /// The read-mirror row for an instance (see `push_snapshot`).
 fn snapshot_entry(
@@ -183,7 +184,7 @@ pub struct Supervisor {
     /// Instances whose ABI v2 platform.sock listener is already bound
     /// (bind once per instance lifetime; relaunches re-dial the same
     /// socket).
-    platform_listeners: RefCell<std::collections::HashSet<String>>,
+    platform_listeners: RefCell<HashMap<String, tokio::task::AbortHandle>>,
     /// Host-side fs.v1 watch registry (docs/fs-caps.md): platform-owned,
     /// polled by a background loop, fired via the durable trigger path.
     /// Threaded into VolumeFsImpl through SynthCtx so watch() can
@@ -230,6 +231,37 @@ pub struct RunscStop {
     pub container: String,
 }
 
+/// The OCI runtime's `delete --force` for one boot's container. SIGKILL can
+/// only be aimed at the launcher (`crun run` / `runsc run`), and the
+/// container outlives it: without this, a grain that ignored SIGTERM kept
+/// running, and writing its state, after the platform called it Stopped.
+#[derive(Clone)]
+pub struct Teardown {
+    pub program: String,
+    pub args: Vec<String>,
+    pub env: Vec<(String, String)>,
+}
+
+impl Teardown {
+    async fn run(&self, instance_id: &str) {
+        let out = tokio::process::Command::new(&self.program)
+            .args(&self.args)
+            .env_clear()
+            .envs(self.env.iter().cloned())
+            .stdin(Stdio::null())
+            .output()
+            .await;
+        match out {
+            Ok(o) if o.status.success() => {
+                tracing::info!(instance = %instance_id, "removed a force-killed grain's container");
+            }
+            Ok(o) => tracing::debug!(instance = %instance_id,
+                stderr = %String::from_utf8_lossy(&o.stderr).trim(), "container already gone"),
+            Err(e) => tracing::warn!(instance = %instance_id, "remove container: {e}"),
+        }
+    }
+}
+
 pub struct InstanceState {
     pub row: AppInstanceRow,
     pub manifest: Manifest,
@@ -271,6 +303,9 @@ pub struct InstanceState {
     /// OCI `kill` subcommand (see `RunscStop`). Set by `build_gvisor_command`;
     /// `None` for every other runtime, which keep the direct-`kill` path.
     pub runsc_stop: RefCell<Option<RunscStop>>,
+    /// How to remove this boot's container if its launcher is killed out
+    /// from under it (see `Teardown`). Set by both command builders.
+    pub teardown: RefCell<Option<Teardown>>,
     /// Exit status from the reap task. A state-template build requires
     /// a successful exit (the entrypoint handled SIGTERM and flushed) —
     /// death by signal means the state was not cleanly shut down.
@@ -346,7 +381,7 @@ impl Supervisor {
             maintenance_holds: RefCell::new(std::collections::HashSet::new()),
             maintenance_released: Notify::new(),
             cmd_tx: RefCell::new(None),
-            platform_listeners: RefCell::new(std::collections::HashSet::new()),
+            platform_listeners: RefCell::new(HashMap::new()),
             volume_watch: crate::rpc::volume_watch::VolumeWatchRegistry::new(),
             default_hibernate_idle_secs: std::cell::Cell::new(
                 std::env::var("DARUDE_HIBERNATE_IDLE_SECS")
@@ -417,7 +452,9 @@ impl Supervisor {
     /// same grain fails fast rather than queueing.
     pub async fn begin_maintenance(&self, instance_id: &str) -> Result<QuiesceInfo> {
         if !self.maintenance_holds.borrow_mut().insert(instance_id.to_string()) {
-            return Err(anyhow!("a backup/restore is already in progress for {instance_id}"));
+            return Err(anyhow!(
+                "a backup, restore or update is already in progress for {instance_id}"
+            ));
         }
         match self.quiesce_stopped(instance_id).await {
             Ok(info) => Ok(info),
@@ -425,6 +462,20 @@ impl Supervisor {
                 self.end_maintenance(instance_id);
                 Err(e)
             }
+        }
+    }
+
+    /// Park until no maintenance hold is on the grain. Subscribes before
+    /// checking, so a release in between still resolves it.
+    async fn wait_until_released(&self, instance_id: &str) {
+        loop {
+            let waited = self.maintenance_released.notified();
+            tokio::pin!(waited);
+            waited.as_mut().enable();
+            if !self.maintenance_holds.borrow().contains(instance_id) {
+                break;
+            }
+            waited.await;
         }
     }
 
@@ -527,6 +578,9 @@ impl Supervisor {
     /// snapshot. Used by the state-template build to retire its
     /// synthetic instance — there is no DB row to tombstone.
     pub fn discard_instance_state(&self, instance_id: &str) {
+        if let Some(listener) = self.platform_listeners.borrow_mut().remove(instance_id) {
+            listener.abort();
+        }
         self.sessions.evict_grain(instance_id);
         self.state.borrow_mut().remove(instance_id);
         self.snapshot.remove(instance_id);
@@ -670,7 +724,7 @@ impl Supervisor {
         self.seed_snapshot(&rows);
         let ordered = topological_order(&self.db, &rows)?;
         for row in ordered {
-            if let Err(e) = self.start_instance(row.clone()).await {
+            if let Err(e) = self.start_current(row.clone()).await {
                 tracing::error!(
                     instance = %row.name,
                     "supervisor: failed to start: {e:#}"
@@ -869,19 +923,9 @@ impl Supervisor {
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
             *s.last_seen_at.borrow_mut() = std::time::Instant::now();
         }
-        // Maintenance hold (backup pack / restore swap in progress):
-        // the state dir must not be booted from mid-copy. Park until
-        // the hold releases, then proceed to a normal wake. Subscribe
-        // before the check so a release between check and await still
-        // resolves us.
-        loop {
-            let waited = self.maintenance_released.notified();
-            tokio::pin!(waited);
-            if !self.maintenance_holds.borrow().contains(instance_id) {
-                break;
-            }
-            waited.await;
-        }
+        // Maintenance hold (backup pack / restore swap / update in
+        // progress): the state dir must not be booted from mid-copy.
+        self.wait_until_released(instance_id).await;
         // Fast path: already running.
         if let Some(s) = self.state.borrow().get(instance_id).cloned() {
             if matches!(*s.status.borrow(), InstanceStatus::Ready) {
@@ -930,7 +974,7 @@ impl Supervisor {
                 .row_by_id(instance_id)
                 .await
                 .ok_or_else(|| anyhow!("ensure_running: no such instance {instance_id}"))?;
-            self.start_instance(row).await?;
+            self.start_current(row).await?;
         }
         // Now wait for Ready.
         let state = self.state.borrow().get(instance_id).cloned().ok_or_else(|| {
@@ -1044,15 +1088,24 @@ impl Supervisor {
     }
 
     fn load_manifest(&self, row: &AppInstanceRow) -> Result<Manifest> {
-        self.manifest_for_package(&row.package_id)
-            .with_context(|| format!("read manifest for {}", row.name))
+        match self.release_of(row)? {
+            Some(release) => release.manifest(),
+            None => self.manifest_on_disk(&row.package_id),
+        }
+        .with_context(|| format!("read manifest for {}", row.name))
     }
 
-    /// The package's real manifest, re-read from disk (the DB's
-    /// manifest_json is a summary; the source of truth is the yaml
-    /// under the package's source_url). Public for state_templates.rs,
-    /// which needs the grain list before any instance row exists.
-    pub fn manifest_for_package(&self, package_id: &str) -> Result<Manifest> {
+    /// The release a row runs, if it has one.
+    fn release_of(&self, row: &AppInstanceRow) -> Result<Option<crate::releases::Release>> {
+        match &row.release_id {
+            Some(id) => crate::releases::by_id(&self.db, id),
+            None => Ok(None),
+        }
+    }
+
+    /// The manifest under the package's source_url, for a row that has no
+    /// release to read it from.
+    fn manifest_on_disk(&self, package_id: &str) -> Result<Manifest> {
         let source_url: String = self.db.with(|c| {
             c.query_row(
                 "SELECT source_url FROM app_packages WHERE id = ?1",
@@ -1070,18 +1123,12 @@ impl Supervisor {
     }
 
     fn locate_app_dir(&self, row: &AppInstanceRow) -> Result<String> {
-        // Pull source_url from the package row; strip workspace prefix.
-        let source_url: String = self.db.with(|c| {
-            c.query_row(
-                "SELECT source_url FROM app_packages WHERE id = ?1",
-                params![row.package_id],
-                |r| r.get(0),
-            )
-        })?;
-        let path = source_url
-            .strip_prefix("file://")
-            .map(PathBuf::from)
-            .ok_or_else(|| anyhow!("unrecognized source_url {source_url}"))?;
+        // Its own release's directory; the package's only for a grain that
+        // has no release on record.
+        let path = match self.release_of(row)? {
+            Some(r) => r.app_dir,
+            None => crate::install::app_dir_for_package(&self.db, &row.package_id)?,
+        };
         let rel = pathdiff::diff_paths(&path, &self.workspace_root)
             .ok_or_else(|| anyhow!("app dir {} not under workspace", path.display()))?;
         Ok(rel.to_string_lossy().into_owned())

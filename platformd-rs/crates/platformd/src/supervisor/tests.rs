@@ -440,6 +440,7 @@ fn dummy_state(
             created_at: 0,
             route_host: None,
             grain_id: "main".into(),
+            release_id: None,
         },
         manifest: dummy_manifest(hibernate.clone()),
         grain: dummy_grain(hibernate),
@@ -455,6 +456,7 @@ fn dummy_state(
         active_calls: RefCell::new(0),
         sigkilled: std::cell::Cell::new(false),
         runsc_stop: RefCell::new(None),
+        teardown: RefCell::new(None),
         last_exit: RefCell::new(None),
         crash_strikes: std::cell::Cell::new(0),
         last_crash_at: std::cell::Cell::new(None),
@@ -1329,6 +1331,7 @@ fn seed_snapshot_publishes_unlaunched_grains_as_stopped() {
         created_at: 0,
         route_host: Some(host.into()),
         grain_id: "main".into(),
+        release_id: None,
     };
     sup.db
         .with(|c| {
@@ -1391,4 +1394,183 @@ fn runsc_sandbox_alive_rejects_recycled_and_missing_pids() {
     let _ = unrelated.kill();
     let _ = unrelated.wait();
     let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A grain with data, on the first of two recorded releases. Nothing here
+/// boots a sandbox: these cover the journal and the files around it.
+fn grain_mid_update(status: &str) -> (Rc<Supervisor>, std::path::PathBuf) {
+    let root = std::env::temp_dir().join(format!("darude-upd-{}", uuid::Uuid::new_v4()));
+    let dir = root.join("instances/g");
+    std::fs::create_dir_all(dir.join("state")).unwrap();
+    std::fs::write(dir.join("state/data"), "migrated").unwrap();
+    let db = Db::memory().unwrap();
+    let broker = std::sync::Arc::new(Broker::new(db.clone()).unwrap());
+    let yaml = |v: &str, net: &str| {
+        format!(
+            "id: notes\nname: Notes\nversion: \"{v}\"\nruntime:\n  type: image\n  \
+             image: \"darude.local/n\"\n  archive: img.tar\n  command: [\"/n\"]\nrequires:\n  {net}"
+        )
+    };
+    db.with(|c| {
+        c.execute_batch(
+            "INSERT INTO app_packages (id, source_url, source_ref, resolved_commit, manifest_json,
+                                       created_at, origin, current_release_id)
+             VALUES ('p', 'file:///nonexistent', '', '', '{}', 0, 'workspace', 'new');",
+        )?;
+        for (id, y) in [
+            ("old", yaml("1", "net: { egress: false }")),
+            ("new", yaml("2", "ping: { interface: user-notify.v1 }")),
+        ] {
+            c.execute(
+                "INSERT INTO app_releases (id, package_id, digest, image_digest, manifest_yaml,
+                                           version, app_dir, created_at)
+                 VALUES (?1, 'p', ?1, 'sha256:' || ?1, ?2, ?1, '/nonexistent', 0)",
+                params![id, y],
+            )?;
+        }
+        c.execute(
+            "INSERT INTO app_instances (id, package_id, name, state_path, route_path, status,
+                                        created_at, release_id)
+             VALUES ('g', 'p', 'g', ?1, '/', 'installed', 0, ?2)",
+            params![
+                dir.join("state").to_string_lossy(),
+                if status == "preparing" { "old" } else { "new" }
+            ],
+        )?;
+        c.execute(
+            "INSERT INTO instance_updates (id, instance_id, from_release, to_release, status,
+                                           started_at, finished_at)
+             VALUES ('u', 'g', 'old', 'new', ?1, 1, 1)",
+            params![status],
+        )
+    })
+    .unwrap();
+    let sup = Rc::new(Supervisor::new(
+        db,
+        broker,
+        root,
+        "/tmp".into(),
+        SupervisorSnapshot::new(),
+        "http".into(),
+        "localhost".into(),
+    ));
+    (sup, dir)
+}
+
+fn release_and_status(sup: &Supervisor) -> (String, String) {
+    sup.db
+        .with(|c| {
+            c.query_row(
+                "SELECT release_id, (SELECT status FROM instance_updates) FROM app_instances",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+        })
+        .unwrap()
+}
+
+fn on_localset(f: impl std::future::Future<Output = ()>) {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    tokio::task::LocalSet::new().block_on(&rt, f);
+}
+
+/// Whatever point the platform died at, boot ends on the old release with
+/// the old data, and doing it twice changes nothing more.
+#[test]
+fn interrupted_updates_are_undone_from_any_point() {
+    on_localset(async {
+        // Died after switching: both the data and its copy are in place.
+        // Then the same, but having also died between the two renames.
+        for state_there in [true, false] {
+            let (sup, dir) = grain_mid_update("starting");
+            std::fs::create_dir_all(dir.join("state.pre-update")).unwrap();
+            std::fs::write(dir.join("state.pre-update/data"), "original").unwrap();
+            if !state_there {
+                std::fs::rename(dir.join("state"), dir.join("state.pre-rollback")).unwrap();
+            }
+            for _ in 0..2 {
+                sup.recover_interrupted_updates().await.unwrap();
+            }
+            assert_eq!(std::fs::read_to_string(dir.join("state/data")).unwrap(), "original");
+            assert_eq!(release_and_status(&sup), ("old".into(), "interrupted".into()));
+            let displaced = dir.join("state.pre-rollback/data");
+            assert_eq!(std::fs::read_to_string(displaced).unwrap(), "migrated");
+        }
+        // Died after both renames, before the database heard about it.
+        let (sup, dir) = grain_mid_update("reverting");
+        sup.recover_interrupted_updates().await.unwrap();
+        assert!(dir.join("state/data").exists());
+        assert_eq!(release_and_status(&sup).0, "old");
+
+        // Died while copying: the grain was never touched.
+        let (sup, dir) = grain_mid_update("preparing");
+        std::fs::create_dir_all(dir.join("state.pre-update.tmp")).unwrap();
+        std::fs::create_dir_all(sup.data_dir.join("instances/rehearsal-1/state")).unwrap();
+        sup.recover_interrupted_updates().await.unwrap();
+        assert!(!dir.join("state.pre-update.tmp").exists());
+        assert!(!sup.data_dir.join("instances/rehearsal-1").exists());
+        assert_eq!(release_and_status(&sup), ("old".into(), "interrupted".into()));
+    });
+}
+
+/// An update that would add access waits for the owner even though its app
+/// updates itself; one that failed here is not retried behind their back.
+#[test]
+fn automatic_updates_stop_for_new_access_and_past_failures() {
+    let (sup, _) = grain_mid_update("interrupted");
+    let set = |sql: &str| sup.db.with(|c| c.execute_batch(sql)).unwrap();
+    set("UPDATE app_instances SET release_id = 'old'");
+    assert!(update::needs_owner(&sup.db, "g").unwrap(), "asks to send notifications");
+    set("UPDATE app_releases SET manifest_yaml =
+           (SELECT manifest_yaml FROM app_releases WHERE id = 'old')");
+    assert!(!update::needs_owner(&sup.db, "g").unwrap(), "an interrupted try is retried");
+    for status in ["rolled_back", "reverted", "rejected"] {
+        set(&format!("UPDATE instance_updates SET status = '{status}'"));
+        assert!(update::needs_owner(&sup.db, "g").unwrap(), "{status}");
+    }
+    set("UPDATE instance_updates SET status = 'ok'; UPDATE app_packages SET origin = 'upload'");
+    assert!(update::needs_owner(&sup.db, "g").unwrap(), "uploads always wait");
+    set("UPDATE app_instances SET release_id = 'new'");
+    assert!(!update::needs_owner(&sup.db, "g").unwrap(), "up to date");
+}
+
+/// Undo is only offered for an update that took, while its copy exists.
+#[test]
+fn rollback_needs_a_finished_update_and_its_copy() {
+    on_localset(async {
+        let (sup, dir) = grain_mid_update("ok");
+        assert!(sup.rollback_instance("g").await.unwrap_err().to_string().contains("no update"));
+        std::fs::create_dir_all(dir.join("state.pre-update")).unwrap();
+        let view = update::describe(&sup.db, &sup.broker, "g", dir.join("state").to_str().unwrap());
+        assert_eq!(view.unwrap().unwrap()["rollback"]["version"], "old");
+        // Long finished: pruning removes the copy, and with it the offer.
+        sup.prune_update_snapshots().await.unwrap();
+        assert!(!dir.join("state.pre-update").exists());
+        assert!(sup.rollback_instance("g").await.is_err());
+        assert_eq!(release_and_status(&sup), ("new".into(), "ok".into()));
+    });
+}
+
+/// Updating grants what the new manifest declares; a cap its owner revoked
+/// is not handed back by going round again.
+#[test]
+fn updates_grant_new_platform_caps_once() {
+    let (sup, _) = grain_mid_update("ok");
+    let grain =
+        |id: &str| crate::releases::by_id(&sup.db, id).unwrap().unwrap().manifest().unwrap().grain;
+    let apply = |a: &str, b: &str| {
+        crate::install::apply_platform_caps(&sup.db, &sup.broker, "g", "p", &grain(a), &grain(b))
+            .unwrap()
+    };
+    let live = || sup.broker.list_capabilities_for_subject("g").unwrap();
+    apply("old", "new");
+    assert_eq!(live().len(), 1);
+    assert_eq!(live()[0].display_tag.as_deref(), Some("platform:notify"));
+    apply("new", "old");
+    apply("old", "new");
+    assert_eq!(live().len(), 1, "back and forth mints no duplicates");
+    sup.broker.sever(&live()[0].id, "muted").unwrap();
+    apply("new", "old");
+    apply("old", "new");
+    assert!(live().is_empty(), "a muted grain stays muted");
 }

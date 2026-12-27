@@ -223,6 +223,18 @@ jobs:
         run: bash scripts/e2e-gvisor-rs.sh
       - name: e2e — host-kernel image tier (crun)
         run: bash scripts/e2e-crun-rs.sh
+      # Updating, undoing and automatically rolling back a grain
+      # (docs/grain-updates.md), in real sandboxes.
+      - name: e2e — grain updates
+        env:
+          DARUDE_E2E_REQUIRE_GVISOR: "1"
+        run: bash scripts/e2e-update-rs.sh
+      # Publishing (docs/grain-updates.md): an app built inside a Workspace
+      # is submitted with `darude-publish`, and an admin decides.
+      - name: e2e — publish from a Workspace
+        env:
+          DARUDE_E2E_REQUIRE_GVISOR: "1"
+        run: bash scripts/e2e-publish-rs.sh
       # Observation-as-a-capability (docs/audit.md): attach an observer.v1
       # grain to a capability grant, exercise it, and assert the observing
       # caretaker fired an inert Exercise. Path-routed like the MVP chain.

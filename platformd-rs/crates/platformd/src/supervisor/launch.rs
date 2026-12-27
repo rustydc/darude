@@ -15,20 +15,29 @@ impl Supervisor {
         sock: std::path::PathBuf,
         grain: &GrainConfig,
     ) {
-        if !self.platform_listeners.borrow_mut().insert(instance_id.to_string()) {
+        if self.platform_listeners.borrow().contains_key(instance_id) {
             return;
         }
         let pool = self.sessions.clone();
         let broker = self.broker.clone();
         let resolver = self.sessions.requires_resolver();
-        let has_http = grain_has_http(grain);
         let http_sock = sock.with_file_name("http.sock");
         let sup = self.clone();
         let id = instance_id.to_string();
+        // The listener outlives any one boot, and an update can change the
+        // manifest between boots: ask the running boot, not the first one.
+        let first = grain.clone();
+        let sup_g = self.clone();
+        let id_g = id.clone();
+        let grain_now: Rc<dyn Fn() -> GrainConfig> = Rc::new(move || {
+            sup_g.state.borrow().get(&id_g).map_or_else(|| first.clone(), |s| s.grain.clone())
+        });
+        let grain_at_ready = grain_now.clone();
         let on_ready: Rc<dyn Fn()> = Rc::new(move || {
             let sup = sup.clone();
             let id = id.clone();
             let http_sock = http_sock.clone();
+            let has_http = grain_has_http(&grain_at_ready());
             tokio::task::spawn_local(async move {
                 if has_http {
                     let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
@@ -44,11 +53,10 @@ impl Supervisor {
         // Self machinery (docs/grain-abi-v2.md, "Principal"). The
         // closure captures the supervisor context grain_v2 must not
         // know about; a non-embodied manifest yields None (null field).
-        let embodied = grain.embodied;
         let sup_p = self.clone();
         let id_p = instance_id.to_string();
         let mk_principal: crate::rpc::grain_v2::PrincipalFactory = Rc::new(move || {
-            if !embodied {
+            if !grain_now().embodied {
                 return None;
             }
             let starter: Rc<dyn crate::rpc::InstanceStarter> =
@@ -85,7 +93,7 @@ impl Supervisor {
             }))
         });
         let id2 = instance_id.to_string();
-        tokio::task::spawn_local(async move {
+        let listener = tokio::task::spawn_local(async move {
             if let Err(e) = crate::rpc::grain_v2::serve_platform_sock(
                 sock,
                 id2.clone(),
@@ -100,6 +108,9 @@ impl Supervisor {
                 tracing::warn!(instance = %id2, "platform.sock listener ended: {e}");
             }
         });
+        self.platform_listeners
+            .borrow_mut()
+            .insert(instance_id.to_string(), listener.abort_handle());
     }
 
     pub async fn start_instance(self: &Rc<Self>, row: AppInstanceRow) -> Result<()> {
@@ -146,7 +157,18 @@ impl Supervisor {
             }
         }
 
+        let release = self.release_of(&row)?;
         let manifest = self.load_manifest(&row)?;
+        // Pin the release's image, so the bytes are verified even though a
+        // first-party manifest can't carry a digest of its own.
+        // (No digest and still no archive: let staging name the missing file.)
+        let runtime = &manifest.grain.runtime;
+        let image = match &release {
+            Some(r) if r.image_digest.is_some() || r.has_archive(runtime) => {
+                r.pinned_image(runtime.image())?
+            }
+            _ => runtime.image().to_string(),
+        };
         // The package's one grain; the row's grain_id must agree.
         if manifest.grain.id != row.grain_id {
             return Err(anyhow!(
@@ -206,6 +228,7 @@ impl Supervisor {
             // Resolved after the runtime is picked (below); plain-bwrap
             // grains get inner-process signalling for graceful stops.
             runsc_stop: RefCell::new(None),
+            teardown: RefCell::new(None),
             last_exit: RefCell::new(None),
             crash_strikes: std::cell::Cell::new(0),
             last_crash_at: std::cell::Cell::new(None),
@@ -244,7 +267,11 @@ impl Supervisor {
         let class = if darude_sandbox::gvisor_default(
             std::env::var("DARUDE_DEFAULT_ISOLATION").ok().as_deref(),
         ) {
-            let digest = self.broker.content_digest_for_package(&row.package_id)?;
+            // The release this grain runs, which its app may have moved past.
+            let digest = match &release {
+                Some(r) => Some(r.digest.clone()),
+                None => self.broker.content_digest_for_package(&row.package_id)?,
+            };
             let granted = self.broker.privileged_tier_for_digest(digest.as_deref())?;
             TrustClass::from_grant(granted.as_deref())
         } else {
@@ -564,7 +591,7 @@ impl Supervisor {
                     &run_dir_spec,
                     &state_dir_spec,
                     bridged,
-                    grain.runtime.image(),
+                    &image,
                     image_archive_abs.as_deref(),
                     &grain.caps,
                     &all_binds,
@@ -579,7 +606,7 @@ impl Supervisor {
                     &run_dir_spec,
                     &state_dir_spec,
                     bridged,
-                    grain.runtime.image(),
+                    &image,
                     image_archive_abs.as_deref(),
                     &grain.caps,
                     &all_binds,
@@ -741,6 +768,7 @@ impl Supervisor {
         // the child exits: a restart starts the next boot while this one
         // is still Stopping, and that boot's proxy must survive our reap.
         let boot = Rc::downgrade(&state);
+        let teardown = state.teardown.borrow().clone();
         tokio::task::spawn_local(async move {
             let exit = match child.wait().await {
                 Ok(status) => {
@@ -752,6 +780,21 @@ impl Supervisor {
                     None
                 }
             };
+            // A SIGKILLed launcher leaves its container running. Remove it
+            // before anyone is told the grain has stopped, unless a newer
+            // boot already took over the container's name (launching clears
+            // the old one itself).
+            let killed = exit.is_none_or(|st| {
+                std::os::unix::process::ExitStatusExt::signal(&st) == Some(libc::SIGKILL)
+            });
+            let superseded = sup
+                .state
+                .borrow()
+                .get(&id)
+                .is_some_and(|s| boot.upgrade().is_none_or(|b| !Rc::ptr_eq(&b, s)));
+            if let (true, false, Some(t)) = (killed, superseded, teardown) {
+                t.run(&id).await;
+            }
             if let Some(s) = sup.state.borrow().get(&id).cloned() {
                 match exit {
                     Some(status) => s.log.marker(&format!("exited: {status}")),
@@ -1191,6 +1234,12 @@ impl Supervisor {
         // kill <id> SIGTERM` delivers to pid 1, so the entrypoint flushes and
         // exits 0. Set before the spawn so a stop racing startup still finds it.
         if let Some(s) = self.state.borrow().get(&row.id) {
+            let delete = ["delete".into(), "--force".into(), cid.clone()];
+            *s.teardown.borrow_mut() = Some(Teardown {
+                program: runsc.clone(),
+                args: global_flags.iter().cloned().chain(delete).collect(),
+                env: Vec::new(),
+            });
             *s.runsc_stop.borrow_mut() = Some(RunscStop {
                 runsc: runsc.clone(),
                 global_flags: global_flags.clone(),
@@ -1409,6 +1458,22 @@ impl Supervisor {
             instance = %row.id, rootless, enforce_cgroups = enforce.is_some(),
             cgroups_path = ?spec.cgroups_path, "crun: launch"
         );
+        if let Some(s) = self.state.borrow().get(&row.id) {
+            *s.teardown.borrow_mut() = Some(Teardown {
+                program: crun.clone(),
+                args: vec![
+                    format!("--root={state_root}"),
+                    "delete".into(),
+                    "--force".into(),
+                    format!("grain-{}", row.id),
+                ],
+                env: vec![
+                    ("PATH".into(), "/usr/bin:/bin".into()),
+                    ("HOME".into(), state_root.clone()),
+                    ("XDG_RUNTIME_DIR".into(), state_root.clone()),
+                ],
+            });
+        }
         // Reap any stale container of the same id — the crun twin of the
         // runsc reap above. crun keeps container state under --root; a
         // previous run torn down without `crun delete` (crash, SIGKILL
@@ -1490,7 +1555,8 @@ impl Supervisor {
     /// dir, the staged manifest digest is **verified** against the pinned
     /// `@sha256:` (fail-closed), then `umoci` unpacks it to a rootfs. The
     /// cache lives at `<data>/runsc/images/<digest>/rootfs`; a present
-    /// `rootfs` is a hit.
+    /// `rootfs` is a hit. A release's launch always pins its image, so the
+    /// un-pinned path is only for rows without one.
     ///
     /// The source is `archive` when set — a local OCI archive/layout that
     /// ships with the app, so the control plane makes **no** outbound
@@ -1499,7 +1565,7 @@ impl Supervisor {
     /// off by default (it gives the control plane ambient egress, outside the
     /// per-grain proxy) and enabled with `DARUDE_ALLOW_REGISTRY_PULL=1`.
     /// Mediating that pull through the forward proxy is a follow-up.
-    fn stage_image_rootfs(
+    pub(super) fn stage_image_rootfs(
         data_dir: &std::path::Path,
         image: &str,
         archive: Option<&std::path::Path>,
@@ -1576,6 +1642,9 @@ impl Supervisor {
         tracing::info!(%image, %src, "stage image: skopeo copy (this can take a while on first launch)");
         let st = std::process::Command::new(&skopeo)
             .arg("copy")
+            // The archive's own digest is the release's identity; without
+            // this, skopeo may recompress a layer and change it.
+            .arg("--preserve-digests")
             .arg(&src)
             .arg(format!("oci:{}:img", oci_layout.display()))
             .status()
@@ -1595,8 +1664,8 @@ impl Supervisor {
         if let Some(pin) = pin {
             if got != pin {
                 return Err(anyhow!(
-                    "image digest mismatch: manifest pins `{pin}` but the staged image is `{got}` \
-                     (source: {src})"
+                    "this release's image is {pin}, but {src} now holds {got}; \
+                     update the grain to the app's current release"
                 ));
             }
         }

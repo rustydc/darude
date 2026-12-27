@@ -43,6 +43,7 @@
 mod bridge;
 mod process;
 mod pty;
+mod publish;
 mod workspace;
 
 use anyhow::{anyhow, Result};
@@ -385,6 +386,10 @@ fn main() -> Result<()> {
     // ttyd runs us as a per-tab workspace.v1 bridge; that mode shares no
     // setup with the init path (and must keep stdout clean for the
     // terminal — no tracing), so branch before anything else.
+    let called_as = std::env::args().next().unwrap_or_default();
+    if Path::new(&called_as).file_name().is_some_and(|n| n == "darude-publish") {
+        std::process::exit(publish::run());
+    }
     if std::env::args().nth(1).as_deref() == Some(PTY_BRIDGE_ARG) {
         let code = bridge::run()?;
         std::process::exit(code);
@@ -449,6 +454,17 @@ fn main() -> Result<()> {
             });
         }
 
+        // The publish.v1 cap, for `darude-publish` to reach from the shell.
+        let publisher: publish::Slot = Default::default();
+        {
+            let slot = publisher.clone();
+            tokio::task::spawn_local(async move {
+                if let Err(e) = publish::serve_local(&publish::socket_path(), slot).await {
+                    tracing::warn!("workspace-init: publish socket ended: {e}");
+                }
+            });
+        }
+
         // (1)+(3)+(4) Receive caps, resolve unique names, publish + pre-clone.
         // (6) Provide workspace.v1 on the same session so a holder can
         //     launch + observe processes in this grain.
@@ -457,10 +473,12 @@ fn main() -> Result<()> {
         let dir_f = repos_dir.clone();
         let mgr_f = mgr.clone();
         let watches_f = watches.clone();
+        let publisher_f = publisher.clone();
         let factory: SessionFactory = Rc::new(move |sctx: SessionContext| {
             let (repos, file, dir) = (repos_f.clone(), file_f.clone(), dir_f.clone());
             let mgr = mgr_f.clone();
             let watches = watches_f.clone();
+            let publisher = publisher_f.clone();
             let principal = sctx.principal.username.clone();
             // observe = read-only (list/info/attach, plus reading the
             // tree: readFile/readLines/search/glob); control gates the
@@ -486,6 +504,9 @@ fn main() -> Result<()> {
                     // slot merges in from Self.held() before the
                     // take_all below.
                     requires.pull_from_self(&sc).await;
+                }
+                if let Some(p) = requires.take::<darude_runtime::publisher::Client>("publish") {
+                    *publisher.borrow_mut() = Some(p);
                 }
                 let bound = requires.take_all::<forgejo_v1::Client>("repos");
                 if !bound.is_empty() {

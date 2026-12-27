@@ -43,6 +43,15 @@ pub enum SupervisorCmd {
     /// straight back); otherwise it stays hibernated and the next
     /// call wakes it. Fire-and-forget.
     ResumeInstance { instance_id: String, restart: bool },
+    /// Move a grain to another release of its app (supervisor/update.rs).
+    /// Resolves once the new one is up, or the old one is back in place.
+    UpdateInstance {
+        instance_id: String,
+        release_id: String,
+        respond: oneshot::Sender<Result<(), String>>,
+    },
+    /// Undo a grain's last update: the previous release and its data.
+    RollbackInstance { instance_id: String, respond: oneshot::Sender<Result<(), String>> },
     /// Wake-on-call for HTTP grains: ensure the instance is Ready
     /// (start it if hibernated/never-started, await readiness),
     /// then report back. The HTTP proxy fires this when a request

@@ -55,6 +55,12 @@ def check(browser):
         "capabilities": [],
         "service-accounts": [],
         "instances/chat/profile": dict(persona="", notes="A pinned note."),
+        "instances/chat/release": dict(
+            packageId="chat", updatesItself=False, rollback=None,
+            current=dict(releaseId="r1", version="1.0", digest="sha256:aaaaaaaaaa"),
+            available=dict(releaseId="r2", version="1.1", digest="sha256:bbbbbbbbbb", automatic=False,
+                           addedAccess=["Internet access to any site"], losesHostKernel=False,
+                           lastError=None)),
         "audit": [
             dict(id=1, caretaker_id="copy", subject_id="chat", operation="listModels",
                  interface="router.v1", status="ok", ts=1700000000000),
@@ -64,6 +70,11 @@ def check(browser):
         "grain-handoff": dict(url=ORIGIN + "/app/chat"),
         "egress/pending": dict(pending=domains),
         "powerbox/requests": dict(requests=requests),
+        "publish/requests": dict(requests=[dict(
+            id="sub1", instanceId="helper", instanceName="Workspace", packageId="chat",
+            appId="chat", appName="Chat room", currentName="Chat room", currentVersion="1.1",
+            version="1.2", digest="sha256:cc", note="Fixes <b>login</b>.", createdAt=1700000000000,
+            grains=2, access=["Internet access to example.com"])]),
     }
     actions = []
 
@@ -95,8 +106,14 @@ def check(browser):
                     item["label"] = "Recipes"
             elif key == "powerbox/requests/request/approve":
                 requests.clear()
+            elif key == "publish/requests/sub1/approve":
+                api["publish/requests"]["requests"].clear()
             elif key == "instances/chat/share-link":
                 return route.fulfill(json={"url": "/shared/example"})
+            elif key == "instances/chat/update":
+                release = api["instances/chat/release"]
+                release.update(current=release["available"], available=None,
+                               rollback=dict(version="1.0", updatedAt=1700000000000))
             elif key == "egress/block":
                 domains.clear()
             elif key == "service-accounts":
@@ -204,7 +221,14 @@ def check(browser):
     page.keyboard.press("Control+k")
     page.get_by_role("combobox").fill("Requests")
     page.keyboard.press("Enter")
+    expect(page.locator(".consent-card")).to_have_count(3)
+    submitted = page.locator(".consent-card").first
+    for text in ("Version 1.1 → 1.2", "“Fixes <b>login</b>.”", "Internet access to example.com",
+                 "2 grains use this app"):
+        expect(submitted).to_contain_text(text)
+    submitted.get_by_role("button", name="Publish").click()
     expect(page.locator(".consent-card")).to_have_count(2)
+    assert actions[-1] == ("POST", "publish/requests/sub1/approve", {})
     before = len(actions)
     page.get_by_label("Source for groceries").select_option("book|recipes.v1")
     page.get_by_role("checkbox", name="write").uncheck()
@@ -237,6 +261,13 @@ def check(browser):
     expect(page.get_by_label("Receiving grain")).to_be_visible()
     page.go_forward()
     button("Manage Assistant").click()
+    # An update names the access it adds, and sends back exactly what was shown.
+    expect(page.get_by_text("Internet access to any site")).to_be_visible()
+    expect(button("Upload new version")).to_have_count(0)
+    button("Allow and update").click()
+    expect(button("Undo last update")).to_be_visible()
+    assert actions[-1] == ("POST", "instances/chat/update",
+                           dict(releaseId="r2", acceptAccess=["Internet access to any site"]))
     button("Share & access").click()
     expect(button("Share")).to_be_disabled()
     page.get_by_label("Person or agent handle").fill("@sam")

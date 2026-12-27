@@ -153,6 +153,8 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (50, "0050_interface_claims.sql", include_str!("../migrations/0050_interface_claims.sql")),
     (51, "0051_slot_claims.sql", include_str!("../migrations/0051_slot_claims.sql")),
     (52, "0052_principal_profiles.sql", include_str!("../migrations/0052_principal_profiles.sql")),
+    (53, "0053_app_releases.sql", include_str!("../migrations/0053_app_releases.sql")),
+    (54, "0054_app_submissions.sql", include_str!("../migrations/0054_app_submissions.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {

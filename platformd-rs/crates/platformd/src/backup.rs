@@ -77,6 +77,32 @@ fn instance_info(state: &AppState, instance_id: &str) -> Option<InstanceInfo> {
     })
 }
 
+/// The app dir holding exactly the version a grain runs. A workspace app's
+/// directory moves on with each build, so check it still holds that release
+/// rather than hand back a different version's code.
+fn app_dir_for_instance(
+    state: &AppState,
+    instance_id: &str,
+    package_id: &str,
+) -> Result<PathBuf, String> {
+    let release = crate::releases::for_instance(&state.db, instance_id).ok().flatten();
+    let dir = match &release {
+        Some(r) => r.app_dir.clone(),
+        None => {
+            crate::install::app_dir_for_package(&state.db, package_id).map_err(|e| e.to_string())?
+        }
+    };
+    if !dir.is_dir() {
+        return Err("package directory is gone".into());
+    }
+    if let Some(r) = release {
+        if !crate::releases::read_candidate(&dir).is_ok_and(|c| c.digest == r.digest) {
+            return Err("the version this grain runs is no longer on disk".into());
+        }
+    }
+    Ok(dir)
+}
+
 /// Quiesce a grain through the supervisor (stop + maintenance hold).
 /// Err is a ready-to-return Response.
 async fn quiesce(state: &AppState, instance_id: &str) -> Result<QuiesceInfo, Response> {
@@ -220,14 +246,11 @@ pub async fn route_api_instance_backup(
     // surprise at restore-into-a-fresh-deployment time.
     let include_package = flag_set(&query.package);
     if include_package {
-        let app_dir = match crate::install::app_dir_for_package(&state.db, &info.package_id) {
-            Ok(d) if d.is_dir() => d,
-            _ => {
+        let app_dir = match app_dir_for_instance(&state, &instance_id, &info.package_id) {
+            Ok(d) => d,
+            Err(e) => {
                 let _ = tokio::fs::remove_dir_all(&staging).await;
-                return err(
-                    StatusCode::NOT_FOUND,
-                    "package directory is gone; back up without ?package=1",
-                );
+                return err(StatusCode::NOT_FOUND, format!("{e}; back up without ?package=1"));
             }
         };
         if let Err(e) = pack_app_dir(&app_dir, &staging.join("package.app.tgz")).await {
@@ -540,9 +563,9 @@ pub async fn route_api_instance_package(
     let Some(info) = instance_info(&state, &instance_id) else {
         return err(StatusCode::NOT_FOUND, "no such instance");
     };
-    let app_dir = match crate::install::app_dir_for_package(&state.db, &info.package_id) {
-        Ok(d) if d.is_dir() => d,
-        _ => return err(StatusCode::NOT_FOUND, "package directory is gone"),
+    let app_dir = match app_dir_for_instance(&state, &instance_id, &info.package_id) {
+        Ok(d) => d,
+        Err(e) => return err(StatusCode::NOT_FOUND, e),
     };
     let app_id =
         crate::rpc::offer::read_manifest_for_instance(&state.db, &instance_id).ok().map(|m| m.id);

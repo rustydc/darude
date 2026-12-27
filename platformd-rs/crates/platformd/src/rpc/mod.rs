@@ -20,6 +20,7 @@ pub mod notify;
 pub mod offer;
 pub mod powerbox;
 pub mod principal;
+pub mod publish;
 pub mod schedule;
 pub mod self_cap;
 pub mod session_pool;
@@ -48,6 +49,7 @@ pub const PLATFORM_SYNTH: &[&str] = &[
     "shelf.v1",
     "factory.v1",
     "powerbox_request.v1",
+    "publish.v1",
     "user-notify.v1",
 ];
 
