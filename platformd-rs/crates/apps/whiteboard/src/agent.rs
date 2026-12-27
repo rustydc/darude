@@ -15,6 +15,12 @@ pub(super) struct Undo {
     pub previous: Option<Tab>,
 }
 
+impl Undo {
+    pub fn note(tab: Tab, revision: u64) -> Self {
+        Self { tab: tab.id.clone(), revision, created: false, count: 1, previous: Some(tab) }
+    }
+}
+
 pub(super) struct Preview {
     pub tab: String,
     pub created: bool,
@@ -60,12 +66,8 @@ impl Plan {
                     && !title.chars().any(char::is_control),
                 "Invalid tab name"
             );
-            Tab {
-                id: uuid::Uuid::new_v4().to_string(),
-                title,
-                items: Vec::new(),
-                updated: base,
-            }
+            let id = uuid::Uuid::new_v4().to_string();
+            Tab { id, title, items: Vec::new(), updated: base }
         } else {
             let index = doc.book.index(&id).context("Unknown tab")?;
             doc.book.tabs[index].clone()

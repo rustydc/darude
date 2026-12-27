@@ -249,8 +249,8 @@ impl Book {
         } else {
             Some(tab.items.as_slice())
         };
-        serde_json::to_vec(&View { rev: self.rev, tab: &tab.id, title: &tab.title, tabs, items, agent })
-            .unwrap()
+        let view = View { rev: self.rev, tab: &tab.id, title: &tab.title, tabs, items, agent };
+        serde_json::to_vec(&view).unwrap()
     }
 }
 
@@ -270,6 +270,8 @@ struct Edit {
     #[serde(default)]
     tab: String,
     action: Option<Action>,
+    #[serde(rename = "undoRevision")]
+    undo_revision: Option<u64>,
     index: Option<usize>,
     title: Option<String>,
     #[serde(default)]
@@ -342,7 +344,10 @@ impl Document {
             }
             Some(Action::UndoAgent) => {
                 let action = self.agent.as_ref().ok_or(StatusCode::CONFLICT)?;
-                if action.tab != edit.tab || action.revision != tabs[i].updated {
+                if action.tab != edit.tab
+                    || action.revision != tabs[i].updated
+                    || edit.undo_revision != Some(action.revision)
+                {
                     return Err(StatusCode::CONFLICT);
                 }
                 if let Some(previous) = &action.previous {
@@ -455,6 +460,7 @@ async fn handle(req: Request<Incoming>, doc: Shared, room: cursors::Room) -> Res
             "/board.js" => ("text/javascript", include_bytes!("../assets/board.js")),
             "/cursors.js" => ("text/javascript", include_bytes!("../assets/cursors.js")),
             "/draw.js" => ("text/javascript", include_bytes!("../assets/draw.js")),
+            "/agent.js" => ("text/javascript", include_bytes!("../assets/agent.js")),
             "/diagram.js" => ("text/javascript", include_bytes!("../assets/diagram.js")),
             "/interactions.js" => ("text/javascript", include_bytes!("../assets/interactions.js")),
             "/art.js" => ("text/javascript", include_bytes!("../assets/art.js")),

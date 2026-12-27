@@ -267,7 +267,9 @@ impl Canvas {
             return Ok(());
         }
         let longest = lines.iter().map(Vec::len).max().unwrap_or(1) as f64;
-        let unit = (font / 10.0).min(size.0 / (6.0 * longest)).min(size.1 / (10 * lines.len()) as f64);
+        let unit = (font / 10.0)
+            .min(size.0 / (6.0 * longest))
+            .min(size.1 / (10 * lines.len()) as f64);
         let height = unit * (lines.len() * 10 - 3) as f64;
         let align = |key: &str, room: f64| match key {
             "top" | "left" => 0.0,
@@ -288,11 +290,9 @@ impl Canvas {
                         let a = x + (col * 6 + i) as f64 * unit;
                         let b = y + (row * 10 + j) as f64 * unit;
                         let (u, v) = self.screen(rotate((a, b), center, s.r));
-                        self.pixels(
-                            (u - radius, v - radius),
-                            (u + radius, v + radius),
-                            |_, _, p| *p = ink,
-                        )?;
+                        let lo = (u - radius, v - radius);
+                        let hi = (u + radius, v + radius);
+                        self.pixels(lo, hi, |_, _, p| *p = ink)?;
                     }
                 }
             }

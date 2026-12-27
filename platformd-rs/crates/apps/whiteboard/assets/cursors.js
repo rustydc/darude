@@ -152,6 +152,7 @@ function createCursors() {
   window.addEventListener("blur", clear);
 
   function disconnect() {
+    previewAgent(null);
     audience = false;
     clearTimeout(retry);
     clear();
@@ -174,7 +175,9 @@ function createCursors() {
       return;
     }
     socket.onmessage = (e) => {
-      const { editors, watching } = JSON.parse(e.data);
+      const message = JSON.parse(e.data);
+      if ("agentDraft" in message) return previewAgent(message.agentDraft);
+      const { editors, watching } = message;
       const newPeer = !audience && watching;
       audience = watching;
       receive(editors);
@@ -182,6 +185,7 @@ function createCursors() {
       delay = 700;
     };
     socket.onclose = () => {
+      previewAgent(null);
       socket = null;
       audience = false;
       receive([]);

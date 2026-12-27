@@ -78,6 +78,7 @@ function viewBoard(view) {
 }
 function directory(view) {
   tabList = view.tabs;
+  lastDrawing = view.agent || null;
   for (const id of tabMemory.keys()) if (!tabList.some((t) => t.id === id)) tabMemory.delete(id);
 }
 function enterTab(view, initial = false) {
@@ -158,6 +159,7 @@ async function changeDirectory(op) {
     const view = await read();
     const same = view.tab === activeTab;
     accept(view);
+    if (op.action === "undoagent") break;
     const target = tabList.find((t) => t.id === op.tab);
     // A stroke in another tab shouldn't interrupt a structural action.
     // Never retry deletion after someone has changed the targeted board.

@@ -7,6 +7,7 @@ const canvas = $("board"),
 const live = $("live"),
   ink = live.getContext("2d");
 const paths = {
+  sparkles: "M9 3Q10 11 17 12Q10 13 9 21Q8 13 1 12Q8 11 9 3ZM19 2V8M16 5H22M19 16V20M17 18H21",
   prevTab: "M20 12H4M10 6l-6 6 6 6",
   nextTab: "M4 12H20M14 6l6 6-6 6",
   cleanEdge: "M3 14L21 10",
@@ -298,6 +299,10 @@ async function save() {
         return;
       }
       next.rev = (await r.json()).rev;
+      if (lastDrawing?.tab === activeTab) {
+        lastDrawing = null;
+        updateAgent();
+      }
       saved = next;
     }
     if (doc === next) syncUI("cloud", offline ? "Saved on this device" : "All changes saved");
@@ -373,6 +378,7 @@ function refresh() {
   const used = new Set(doc.items.filter((s) => s.kind === "image").map((s) => s.src));
   for (const src of images.keys()) if (!used.has(src)) images.delete(src);
   refreshTabs();
+  updateAgent();
   document.title = doc.title + " · Whiteboard";
   $("undo").disabled = !historyBack.length;
   $("redo").disabled = !historyFwd.length;
@@ -499,6 +505,7 @@ function render() {
     if (mid.x + rad < 0 || mid.x - rad > W || mid.y + rad < 0 || mid.y - rad > H) continue;
     paint(ctx, s, z * dpr);
   }
+  paintAgent();
   if (hasInk && g?.type !== "draw") {
     ink.resetTransform();
     ink.clearRect(0, 0, live.width, live.height);

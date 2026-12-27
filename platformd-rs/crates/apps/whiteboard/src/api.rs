@@ -140,43 +140,46 @@ impl wb::Server for BoardApi {
             _ => return Promise::err(Error::failed("Choose yellow, mint, pink or lilac".into())),
         };
         let id = uuid::Uuid::new_v4().to_string();
-        let edit = Edit {
-            base: self.doc.borrow().book.rev,
-            tab: pry!(pry!(p.get_tab_id()).to_str()).to_owned(),
-            put: vec![Item {
-                id: id.clone(),
-                kind: Kind::Note,
-                x: p.get_x(),
-                y: p.get_y(),
-                w: 192.,
-                h: 180.,
-                r: 0.,
-                color: "#232634".into(),
-                fill: color.into(),
-                size: 30.,
-                angle: None,
-                text: text.into(),
-                text_align: String::new(),
-                vertical_align: String::new(),
-                from: None,
-                to: None,
-                route: String::new(),
-                rough: false,
-                hatch: false,
-                font: "hand".into(),
-                art: String::new(),
-                p: vec![],
-                src: String::new(),
-            }],
-            ..Edit::default()
+        let tab = pry!(pry!(p.get_tab_id()).to_str());
+        let mut doc = self.doc.borrow_mut();
+        let Some(index) = doc.book.index(tab) else {
+            return Promise::err(Error::failed("Unknown tab".into()));
         };
-
-        pry!(self.doc.borrow_mut().commit(edit).map_err(|s| Error::failed(s.to_string())));
+        let previous = doc.book.tabs[index].clone();
+        let item = Item {
+            id: id.clone(),
+            kind: Kind::Note,
+            x: p.get_x(),
+            y: p.get_y(),
+            w: 192.,
+            h: 180.,
+            r: 0.,
+            color: "#232634".into(),
+            fill: color.into(),
+            size: 30.,
+            angle: None,
+            text: text.into(),
+            text_align: String::new(),
+            vertical_align: String::new(),
+            from: None,
+            to: None,
+            route: String::new(),
+            rough: false,
+            hatch: false,
+            font: "hand".into(),
+            art: String::new(),
+            p: vec![],
+            src: String::new(),
+        };
+        let edit = Edit { base: doc.book.rev, tab: tab.into(), put: vec![item], ..Edit::default() };
+        pry!(doc.commit(edit).map_err(|s| Error::failed(s.to_string())));
+        doc.agent = Some(agent::Undo::note(previous, doc.book.rev));
         let mut out = results.get();
         out.set_id(&id);
-        out.set_revision(self.doc.borrow().book.rev);
+        out.set_revision(doc.book.rev);
         Promise::ok(())
     }
+
     fn compose(
         &mut self,
         params: wb::ComposeParams,
@@ -333,10 +336,12 @@ mod tests {
                 let pixels = image::load_from_memory(png).unwrap().to_rgb8();
                 assert!(pixels.pixels().any(|p| p.0 == [255, 234, 142]));
                 let restored = Document::open(dir.0.clone()).unwrap();
-                let book = &restored.borrow().book;
-                assert_eq!(book.tabs.len(), 2);
-                let arrow = &book.tabs[1].items[2];
-                assert!(arrow.x > 180.0 && arrow.x + arrow.w < 350.0);
+                {
+                    let book = &restored.borrow().book;
+                    assert_eq!(book.tabs.len(), 2);
+                    let arrow = &book.tabs[1].items[2];
+                    assert!(arrow.x > 180.0 && arrow.x + arrow.w < 350.0);
+                }
                 let mut stale = editor.compose_request();
                 stale.get().set_tab_id(tab);
                 assert!(stale.send().promise.await.is_err());
@@ -344,6 +349,7 @@ mod tests {
                     base: 1,
                     tab: tab.into(),
                     action: Some(Action::UndoAgent),
+                    undo_revision: Some(1),
                     ..Edit::default()
                 };
                 doc.borrow_mut().commit(undo).unwrap();
