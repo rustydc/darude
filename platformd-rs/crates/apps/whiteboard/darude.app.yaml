@@ -1,6 +1,6 @@
 id: whiteboard
 name: Whiteboard
-version: 0.6.0
+version: 0.7.0
 icon: icon.svg
 rights: [edit, view]
 runtime:

@@ -55,6 +55,7 @@ pub(super) fn upgrade(
     room: Room,
     can_edit: bool,
     tab: String,
+    previews: super::agent::Feed,
 ) -> Response<Body> {
     let header = |key: &str| req.headers().get(key).and_then(|v| v.to_str().ok());
     let (Some(host), Some(origin)) = (header("host"), header("origin")) else {
@@ -85,7 +86,7 @@ pub(super) fn upgrade(
         };
         let socket =
             WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Server, Some(config)).await;
-        room.listen(socket, can_edit.then_some(name), tab).await;
+        room.listen(socket, can_edit.then_some(name), tab, previews).await;
     });
     reply
 }
@@ -96,6 +97,7 @@ impl Room {
         mut socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
         name: Option<String>,
         tab: String,
+        mut previews: super::agent::Feed,
     ) {
         let mut events = self.0.subscribe();
         let id = uuid::Uuid::new_v4().to_string();
@@ -126,6 +128,15 @@ impl Room {
                 _ = heartbeat.tick() => {
                     if seen.elapsed() > Duration::from_secs(35) { break }
                     Message::Ping(Vec::new())
+                }
+                preview = previews.changed() => {
+                    if preview.is_err() { break; }
+                    let frame = previews.borrow_and_update();
+                    match frame.as_deref() {
+                        Some(p) if p.tab == tab || p.created => Message::Text(p.json.clone()),
+                        Some(_) => continue,
+                        None => Message::Text(r#"{"agentDraft":null}"#.into()),
+                    }
                 }
                 incoming = socket.next() => {
                     let Some(Ok(message)) = incoming else { break };
