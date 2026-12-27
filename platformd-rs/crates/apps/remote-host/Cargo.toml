@@ -42,7 +42,7 @@ http-body-util = "0.1"
 # The SSH transport + SFTP file exchange. russh's ring backend builds
 # static-musl (the toolchain already carries ring for rustls/sqlite);
 # russh-sftp is the high-level client for readFile/writeFile.
-russh = "0.63"
+russh = "0.65"
 russh-sftp = "2"
 # Keypair minting (ed25519, generated in-grain) needs a CryptoRng in the
 # rand_core generation russh's ssh-key speaks (0.10) — not the workspace's

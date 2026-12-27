@@ -93,7 +93,7 @@ tower-http = { version = "0.6", features = ["trace"] }
 
 # SQLite control-plane store. rusqlite (bundled) keeps us off the system
 # libsqlite version; we'd rather rebuild than chase distro skew.
-rusqlite = { version = "0.32", features = ["bundled"] }
+rusqlite = { version = "0.41", features = ["bundled"] }
 
 # Manifest parsing — darude.app.yaml is YAML; serde_yaml is unmaintained
 # but still the closest match for what the TS side accepts. We can swap

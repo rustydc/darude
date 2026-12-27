@@ -233,9 +233,30 @@ diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.
          ExportTableIter {
              table: self,
              idx: 0,
-@@ -1438,6 +1528,29 @@
-             };
-             Ok(result)
+@@ -1432,12 +1522,45 @@
+             inner = resolved;
+         }
+         if inner.get_brand() == state.get_brand() {
+-            let result = match Client::from_ptr(inner.get_ptr(), state) {
+-                Some(c) => c.write_descriptor(descriptor),
+-                None => unreachable!(),
+-            };
+-            Ok(result)
++            // Darude: upstream treats a same-brand hook that isn't in this
++            // connection's client table as unreachable and panics — which
++            // takes down every session the process serves. It happens when
++            // a cap outlives the bookkeeping behind it (seen with two agent
++            // loops sharing a forwarded cap, one tearing down mid-call).
++            // Fail just this message instead: the caller sees a
++            // disconnected cap and can fetch a fresh one.
++            match Client::from_ptr(inner.get_ptr(), state) {
++                Some(c) => Ok(c.write_descriptor(descriptor)),
++                None => Err(Error::disconnected(
++                    "capability is no longer valid on this connection (its import was \
++                     released); fetch it again"
++                        .into(),
++                )),
++            }
          } else {
 +            // Darude membrane export tripwire (fail-closed). `inner` is
 +            // foreign to this connection; see `audit_membrane_export` for
@@ -263,7 +284,7 @@ diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.
              let ptr = inner.get_ptr();
              let contains_key = state.exports_by_cap.borrow().contains_key(&ptr);
              if contains_key {
-@@ -1733,7 +1846,7 @@
+@@ -1733,7 +1856,7 @@
  }
  
  impl<VatId> ResponseHook for Response<VatId> {
@@ -272,7 +293,7 @@ diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.
          match *self.variant {
              ResponseVariant::Rpc(ref state) => {
                  match state
-@@ -1768,7 +1881,7 @@
+@@ -1768,7 +1891,7 @@
      cap_table: Vec<Option<Box<dyn ClientHook>>>,
  }
  
@@ -281,7 +302,7 @@ diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.
      let message_root: message::Builder = message.get_body()?.get_as()?;
      match message_root.which()? {
          message::Call(call) => call,
-@@ -1796,7 +1909,7 @@
+@@ -1796,7 +1919,7 @@
          })
      }
  
@@ -290,7 +311,7 @@ diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.
          let message_root: message::Builder = self.message.get_body().unwrap().get_as().unwrap();
          message_root.init_call()
      }
-@@ -1922,7 +2035,7 @@
+@@ -1922,7 +2045,7 @@
  }
  
  impl<VatId> RequestHook for Request<VatId> {
@@ -299,7 +320,7 @@ diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.
          use ::capnp::traits::ImbueMut;
          let mut builder = get_call(&mut self.message)
              .unwrap()
-@@ -2269,7 +2382,7 @@
+@@ -2269,7 +2392,7 @@
  }
  
  impl ParamsHook for Params {
@@ -308,7 +329,7 @@ diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.
          let root: message::Reader = self.request.get_body()?.get_as()?;
          let message::Call(call) = root.which()? else {
              unreachable!()
-@@ -2385,7 +2498,7 @@
+@@ -2385,7 +2508,7 @@
  }
  
  impl<VatId> ResultsHook for Results<VatId> {
@@ -317,7 +338,7 @@ diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.
          use ::capnp::traits::ImbueMut;
          let Some(ref mut inner) = self.inner else {
              unreachable!();
-@@ -2642,7 +2755,7 @@
+@@ -2642,7 +2765,7 @@
              inner: self.inner.clone(),
          })
      }
@@ -326,7 +347,7 @@ diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.
          use ::capnp::traits::Imbue;
          match *self.inner {
              ResultsDoneVariant::Rpc(ref message, ref cap_table) => {
-@@ -3265,3 +3378,77 @@
+@@ -3265,3 +3388,77 @@
          }
      }
  }

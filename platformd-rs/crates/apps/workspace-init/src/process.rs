@@ -567,7 +567,11 @@ fn spawn_pty(
     // the master sees EOF (EIO) once the child exits.
     drop(pair.slave);
 
-    let master = Arc::new(AsyncFd::new(pair.master).map_err(|e| anyhow!("async master fd: {e}"))?);
+    // SAFETY: the AsyncFd takes the OwnedFd by value, so the fd is open,
+    // always the same one, and closed only when the AsyncFd drops it.
+    let master =
+        unsafe { AsyncFd::register(pair.master) }.map_err(|e| anyhow!("async master fd: {e}"))?;
+    let master = Arc::new(master);
     spawn_pty_reader(master.clone(), tx, buffered);
     Ok((child, Stdin::Pty(master.clone()), Some(master)))
 }
