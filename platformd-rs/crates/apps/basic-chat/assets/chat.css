@@ -247,3 +247,57 @@ dialog small { font-size: 12px; font-weight: 420; color: var(--muted); }
   #footnote { display: none; }
   .toolbar { margin-top: 3px; }
 }
+
+/* Task controls stay reachable while reading an earlier message. */
+#tasksBtn { color: var(--muted); }
+#taskCount { background: var(--tint); color: var(--blue); padding: 1px 6px; border-radius: 7px; font-size: 11px; }
+#tasksBtn.attention #taskCount { background: #2855ed; color: white; }
+#taskBar, .task-info, .review-title { display: flex; gap: 9px; align-items: center; }
+#taskBar { background: var(--soft); margin-bottom: 7px; border-radius: 14px; padding: 5px 7px 5px 15px; gap: 3px; }
+#taskBar.waiting { background: var(--tint); }
+#taskBar button { padding: 7px 10px; flex: none; }
+#taskBar svg, .retry-call svg { width: 16px; height: 16px; }
+#taskBar .stop { color: var(--bad); }
+#taskBar .stop svg { fill: currentColor; }
+#taskBar button:hover:enabled:not(.primary) { background: var(--page); }
+.task-info { flex: 1; min-width: 0; color: var(--blue); font-size: 13px; }
+.task-info strong { font-weight: 580; }
+.task-info small { font-size: 12px; color: var(--muted); }
+.task-info strong, .task-info small, .task-row small { white-space: nowrap; text-overflow: ellipsis; overflow: hidden; }
+.task-row { width: 100%; display: grid; grid-template-columns: 20px minmax(0,1fr) auto; align-items: center; gap: 12px; padding: 13px 10px; text-align: left; }
+.task-row + .task-row { border-top: 1px solid var(--border); border-radius: 0; }
+.task-row strong { font-weight: 570; font-size: 14px; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; overflow: hidden; overflow-wrap: anywhere; }
+.task-row small { display: block; margin-top: 3px; }
+.task-status, .task-row svg, .skipped .status { color: var(--muted); }
+.task-status { font-size: 12px; }
+.task-row:is(.waiting,.running) .task-status, .task-row:is(.waiting,.running) svg, .review-title svg, .retry-call { color: var(--blue); }
+.task-row.completed svg, .task-row.completed .task-status { color: var(--good); }
+.task-row:is(.failed,.issues,.interrupted) .task-status { color: var(--bad); }
+.task-row.failed { color: var(--fg); }
+.task-row.waiting { background: var(--tint); }
+.task-row.waiting:hover { background: var(--soft); }
+#approvalBody { overflow-wrap: anywhere; }
+#approvalBody .method { margin: 18px 0 8px; }
+#approvalBody .resource-name { font-size: 14px; color: var(--muted); margin: 2px 0 12px 27px; }
+#approvalBody pre { white-space: pre-wrap; margin-top: 4px; font-size: 12px; }
+.retry-call { padding: 6px; }
+.retry-hint { color: var(--muted); font-size: 12px; margin-left: 5px; }
+.located { outline: 2px solid var(--blue); outline-offset: 6px; border-radius: 10px; }
+@media (max-width: 620px) {
+  #tasksBtn { gap: 4px; padding-inline: 7px; }
+  #tasksBtn .text, .task-info small, #taskBar button svg { display: none; }
+  #taskBar { padding: 4px 5px 4px 10px; }
+  #taskBar button { padding-inline: 8px; }
+  .task-info { gap: 6px; }
+  .task-row { gap: 4px 9px; grid-template-columns: 18px minmax(0,1fr); }
+  .task-row svg { align-self: start; }
+  .task-status { grid-column: 2; }
+  #approval .actions { flex-wrap: wrap; }
+}
+@media (max-width: 375px) {
+  #toolsCount, #taskBar.waiting .task-info svg { display: none; }
+  #historyBtn { gap: 3px; padding-inline: 2px; }
+  #taskBar.waiting { flex-wrap: wrap; }
+  #taskBar.waiting .task-info { flex-basis: 100%; padding: 3px 5px 0; }
+  #taskBar.waiting .primary { margin-left: auto; }
+}

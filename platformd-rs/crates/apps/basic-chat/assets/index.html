@@ -7,6 +7,7 @@
   <link rel="stylesheet" href="/assets/chat.css">
   <script defer src="/assets/marked.min.js"></script>
   <script defer src="/assets/purify.min.js"></script>
+  <script defer src="/assets/tasks.js"></script>
   <script defer src="/assets/chat.js"></script>
 </head>
 <body>
@@ -16,6 +17,9 @@
     </button>
     <button id="newChat" class="square" title="New chat" aria-label="New chat" disabled><i data-icon="new"></i></button>
     <div class="utilities">
+      <button id="tasksBtn" aria-label="Tasks" aria-haspopup="dialog" title="Tasks">
+        <i data-icon="plan"></i><span class="text">Tasks</span><span id="taskCount" hidden></span>
+      </button>
       <button id="toolsBtn" aria-label="Available tools" aria-haspopup="dialog" title="Available tools">
         <i data-icon="tools"></i><span class="text">Tools</span><span id="toolsCount" hidden></span>
       </button>
@@ -43,6 +47,7 @@
   <footer>
     <button id="jump" hidden><i data-icon="arrowDown"></i>Jump to latest</button>
     <div id="readonly" hidden><i data-icon="lock"></i>You have view-only access to this chat.</div>
+    <div id="taskBar" hidden></div>
     <div id="composer" hidden>
       <div id="pending"></div>
       <textarea id="input" placeholder="Message the agent" aria-label="Message" rows="1" disabled></textarea>
@@ -60,6 +65,26 @@
     <div id="err" role="alert" hidden><span></span><button aria-label="Dismiss error" class="square"><i data-icon="close"></i></button></div>
     <div id="footnote" hidden><span id="who"></span><span class="keyboard">Enter to send · Shift + Enter for a new line</span></div>
   </footer>
+
+  <dialog id="tasks" aria-labelledby="tasksHeading">
+    <div class="heading"><h2 id="tasksHeading">Tasks</h2><button id="refreshTasks" class="square" aria-label="Refresh tasks"><i data-icon="refresh"></i></button></div>
+    <p class="hint">Work continues when you leave this chat. Only the person who started a task can direct it or approve actions.</p>
+    <div id="taskList" class="scroll"></div>
+  </dialog>
+  <dialog id="direction" aria-labelledby="directionHeading">
+    <div class="heading"><h2 id="directionHeading">Steer this task</h2></div>
+    <form class="scroll" id="steerForm">
+      <label for="directionText">What should the agent change?</label>
+      <textarea id="directionText" placeholder="For example, keep the draft private until I’ve read it." required maxlength="2000" rows="4" autofocus></textarea>
+      <p class="hint">This update goes into the shared chat. It replaces pending requests for approval. Actions already running may still finish.</p>
+      <div class="actions"><span role="alert"></span><button class="primary">Send direction</button></div>
+    </form>
+  </dialog>
+  <dialog id="approval" aria-labelledby="approvalHeading">
+    <div class="heading"><h2 id="approvalHeading">Review action</h2></div>
+    <div class="scroll" id="approvalBody"></div>
+    <div class="actions"><span role="alert"></span><button id="skipCall">Skip</button><button id="allowCall" class="primary">Approve once</button></div>
+  </dialog>
 
   <dialog id="history" aria-labelledby="historyHeading">
     <div class="heading"><h2 id="historyHeading">Conversations</h2></div>

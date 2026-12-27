@@ -207,6 +207,13 @@ interface LlmChatV1 {
     # which vendors reject alongside explicit reasoning. Relays
     # (enforcer, router) pass the field through untouched.
     reasoningEffort @8 :Text;
+    # Interactive turns put grants here INSTEAD OF tools. A provider
+    # predating controls then receives no usable grants in its tools
+    # list. Controlled dispatch needs a live event sink.
+    controlledTools @9 :List(Intro.OpaqueCap);
+    # For a single failed operation, execute exactly this call and
+    # return its trace without asking the model to plan another batch.
+    retryTool @10 :ToolCall;
   }
 
   struct AgentResponse {
@@ -278,10 +285,15 @@ interface LlmChatV1 {
 
   # Live tool-call event stream for agentStream (see the `events`
   # param there). One `started` per dispatched tool call, one
-  # `finished` when it completes. Purely advisory: the canonical
-  # record is still AgentResponse.steps.
+  # `finished` when it completes. AgentResponse.steps is the canonical
+  # record. For controlled tools the started event must be acknowledged
+  # before dispatch so the controller can recover interrupted actions.
   interface AgentEventSink {
     toolEvent @0 (ev :ToolEvent) -> ();
+    # Positive consent required before each controlled capability call.
+    authorize @1 (ev :ToolEvent, interfaceId :UInt64, method :Text) -> (allow :Bool);
+    # Check for new user directions before planning and before acting.
+    checkpoint @2 (finalReply :Bool) -> (instruction :Text);
   }
 
   enum ToolEventPhase {

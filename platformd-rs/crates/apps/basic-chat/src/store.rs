@@ -108,6 +108,16 @@ pub struct ContextRow {
     pub created_at: i64,
 }
 
+pub struct TaskRow {
+    pub id: String,
+    pub owner: String,
+    pub conversation: String,
+    pub request: usize,
+    pub reply: Option<usize>,
+    pub status: String,
+    pub updated_at: i64,
+}
+
 pub struct Store {
     // basic-chat runs on a current-thread runtime / LocalSet, so a
     // !Send RefCell<Connection> behind an Rc is fine — every handler
@@ -173,6 +183,15 @@ impl Store {
                created_at      INTEGER NOT NULL,
                PRIMARY KEY (user_id, conversation_id, message_idx)
              );
+             CREATE TABLE IF NOT EXISTS tasks (
+               id TEXT PRIMARY KEY, owner TEXT NOT NULL, conversation TEXT NOT NULL,
+               request_idx INTEGER NOT NULL, reply_idx INTEGER,
+               status TEXT NOT NULL, updated_at INTEGER NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS tasks_by_reply ON tasks(conversation,reply_idx,owner);
+             CREATE INDEX IF NOT EXISTS tasks_by_time ON tasks(updated_at DESC);
+             CREATE TABLE IF NOT EXISTS task_events (task TEXT NOT NULL, data TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS task_events_by_task ON task_events(task);
              CREATE TABLE IF NOT EXISTS settings (
                user_id     TEXT NOT NULL PRIMARY KEY,
                personality TEXT NOT NULL
@@ -240,6 +259,78 @@ impl Store {
             }
         }
         Ok(Self { conn: RefCell::new(conn) })
+    }
+
+    pub fn start_task(
+        &self,
+        id: &str,
+        owner: &str,
+        conversation: &str,
+        request: usize,
+    ) -> rusqlite::Result<()> {
+        self.conn.borrow().execute(
+            "INSERT INTO tasks (id,owner,conversation,request_idx,status,updated_at)
+             VALUES (?1,?2,?3,?4,'running',?5)",
+            params![id, owner, conversation, request as i64, now_millis() as i64],
+        )?;
+        Ok(())
+    }
+
+    // A started call without a finish must stay unconfirmed across restarts.
+    pub fn log_call(&self, task: &str, data: &serde_json::Value) -> rusqlite::Result<()> {
+        self.conn
+            .borrow()
+            .execute("INSERT INTO task_events VALUES (?1,?2)", params![task, data.to_string()])?;
+        Ok(())
+    }
+
+    pub fn call_log(&self, task: &str) -> rusqlite::Result<Vec<serde_json::Value>> {
+        let conn = self.conn.borrow();
+        let mut s = conn.prepare("SELECT data FROM task_events WHERE task=?1 ORDER BY rowid")?;
+        let rows = s.query_map([task], |r| {
+            let data: String = r.get(0)?;
+            Ok(serde_json::json!({"t":"tool","d":serde_json::from_str::<serde_json::Value>(&data).unwrap_or_default()}))
+        })?;
+        rows.collect()
+    }
+
+    pub fn finish_task(&self, id: &str, status: &str, reply: usize) -> rusqlite::Result<()> {
+        let mut conn = self.conn.borrow_mut();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "UPDATE tasks SET status=?1,reply_idx=?2,updated_at=?3 WHERE id=?4",
+            params![status, reply as i64, now_millis() as i64, id],
+        )?;
+        tx.execute("DELETE FROM task_events WHERE task=?1", [id])?;
+        tx.commit()
+    }
+
+    pub fn tasks(&self) -> rusqlite::Result<Vec<TaskRow>> {
+        let conn = self.conn.borrow();
+        let mut s = conn.prepare(
+            "SELECT id,owner,conversation,request_idx,reply_idx,status,updated_at FROM tasks
+             WHERE status='running' OR id IN (SELECT id FROM tasks WHERE status!='running'
+               ORDER BY updated_at DESC, rowid DESC LIMIT 60)
+             ORDER BY (status='running') DESC, updated_at DESC, rowid DESC",
+        )?;
+        let rows = s.query_map([], |r| {
+            Ok(TaskRow {
+                id: r.get(0)?,
+                owner: r.get(1)?,
+                conversation: r.get(2)?,
+                request: r.get(3)?,
+                reply: r.get(4)?,
+                status: r.get(5)?,
+                updated_at: r.get(6)?,
+            })
+        })?;
+        rows.collect()
+    }
+
+    pub fn owns_reply(&self, user: &str, conversation: &str, reply: usize) -> bool {
+        self.conn.borrow().query_row(
+            "SELECT EXISTS (SELECT 1 FROM tasks WHERE owner=?1 AND conversation=?2 AND reply_idx=?3)",
+            params![user,conversation,reply as i64],|r|r.get(0)).unwrap_or(false)
     }
 
     /// The user's selected model id and recently-used model ids (most

@@ -16,6 +16,7 @@ function element(tag, cls, text) {
 
 // The only SVG content comes from these local, static paths.
 const paths = {
+  stop: "M6 6h12v12H6z",
   history: "M3 11a9 9 0 1 1 2.6 7.4M3 4.5V11h6M12 7v5l3 2",
   down: "m6 9 6 6 6-6", up: "M12 20V4m-7 7 7-7 7 7",
   arrowDown: "M12 4v16m-7-7 7 7 7-7", close: "m6 6 12 12M6 18 18 6",
@@ -147,7 +148,7 @@ async function start() {
   }
 }
 
-function openChat(chat) {
+function openChat(chat, target) {
   events?.close();
   try { sessionStorage.setItem(lastChatKey(), chat.id); } catch { /* storage blocked */ }
   const state = { id: chat.id, loaded: false, sending: false, files: [], text: "", error: "" };
@@ -173,8 +174,13 @@ function openChat(chat) {
   report(current.error);
   updateWelcome();
   subscribeEvents();
+  renderTaskBar();
+  loadTasks();
   loadTools();
-  refreshLog();
+  const token = view;
+  refreshLog().then(() => {
+    if (target != null && token === view) locateTask(target);
+  });
 }
 
 function updateUnread() {
@@ -333,6 +339,11 @@ function renderRow(m, absIdx, stepsByMsg) {
     if (s.kind === "toolResult") {
       const badge = addTool(div, s, ++toolIndex);
       finishTool(badge, s.content, s.blobs, s.durationMs);
+      if (canEdit && s.canRetry && badge.classList.contains("err")) {
+        const again = taskButton("Retry this call", "refresh", () =>
+          send({message:absIdx, step:s.stepIdx, name:s.toolName}), "retry-call");
+        badge._body.append(again, element("small", "retry-hint", "Review the original inputs again before it runs."));
+      }
     } else if (s.content) {
       appendText(div, s.content);
     }
@@ -420,6 +431,7 @@ function resultSummary(text, files, isError) {
   let data;
   try { data = JSON.parse(text); } catch { /* plain text result */ }
   const error = data?.error;
+  if (data?.skipped === true && error) return ["skipped", "Skipped"];
   if (data?.outcomeUnknown === true && error) return ["unknown", "Unconfirmed"];
   // Mirrors agent-core's result_is_error for history and older providers.
   if (isError || data?.ok === false || (error != null && error !== false && error !== "")) return ["err", "Failed"];
@@ -455,15 +467,16 @@ function updateGroup(group) {
   const running = group._list.querySelectorAll(".running").length;
   const failed = group._list.querySelectorAll(".err").length;
   const unknown = group._list.querySelectorAll(".unknown").length;
+  const skipped = group._list.querySelectorAll(".skipped").length;
   group.firstElementChild.hidden = total < 2;
   group._title.textContent = total + " tool calls";
   group._counts.textContent = [running && running + " running", failed && failed + " failed",
-    unknown && unknown + " unconfirmed"].filter(Boolean).join(" · ") || "Completed";
+    unknown && unknown + " unconfirmed", skipped && skipped + " skipped"].filter(Boolean).join(" · ") || "Completed";
   group.classList.toggle("active", !!running);
   group.classList.toggle("issues", !!(failed || unknown));
   // Keep single calls and failures visible. A reader's own choice
   // always wins, even when other calls finish or the row is restored.
-  if (!group._manual) group.open = total < 2 || !!running || !!failed || !!unknown
+  if (!group._manual) group.open = total < 2 || !!running || !!failed || !!unknown || !!skipped
     || !!group.closest("[data-inflight]") || !!group.querySelector(".toolcall[open]");
 }
 
@@ -543,7 +556,7 @@ function finishTool(badge, result, blobs, durationMs, isError) {
       group._warning = element("div", "paused", "Check whether the action took effect before trying again.");
       group.after(group._warning);
     }
-  } else badge._status.append(icon(state === "ok" ? "check" : "close"));
+  } else badge._status.append(icon(state === "ok" ? "check" : state === "skipped" ? "lock" : "close"));
   badgeSection(badge, "Result", result || "(empty)");
   if (blobs?.length) badge._body.append(attachmentsEl(blobs));
   updateGroup(badge._group);
@@ -565,6 +578,8 @@ function tickActivity() {
   clock = setTimeout(tickActivity, 1000);
 }
 function showPhase(el, phase) {
+  el._lastPhase = phase;
+  if (currentTask()?.status === "waiting") phase = "Waiting for approval";
   if (el._phase.textContent === phase) return;
   el._phase.textContent = phase;
   el._since = performance.now();
@@ -800,6 +815,7 @@ async function loadOlder() {
     loadedStart = c.start;
     if (!loadedStart) notice.remove();
     else notice.textContent = "Load earlier messages";
+    updateComposer();
     placeSummaries();
     scroll.scrollTop += scroll.scrollHeight - height;
   } catch {
@@ -927,6 +943,7 @@ function subscribeEvents() {
   const locallyStreaming = () => current.sending && current.sendView === view;
   listen("open", () => {
     $("connection").hidden = true;
+    loadTasks();
     if (opened && !locallyStreaming()) refreshLog();
     opened = true;
   });
@@ -934,17 +951,27 @@ function subscribeEvents() {
   listen("message", m => {
     // The sender's private stream reconciles against the same durable
     // window on completion. Other tabs get the tool trace from it too.
-    if (locallyStreaming()) return;
+    if (locallyStreaming()) {
+      // Steering arrives on the shared stream, never on the local
+      // response. Keep it provisional just like the optimistic message.
+      if (m.role === "user") {
+        log.insertBefore(makeMsgEl("user", m.content, m.author, m.authorId, m.attachments,
+          "", m.createdAt), log.querySelector("[data-inflight]"));
+        followLatest();
+      }
+      return;
+    }
     if (m.role === "assistant" || !current.loaded) {
       refreshLog();
       return;
     }
     if (m.idx != null && log.querySelector(`.msg[data-idx="${m.idx}"]`)) return;
-    log.append(renderRow(m, m.idx, {}));
+    log.insertBefore(renderRow(m, m.idx, {}), log.querySelector("[data-inflight]"));
     updateWelcome();
     followLatest();
   });
   listen("title", data => setTitle(data.title));
+  listen("tasks", loadTasks);
   listen("turn_start", () => {
     if (locallyStreaming() || !current.loaded) return;
     current.inFlight = true;
@@ -991,7 +1018,13 @@ function updateComposer() {
   $("newChat").disabled = !canEdit || !loaded;
   $("attachBtn").disabled = !canEdit || !loaded || !!locked || files.length >= 8;
   $("busy").textContent = reading ? "Reading files…" : "";
-  sendBtn.disabled = !canEdit || !connected || !loaded || sending || inFlight || reading || selecting
+  const active = currentTask();
+  const pending = log.querySelector(".msg[data-inflight]");
+  if (pending?._lastPhase) showPhase(pending, pending._lastPhase);
+  for (const button of log.querySelectorAll(".retry-call")) {
+    button.disabled = !!active || sending || inFlight || !connected || selecting;
+  }
+  sendBtn.disabled = !canEdit || !connected || !loaded || sending || inFlight || active || reading || selecting
     || (!input.value.trim() && !files.length);
 }
 function writeDraft(text) {
@@ -1016,7 +1049,7 @@ input.onkeydown = event => {
     if (!event.repeat && !sendBtn.disabled) send();
   }
 };
-sendBtn.onclick = send;
+sendBtn.onclick = () => send();
 
 const MAX_ATTACHMENT_BYTES = 8 * 1024 * 1024;
 function typeAccepted(type) {
@@ -1188,23 +1221,27 @@ async function consumeSse(stream, assistantEl) {
 
 // Keep the draft until the server accepts the send. After that, allow
 // typing the next message without starting a second turn on Enter.
-async function send() {
-  if (sendBtn.disabled || current.sending) return;
+async function send(retry = null) {
+  if ((!retry && sendBtn.disabled) || !canEdit || currentTask() || current.sending || current.inFlight) return;
   const chat = current;
   const content = input.value.trim(), attachments = chat.files;
   chat.sendView = view;
   chat.sending = chat.locked = true;
+  clearTimeout(taskTimer);
+  taskTimer = setTimeout(loadTasks, 1500);
   ++revision;
   report("");
   renderPending();
   follow = true;
-  log.append(makeMsgEl("user", content, me.displayName, me.userId, attachments, "", Date.now()));
+  log.append(makeMsgEl("user", retry ? "Retry the failed " + retry.name + " call." : content,
+    me.displayName, me.userId, retry ? [] : attachments, "", Date.now()));
   const assistant = inflightRow();
   try {
     const response = await fetch(api(chat.id) + "/send", {
       method: "POST",
       headers: { "content-type": "application/json", accept: "text/event-stream" },
-      body: JSON.stringify({ content, attachments, clientId }),
+      body: JSON.stringify({ clientId, interactive:true, ...(retry ?
+        {retry:{message:retry.message,step:retry.step}} : {content,attachments}) }),
     });
     if (!response.ok) {
       const data = await response.json().catch(() => ({}));
@@ -1213,11 +1250,14 @@ async function send() {
       report(error, chat);
       return;
     }
-    chat.text = "";
-    chat.files = [];
     chat.locked = false;
+    if (!retry) {
+      chat.text = "";
+      chat.files = [];
+    }
+    loadTasks();
     if (current === chat) {
-      input.value = "";
+      if (!retry) input.value = "";
       autoGrowInput();
       renderPending();
     }
@@ -1229,6 +1269,7 @@ async function send() {
       : "The stream was interrupted. The agent may still be working.", chat);
   } finally {
     chat.sending = chat.locked = false;
+    loadTasks();
     if (current === chat) {
       renderPending();
       await refreshLog();
@@ -1578,4 +1619,5 @@ function renderDiagnostics(c) {
   }
 }
 
+initTasks();
 start();

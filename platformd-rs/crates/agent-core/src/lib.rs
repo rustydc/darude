@@ -735,6 +735,9 @@ impl AgentState {
 pub struct AgentInput {
     pub messages: Vec<ChatMessage>,
     pub tools: Vec<ToolInput>,
+    /// Require a live dispatch decision for each external method.
+    pub controlled: bool,
+    pub retry: Option<ToolCall>,
     pub model: String,
     pub temperature: Option<f32>,
     pub max_output_tokens: Option<u32>,
@@ -772,6 +775,8 @@ pub async fn run_agent(
     let AgentInput {
         messages,
         tools,
+        controlled,
+        retry,
         model,
         temperature,
         max_output_tokens,
@@ -811,7 +816,7 @@ pub async fn run_agent(
         staged.push((cap_id, handle, additions));
     }
     let total_tools: usize = staged.iter().map(|(_, _, a)| a.len()).sum();
-    let lazy = total_tools > lazy_tool_threshold;
+    let lazy = retry.is_none() && total_tools > lazy_tool_threshold;
     let mut parked: Vec<String> = Vec::new();
     for (cap_id, handle, additions) in staged {
         if lazy && !expanded_handles.iter().any(|h| h == &handle) {
@@ -983,8 +988,46 @@ pub async fn run_agent(
         st.conversation.push(g);
     }
 
-    run_loop(&mut st, client, sink.as_ref(), events.as_ref()).await;
+    if (controlled && events.is_none()) || (!controlled && retry.is_some()) {
+        st.error_text = "This turn needs an active tool controller.".into();
+    } else {
+        let control = events.as_ref().filter(|_| controlled);
+        run_loop(&mut st, client, sink.as_ref(), events.as_ref(), control, retry).await;
+    }
     st.into_output()
+}
+
+/// Unlike telemetry, both of these RPCs fail closed. Dropping a task
+/// invalidates its controller, including on a provider still generating.
+async fn checkpoint(
+    control: Option<&agent_event_sink::Client>,
+    final_reply: bool,
+) -> capnp::Result<String> {
+    let Some(control) = control else { return Ok(String::new()) };
+    let mut req = control.checkpoint_request();
+    req.get().set_final_reply(final_reply);
+    let resp = req.send().promise.await?;
+    Ok(resp.get()?.get_instruction()?.to_str()?.to_string())
+}
+
+async fn authorize(
+    control: &agent_event_sink::Client,
+    call: &ToolCall,
+    index: u32,
+    label: &str,
+    p: &PreparedDispatch,
+) -> capnp::Result<bool> {
+    let mut req = control.authorize_request();
+    let mut params = req.get();
+    params.set_interface_id(p.interface_id);
+    params.set_method(&p.method.name);
+    let mut ev = params.init_ev();
+    ev.set_tool_index(index);
+    ev.set_tool_label(label);
+    ev.set_tool_name(&call.name);
+    ev.set_call_id(&call.id);
+    ev.set_args(&call.args_json);
+    Ok(req.send().promise.await?.get()?.get_allow())
 }
 
 async fn run_loop(
@@ -992,6 +1035,8 @@ async fn run_loop(
     client: &dyn ModelClient,
     sink: Option<&text_writer::Client>,
     events: Option<&agent_event_sink::Client>,
+    control: Option<&agent_event_sink::Client>,
+    retry: Option<ToolCall>,
 ) {
     let mut step = 1u32;
     let mut tool_count = 0u32;
@@ -1006,24 +1051,37 @@ async fn run_loop(
             st.error_text = format!("exceeded iteration cap ({iteration_cap})");
             return;
         }
-        // Borrows of `st` here end at the `.await`, before we mutate it.
-        let turn = match client
-            .step(StepParams {
-                conv: &st.conversation,
-                tools: &st.tools,
-                deferred: &st.deferred,
-                model: &st.model,
-                temperature: st.temperature,
-                max_output_tokens: st.max_output_tokens,
-                reasoning_effort: &st.reasoning_effort,
-                sink,
-            })
-            .await
-        {
-            Ok(t) => t,
-            Err(e) => {
-                st.error_text = e.to_string();
-                return;
+        let turn = if let Some(call) = &retry {
+            // An explicit retry cannot launch siblings, invent new arguments
+            // or re-plan a batch with another model call.
+            ModelTurn { tool_calls: vec![call.clone()], ..Default::default() }
+        } else {
+            match checkpoint(control, false).await {
+                Err(_) => {
+                    st.error_text = "Task controller disconnected.".into();
+                    return;
+                }
+                Ok(note) if !note.is_empty() => st.conversation.push(Turn::user_text(&note)),
+                Ok(_) => {}
+            }
+            match client
+                .step(StepParams {
+                    conv: &st.conversation,
+                    tools: &st.tools,
+                    deferred: &st.deferred,
+                    model: &st.model,
+                    temperature: st.temperature,
+                    max_output_tokens: st.max_output_tokens,
+                    reasoning_effort: &st.reasoning_effort,
+                    sink,
+                })
+                .await
+            {
+                Ok(t) => t,
+                Err(e) => {
+                    st.error_text = e.to_string();
+                    return;
+                }
             }
         };
         if !turn.model.is_empty() {
@@ -1043,6 +1101,24 @@ async fn run_loop(
             cache_write_tokens: turn.cache_write_tokens,
             blobs: Vec::new(),
         });
+        // Count usage even when a new direction supersedes this proposal.
+        // Discard its text and calls before dispatching anything.
+        if retry.is_none() && control.is_some() {
+            match checkpoint(control, turn.tool_calls.is_empty()).await {
+                Err(_) => {
+                    st.error_text = "Task controller disconnected.".into();
+                    return;
+                }
+                Ok(note) if !note.is_empty() => {
+                    if let Some(step) = st.steps.last_mut() {
+                        step.text.clear();
+                    }
+                    st.conversation.push(Turn::user_text(&note));
+                    continue;
+                }
+                Ok(_) => {}
+            }
+        }
         st.conversation.push(Turn::Assistant {
             text: turn.text.clone(),
             tool_calls: turn.tool_calls.clone(),
@@ -1104,10 +1180,30 @@ async fn run_loop(
                 .unwrap_or_default();
             let ordinal = index(i);
             futs.push(async move {
+                let prepared = match (control, prepared) {
+                    (Some(ctrl), Ok(p)) => match authorize(ctrl, call, ordinal, &label, &p).await {
+                        Ok(true) => Ok(p),
+                        Ok(false) => Err(json!({"skipped":true,"error":"The user did not approve this action. Do not attempt it again."})),
+                        Err(_) => Err(json!({"skipped":true,"error":"The task controller disconnected. No action was taken."})),
+                    },
+                    (Some(_), Err(mut e)) => {
+                        e["notRun"] = json!(true);
+                        Err(e)
+                    }
+                    (_, other) => other,
+                };
                 let run = ToolRun::start(events, call, ordinal, label).await;
                 let outcome = match prepared {
                     Err(e) => Err(e),
-                    Ok(p) => execute_dispatch(p).await,
+                    Ok(_) if control.is_some() && !run.connected => Err(json!({"skipped":true, "error":"Task ended before dispatch."})),
+                    Ok(p) => execute_dispatch(p).await.map_err(|mut e| {
+                        // A capability RPC can fail after the resource has
+                        // changed. Only explicit negative results can be retried.
+                        if control.is_some() {
+                            e["outcomeUnknown"] = json!(true);
+                        }
+                        e
+                    }),
                 };
                 (i, run, outcome)
             });
@@ -1169,6 +1265,25 @@ async fn run_loop(
                 content: result_json.to_string(),
                 blobs: parts,
             });
+        }
+
+        if retry.is_some() {
+            let result = st
+                .steps
+                .last()
+                .and_then(|s| serde_json::from_str::<Value>(&s.text).ok())
+                .unwrap_or(Value::Null);
+            st.final_text = if result["skipped"] == true {
+                "Retry skipped."
+            } else if result["outcomeUnknown"] == true {
+                "The retry could not be confirmed. Check the resource before continuing."
+            } else if result_is_error(&result) {
+                "The retry failed. Open the tool call for details."
+            } else {
+                "Retry completed. Open the tool call to see the result."
+            }
+            .into();
+            return;
         }
 
         // Tools activated during this batch — an expand call, a cap
@@ -1248,6 +1363,7 @@ struct ToolOutcome {
 }
 
 struct ToolRun {
+    connected: bool,
     index: u32,
     label: String,
     started: std::time::Instant,
@@ -1260,8 +1376,8 @@ impl ToolRun {
         index: u32,
         label: String,
     ) -> Self {
-        let mut run = Self { index, label, started: std::time::Instant::now() };
-        run.emit(events, call, None).await;
+        let mut run = Self { index, label, connected: false, started: std::time::Instant::now() };
+        run.connected = run.emit(events, call, None).await;
         // Exclude waiting on the UI sink from the time attributed to the tool.
         run.started = std::time::Instant::now();
         run
@@ -1290,8 +1406,8 @@ impl ToolRun {
         events: Option<&agent_event_sink::Client>,
         call: &ToolCall,
         outcome: Option<&ToolOutcome>,
-    ) {
-        let Some(events) = events else { return };
+    ) -> bool {
+        let Some(events) = events else { return false };
         let mut req = events.tool_event_request();
         {
             let mut ev = req.get().init_ev();
@@ -1311,7 +1427,7 @@ impl ToolRun {
                 ev.set_args(&call.args_json);
             }
         }
-        let _ = req.send().promise.await;
+        req.send().promise.await.is_ok()
     }
 }
 
@@ -2722,7 +2838,9 @@ pub fn read_agent_request(req: llm_chat_v1::agent_request::Reader) -> capnp::Res
         messages.push(read_message(m)?);
     }
     let mut tools = Vec::new();
-    for oc in req.get_tools()?.iter() {
+    let controlled = req.has_controlled_tools();
+    let offered = if controlled { req.get_controlled_tools()? } else { req.get_tools()? };
+    for oc in offered.iter() {
         let cap: accept_cap::Client = oc.get_cap().get_as_capability()?;
         tools.push(ToolInput {
             interface_id: oc.get_interface_id(),
@@ -2762,7 +2880,19 @@ pub fn read_agent_request(req: llm_chat_v1::agent_request::Reader) -> capnp::Res
              (expected \"\", \"none\", \"low\", \"medium\", or \"high\")"
         )));
     }
+    let retry = if req.has_retry_tool() {
+        let c = req.get_retry_tool()?;
+        Some(ToolCall {
+            id: c.get_id()?.to_str()?.into(),
+            name: c.get_name()?.to_str()?.into(),
+            args_json: c.get_args_json()?.to_str()?.into(),
+        })
+    } else {
+        None
+    };
     Ok(AgentInput {
+        controlled,
+        retry,
         messages,
         tools,
         model: req.get_model()?.to_str()?.to_string(),
@@ -2889,6 +3019,8 @@ mod tests {
 
     fn input(messages: Vec<ChatMessage>, max_steps: u32) -> AgentInput {
         AgentInput {
+            controlled: false,
+            retry: None,
             messages,
             tools: vec![],
             model: String::new(),

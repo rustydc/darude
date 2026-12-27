@@ -31,6 +31,8 @@
 
 mod notify;
 mod store;
+mod tasks;
+use tasks::Task;
 
 use anyhow::Result;
 use base64::prelude::*;
@@ -388,6 +390,8 @@ struct AppCtx {
     prefs: Rc<RefCell<HashMap<String, UserPrefs>>>,
     /// Live message-stream subscribers, for collaborator live updates.
     subscribers: Rc<RefCell<Vec<Subscriber>>>,
+    /// Browser-initiated runs and their pending decisions, by conversation.
+    tasks: Rc<RefCell<HashMap<String, Rc<Task>>>>,
     /// Each conversation's turn in progress, as the `progress` events
     /// so far (`{"t":"chunk","d":text}` / `{"t":"tool","d":toolEvent}`).
     /// Served with the conversation so a tab that loads (or lost its
@@ -476,6 +480,7 @@ impl AppCtx {
             room: Rc::new(RefCell::new(RoomState::default())),
             prefs: Rc::new(RefCell::new(HashMap::new())),
             subscribers: Rc::new(RefCell::new(Vec::new())),
+            tasks: Rc::new(RefCell::new(HashMap::new())),
             inflight: Rc::new(RefCell::new(HashMap::new())),
             compacting: Rc::new(RefCell::new(HashSet::new())),
             turn_slots: Rc::new(RefCell::new(HashMap::new())),
@@ -512,6 +517,10 @@ impl AppCtx {
             let mut room = self.room.borrow_mut();
             room.conversations = conversations.into_iter().rev().collect();
             room.next_id = next_id;
+            drop(room);
+            if let Err(e) = self.recover_tasks() {
+                tracing::warn!("could not recover interrupted tasks: {e}");
+            }
         }
         // Mint an initial conversation if there are none. Done outside
         // the borrow so the store write doesn't nest.
@@ -2999,6 +3008,7 @@ fn interrupted_steps(events: Vec<serde_json::Value>) -> Vec<Step> {
 /// tool call, or even after the final reply on a collaborator's tab.
 #[derive(Clone)]
 struct StreamSink {
+    task: Option<Rc<Task>>,
     active: std::rc::Weak<()>,
     tx: tokio::sync::mpsc::UnboundedSender<Bytes>,
     ctx: AppCtx,
@@ -3027,13 +3037,33 @@ impl text_writer::Server for StreamSink {
 /// live status badge per call (multiple may be in flight at once —
 /// the UI correlates on callId).
 impl llm_chat_v1::agent_event_sink::Server for StreamSink {
+    fn authorize(
+        &mut self,
+        params: llm_chat_v1::agent_event_sink::AuthorizeParams,
+        results: llm_chat_v1::agent_event_sink::AuthorizeResults,
+    ) -> Promise<(), capnp::Error> {
+        self.check_call(params, results)
+    }
+
+    fn checkpoint(
+        &mut self,
+        params: llm_chat_v1::agent_event_sink::CheckpointParams,
+        mut results: llm_chat_v1::agent_event_sink::CheckpointResults,
+    ) -> Promise<(), capnp::Error> {
+        let note = pry!(self.checkpoint_task(pry!(params.get()).get_final_reply()));
+        results.get().set_instruction(note);
+        Promise::ok(())
+    }
+
     fn tool_event(
         &mut self,
         params: llm_chat_v1::agent_event_sink::ToolEventParams,
         _results: llm_chat_v1::agent_event_sink::ToolEventResults,
     ) -> Promise<(), capnp::Error> {
-        if self.active.upgrade().is_none() {
-            return Promise::ok(());
+        if self.active.upgrade().is_none()
+            || self.task.as_ref().is_some_and(|task| task.stopped.get())
+        {
+            return Promise::err(capnp::Error::failed("Task ended".into()));
         }
         let ev = pry!(pry!(params.get()).get_ev());
         let phase = match ev.get_phase() {
@@ -3065,6 +3095,11 @@ impl llm_chat_v1::agent_event_sink::Server for StreamSink {
             "isError": ev.get_is_error(),
             "blobs": blobs,
         });
+        if let Some(task) = &self.task {
+            if let Err(e) = self.ctx.store.log_call(&task.id, &data) {
+                return Promise::err(capnp::Error::failed(format!("Task log unavailable: {e}")));
+            }
+        }
         // Closed receiver (client disconnected) is fine — drop the event.
         let _ = self.tx.send(sse_event("tool", &data.to_string()));
         self.ctx.turn_progress(&self.conv_id, serde_json::json!({"t": "tool", "d": data}));
@@ -3155,8 +3190,12 @@ fn start_streaming_send(
     prompt_snapshot: String,
     turn_start: std::time::Instant,
     slot: tokio::sync::OwnedMutexGuard<()>,
+    task: Option<Rc<Task>>,
 ) -> Response<ChatBody> {
     ctx.turn_begin(&conv_id);
+    if task.is_some() {
+        ctx.tasks_changed();
+    }
     let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
     // Spawn the agent_stream call. Built-in retries / errors land
     // as SSE error events; the channel drops trigger the body to
@@ -3173,6 +3212,7 @@ fn start_streaming_send(
         // Ignore callbacks on a retained sink after its turn ends.
         let active = Rc::new(());
         let stream = StreamSink {
+            task: task.clone(),
             active: Rc::downgrade(&active),
             tx: tool_event_tx,
             ctx: ctx_done.clone(),
@@ -3196,7 +3236,18 @@ fn start_streaming_send(
             // Tools from the stash plus per-turn extras (the subagent
             // manager), same as send_agent.
             let s = stash.borrow();
-            let mut tools_b = req_b.reborrow().init_tools((s.len() + extra.len()) as u32);
+            let count = (s.len() + extra.len()) as u32;
+            let mut tools_b = if let Some(task) = &task {
+                if let Some(retry) = &task.retry {
+                    let mut call = req_b.reborrow().init_retry_tool();
+                    call.set_id(&task.id);
+                    call.set_name(&retry.tool_name);
+                    call.set_args_json(&retry.tool_args);
+                }
+                req_b.reborrow().init_controlled_tools(count)
+            } else {
+                req_b.reborrow().init_tools(count)
+            };
             for (i, sc) in s.iter().chain(extra.iter()).enumerate() {
                 let mut oc = tools_b.reborrow().get(i as u32);
                 oc.set_interface_id(sc.iface_id);
@@ -3212,7 +3263,15 @@ fn start_streaming_send(
         req.get().set_sink(sink);
         req.get().set_events(events);
 
-        let response = req.send().promise.await;
+        let response = if let Some(task) = &task {
+            tokio::select! {
+                biased;
+                _ = task.stop.notified() => Err(capnp::Error::failed("Task stopped".into())),
+                result = req.send().promise => result,
+            }
+        } else {
+            req.send().promise.await
+        };
         drop(active);
         let progress = ctx_done.turn_end(&conv_id_done);
         match response {
@@ -3270,6 +3329,9 @@ fn start_streaming_send(
                     let mi = ctx_done.push_message(idx, reply.clone());
                     ctx_done.record_steps(idx, mi, &steps);
                     ctx_done.record_context(idx, mi, &prompt_snapshot);
+                    if task.is_some() {
+                        ctx_done.finish_task(&conv_id_done, mi, "failed");
+                    }
                     ctx_done.broadcast_message(&conv_id_done, "", &reply, mi);
                     let _ = agent_done_tx.send(sse_event("error", &surfaced));
                 } else {
@@ -3278,6 +3340,20 @@ fn start_streaming_send(
                     let mi = ctx_done.push_message(idx, reply.clone());
                     ctx_done.record_steps(idx, mi, &steps);
                     ctx_done.record_context(idx, mi, &prompt_snapshot);
+                    if task.is_some() {
+                        let status = if text.contains(agent_core::STEP_LIMIT_NOTE) {
+                            "paused"
+                        } else if steps.iter().any(|s| {
+                            s.kind == "toolResult"
+                                && serde_json::from_str(&s.content)
+                                    .is_ok_and(|v| agent_core::result_is_error(&v))
+                        }) {
+                            "issues"
+                        } else {
+                            "completed"
+                        };
+                        ctx_done.finish_task(&conv_id_done, mi, status);
+                    }
                     ctx_done.note_model_used(&user_id_done, &model);
                     // Fan the completed reply out to EVERY watcher,
                     // the sender's tab included: its send-stream may
@@ -3302,12 +3378,29 @@ fn start_streaming_send(
                 // Transport-level failure (the agentStream call itself
                 // died). Same treatment: persist the record, then tell
                 // the streaming tab.
-                let reply = Message::assistant(format!("[error] {e}"), "", turn_start);
+                let stopped = task.as_ref().is_some_and(|t| t.stopped.get());
+                let text = if stopped {
+                    "Task stopped. Actions already taken may still have effects.".to_string()
+                } else {
+                    format!("[error] {e}")
+                };
+                let reply = Message::assistant(text, "", turn_start);
                 let mi = ctx_done.push_message(idx, reply.clone());
                 ctx_done.record_steps(idx, mi, &interrupted_steps(progress));
                 ctx_done.record_context(idx, mi, &prompt_snapshot);
+                if task.is_some() {
+                    ctx_done.finish_task(
+                        &conv_id_done,
+                        mi,
+                        if stopped { "stopped" } else { "failed" },
+                    );
+                }
                 ctx_done.broadcast_message(&conv_id_done, "", &reply, mi);
-                let _ = agent_done_tx.send(sse_event("error", &e.to_string()));
+                let _ = agent_done_tx.send(if stopped {
+                    sse_event("done", "{}")
+                } else {
+                    sse_event("error", &e.to_string())
+                });
             }
         }
         // Drop the sender so the body stream sees EOF.
@@ -3408,6 +3501,7 @@ fn json_resp<T: Serialize>(status: StatusCode, body: &T) -> Response<ChatBody> {
     Response::builder()
         .status(status)
         .header("content-type", "application/json")
+        .header("cache-control", "private, no-store")
         .body(full_body(body))
         .unwrap()
 }
@@ -3561,6 +3655,7 @@ fn serve_blob(ctx: &AppCtx, conv_id: &str, spec: &str) -> Response<ChatBody> {
 const INDEX_HTML: &str = include_str!("../assets/index.html");
 const CHAT_CSS: &str = include_str!("../assets/chat.css");
 const CHAT_JS: &str = include_str!("../assets/chat.js");
+const TASKS_JS: &str = include_str!("../assets/tasks.js");
 // Vendored, dependency-free UMD builds (no frontend build step):
 // marked renders markdown, DOMPurify sanitizes the resulting HTML
 // before it touches innerHTML (model output is untrusted).
@@ -3589,6 +3684,7 @@ async fn handle(
         let asset = match path.as_str() {
             "/assets/chat.css" => Some(("text/css", CHAT_CSS)),
             "/assets/chat.js" => Some(("text/javascript", CHAT_JS)),
+            "/assets/tasks.js" => Some(("text/javascript", TASKS_JS)),
             "/assets/marked.min.js" => Some(("text/javascript", MARKED_JS)),
             "/assets/purify.min.js" => Some(("text/javascript", PURIFY_JS)),
             _ => None,
@@ -3624,6 +3720,34 @@ async fn handle(
 
     ctx.ensure_room_loaded();
     ctx.ensure_prefs_loaded(&u.user_id);
+
+    if method == Method::GET && path == "/api/tasks" {
+        return Ok(match ctx.list_tasks(&u) {
+            Ok(tasks) => json_resp(StatusCode::OK, &tasks),
+            Err(_) => err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Cannot load tasks."),
+        });
+    }
+    if method == Method::POST {
+        if let Some(id) = path.strip_prefix("/api/tasks/") {
+            if !u.has_write() {
+                return Ok(err_resp(StatusCode::FORBIDDEN, "Read-only access"));
+            }
+            if req
+                .headers()
+                .get("content-type")
+                .and_then(|v| v.to_str().ok())
+                .is_none_or(|mime| mime.split(';').next() != Some("application/json"))
+            {
+                return Ok(err_resp(StatusCode::UNSUPPORTED_MEDIA_TYPE, "JSON required"));
+            }
+            let action =
+                req.collect().await.ok().and_then(|b| serde_json::from_slice(&b.to_bytes()).ok());
+            return Ok(match action {
+                Some(action) => ctx.control_task(&u, id, action),
+                None => err_resp(StatusCode::BAD_REQUEST, "Invalid task action."),
+            });
+        }
+    }
 
     // User-configurable personality prompt. GET is open; PUT needs
     // write access (it's a per-user setting, but viewers can't chat
@@ -3871,6 +3995,13 @@ async fn handle(
                     q.iter().find(|(qk, _)| qk == k).and_then(|(_, v)| v.parse::<usize>().ok())
                 };
                 let (before, limit) = (qnum("before"), qnum("limit"));
+                let step_json = |s: &store::StepRow| {
+                    let mut data = step_api_json(id, s);
+                    if ctx.can_retry(&u, id, s) {
+                        data["canRetry"] = serde_json::json!(true);
+                    }
+                    data
+                };
                 if before.is_some() || limit.is_some() {
                     return Ok(match room.conversations.iter().find(|c| c.id == id) {
                         Some(c) => {
@@ -3888,7 +4019,7 @@ async fn handle(
                                 .steps_in_range(ROOM_KEY, id, start, end)
                                 .unwrap_or_default()
                                 .iter()
-                                .map(|s| step_api_json(id, s))
+                                .map(step_json)
                                 .collect();
                             json_resp(
                                 StatusCode::OK,
@@ -3920,7 +4051,7 @@ async fn handle(
                             .all_steps(ROOM_KEY, id)
                             .unwrap_or_default()
                             .iter()
-                            .map(|s| step_api_json(id, s))
+                            .map(step_json)
                             .collect();
                         let summaries = ctx.store.all_summaries(ROOM_KEY, id).unwrap_or_default();
                         let contexts = ctx.store.all_contexts(ROOM_KEY, id).unwrap_or_default();
@@ -3971,18 +4102,54 @@ async fn handle(
                 };
                 #[derive(Deserialize)]
                 struct SendBody {
+                    #[serde(default)]
+                    interactive: bool,
+                    retry: Option<tasks::Retry>,
                     content: Option<String>,
                     #[serde(rename = "clientId")]
                     client_id: Option<String>,
                     #[serde(default)]
                     attachments: Vec<Attachment>,
                 }
-                let body = serde_json::from_slice::<SendBody>(&body_bytes).ok();
-                let content = body.as_ref().and_then(|s| s.content.clone()).unwrap_or_default();
-                // Originating browser tab, so we don't echo its own
-                // message back to it over the live stream.
-                let client_id = body.as_ref().and_then(|s| s.client_id.clone()).unwrap_or_default();
-                let mut attachments = body.map(|s| s.attachments).unwrap_or_default();
+                let Ok(body) = serde_json::from_slice::<SendBody>(&body_bytes) else {
+                    return Ok(err_resp(StatusCode::BAD_REQUEST, "Invalid send request."));
+                };
+                if ctx.tasks.borrow().contains_key(id)
+                    || (body.interactive && ctx.inflight.borrow().contains_key(id))
+                {
+                    return Ok(err_resp(
+                        StatusCode::CONFLICT,
+                        "Another turn is active in this conversation.",
+                    ));
+                }
+                let interactive = body.interactive && wants_stream;
+                if body.interactive
+                    && (!wants_stream || u.user_id.is_empty() || u.user_id == "anonymous")
+                {
+                    return Ok(err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "Interactive tasks require a signed-in streaming session.",
+                    ));
+                }
+                let client_id = body.client_id.unwrap_or_default();
+                let mut attachments = body.attachments;
+                let mut content = body.content.unwrap_or_default();
+                let retry = if let Some(target) = body.retry {
+                    if !interactive || !attachments.is_empty() || !content.is_empty() {
+                        return Ok(err_resp(
+                            StatusCode::BAD_REQUEST,
+                            "Retry a single failed step.",
+                        ));
+                    }
+                    let Some(step) = ctx.retry_step(&u, id, target) else {
+                        return Ok(err_resp(StatusCode::CONFLICT, "This call cannot be retried."));
+                    };
+                    content =
+                        format!("Retry the failed {} call on {}.", step.tool_name, step.tool_label);
+                    Some(step)
+                } else {
+                    None
+                };
                 if content.trim().is_empty() && attachments.is_empty() {
                     return Ok(err_resp(StatusCode::BAD_REQUEST, "empty"));
                 }
@@ -3998,6 +4165,18 @@ async fn handle(
                 if ctx.llm.borrow().is_none() {
                     return Ok(err_resp(StatusCode::SERVICE_UNAVAILABLE, "llm not bound"));
                 }
+                let task = if interactive {
+                    let request_idx = ctx.room.borrow().conversations[idx].messages.len();
+                    let Ok(task) = ctx.begin_task(&u, id, request_idx, retry) else {
+                        return Ok(err_resp(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "Could not save the task.",
+                        ));
+                    };
+                    Some(task)
+                } else {
+                    None
+                };
                 let user_msg = Message {
                     role: "user".into(),
                     content: content.clone(),
@@ -4034,9 +4213,42 @@ async fn handle(
                     id.to_string(),
                     wants_stream,
                     turn_start,
+                    task.clone(),
                 );
+                let ctx = ctx.clone();
+                let conv_id = id.to_string();
                 tokio::task::spawn_local(async move {
-                    let _ = resp_tx.send(turn.await);
+                    let response = if let Some(task) = task {
+                        let result = tokio::select! {
+                            biased;
+                            _ = task.stop.notified() => None,
+                            result = turn => Some(result),
+                        };
+                        match result {
+                            Some(resp) if resp.status().is_success() => resp,
+                            other => {
+                                let (status, text) = if other.is_some() {
+                                    (
+                                        "failed",
+                                        "The agent could not start. Check the model connection.",
+                                    )
+                                } else {
+                                    ("stopped", "Task stopped.")
+                                };
+                                let reply = Message::assistant(text, "", turn_start);
+                                let mi = ctx.push_message(idx, reply.clone());
+                                if ctx.compacting.borrow_mut().remove(&conv_id) {
+                                    ctx.broadcast(&conv_id, "", "compaction_failed", "{}");
+                                }
+                                ctx.finish_task(&conv_id, mi, status);
+                                ctx.broadcast_message(&conv_id, "", &reply, mi);
+                                json_resp(StatusCode::OK, &serde_json::json!({"reply":text}))
+                            }
+                        }
+                    } else {
+                        turn.await
+                    };
+                    let _ = resp_tx.send(response);
                 });
                 return Ok(resp_rx.await.unwrap_or_else(|_| {
                     err_resp(
@@ -4080,6 +4292,7 @@ async fn run_send_turn(
     id: String,
     wants_stream: bool,
     turn_start: std::time::Instant,
+    task: Option<Rc<Task>>,
 ) -> Response<ChatBody> {
     // The room only appends, so idx stays valid while queued or streaming.
     let slot = ctx.turn_slot(&id).await;
@@ -4094,10 +4307,16 @@ async fn run_send_turn(
     // then build the (possibly summarized) message list the
     // model actually sees. The stored transcript is
     // untouched — this only chooses context.
-    let mut context_msgs = ctx.build_context(&llm, idx, &ctx.selected_model(&u.user_id)).await;
-    // Lead with the user's personality prompt, if any.
-    ctx.prepend_personality(&u.user_id, &mut context_msgs);
-    ctx.prepend_principal_profile(&mut context_msgs).await;
+    let context_msgs = if task.as_ref().is_some_and(|t| t.retry.is_some()) {
+        // Retrying uses the stored call and fresh approval. No model
+        // planning, history compaction or personal context is needed.
+        Vec::new()
+    } else {
+        let mut msgs = ctx.build_context(&llm, idx, &ctx.selected_model(&u.user_id)).await;
+        ctx.prepend_personality(&u.user_id, &mut msgs);
+        ctx.prepend_principal_profile(&mut msgs).await;
+        msgs
+    };
     // The user's chosen model (empty = upstream default);
     // the router picks the provider from it.
     let req_model = ctx.selected_model(&u.user_id);
@@ -4123,6 +4342,7 @@ async fn run_send_turn(
             snapshot,
             turn_start,
             slot,
+            task,
         );
     }
     // Branch: if the user has offered any caps into this
@@ -4479,9 +4699,16 @@ mod tests {
             };
             let idx = ctx.conv_index("c1").unwrap();
             ctx.push_message(idx, Message::text("user", "Hello", "Sam", "user"));
-            let response =
-                run_send_turn(ctx.clone(), user, idx, "c1".into(), true, std::time::Instant::now())
-                    .await;
+            let response = run_send_turn(
+                ctx.clone(),
+                user,
+                idx,
+                "c1".into(),
+                true,
+                std::time::Instant::now(),
+                None,
+            )
+            .await;
             let mut stream = response.into_body();
             let chunk = stream.frame().await.unwrap().unwrap().into_data().unwrap();
             assert_eq!(chunk, sse_chunk("First"));

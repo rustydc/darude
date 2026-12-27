@@ -13,6 +13,42 @@ limits are per user within the grain.
   conversation you last opened.
 - Use **Jump to latest** to follow replies after scrolling up.
 
+## Controlling a task
+
+Open **Tasks** to see active requests and the 60 most recent results across
+the conversations in this chat grain. Choose a row to return to the relevant
+thread or reply. Closing the tab leaves work running on the server. Only the
+person who started the task can control it, and they still need edit access.
+
+- **Steer** adds your direction to the shared transcript and clears pending
+  approvals. The agent reads the update at its next planning or dispatch
+  checkpoint. You can keep a separate draft in the message box.
+- **Review** shows the resource, method and inputs. **Approve once** applies
+  to just that call. **Skip** returns the decision to the agent. Multiple
+  pending actions need separate decisions.
+- **Stop** cancels the turn and pending decisions. An action already sent to
+  a tool may still take effect. After a service restart, unfinished tasks are
+  marked interrupted and calls without results are marked unconfirmed.
+- **Retry this call** requests fresh approval for a single recorded failure.
+  It reuses the stored inputs without asking the model to repeat the plan.
+  Calls with uncertain outcomes, skipped calls and calls relying on temporary
+  file or capability references are ineligible.
+
+The web client opts in with `interactive: true` on a signed-in streaming
+send. `GET /api/tasks` provides the current user's task view. The shared
+`tasks` event tells clients to refresh. `POST /api/tasks/{id}` accepts a
+JSON `action` of `stop`, `steer` (with `text`), `approve` or `skip` (with
+the single-use `review` ID). A retry sends `retry: {message, step}` in
+place of message content to the conversation's send endpoint.
+
+The provider asks the chat controller before direct external tool calls.
+Selected file reads, pinned note reads, web search and web fetch are
+automatically allowed. Other methods require review by default. These
+controls cover the interactive turn. Delegated work, later reminder turns
+and clients using the noninteractive API retain their own execution paths.
+Rebuild chat and the providers together. Older providers cannot use the
+grants in `controlledTools`.
+
 ## Following tool activity
 
 Consecutive calls appear together in the conversation. Each row shows the
@@ -44,6 +80,6 @@ python3 tests/chat_browser.py
 
 The browser check needs Python Playwright and either system Chromium or
 Playwright's Chromium. It serves the packaged assets with local responses
-and a simulated reply stream. The Rust streaming test uses a local provider
-to check that opening another conversation leaves the reply and diagnostics
-in the original thread.
+and a simulated reply stream. The Rust tests use local providers to exercise
+real tool calls after the browser disconnects, concurrent approval requests,
+access checks, steering, cancellation, retry and restart recovery.
