@@ -473,6 +473,9 @@ pub fn bind_agent_grain(
         return Err(anyhow!("grain already acts as agent {other}"));
     }
     let root = ensure_user_root_cap(db, agent_id)?;
+    if broker.is_severed(&root) {
+        return Err(anyhow!("cannot bind a suspended agent"));
+    }
     broker.grant_capability(&darude_broker::GrantParams {
         subject_id: instance_id.into(),
         object_id: agent_id.into(),
@@ -509,7 +512,8 @@ pub fn unbind_agent_grain(
         let mut stmt = c.prepare(
             "SELECT id FROM capabilities
              WHERE subject_id = ?1 AND offerer_username = ?2
-               AND display_tag LIKE 'powerbox:%' AND revoked_at IS NULL",
+               AND (display_tag LIKE 'powerbox:%' OR display_tag LIKE 'powerbox-slot:%')
+               AND revoked_at IS NULL",
         )?;
         let rows = stmt.query_map(params![instance_id, agent.handle], |r| r.get::<_, String>(0))?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
@@ -933,6 +937,7 @@ mod tests {
         suspend_user(&broker, &db, &sa.id).unwrap();
         assert!(broker.is_severed(&cap));
         assert!(agent_for_grain(&broker, &db, "grain-1").unwrap().is_none());
+        assert!(bind_agent_grain(&broker, &db, &sa.id, "grain-1").is_err());
         // ...which frees the grain to act as another agent.
         bind_agent_grain(&broker, &db, &sa2.id, "grain-1").unwrap();
     }
@@ -960,6 +965,20 @@ mod tests {
                 offer_interface: None,
             })
             .unwrap();
+        // A typed or catch-all slot is another delivery of the same share.
+        let slot = broker
+            .grant_capability(&darude_broker::GrantParams {
+                subject_id: "chat-grain".into(),
+                object_id: "other-tool".into(),
+                rights: vec![],
+                parent_id: None,
+                logical: Some("tools".into()),
+                display_tag: Some("powerbox-slot:other-tool".into()),
+                offerer_username: Some("agent".into()),
+                offer_label: Some("other-tool".into()),
+                offer_interface: Some("other.v1".into()),
+            })
+            .unwrap();
         // A cap the grain holds in its own right (a binding) survives.
         let own = broker
             .grant_capability(&darude_broker::GrantParams {
@@ -977,6 +996,7 @@ mod tests {
 
         assert!(unbind_agent_grain(&broker, &db, &sa.id, "chat-grain").unwrap());
         assert!(broker.is_severed(&delivered), "agent-delivered cap dies on unbind");
+        assert!(broker.is_severed(&slot), "agent-delivered slot dies on unbind");
         assert!(!broker.is_severed(&own), "the grain's own bindings survive");
         // Idempotent-ish: a second unbind reports nothing bound.
         assert!(!unbind_agent_grain(&broker, &db, &sa.id, "chat-grain").unwrap());

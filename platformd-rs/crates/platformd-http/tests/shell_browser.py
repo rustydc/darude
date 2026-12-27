@@ -23,14 +23,17 @@ def check(browser):
                      interface="recipes.v1", label="groceries")]
     domains = [dict(instanceId="chat", instanceName="Assistant", host="example.org")]
     grains = [
-        dict(id="chat", name="Assistant", provides=["accept_cap.v1"], owner_id="me",
+        dict(id="chat", name="Assistant", provides=["subagent.v1"], owner_id="me",
+             accepts_tools=True, embodied=True, primary_interface="subagent.v1",
              app_id="chat", permissions=["owner", "read", "write"]),
         dict(id="book", name="Recipes", provides=["recipes.v1"], owner_id="sam",
              provides_rights={"recipes.v1": ["read", "write"]}),
     ]
     for grain in grains:
         grain.update(route_url=ORIGIN + "/app/" + grain["id"], status="ready")
-    grains.append(dict(id="helper", name="Router", owner_id="me", status="ready"))
+    grains.append(dict(id="helper", name="Router", owner_id="me", status="ready",
+                       provides=["router.v1"], primary_interface="router.v1",
+                       permissions=["read", "write"]))
     grains.append(dict(id="hidden", name="Private notes", owner_id="me", status="ready",
                        route_url=ORIGIN + "/app/hidden"))
     shelf = [
@@ -51,6 +54,13 @@ def check(browser):
         "share-links": [],
         "capabilities": [],
         "service-accounts": [],
+        "instances/chat/profile": dict(persona="", notes="A pinned note."),
+        "audit": [
+            dict(id=1, caretaker_id="copy", subject_id="chat", operation="listModels",
+                 interface="router.v1", status="ok", ts=1700000000000),
+            dict(id=2, caretaker_id="unrelated", subject_id="chat", operation="unrelated",
+                 interface="router.v1", status="ok", ts=1700000000100),
+        ],
         "grain-handoff": dict(url=ORIGIN + "/app/chat"),
         "egress/pending": dict(pending=domains),
         "powerbox/requests": dict(requests=requests),
@@ -89,6 +99,33 @@ def check(browser):
                 return route.fulfill(json={"url": "/shared/example"})
             elif key == "egress/block":
                 domains.clear()
+            elif key == "service-accounts":
+                data = request.post_data_json
+                agent = dict(id="bot", handle=data["handle"], display_name=data.get("displayName"),
+                             owner_id="me", bound=[], grain_grants=[])
+                api[key].append(agent)
+                return route.fulfill(json={"serviceAccount": agent})
+            elif key == "service-accounts/bot/bind":
+                api["service-accounts"][0]["bound"].append(dict(instance_id="chat", cap_id="binding"))
+            elif key == "instances/chat/profile":
+                api[key].update(request.post_data_json)
+            elif key == "instances/helper/share":
+                api["service-accounts"][0]["grain_grants"].append("share")
+                api["capabilities"].extend([
+                    dict(id="share", subject_id="bot", object_id="helper", rights_json='["read"]'),
+                    dict(id="copy", subject_id="chat", object_id="helper", parent_id="share",
+                         rights_json='["read"]'),
+                ])
+                return route.fulfill(json={"deliveryErrors": ["Secondary delivery failed"]})
+            elif key == "service-accounts/bot/grants/share":
+                api["service-accounts"][0]["grain_grants"].clear()
+                for cap in api["capabilities"]:
+                    if cap["id"] == "share" or cap.get("parent_id") == "share":
+                        cap.update(severed=True)
+            elif key == "service-accounts/bot/unbind":
+                api["service-accounts"][0]["bound"].clear()
+            elif key == "service-accounts/bot/suspend":
+                api["service-accounts"][0].update(suspended=True)
             elif key not in ("powerbox/offer", "instances/chat/share"):
                 errors.append("Unexpected mutation " + path)
             return route.fulfill(json={})
@@ -239,6 +276,81 @@ def check(browser):
     expect(page.get_by_text("No pending requests")).to_have_count(0)
     button("Retry").click()
     expect(page.get_by_text("No pending requests")).to_be_visible()
+
+    # Ordinary agent owner, at phone width. A self.v1 receiver is eligible
+    # even though it does not advertise the old accept_cap interface.
+    button("Toggle navigation").click()
+    link("Agents").click()
+    button("New agent").click()
+    page.get_by_label("Handle", exact=True).fill("@Tars")
+    page.get_by_label("Bind a grain (optional)").select_option("chat")
+    button("Create and bind").click()
+    expect(page.locator(".agent-state")).to_have_text("Bound")
+    assert actions[-2:] == [
+        ("POST", "service-accounts", {"handle": "tars"}),
+        ("POST", "service-accounts/bot/bind", {"instanceId": "chat"}),
+    ]
+    assert page.locator(".agents-page").evaluate("node => node.scrollWidth <= node.clientWidth")
+    expect(button("Bind grain")).to_have_count(0)
+    button("Instructions & notes").click()
+    expect(page.locator(".profile-notes")).to_have_text("A pinned note.")
+    instructions = page.get_by_label("Instructions", exact=True)
+    instructions.fill("é" * 2049)
+    expect(button("Save instructions")).to_be_disabled()
+    instructions.fill("Ask before making edits.")
+    page.keyboard.press("Escape")
+    button("Keep editing").click()
+    button("Save instructions").click()
+    expect(page.locator(".agent-profile")).to_have_count(0)
+    assert actions[-1] == ("PUT", "instances/chat/profile", {"persona": "Ask before making edits."})
+
+    dialog = page.get_by_role("dialog")
+    button("Grant access").click()
+    page.get_by_label("Grain to share").select_option("helper")
+    grant = dialog.get_by_role("button", name="Grant access")
+    expect(grant).to_be_disabled()
+    page.get_by_role("checkbox", name="read").check()
+    grant.click()
+    expect(page.get_by_role("alert")).to_contain_text("Secondary delivery failed")
+    assert actions[-1] == ("POST", "instances/helper/share", {"handle": "tars", "permissions": ["read"]})
+    page.get_by_role("alert").get_by_role("button", name="Dismiss").click()
+    expect(page.get_by_text("Delivered to Assistant", exact=True)).to_be_visible()
+    # A revoked delivery plus an independent grant to the same grain
+    # must not show up as a successful agent delivery on the next visit.
+    api["capabilities"][1].update(severed=True)
+    api["capabilities"].append(dict(id="unrelated", subject_id="chat", object_id="helper",
+                                    rights_json='["read"]'))
+    button("Toggle navigation").click()
+    link("Access").click()
+    link("Permissions").click()
+    grant_row = page.locator(".grants").filter(has_text="@tars").locator(".grant")
+    grant_row.locator("summary").click()
+    expect(button("Revoke access")).to_have_count(0)
+    button("Manage agent").click()
+    expect(page.get_by_text("No delivery visible for Assistant.")).to_be_visible()
+    button("Revoke").click()
+    button("Cancel").click()
+    expect(button("Revoke")).to_be_visible()
+    button("Revoke").click()
+    button("Revoke access").click()
+    expect(button("Revoke")).to_have_count(0)
+    assert actions[-1][:2] == ("DELETE", "service-accounts/bot/grants/share")
+    button("Unbind").click()
+    button("Unbind grain").click()
+    expect(page.locator(".agent-state")).to_have_text("Unbound")
+    assert actions[-1] == ("POST", "service-accounts/bot/unbind", {"instanceId": "chat"})
+    # Only the call through the agent's grant belongs in its history,
+    # even after the grant is revoked and the chat is unbound.
+    button("Activity").click()
+    expect(page.locator(".agent-history details")).to_have_count(1)
+    expect(page.locator(".agent-history details")).to_contain_text("listModels")
+    button("Settings").click()
+    button("Suspend agent").click()
+    dialog.get_by_role("button", name="Suspend agent").click()
+    expect(page.locator(".agent-state")).to_have_text("Suspended")
+    button("Access").click()
+    expect(button("Bind grain")).to_have_count(0)
+    expect(button("Grant access")).to_have_count(0)
     assert not errors, errors
 
 

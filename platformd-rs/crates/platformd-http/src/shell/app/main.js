@@ -21,6 +21,7 @@ import {
 } from "@app/api.js";
 import { useInterval, useLoader, Avatar, AppIcon, Icon, LogPanel, NameDialog, Feedback } from "@app/ui.js";
 import { AppCtx, useApp } from "@app/ctx.js";
+import { ProfileDialog } from "@app/agents.js";
 import { ShareDialog } from "@app/dashboard.js";
 import { Nav, Page, Switcher, parsePath, routeToPath, pageFor } from "@app/nav.js";
 import { GrainDetails, visibleGrains } from "@app/workspace.js";
@@ -85,6 +86,8 @@ function App() {
   const [volumeManage, setVolumeManage] = useState(null); // volume id whose manage dialog is open
   const [switching, setSwitching] = useState(false);
   const [detailsId, setDetailsId] = useState(null);
+  const [profileId, editProfile] = useState(null);
+  const [agentId, selectAgent] = useState(null);
   const [editor, editName] = useState(null);
   const [notice, setNotice] = useState(null);
   const noticeId = useRef(0);
@@ -157,6 +160,7 @@ function App() {
     setPaused(false);
     setSwitching(false);
     setDetailsId(null);
+    editProfile(null);
     setShare(null);
     editName(null);
     setNotice(null);
@@ -480,12 +484,14 @@ function App() {
   if (!me || !loaded) return html`<div class="loading" role="status">Opening Darude…</div>`;
 
   const details = grains.find(i => i.id === detailsId);
+  const profile = grains.find(i => i.id === profileId && i.embodied && (me.is_admin || i.owner_id === me.id));
   const ctx = {
     me, tick, page, goTab, openGrain: i => openGrain(i), openShare, launch, setPaused,
     refresh: refreshLists, grains, apps, shelf, namedShelves, launching,
     visible: visibleGrains(grains, shelf), requests, domains, pending, inboxError,
     inspect: setDetailsId, promptRename, addToShelf, grainActionFor, deleteGrainFor,
-    editName, notify, homeView,
+    editName, notify, homeView, editProfile, agentId, selectAgent,
+    manageAgent: id => { selectAgent(id); goTab("agents"); },
     switchTo: () => setSwitching(true),
   };
 
@@ -549,6 +555,7 @@ function App() {
     </div>
     ${switching && html`<${Switcher} close=${() => setSwitching(false)} />`}
     ${details && html`<${GrainDetails} key=${details.id} grain=${details} close=${() => setDetailsId(null)} />`}
+    ${profile && html`<${ProfileDialog} key=${profile.id} grain=${profile} close=${() => editProfile(null)} />`}
     ${editor && html`<${NameDialog} ...${editor} close=${() => editName(null)}
       save=${async name => {
         const r = await editor.save(name);

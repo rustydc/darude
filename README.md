@@ -333,7 +333,10 @@ are still REST-only / reporting-only).
   its owning user's root. Only humans are roots of authority — an
   agent's entire authority is, by construction, a visible, severable
   subtree of its owner's. Agents have no credentials and can never log
-  in.
+  in. In **Agents**, create an identity, bind a chat or automation,
+  choose its tools and review recent calls. Owners can revoke their
+  agent's direct grain shares. A chat's instructions and pinned notes
+  stay with the grain when unbound. See the [shell guide](platformd-rs/crates/platformd-http/src/shell/README.md#working-with-agents).
 - **Embodiment.** Binding a grain to an agent ("acts as" — itself a
   severable cap under the agent's root) is what makes share-to-agent
   *do* something: every cap shared with the agent is delivered to its
@@ -354,9 +357,10 @@ are still REST-only / reporting-only).
 - **Delegation tags.** A grant carries an optional `display_tag`
   ("agent", "automation"); the audit log shows it inline, and tagged
   children are severable independently of the parent.
-- **Powerbox introduction.** A grain advertising `accept_cap.v1` can
-  receive a cap the user offers it from another grain — wrapped in a
-  caretaker first, so audit/sever/save all apply.
+- **Powerbox introduction.** A grain can receive a capability from
+  another grain through a matching slot or discover it through
+  `Self.held()`. A caretaker wraps the capability for auditing,
+  revocation and persistence.
 
 ## Quickstart
 

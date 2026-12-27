@@ -14,11 +14,10 @@ import {
   loadCaps,
   loadUsers,
   loadAgents,
-  uploadAgentAvatar,
-  removeAgentAvatar,
 } from "@app/api.js";
 import { Pill, Chain, descendantsOf, useLoader, useModal, AsyncButton, Avatar, AppIcon, Icon, Empty, Search } from "@app/ui.js";
 import { useApp } from "@app/ctx.js";
+import { acceptsTools } from "@app/agents.js";
 
 // Pending capability and network requests share the shell's live
 // subscriptions. Keep the two decisions and their API payloads distinct.
@@ -189,6 +188,7 @@ export function CapabilitiesTab() {
         <h2>${nameFor(id)} <small>${grants.length}</small></h2>
         ${grants.map(c => {
           const revoked = c.revoked_at || c.severed;
+          const agent = caches.agents.get(c.logical === "acts-as" ? c.object_id : c.subject_id);
           return html`<details key=${c.id} class="grant">
             <summary>
               <strong>${c.logical === "user-root" ? "Account access" : nameFor(c.object_id)}</strong>
@@ -203,7 +203,10 @@ export function CapabilitiesTab() {
             </dl>
             <div class="row">
               ${parents.has(c.id) && html`<button onClick=${() => viewChain(c.id)}>View delegated grants</button>`}
-              ${!revoked && html`<${AsyncButton} class="danger" onClick=${() => revoke(c)}>
+              ${agent && html`<button onClick=${() => app.manageAgent(agent.id)}>Manage agent</button>`}
+              ${!revoked && app.me.is_admin && c.logical !== "acts-as" && !(agent &&
+                (c.logical === "user-root" || agent.grain_grants?.includes(c.id))) &&
+                html`<${AsyncButton} class="danger" onClick=${() => revoke(c)}>
                 ${c.logical === "user-root" ? "Suspend account" : c.logical === "owner" ? "Remove ownership" : "Revoke access"}
               <//>`}
             </div>
@@ -347,9 +350,9 @@ function offerSources(arr) {
 export function PowerboxTab() {
   const { grains: arr } = useApp();
   // A grain is a valid target if it can receive caps on either channel:
-  // the opaque accept_cap.v1 stash, or a typed `many:` requires slot.
+  // the tool channel or a multi-value slot.
   const targets = arr.filter(
-    (i) => (i.provides || []).includes("accept_cap.v1") || (i.slots || []).length > 0,
+    (i) => acceptsTools(i) || (i.slots || []).length > 0,
   );
   const sources = offerSources(arr);
 
@@ -371,10 +374,10 @@ export function PowerboxTab() {
   const selectedTarget = targets.find((i) => i.id === target);
   const sourceIface = source ? source.split("|")[1] : "";
   const slotRoutes = ((selectedTarget && selectedTarget.slots) || []).filter(
-    (s) => s.interface === sourceIface && (s.rights || []).every((r) => rights.includes(r)),
+    (s) => (!s.interface || s.interface === sourceIface) && (s.rights || []).every((r) => rights.includes(r)),
   );
   const hasToolRoute =
-    !!selectedTarget && (selectedTarget.provides || []).includes("accept_cap.v1");
+    !!selectedTarget && acceptsTools(selectedTarget);
 
   // Never silently retarget an in-progress offer after a live update.
   useEffect(() => {
@@ -560,205 +563,6 @@ function ServiceRequest({ req, options }) {
     </div>
     ${error && html`<p class="err" role="alert">${error}</p>`}
   </article>`;
-}
-
-// --- agents (service accounts) -----------------------------------------
-
-// An agent's live authority: every unrevoked cap where it is the
-// subject, plus its root cap (rendered separately). This is the whole
-// point of interior rooting — the list is complete by construction.
-function agentAuthority(agentId) {
-  return [...caches.capsById.values()].filter(
-    (c) => c.subject_id === agentId && !c.revoked_at && !c.severed && c.logical !== "user-root",
-  );
-}
-
-function AgentRow({ agent, me, instances, onChanged }) {
-  const { openGrain } = useApp();
-  const [bindTo, setBindTo] = useState("");
-  const held = agentAuthority(agent.id);
-  const bound = agent.bound || [];
-  const ownerLabel = agent.owner_id === me.id ? "you" : nameFor(agent.owner_id);
-  // Grains that could embody this agent: accept caps, live, and not
-  // already bound to it.
-  const boundIds = new Set(bound.map((b) => b.instance_id));
-  const candidates = (instances || []).filter(
-    (i) => !i.deleted && (i.provides || []).includes("accept_cap.v1") && !boundIds.has(i.id),
-  );
-  // The agent's face: its owner (or an admin) can set it — agents can't
-  // log in, so there's no /api/me path for them. Click the avatar to
-  // pick an image; the file input stays hidden.
-  const canEditAvatar = me.is_admin || agent.owner_id === me.id;
-  const avatarInput = useRef(null);
-  async function onPickAgentAvatar(e) {
-    const file = e.target.files && e.target.files[0];
-    e.target.value = "";
-    if (!file) return;
-    const r = await uploadAgentAvatar(agent.id, file);
-    if (!r.ok) { alert(r.error || "avatar upload failed"); return; }
-    onChanged();
-  }
-  return html`<details class="agent">
-    <summary>
-      <${Avatar} user=${agent} size=${40} />
-      <div class="agent-info">
-        <strong>${agent.display_name}</strong> <span class="status">@${agent.handle}</span>
-        <div class="status">${bound.length ? bound.map(b => nameFor(b.instance_id)).join(", ") : "No grain bound"}
-          ${" · "}${held.length} permission${held.length === 1 ? "" : "s"}</div>
-      </div>
-      <${Pill} kind=${agent.suspended ? "revoked" : "alive"}>${agent.suspended ? "Suspended" : "Active"}<//>
-      <${Icon} name="down" size=${16} />
-    </summary>
-    <div class="agent-settings">
-      <p class="status">Owned by ${ownerLabel}</p>
-      <h3>Bound grains</h3>
-      ${!bound.length && !agent.suspended && html`
-        <p class="status">Bind a grain to act as @${agent.handle} and use the permissions you share with this agent.</p>`}
-      ${bound.map(b => {
-        const grain = instances.find(i => !i.deleted && i.id === b.instance_id);
-        return html`<div class="agent-access" key=${b.instance_id}>
-          <strong>${nameFor(b.instance_id)}</strong>
-          ${grain && html`<button onClick=${() => openGrain(grain)}>Open</button>`}
-          <${AsyncButton} class="danger" onClick=${async () => {
-            if (!confirm(`Unbind ${nameFor(b.instance_id)} from @${agent.handle}? It loses all access received through the agent and keeps its own bindings.`)) return;
-            const r = await post(`/api/service-accounts/${agent.id}/unbind`, { instanceId: b.instance_id });
-            if (!r.ok) alert(r.data.error || "Could not unbind grain.");
-            onChanged();
-          }}>Unbind<//>
-        </div>`;
-      })}
-      ${!agent.suspended && candidates.length > 0 && html`<div class="offer-row">
-        <select aria-label="Grain to bind" value=${bindTo} onChange=${e => setBindTo(e.target.value)}>
-          <option value="">Choose a grain…</option>
-          ${candidates.map(i => html`<option key=${i.id} value=${i.id}>${i.name}</option>`)}
-        </select>
-        <${AsyncButton} busy="Binding…" disabled=${!candidates.some(i => i.id === bindTo)}
-          onClick=${async () => {
-            const r = await post(`/api/service-accounts/${agent.id}/bind`, { instanceId: bindTo });
-            if (!r.ok) alert(r.data.error || "Could not bind grain.");
-            else if (r.data.errors?.length) alert("Some permissions could not be delivered.\n" + r.data.errors.join("\n"));
-            setBindTo("");
-            onChanged();
-          }}>Bind grain<//>
-      </div>`}
-      <h3>Permissions</h3>
-      ${!held.length && html`<p class="status">${agent.suspended ? "Access revoked." :
-        `To give this agent access, share a grain with @${agent.handle} from My grains.`}</p>`}
-      ${held.map(c => {
-        const parent = caches.capsById.get(c.parent_id);
-        return html`<div class="agent-access" key=${c.id}>
-          <div><strong>${nameFor(c.object_id)}</strong>
-            <div class="status">${rightsLabel(c.rights_json)}
-              ${parent && " · From " + nameFor(parent.subject_id)}${c.display_tag && " · " + c.display_tag}</div>
-          </div>
-          <${AsyncButton} class="danger" onClick=${async () => {
-            if (!confirm(`Revoke @${agent.handle}’s access to ${nameFor(c.object_id)}? This also revokes any access the agent delegated through this grant.`)) return;
-            const r = await post(`/api/capabilities/${c.id}/sever`);
-            if (!r.ok) alert(r.data.error || "Could not revoke access.");
-            onChanged();
-          }}>Revoke<//>
-        </div>`;
-      })}
-      <div class="row danger-zone">
-        ${canEditAvatar && html`
-          <button onClick=${() => avatarInput.current.click()}>Change avatar</button>
-          <input ref=${avatarInput} type="file" accept="image/png,image/jpeg,image/webp,image/gif"
-            hidden onChange=${onPickAgentAvatar} />`}
-          ${canEditAvatar && agent.avatar_updated_at
-            ? html`<${AsyncButton}
-                busy="removing…"
-                onClick=${async () => {
-                  const r = await removeAgentAvatar(agent.id);
-                  if (!r.ok) alert(r.error || "error");
-                  onChanged();
-                }}
-              >Remove avatar<//>`
-            : null}
-          ${agent.suspended
-            ? null
-            : html`<${AsyncButton}
-                class="danger"
-                busy="suspending…"
-                onClick=${async () => {
-                  if (!confirm(`Suspend @${agent.handle}? Its root cap and every capability it holds are severed — everything it can reach, and everything it delegated onward, dies transitively. This cannot be undone.`)) return;
-                  const r = await post(`/api/service-accounts/${agent.id}/suspend`);
-                  if (!r.ok) alert(r.data.error || "error");
-                  onChanged();
-                }}
-              >Suspend agent<//>`}
-      </div>
-    </div>
-  </details>`;
-}
-
-export function AgentsTab() {
-  const app = useApp();
-  const me = app.me;
-  const { data, reload, error } = useLoader(async () => {
-    const instances = await loadInstances();
-    await loadCaps(); // authority lists + "granted by" resolution
-    const agents = await loadAgents();
-    return { agents, instances };
-  }, [app.tick]);
-  const rows = data?.agents || [];
-  const instances = data?.instances || [];
-  const [dialogOpen, setDialogOpen] = useState(false);
-  return html`<section>
-    <div class="heading"><h1>Agents</h1><button class="primary" onClick=${() => {
-      app.setPaused(true); setDialogOpen(true);
-    }}><${Icon} name="plus" />New agent</button></div>
-    <p class="intro">Give an agent its own handle, bind it to a grain, then share only what it needs. Review its actions in Activity.</p>
-    ${error && html`<p role="alert">Couldn’t load agents. <button onClick=${reload}>Retry</button></p>`}
-    ${!data ? null : !rows.length
-      ? html`<${Empty} icon="agents" title="No agents yet">Create an agent to give it access independently of your account.<//>`
-      : rows.map(a => html`<${AgentRow} key=${a.id} agent=${a} me=${me} instances=${instances} onChanged=${reload} />`)}
-    <${NewAgentDialog}
-      open=${dialogOpen}
-      onClose=${() => { app.setPaused(false); setDialogOpen(false); }}
-      onCreated=${reload}
-    />
-  </section>`;
-}
-
-function NewAgentDialog({ open, onClose, onCreated }) {
-  const ref = useDialog(open);
-  const [handle, setHandle] = useState("");
-  const [display, setDisplay] = useState("");
-
-  useEffect(() => {
-    if (open) {
-      setHandle("");
-      setDisplay("");
-    }
-  }, [open]);
-
-  async function create() {
-    const r = await post("/api/service-accounts", {
-      handle,
-      displayName: display || undefined,
-    });
-    if (!r.ok) {
-      alert(r.data.error || "error");
-      return;
-    }
-    onClose();
-    onCreated && onCreated();
-  }
-
-  return html`<dialog ref=${ref} onClose=${onClose}><div class="body">
-    <h3>Create agent</h3>
-    <p class="status">
-      Agents use the permissions shared with their handle. They can’t sign in on their own.
-    </p>
-    <label>handle (lowercase, 2-32 chars)</label>
-    <input pattern="[-a-z0-9_]{2,32}" value=${handle} onInput=${(e) => setHandle(e.target.value)} placeholder="research-agent" />
-    <label>display name (optional, defaults to handle)</label>
-    <input value=${display} onInput=${(e) => setDisplay(e.target.value)} placeholder="Research Agent" />
-    <div class="row">
-      <button onClick=${onClose}>cancel</button>
-      <button class="primary" onClick=${create}>create</button>
-    </div>
-  </div></dialog>`;
 }
 
 // --- users (admin) -----------------------------------------------------
@@ -1223,10 +1027,14 @@ function useDialog(open) {
 // The grain sharing panel: quick share forms plus the live state of
 // everything already shared to or wired through this grain — who has
 // access (direct shares + links), what the grain holds, and what's
-// been offered out of it — each row severable in place. Opened from
+// been offered out of it. Opened from
 // the top bar and grain details.
 export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onShared }) {
   const ref = useModal();
+  const { me, manageAgent } = useApp();
+  function agentLink(id) {
+    return html`<button onClick=${() => { onClose(); manageAgent(id); }}>Manage agent</button>`;
+  }
   const [tab, setTab] = useState("user"); // user | link | access | connections
   const [handle, setHandle] = useState("");
   const [tag, setTag] = useState("");
@@ -1295,6 +1103,9 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
       if (link) setLinkUrl(location.origin + r.data.url);
       else {
         setShareMsg(`Shared with @${recipient}.`);
+        if (r.data.deliveryErrors?.length) {
+          setShareError("Access was saved, but delivery failed for some grains. " + r.data.deliveryErrors.join(" · "));
+        }
         setHandle("");
       }
       changed();
@@ -1327,9 +1138,9 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
 
   const meGrain = panel.instances.find((i) => i.id === instanceId);
   const offerable = (meGrain?.provides || []).some((p) => p !== "accept_cap.v1");
-  const accepts = (meGrain?.provides || []).includes("accept_cap.v1");
+  const accepts = acceptsTools(meGrain);
   const offerTargets = panel.instances.filter(
-    (i) => !i.deleted && i.id !== instanceId && (i.provides || []).includes("accept_cap.v1"),
+    (i) => !i.deleted && i.id !== instanceId && acceptsTools(i),
   );
   const offerSources = panel.instances.filter(
     (i) => !i.deleted && i.id !== instanceId && (i.provides || []).some((p) => p !== "accept_cap.v1"),
@@ -1451,9 +1262,9 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
                       <td class="mono">${c.rights_json}</td>
                       <td>${c.display_tag ? html`<span class="tag">${c.display_tag}</span>` : html`<span class="status">—</span>`}</td>
                       <td>${statusPill(c.revoked_at)}</td>
-                      <td>${c.revoked_at
-                        ? null
-                        : html`<button
+                      <td>${c.revoked_at || c.severed ? null
+                        : caches.agents.get(c.subject_id)?.grain_grants?.includes(c.id) ? agentLink(c.subject_id)
+                        : me.is_admin && html`<button
                             class="danger"
                             onClick=${() =>
                               sever(
@@ -1513,9 +1324,9 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
                         : html`<span class="status">—</span>`}</td>
                     <td class="mono">${c.rights_json}</td>
                     <td>${statusPill(c.revoked_at)}</td>
-                    <td>${c.revoked_at
-                      ? null
-                      : html`<button
+                    <td>${c.revoked_at || c.severed ? null
+                      : c.logical === "acts-as" ? caches.agents.has(c.object_id) && agentLink(c.object_id)
+                      : me.is_admin && html`<button
                           class="danger"
                           onClick=${() => sever(c.id, `Sever ${instanceName}'s cap on ${nameFor(c.object_id)}? The grain's next call on it fails with CapabilityRevoked.`)}
                         >sever</button>`}</td>
@@ -1537,7 +1348,7 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
                         : html`<span class="status">—</span>`}</td>
                     <td class="mono">${c.rights_json}</td>
                     <td>${statusPill(c.revoked_at)}</td>
-                    <td>${c.revoked_at
+                    <td>${c.revoked_at || c.severed || !me.is_admin
                       ? null
                       : html`<button
                           class="danger"

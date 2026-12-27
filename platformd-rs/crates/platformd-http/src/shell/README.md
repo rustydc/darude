@@ -13,7 +13,7 @@ into the platformd binary with `include_str!` (see `http.rs`,
 | --- | --- | --- |
 | My grains | `/shell/` | Open a grain, switch between grid and list, or use its ••• button for details, sharing, logs and backups. |
 | App library | `/shell/library` | Launch a new grain from an available package. Administrators can upload packages. |
-| Agents | `/shell/agents` | Bind a grain to an agent and inspect or revoke its permissions. |
+| Agents | `/shell/agents` | Create an agent, bind a chat or automation, choose its tools and review its activity. |
 | Access | `/shell/access` | Decide service and network requests. Permissions, Share links, Network and Connect grains live under this path. |
 | Activity | `/shell/activity` | Search the latest 200 audit records, filter errors and inspect the access path for a call. |
 | Console | `/shell/console` | Invoke a grain method or schedule a call. |
@@ -31,14 +31,37 @@ the pencil edits your personal label. **Rename** changes the grain name
 for everyone and requires owner or administrator access.
 
 After hiding a grain, select **Undo** or find it again in **Hidden**.
-Hiding has no effect on access or on shared shelves. To remove access,
-use **Access → Permissions**. Expand the grant to check its holder and
-delegation path before revoking it.
+Hiding has no effect on access or on shared shelves. Expand a grant in
+**Access → Permissions** to see its holder and delegation path. Administrators
+can revoke grants here. **Manage agent** opens the relevant agent's page.
 
 In **Access → Requests**, choosing a source shows its declared permissions.
 They start checked. Clear any you want to omit before selecting **Approve**.
 Approving with all permissions cleared still grants a connection. Choose
 **Deny** to decline it entirely.
+
+## Working with agents
+
+1. Open **Agents → New agent**. Give it a handle and optionally bind a
+   compatible grain, such as Agent Chat. If you need a chat first, launch
+   one from the app library. A grain can act as one agent at a time.
+2. Under **Access**, select **Grant access** to share another grain's API.
+   Choose the permissions explicitly. Tools without a permission list give
+   the agent access to the full API. The grant picker lists services you
+   own, plus other services for administrators. Each binding receives
+   existing and future shares. Delivery problems appear on the agent page.
+3. Use **Instructions & notes** on a bound chat or in its grain details.
+   The grain's owner or an administrator can edit its instructions (up to
+   4,096 UTF-8 bytes). The grain writes its own pinned notes. Each grain
+   retains both fields after unbinding.
+4. Open **Activity** to review calls made through this agent's permissions
+   within the latest 200 audit events visible to you. Calls made with the
+   grain's independent permissions are excluded.
+
+**Revoke** removes one direct share and the access delegated through it.
+**Unbind** disconnects one grain and removes the permissions it received
+through the agent. **Settings → Suspend agent** is permanent and removes
+all bindings and grants. Settings also lets you change the agent's avatar.
 
 ## Implementation
 
@@ -51,7 +74,9 @@ Approving with all permissions cleared still grants a connection. Choose
   The user's shelf supplies display preferences and launchable factories.
   The instance feed supplies live status. The installed package list
   supplies metadata.
-- `app/dashboard.js` handles agents, sharing, access, activity and
+- `app/agents.js` handles service accounts, bindings, agent permissions,
+  activity and per-grain profiles.
+- `app/dashboard.js` handles sharing, access, activity and
   administration. `app/console.js` builds forms from Cap’n Proto schemas.
 - `app/api.js` wraps API calls and caches names. `app/ui.js` contains
   common controls, icons, log rendering and hooks. `app/preact.js`

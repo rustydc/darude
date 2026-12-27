@@ -5,9 +5,10 @@ import { Icon, AppIcon, useModal } from "@app/ui.js";
 import { useApp } from "@app/ctx.js";
 import { Home, Library } from "@app/workspace.js";
 import {
-  AgentsTab, Requests, CapabilitiesTab, ShareLinksTab, PowerboxTab,
+  Requests, CapabilitiesTab, ShareLinksTab, PowerboxTab,
   AuditTab, UsersTab, IsolationTab, EgressTab,
 } from "@app/dashboard.js";
+import { AgentsTab } from "@app/agents.js";
 import { ConsoleTab } from "@app/console.js";
 
 const sections = [
