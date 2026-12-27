@@ -71,6 +71,10 @@ pub struct StepRow {
     pub tool_name: String,
     #[serde(rename = "toolArgs")]
     pub tool_args: String,
+    #[serde(rename = "toolLabel")]
+    pub tool_label: String,
+    #[serde(rename = "durationMs")]
+    pub duration_ms: u32,
     pub content: String,
     #[serde(rename = "inputTokens")]
     pub input_tokens: i64,
@@ -212,6 +216,8 @@ impl Store {
         // creation timestamp (0 = stored before the column existed;
         // the UI hides the time for those).
         for stmt in [
+            "ALTER TABLE steps ADD COLUMN tool_label TEXT NOT NULL DEFAULT ''",
+            "ALTER TABLE steps ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE steps ADD COLUMN blobs TEXT NOT NULL DEFAULT ''",
             "ALTER TABLE messages ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0",
             "ALTER TABLE messages ADD COLUMN duration_ms INTEGER NOT NULL DEFAULT 0",
@@ -319,9 +325,8 @@ impl Store {
 
     /// Load a user's conversations (newest first) with their messages
     /// and current (latest) summary, and the next conversation seq to
-    /// mint. Ordering by `seq` desc reproduces the in-memory "new
-    /// conversations at the front" behavior; the initial conversation
-    /// has the lowest seq and so sorts last. `next_id` is
+    /// mint. The directory uses this same descending sequence order.
+    /// The room reverses it on load to make new conversations append-only. `next_id` is
     /// `max(seq) + 1`, or 1 for a new user.
     pub fn load_user(&self, user_id: &str) -> rusqlite::Result<(Vec<Conversation>, u32)> {
         let conn = self.conn.borrow();
@@ -423,8 +428,7 @@ impl Store {
         Ok(())
     }
 
-    /// Update a conversation's title (set once, when the first user
-    /// message replaces the "new chat" placeholder).
+    /// Save an automatic first-message title or a collaborator's edit.
     pub fn update_title(&self, user_id: &str, conv_id: &str, title: &str) -> rusqlite::Result<()> {
         self.conn.borrow().execute(
             "UPDATE conversations SET title = ?3 WHERE user_id = ?1 AND id = ?2",
@@ -478,8 +482,8 @@ impl Store {
                 "INSERT OR REPLACE INTO steps
                    (user_id, conversation_id, message_idx, step_idx, kind,
                     tool_name, tool_args, content, input_tokens, output_tokens, blobs,
-                    cache_read_tokens, cache_write_tokens)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    cache_read_tokens, cache_write_tokens, tool_label, duration_ms)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
                 params![
                     user_id,
                     conv_id,
@@ -494,6 +498,8 @@ impl Store {
                     blobs,
                     s.cache_read_tokens as i64,
                     s.cache_write_tokens as i64,
+                    s.tool_label,
+                    s.duration_ms,
                 ],
             )?;
         }
@@ -578,7 +584,7 @@ impl Store {
         let mut stmt = conn.prepare(
             "SELECT message_idx, step_idx, kind, tool_name, tool_args,
                     content, input_tokens, output_tokens, blobs,
-                    cache_read_tokens, cache_write_tokens
+                    cache_read_tokens, cache_write_tokens, tool_label, duration_ms
              FROM steps WHERE user_id = ?1 AND conversation_id = ?2
                AND message_idx >= ?3 AND message_idx < ?4
              ORDER BY message_idx ASC, step_idx ASC",
@@ -596,6 +602,8 @@ impl Store {
                 output_tokens: r.get(7)?,
                 cache_read_tokens: r.get(9)?,
                 cache_write_tokens: r.get(10)?,
+                tool_label: r.get(11)?,
+                duration_ms: r.get(12)?,
                 blobs: serde_json::from_str(&blobs).unwrap_or_default(),
             })
         })?;
@@ -762,6 +770,8 @@ mod tests {
             kind: kind.into(),
             tool_name: tool.into(),
             tool_args: args.into(),
+            tool_label: "Web".into(),
+            duration_ms: 245,
             content: content.into(),
             input_tokens: 1,
             output_tokens: 2,
@@ -945,6 +955,8 @@ mod tests {
         assert_eq!(steps[0].cache_read_tokens, 3);
         assert_eq!(steps[0].cache_write_tokens, 4);
         assert_eq!(steps[1].tool_name, "web_fetch");
+        assert_eq!(steps[1].tool_label, "Web");
+        assert_eq!(steps[1].duration_ms, 245);
         assert_eq!(steps[1].tool_args, "{\"url\":\"x\"}");
     }
 

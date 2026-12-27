@@ -418,8 +418,10 @@ fn conv_to_anthropic(conv: &[Turn], modern: bool) -> (String, Vec<Value>, Vec<To
                     content.push(json!({ "type": "text", "text": text }));
                 }
                 for tc in tool_calls {
-                    let input: Value =
-                        serde_json::from_str(&tc.args_json).unwrap_or_else(|_| json!({}));
+                    let input = serde_json::from_str::<Value>(&tc.args_json)
+                        .ok()
+                        .filter(Value::is_object)
+                        .unwrap_or_else(|| json!({}));
                     content.push(json!({
                         "type": "tool_use", "id": tc.id, "name": tc.name, "input": input,
                     }));
@@ -446,9 +448,15 @@ fn conv_to_anthropic(conv: &[Turn], modern: bool) -> (String, Vec<Value>, Vec<To
                     blocks.extend(inline.iter().map(|b| part_block(b, true)));
                     Value::Array(blocks)
                 };
-                pending_results.push(json!({
+                let mut block = json!({
                     "type": "tool_result", "tool_use_id": call_id, "content": content_val,
-                }));
+                });
+                if serde_json::from_str::<Value>(content)
+                    .is_ok_and(|v| agent_core::result_is_error(&v))
+                {
+                    block["is_error"] = json!(true);
+                }
+                pending_results.push(block);
                 pending_results.extend(siblings.iter().map(|b| part_block(b, false)));
             }
         }
@@ -478,15 +486,24 @@ fn tooldef_to_anthropic(d: &ToolDef) -> Value {
 fn parse_response(j: &Value) -> ModelTurn {
     let mut text = String::new();
     let mut tool_calls = Vec::new();
-    if let Some(blocks) = j.get("content").and_then(Value::as_array) {
+    let mut vendor =
+        j.get("content").filter(|c| c.as_array().is_some_and(|a| !a.is_empty())).cloned();
+    if let Some(blocks) = vendor.as_mut().and_then(Value::as_array_mut) {
         for b in blocks {
             match b.get("type").and_then(Value::as_str) {
                 Some("text") => text.push_str(b.get("text").and_then(Value::as_str).unwrap_or("")),
-                Some("tool_use") => tool_calls.push(ToolCall {
-                    id: b.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
-                    name: b.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
-                    args_json: b.get("input").map(|v| v.to_string()).unwrap_or_else(|| "{}".into()),
-                }),
+                Some("tool_use") => {
+                    tool_calls.push(ToolCall {
+                        id: b.get("id").and_then(Value::as_str).unwrap_or("").to_string(),
+                        name: b.get("name").and_then(Value::as_str).unwrap_or("").to_string(),
+                        args_json: b["input"].to_string(),
+                    });
+                    // The loop rejects malformed inputs. Only the replay
+                    // envelope needs an object alongside that error result.
+                    if !b["input"].is_object() {
+                        b["input"] = json!({});
+                    }
+                }
                 _ => {}
             }
         }
@@ -509,7 +526,7 @@ fn parse_response(j: &Value) -> ModelTurn {
             as u32,
         cache_read_tokens: cache_read,
         cache_write_tokens: cache_write,
-        vendor: j.get("content").filter(|c| c.as_array().is_some_and(|a| !a.is_empty())).cloned(),
+        vendor,
         model: j.get("model").and_then(Value::as_str).unwrap_or("").to_string(),
     }
 }
@@ -517,6 +534,28 @@ fn parse_response(j: &Value) -> ModelTurn {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_input_is_rejected_and_replay_carries_the_error() {
+        let resp = json!({"content":[{"type":"tool_use","id":"a","name":"t","input":null}]});
+        let turn = parse_response(&resp);
+        assert_eq!(turn.tool_calls[0].args_json, "null");
+        let conv = vec![
+            Turn::Assistant {
+                text: String::new(),
+                tool_calls: turn.tool_calls,
+                vendor: turn.vendor,
+            },
+            Turn::Tool {
+                call_id: "a".into(),
+                content: json!({"error":"invalid input"}).to_string(),
+                blobs: vec![],
+            },
+        ];
+        let (_, messages, _) = conv_to_anthropic(&conv, true);
+        assert_eq!(messages[0]["content"][0]["input"], json!({}));
+        assert_eq!(messages[1]["content"][0]["is_error"], true);
+    }
 
     #[test]
     fn system_is_hoisted_and_tool_results_merge() {

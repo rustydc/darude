@@ -265,6 +265,10 @@ interface LlmChatV1 {
     # reports no cache usage.
     cacheReadTokens  @7 :UInt32;
     cacheWriteTokens @8 :UInt32;
+    # For tool results, elapsed dispatch time (rounded up, 0 if
+    # unreported) and the resource label as it was at dispatch time.
+    durationMs @9 :UInt32;
+    toolLabel @10 :Text;
   }
 
   enum StepKind {
@@ -300,5 +304,11 @@ interface LlmChatV1 {
     # On `finished`: binary payloads the result carried (mirrors
     # Step.blobs), so a live UI can render them as they land.
     blobs    @6 :List(Blob);
+    # Same fields as the saved step. Duration is set on finish only.
+    durationMs @7 :UInt32;
+    toolLabel @8 :Text;
+    # One-based tool ordinal in the response trace, across all model
+    # turns. Older providers send zero. Calls may finish out of order.
+    toolIndex @9 :UInt32;
   }
 }
