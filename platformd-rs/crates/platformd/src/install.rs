@@ -22,11 +22,10 @@ use anyhow::{anyhow, Context, Result};
 use darude_broker::Db;
 use rand::RngCore;
 use rusqlite::params;
-use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-use crate::manifest::{grain_has_http, parse as parse_manifest, GrainConfig, Manifest};
+use crate::manifest::{grain_has_http, GrainConfig, Manifest};
 
 pub struct InstalledPackage {
     pub package_id: String,
@@ -44,15 +43,6 @@ pub struct InstalledInstance {
     pub state_dir: PathBuf,
     pub run_dir: PathBuf,
     pub route_host: Option<String>,
-}
-
-/// v1 package content digest: sha256 of the raw manifest. Stable and
-/// forgery-resistant for the privileged-isolation grant (an author can't
-/// claim a whitelisted digest without producing the same manifest bytes).
-pub fn manifest_content_digest(raw_manifest: &str) -> String {
-    let mut h = Sha256::new();
-    h.update(raw_manifest.as_bytes());
-    format!("sha256:{:x}", h.finalize())
 }
 
 pub fn install_app(db: &Db, workspace_root: &Path, app_dir: &Path) -> Result<InstalledPackage> {
@@ -107,10 +97,8 @@ fn install_app_inner(
             app_dir_abs.display()
         ));
     }
-    let manifest_path = app_dir_abs.join("darude.app.yaml");
-    let raw = std::fs::read_to_string(&manifest_path)
-        .with_context(|| format!("read {}", manifest_path.display()))?;
-    let manifest = parse_manifest(&raw)?;
+    let candidate = crate::releases::read_candidate(&app_dir_abs)?;
+    let manifest = candidate.manifest.clone();
     let package_id = Uuid::new_v4().to_string();
     let manifest_json = serde_json::to_string(&serde_json::json!({
         "id": manifest.id,
@@ -121,22 +109,19 @@ fn install_app_inner(
         // The TS reads back `manifest_json` for diagnostics only.
     }))?;
     let source_url = format!("file://{}", app_dir_abs.display());
-    // Content digest: the forgery-resistant identity an admin
-    // privileged-isolation grant keys on (docs/isolation-tiers.md). v1 is
-    // the sha256 of the raw manifest, so re-installing a changed manifest
-    // produces a new digest that falls off any existing grant (re-review on
-    // change). Hashing the built grain artifacts is a stronger follow-up.
-    let content_digest = manifest_content_digest(&raw);
     db.with(|c| -> Result<()> {
         c.execute(
             "INSERT INTO app_packages (
-                id, source_url, source_ref, resolved_commit, manifest_json, created_at,
-                content_digest
-            ) VALUES (?1, ?2, 'local', 'local', ?3, ?4, ?5)",
-            params![package_id, source_url, manifest_json, now, content_digest],
+                id, source_url, source_ref, resolved_commit, manifest_json, created_at
+            ) VALUES (?1, ?2, 'local', 'local', ?3, ?4)",
+            params![package_id, source_url, manifest_json, now],
         )?;
         Ok(())
     })?;
+    // Its first release. The release digest is the identity an admin's
+    // host-kernel grant keys on (docs/isolation-tiers.md).
+    crate::releases::set_origin(db, &package_id, !app_dir_rel.starts_with(".."))?;
+    crate::releases::record(db, &package_id, &app_dir_abs, &candidate, None)?;
     Ok(InstalledPackage {
         package_id,
         manifest,
@@ -213,20 +198,17 @@ pub async fn create_instance(
 
     let display_name = name.unwrap_or(&pkg.manifest.id).to_string();
     let route_path = format!("/app/{instance_id}/");
-    let route_host = if grain_has_http(grain) {
-        let mut suffix = [0u8; 4];
-        rand::thread_rng().fill_bytes(&mut suffix);
-        Some(format!("{}-{}", slugify_app_id(&pkg.manifest.id), hex::encode(suffix)))
-    } else {
-        None
-    };
+    let route_host =
+        if grain_has_http(grain) { Some(new_route_host(&pkg.manifest.id)) } else { None };
 
     db.with(|c| -> Result<()> {
         let tx = c.unchecked_transaction()?;
         tx.execute(
             "INSERT INTO app_instances
-              (id, package_id, name, state_path, route_path, status, created_at, route_host, grain_id, parent_id)
-             VALUES (?1, ?2, ?3, ?4, ?5, 'installed', ?6, ?7, ?8, ?9)",
+              (id, package_id, name, state_path, route_path, status, created_at, route_host, grain_id, parent_id,
+               release_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, 'installed', ?6, ?7, ?8, ?9,
+               (SELECT current_release_id FROM app_packages WHERE id = ?2))",
             params![
                 instance_id,
                 pkg.package_id,
@@ -619,6 +601,85 @@ pub fn ensure_self_caps(
     grant_self_caps(broker, instance_id, &missing)
 }
 
+/// Give an updated grain the platform caps its new release declares and its
+/// old one did not, with the same helpers a launch uses. A cap the grain
+/// has ever held under a slot is left as it is, so one its owner revoked
+/// stays revoked; if only the declared rights moved, the live grant follows.
+///
+/// A spawned grain keeps the spawn, shelf and powerbox authority its
+/// spawner chose (delegation only narrows; see rpc/spawner.rs).
+pub fn apply_platform_caps(
+    db: &Db,
+    broker: &darude_broker::Broker,
+    instance_id: &str,
+    package_id: &str,
+    old: &GrainConfig,
+    new: &GrainConfig,
+) -> Result<()> {
+    let spawned: bool = db.with(|c| {
+        c.query_row(
+            "SELECT parent_id IS NOT NULL FROM app_instances WHERE id = ?1",
+            params![instance_id],
+            |r| r.get(0),
+        )
+    })?;
+    let ever_held: Vec<_> = broker
+        .list_capabilities()?
+        .into_iter()
+        .filter(|c| c.subject_id == instance_id && c.logical.is_some())
+        .filter(|c| c.display_tag.as_deref().is_some_and(|t| t.starts_with("platform:")))
+        .collect();
+    let mut added = new.clone();
+    added.requires.clear();
+    for (logical, req) in &new.requires {
+        let Some((interface, rights)) = crate::releases::platform_cap(req) else { continue };
+        if spawned && matches!(interface, "spawn.v1" | "shelf.v1" | "powerbox_request.v1") {
+            continue;
+        }
+        let was = old.requires.get(logical).and_then(crate::releases::platform_cap);
+        if was == Some((interface, rights)) {
+            continue;
+        }
+        let held: Vec<_> =
+            ever_held.iter().filter(|c| c.logical.as_deref() == Some(logical)).collect();
+        if held.is_empty() {
+            added.requires.insert(logical.clone(), req.clone());
+            continue;
+        }
+        let rights = match interface {
+            "spawn.v1" => {
+                let mut scope =
+                    crate::rpc::spawner::SpawnScope::from_rights(rights.iter().map(|s| s.as_str()));
+                if scope.is_empty() {
+                    scope.packages.push(package_id.to_string());
+                }
+                scope.to_rights()
+            }
+            "self.v1" if rights.is_empty() => vec!["read".into()],
+            "self.v1" => rights.to_vec(),
+            _ => continue,
+        };
+        for c in held.iter().filter(|c| c.revoked_at.is_none()) {
+            broker.set_capability_rights(&c.id, &rights)?;
+        }
+    }
+    grant_spawn_caps(broker, instance_id, &added, package_id, None, None)?;
+    if let Some(owner) = crate::owners::get_owner(db, instance_id)? {
+        grant_shelf_caps(db, broker, instance_id, &added, &owner)?;
+    }
+    grant_powerbox_caps(broker, instance_id, &added)?;
+    grant_user_notify_caps(broker, instance_id, &added)?;
+    grant_delegate_caps(broker, instance_id, &added)?;
+    grant_self_caps(broker, instance_id, &added)
+}
+
+/// A fresh public hostname label for a grain with a web UI.
+pub fn new_route_host(app_id: &str) -> String {
+    let mut suffix = [0u8; 4];
+    rand::thread_rng().fill_bytes(&mut suffix);
+    format!("{}-{}", slugify_app_id(app_id), hex::encode(suffix))
+}
+
 fn slugify_app_id(id: &str) -> String {
     let s: String = id
         .to_ascii_lowercase()
@@ -641,16 +702,6 @@ fn wall_clock_millis() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn content_digest_is_stable_and_changes_with_manifest() {
-        let a = manifest_content_digest("id: foo\nversion: 1\n");
-        // Stable for identical bytes.
-        assert_eq!(a, manifest_content_digest("id: foo\nversion: 1\n"));
-        assert!(a.starts_with("sha256:"));
-        // Any change yields a different digest → falls off existing grants.
-        assert_ne!(a, manifest_content_digest("id: foo\nversion: 2\n"));
-    }
 
     #[test]
     fn slugify_strips_punctuation() {
@@ -690,7 +741,7 @@ mod tests {
                 .count()
         };
         assert_eq!(selfs(&broker), 0);
-        let after = parse_manifest(&format!(
+        let after = crate::manifest::parse(&format!(
             "{before}requires:\n  self: {{ interface: self.v1, rights: [read] }}\n"
         ))
         .unwrap();

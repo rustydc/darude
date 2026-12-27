@@ -618,6 +618,20 @@ impl Broker {
         Ok(id)
     }
 
+    /// Change what a live grant allows, in place, keeping everything minted
+    /// under it. For the platform caps a grain update re-scopes; severing and
+    /// re-granting would take the grain's own delegations down with it.
+    pub fn set_capability_rights(&self, cap_id: &str, rights: &[String]) -> Result<()> {
+        let rights_json = serde_json::to_string(rights)?;
+        self.db.with(|c| {
+            c.execute(
+                "UPDATE capabilities SET rights_json = ?2 WHERE id = ?1 AND revoked_at IS NULL",
+                params![cap_id, rights_json],
+            )
+        })?;
+        Ok(())
+    }
+
     /// Attach a saved Observer to a grant (docs/audit.md). The observer is a
     /// live cap at grant/offer time; the caretaker `save()`s it and records
     /// the resulting durable SturdyRef `token` here, on the grant row, so the

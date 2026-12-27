@@ -141,6 +141,10 @@ async fn run() -> Result<()> {
     if let Err(e) = maybe_seed_defaults(&db, &broker, &data_dir, &workspace_root) {
         tracing::warn!("seed: {e}");
     }
+    // Before anything can start: undo half-done updates, then settle which
+    // release every app is on and every grain runs.
+    supervisor.recover_interrupted_updates().await?;
+    darude_platformd_lib::releases::adopt_all(&db, &broker, &workspace_root)?;
 
     // Command channel: HTTP handlers ask for "please start the
     // instance I just installed" without holding a direct ref to the
@@ -247,6 +251,20 @@ async fn run() -> Result<()> {
         });
     }
 
+    // Pre-update copies of grain data outlive the update for a while so it
+    // can be undone; clear them once that window has passed.
+    {
+        let sup = supervisor.clone();
+        tokio::task::spawn_local(async move {
+            loop {
+                if let Err(e) = sup.prune_update_snapshots().await {
+                    tracing::warn!("prune update snapshots: {e:#}");
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(6 * 3600)).await;
+            }
+        });
+    }
+
     // Flush buffered audit on a clean shutdown so a graceful stop loses
     // nothing (docker stop sends SIGTERM and waits before SIGKILL).
     {
@@ -295,7 +313,7 @@ async fn run() -> Result<()> {
                         tokio::task::spawn_local(async move {
                             match sup.row_by_id(&instance_id).await {
                                 Some(row) => {
-                                    if let Err(e) = sup.start_instance(row).await {
+                                    if let Err(e) = sup.start_current(row).await {
                                         // {e:#} — the full context chain; the
                                         // outermost context alone ("stage image
                                         // rootfs") hides the actual cause
@@ -456,6 +474,20 @@ async fn run() -> Result<()> {
                                     tracing::warn!(%instance_id, "post-maintenance restart: {e}");
                                 }
                             }
+                        });
+                    }
+                    state::SupervisorCmd::UpdateInstance { instance_id, release_id, respond } => {
+                        let sup = sup.clone();
+                        tokio::task::spawn_local(async move {
+                            let r = sup.update_instance(&instance_id, &release_id).await;
+                            let _ = respond.send(r.map_err(|e| format!("{e:#}")));
+                        });
+                    }
+                    state::SupervisorCmd::RollbackInstance { instance_id, respond } => {
+                        let sup = sup.clone();
+                        tokio::task::spawn_local(async move {
+                            let r = sup.rollback_instance(&instance_id).await;
+                            let _ = respond.send(r.map_err(|e| format!("{e:#}")));
                         });
                     }
                     state::SupervisorCmd::EnsureRunning { instance_id, respond } => {

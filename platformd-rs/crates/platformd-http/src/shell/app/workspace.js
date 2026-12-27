@@ -1,8 +1,8 @@
 // Home, grain management and the launchable app library.
 import { html, useState, useLayoutEffect, useRef } from "@app/preact.js";
 import { useApp } from "@app/ctx.js";
-import { short, send, post } from "@app/api.js";
-import { AppIcon, AsyncButton, LogPanel, Icon, Search, Empty, useModal } from "@app/ui.js";
+import { short, send, post, getJson } from "@app/api.js";
+import { AppIcon, AsyncButton, LogPanel, Icon, Search, Empty, useModal, useLoader } from "@app/ui.js";
 
 function roleOf(inst, me) {
   if (inst.owner_id === me.id) return "owner";
@@ -25,7 +25,8 @@ function downloadFile(url) {
 // app-upload endpoint (admin; self-contained image packages only —
 // the server rejects anything else). Resolves when the round-trip
 // finishes so AsyncButton's busy state tracks the actual upload.
-function uploadPackage() {
+// With a `url`, publishes a new version of an existing app instead.
+function uploadPackage(url = "/api/apps/upload") {
   return new Promise((resolve) => {
     const input = document.createElement("input");
     input.type = "file";
@@ -35,7 +36,7 @@ function uploadPackage() {
       const f = input.files && input.files[0];
       if (!f) return resolve();
       try {
-        const r = await fetch("/api/apps/upload", { method: "POST", body: f });
+        const r = await fetch(url, { method: "POST", body: f });
         if (!r.ok) {
           let msg = `HTTP ${r.status}`;
           try {
@@ -146,6 +147,7 @@ function Grain({ grain }) {
         <strong>${grain.name}</strong>
         <span class="metadata">
           <span class="state"><span class=${"dot " + grain.status}></span>${grain.status}</span>
+          ${grain.update_available && html`<span>Update available</span>`}
           ${shared && html`<span>${roleOf(grain, me) === "platform" ? "Platform" : "Shared"}</span>`}
           ${label && label !== grain.name && html`<span>${label}</span>`}
         </span>
@@ -343,6 +345,60 @@ function Welcome() {
   </div>`;
 }
 
+// Which version of its app a grain runs, and the way to another one.
+function GrainVersion({ grain, me }) {
+  const app = useApp();
+  const path = "/api/instances/" + grain.id;
+  const { data, reload } = useLoader(() => getJson(path + "/release"), [app.tick, grain.id]);
+  const [error, setError] = useState("");
+  if (!data?.current) return null;
+  const { current, available, rollback } = data;
+  // Two builds can carry one version number; the digest tells them apart.
+  const named = r => `${r.version} (${r.digest.replace(/^sha256:/, "").slice(0, 7)})`;
+  async function run(action, body, done) {
+    setError("");
+    try {
+      const r = await post(path + action, body);
+      if (r.ok) app.notify(done);
+      else setError(r.data.error || "That didn’t work.");
+    } catch { setError("Couldn’t reach Darude. Check your connection and try again."); }
+    await Promise.all([reload(), app.refresh()]);
+  }
+  const update = () => run("/update",
+    { releaseId: available.releaseId, acceptAccess: available.addedAccess },
+    `Updated “${grain.name}”.`);
+  async function undo() {
+    const when = new Date(rollback.updatedAt).toLocaleString();
+    if (!confirm(`Go back to version ${rollback.version}?\n\n` +
+      `This also returns the data in “${grain.name}” to how it was before the update on ${when}. ` +
+      "Anything added since then will no longer appear.")) return;
+    await run("/rollback", {}, `Undid the update to “${grain.name}”.`);
+  }
+  return html`<h2>Version</h2>
+    <p class="status">Running ${named(current)}.${" "}
+      ${!available ? "This is the latest version."
+        : available.automatic ? `Version ${named(available)} will be used the next time this grain starts.`
+        : `Version ${named(available)} is available.`}</p>
+    ${available?.addedAccess.length > 0 && html`<p class="status">The update also asks for new access:</p>
+      <ul>${available.addedAccess.map(a => html`<li key=${a}>${a}</li>`)}</ul>`}
+    ${available?.losesHostKernel && html`<p class="status">An admin approved the running version to use the host
+      kernel. That doesn’t cover the new one, so it will run in the standard sandbox until approved.</p>`}
+    ${available?.lastError && html`<p class="err">The last try didn’t work, so nothing changed.</p>
+      <pre>${available.lastError}</pre>`}
+    ${error && html`<p class="err" role="alert">The update didn’t go through.</p><pre>${error}</pre>`}
+    <div class="row-actions">
+      ${available && html`<${AsyncButton} busy="Updating…" onClick=${update}>
+        ${available.addedAccess.length ? "Allow and update" : available.lastError ? "Try again" : "Update"}<//>`}
+      ${rollback && html`<${AsyncButton} busy="Undoing…" onClick=${undo}>Undo last update<//>`}
+      ${me.is_admin && !data.updatesItself && html`<${AsyncButton} busy="Uploading…" onClick=${async () => {
+        await uploadPackage(`/api/apps/${data.packageId}/releases`);
+        await Promise.all([reload(), app.refresh()]);
+      }}>Upload new version<//>`}
+    </div>
+    ${available && html`<p class="status">Updating pauses the grain briefly. If the new version doesn’t start,
+      the current one is put back with its data.</p>`}`;
+}
+
 export function GrainDetails({ grain, close }) {
   const app = useApp();
   const { me, openShare, openGrain, namedShelves, shelf, editName, notify } = app;
@@ -410,6 +466,7 @@ export function GrainDetails({ grain, close }) {
           <${AsyncButton} onClick=${() => app.grainActionFor(grain, "/stop")}>Stop<//>
         </div>
         ${logs && html`<${LogPanel} id=${grain.id} />`}
+        <${GrainVersion} grain=${grain} me=${me} />
         <h2>Data & package</h2>
         <p class="status">A backup briefly pauses the grain. Restoring replaces its current data.</p>
         <div class="row-actions">

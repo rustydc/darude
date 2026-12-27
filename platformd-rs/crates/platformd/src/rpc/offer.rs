@@ -653,6 +653,10 @@ fn instance_display_name(db: &Db, instance_id: &str) -> Result<Option<String>> {
 /// grain (`manifest.grain`; a package IS a grain, the app_instances
 /// grain_id column is always "main").
 pub fn read_manifest_for_instance(db: &Db, instance_id: &str) -> Result<Manifest> {
+    // The release the grain runs, not whatever its app ships today.
+    if let Some(release) = crate::releases::for_instance(db, instance_id)? {
+        return release.manifest();
+    }
     let source_url = db.with(|c| -> Result<String> {
         let s: String = c.query_row(
             "SELECT p.source_url
@@ -668,6 +672,9 @@ pub fn read_manifest_for_instance(db: &Db, instance_id: &str) -> Result<Manifest
 }
 
 pub fn read_manifest_for_package(db: &Db, package_id: &str) -> Result<Manifest> {
+    if let Some(release) = crate::releases::current(db, package_id)? {
+        return release.manifest();
+    }
     let source_url = db.with(|c| -> Result<String> {
         let s: String = c.query_row(
             "SELECT source_url FROM app_packages WHERE id = ?1",

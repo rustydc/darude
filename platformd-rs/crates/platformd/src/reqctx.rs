@@ -145,6 +145,9 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
                 })
                 .ok()
                 .flatten();
+            let update_available = (user.is_admin || owner_id.as_deref() == Some(&user.id))
+                && crate::supervisor::update::needs_owner(&state.db, &e.instance_id)
+                    .unwrap_or(false);
             let route_path = e.http_socket.as_ref().map(|_| format!("/app/{}/", e.instance_id));
             // Pluck the grain's exported interface names so the shell
             // can filter which grains are valid powerbox sources (must
@@ -196,6 +199,8 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
                 "app_id": e.app_id,
                 "grain_id": grain_id,
                 "parent_id": parent_id,
+                // An app update is waiting on whoever manages this grain.
+                "update_available": update_available,
                 "status": e.status.as_str(),
                 "owner_id": owner_id,
                 "route_path": route_path,

@@ -14,6 +14,9 @@ pub struct AppInstanceRow {
     /// Which grain template within the package this instance runs.
     /// Legacy rows backfill to "main" (migration 0010).
     pub grain_id: String,
+    /// The release it runs (releases.rs). None only for a row that
+    /// predates releases and whose package could not be read at boot.
+    pub release_id: Option<String>,
 }
 
 impl AppInstanceRow {
@@ -28,6 +31,7 @@ impl AppInstanceRow {
             created_at: r.get("created_at")?,
             route_host: r.get("route_host")?,
             grain_id: r.get("grain_id")?,
+            release_id: r.get("release_id")?,
         })
     }
 }

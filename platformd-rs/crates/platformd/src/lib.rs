@@ -20,6 +20,7 @@ pub mod grain_log;
 pub mod install;
 pub mod powerbox;
 pub mod push;
+pub mod releases;
 pub mod reqctx;
 pub mod rpc;
 pub mod shelf;

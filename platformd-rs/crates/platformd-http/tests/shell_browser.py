@@ -55,6 +55,12 @@ def check(browser):
         "capabilities": [],
         "service-accounts": [],
         "instances/chat/profile": dict(persona="", notes="A pinned note."),
+        "instances/chat/release": dict(
+            packageId="chat", updatesItself=False, rollback=None,
+            current=dict(releaseId="r1", version="1.0", digest="sha256:aaaaaaaaaa"),
+            available=dict(releaseId="r2", version="1.1", digest="sha256:bbbbbbbbbb", automatic=False,
+                           addedAccess=["Internet access to any site"], losesHostKernel=False,
+                           lastError=None)),
         "audit": [
             dict(id=1, caretaker_id="copy", subject_id="chat", operation="listModels",
                  interface="router.v1", status="ok", ts=1700000000000),
@@ -97,6 +103,10 @@ def check(browser):
                 requests.clear()
             elif key == "instances/chat/share-link":
                 return route.fulfill(json={"url": "/shared/example"})
+            elif key == "instances/chat/update":
+                release = api["instances/chat/release"]
+                release.update(current=release["available"], available=None,
+                               rollback=dict(version="1.0", updatedAt=1700000000000))
             elif key == "egress/block":
                 domains.clear()
             elif key == "service-accounts":
@@ -237,6 +247,13 @@ def check(browser):
     expect(page.get_by_label("Receiving grain")).to_be_visible()
     page.go_forward()
     button("Manage Assistant").click()
+    # An update names the access it adds, and sends back exactly what was shown.
+    expect(page.get_by_text("Internet access to any site")).to_be_visible()
+    expect(button("Upload new version")).to_have_count(0)
+    button("Allow and update").click()
+    expect(button("Undo last update")).to_be_visible()
+    assert actions[-1] == ("POST", "instances/chat/update",
+                           dict(releaseId="r2", acceptAccess=["Internet access to any site"]))
     button("Share & access").click()
     expect(button("Share")).to_be_disabled()
     page.get_by_label("Person or agent handle").fill("@sam")

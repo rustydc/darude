@@ -644,8 +644,9 @@ export function IsolationTab() {
           ? ""
           : " (gVisor disabled — unset DARUDE_DEFAULT_ISOLATION to restore it)"
       }. ${count} package${count === 1 ? "" : "s"} granted a privileged
-      (host-kernel) tier. Grants key on a package's content digest, so an
-      update re-requires approval. See docs/isolation-tiers.md.
+      (host-kernel) tier. A grant covers one exact version, so updating an
+      uploaded app needs approval again; apps that ship with Darude keep
+      theirs. See docs/isolation-tiers.md.
     </p>
     <div class="table-scroll"><table>
       <thead><tr>
@@ -653,8 +654,8 @@ export function IsolationTab() {
       </tr></thead>
       <tbody>
         ${pkgs.map(
-          (p) => html`<tr key=${p.packageId}>
-            <td>${p.name}</td>
+          (p) => html`<tr key=${p.packageId + p.contentDigest}>
+            <td>${p.name}${p.olderVersion && ` (older version ${p.olderVersion})`}</td>
             <td><code class="id">${p.contentDigest ? p.contentDigest.replace(/^sha256:/, "").slice(0, 10) : "—"}</code></td>
             <td>${
               p.grantedTier
