@@ -27,6 +27,10 @@ serde.workspace = true
 serde_json.workspace = true
 uuid.workspace = true
 
+[dev-dependencies]
+# Match the packed build, where code-exec's Monty turns this on workspace-wide.
+serde_json = { workspace = true, features = ["arbitrary_precision"] }
+
 [build-dependencies]
 darude-schema-docs = { path = "../../schema-docs" }
 capnpc.workspace = true
