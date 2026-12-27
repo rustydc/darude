@@ -56,6 +56,9 @@ pub mod sessions;
 /// app-level right.
 pub mod rights;
 
+/// Stop on SIGTERM when the grain is its sandbox's PID 1.
+mod shutdown;
+
 /// Source-side durable-watch bookkeeping (docs/durable-held-caps.md):
 /// save the caller's persistable Trigger, persist watch rows across
 /// hibernation, re-arm from the handshake re-vend, poll-and-fire with a
