@@ -112,10 +112,6 @@ function fontFor(s, size = s.size) {
 const connectorHeight = (s) => lettering[fontId(s)].line * 3;
 const labelMeasure = document.createElement("canvas").getContext("2d");
 let labelCache = new WeakMap();
-document.fonts.addEventListener("loadingdone", () => {
-  labelCache = new WeakMap();
-  redraw();
-});
 
 function labelColor(fill) {
   if (!fill) return "#232634";

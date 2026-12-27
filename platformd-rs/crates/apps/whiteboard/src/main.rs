@@ -163,16 +163,110 @@ impl Item {
     }
 }
 
+const MAX_TABS: usize = 100;
+
 #[derive(Serialize, Deserialize, Clone)]
-struct Board {
-    rev: u64,
+struct Tab {
+    id: String,
     title: String,
     items: Vec<Item>,
+    updated: u64,
 }
 
+#[derive(Serialize, Deserialize, Clone)]
+struct Book {
+    rev: u64,
+    tabs: Vec<Tab>,
+}
+
+// A v0.5 file stays untouched until the first successful edit.
 #[derive(Deserialize)]
+#[serde(untagged)]
+enum Stored {
+    Book(Book),
+    Single { rev: u64, title: String, items: Vec<Item> },
+}
+
+impl Book {
+    fn load(bytes: &[u8]) -> Result<Self> {
+        let book = match serde_json::from_slice(bytes).context("Invalid board file")? {
+            Stored::Book(book) => book,
+            Stored::Single { rev, title, items } => {
+                Self { rev, tabs: vec![Tab { id: "main".into(), title, items, updated: rev }] }
+            }
+        };
+        let mut ids = std::collections::HashSet::new();
+        anyhow::ensure!(
+            !book.tabs.is_empty() && book.tabs.iter().all(|t| valid_id(&t.id) && ids.insert(&t.id)),
+            "Invalid tab directory"
+        );
+        Ok(book)
+    }
+
+    fn index(&self, id: &str) -> Option<usize> {
+        if id.is_empty() {
+            Some(0)
+        } else {
+            self.tabs.iter().position(|t| t.id == id)
+        }
+    }
+
+    // Return just the requested canvas and a lightweight directory. Long polls
+    // for changes elsewhere need only the directory and the new revision.
+    fn view(&self, index: usize, after: Option<u64>) -> Vec<u8> {
+        let tab = &self.tabs[index];
+        #[derive(Serialize)]
+        struct Summary<'a> {
+            id: &'a str,
+            title: &'a str,
+            count: usize,
+            updated: u64,
+        }
+        let tabs = self
+            .tabs
+            .iter()
+            .map(|t| Summary {
+                id: &t.id,
+                title: &t.title,
+                count: t.items.len(),
+                updated: t.updated,
+            })
+            .collect();
+        #[derive(Serialize)]
+        struct View<'a> {
+            rev: u64,
+            tab: &'a str,
+            title: &'a str,
+            tabs: Vec<Summary<'a>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            items: Option<&'a [Item]>,
+        }
+        let items = if after.is_some_and(|r| r > 0 && r >= tab.updated && r <= self.rev) {
+            None
+        } else {
+            Some(tab.items.as_slice())
+        };
+        serde_json::to_vec(&View { rev: self.rev, tab: &tab.id, title: &tab.title, tabs, items })
+            .unwrap()
+    }
+}
+
+#[derive(Deserialize, Clone, Copy)]
+#[serde(rename_all = "lowercase")]
+enum Action {
+    Create,
+    Duplicate,
+    Delete,
+    Move,
+}
+
+#[derive(Deserialize, Default)]
 struct Edit {
     base: u64,
+    #[serde(default)]
+    tab: String,
+    action: Option<Action>,
+    index: Option<usize>,
     title: Option<String>,
     #[serde(default)]
     remove: Vec<String>,
@@ -182,7 +276,7 @@ struct Edit {
 }
 
 struct Document {
-    board: Board,
+    book: Book,
     path: PathBuf,
     changed: tokio::sync::watch::Sender<u64>,
 }
@@ -190,51 +284,101 @@ impl Document {
     fn open(dir: PathBuf) -> Result<Shared> {
         std::fs::create_dir_all(&dir)?;
         let path = dir.join("board.json");
-        let board: Board = match std::fs::read(&path) {
-            Ok(b) => serde_json::from_slice(&b).context("Invalid board file")?,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::from_str(START)?,
+        let book = match std::fs::read(&path) {
+            Ok(b) => Book::load(&b)?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Book::load(START.as_bytes())?,
             Err(e) => return Err(e.into()),
         };
-        let (changed, _) = tokio::sync::watch::channel(board.rev);
-        Ok(Rc::new(RefCell::new(Self { board, path, changed })))
+        let (changed, _) = tokio::sync::watch::channel(book.rev);
+        Ok(Rc::new(RefCell::new(Self { book, path, changed })))
     }
 
     // Validate and commit one revision before publishing it to either transport.
-    fn commit(&mut self, edit: Edit) -> Result<u64, StatusCode> {
-        if self.board.rev != edit.base {
+    // Tab operations always address an existing tab by ID, never a stale index.
+    fn commit(&mut self, edit: Edit) -> Result<usize, StatusCode> {
+        if self.book.rev != edit.base {
             return Err(StatusCode::CONFLICT);
         }
         let bad = StatusCode::UNPROCESSABLE_ENTITY;
-        let title = edit.title.unwrap_or_else(|| self.board.title.clone());
-        if title.trim().is_empty()
-            || title.chars().count() > 120
-            || title.chars().any(char::is_control)
-            || !edit.put.iter().all(Item::valid)
+        let i = self.book.index(&edit.tab).ok_or(StatusCode::NOT_FOUND)?;
+        if edit.title.as_ref().is_some_and(|s| {
+            s.trim().is_empty() || s.chars().count() > 120 || s.chars().any(char::is_control)
+        }) || !edit.put.iter().all(Item::valid)
+            || (edit.action.is_some()
+                && (edit.tab.is_empty()
+                    || !edit.put.is_empty()
+                    || !edit.remove.is_empty()
+                    || edit.order.is_some()))
+            || (edit.index.is_some() != matches!(edit.action, Some(Action::Move)))
         {
             return Err(bad);
         }
-        let mut items = self.board.items.clone();
-        let deleted: std::collections::HashSet<_> = edit.remove.into_iter().collect();
-        items.retain(|s| !deleted.contains(&s.id));
-        let mut positions: std::collections::HashMap<_, _> =
-            items.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
-        for s in edit.put {
-            if let Some(&i) = positions.get(&s.id) {
-                items[i] = s
-            } else {
-                positions.insert(s.id.clone(), items.len());
-                items.push(s)
+        let mut next = self.book.clone();
+        next.rev += 1;
+        let tabs = &mut next.tabs;
+        let selected = match edit.action {
+            Some(Action::Create | Action::Duplicate) => {
+                if tabs.len() >= MAX_TABS {
+                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                let title = edit.title.ok_or(bad)?;
+                let items = if matches!(edit.action, Some(Action::Duplicate)) {
+                    tabs[i].items.clone()
+                } else {
+                    vec![]
+                };
+                tabs.insert(
+                    i + 1,
+                    Tab { id: uuid::Uuid::new_v4().to_string(), title, items, updated: next.rev },
+                );
+                i + 1
             }
-        }
-        if items.len() > 6000 {
-            return Err(StatusCode::PAYLOAD_TOO_LARGE);
-        }
-        if let Some(order) = edit.order {
-            let indices: std::collections::HashMap<_, _> =
-                order.into_iter().enumerate().map(|(i, s)| (s, i)).collect();
-            items.sort_by_key(|s| indices.get(&s.id).copied().unwrap_or(usize::MAX));
-        }
-        let next = Board { rev: self.board.rev + 1, title, items };
+            Some(Action::Delete) => {
+                if tabs.len() <= 1 || edit.title.is_some() {
+                    return Err(bad);
+                }
+                tabs.remove(i);
+                i.min(tabs.len() - 1)
+            }
+            Some(Action::Move) => {
+                let to = edit.index.ok_or(bad)?;
+                if to >= tabs.len() || edit.title.is_some() {
+                    return Err(bad);
+                }
+                let tab = tabs.remove(i);
+                tabs.insert(to, tab);
+                to
+            }
+            None => {
+                let tab = &mut tabs[i];
+                if let Some(title) = edit.title {
+                    tab.title = title;
+                }
+                tab.updated = next.rev;
+                let items = &mut tab.items;
+                let deleted: std::collections::HashSet<_> = edit.remove.into_iter().collect();
+                items.retain(|s| !deleted.contains(&s.id));
+                let mut positions: std::collections::HashMap<_, _> =
+                    items.iter().enumerate().map(|(i, s)| (s.id.clone(), i)).collect();
+                for s in edit.put {
+                    if let Some(&i) = positions.get(&s.id) {
+                        items[i] = s
+                    } else {
+                        positions.insert(s.id.clone(), items.len());
+                        items.push(s)
+                    }
+                }
+                if items.len() > 6000 {
+                    return Err(StatusCode::PAYLOAD_TOO_LARGE);
+                }
+                if let Some(order) = edit.order {
+                    let indices: std::collections::HashMap<_, _> =
+                        order.into_iter().enumerate().map(|(i, s)| (s, i)).collect();
+                    items.sort_by_key(|s| indices.get(&s.id).copied().unwrap_or(usize::MAX));
+                }
+                i
+            }
+        };
         let bytes = serde_json::to_vec(&next).map_err(|_| bad)?;
         if bytes.len() > MAX {
             return Err(StatusCode::PAYLOAD_TOO_LARGE);
@@ -248,9 +392,9 @@ impl Document {
             std::fs::rename(tmp, &self.path)
         };
         save().map_err(|_| StatusCode::INSUFFICIENT_STORAGE)?;
-        self.board = next;
-        self.changed.send_replace(self.board.rev);
-        Ok(self.board.rev)
+        self.book = next;
+        self.changed.send_replace(self.book.rev);
+        Ok(selected)
     }
 }
 
@@ -273,6 +417,7 @@ async fn handle(req: Request<Incoming>, doc: Shared, room: cursors::Room) -> Res
             }
             "/icon.svg" => ("image/svg+xml", include_bytes!("../icon.svg")),
             "/board.css" => ("text/css", include_bytes!("../assets/board.css")),
+            "/tabs.js" => ("text/javascript", include_bytes!("../assets/tabs.js")),
             "/board.js" => ("text/javascript", include_bytes!("../assets/board.js")),
             "/cursors.js" => ("text/javascript", include_bytes!("../assets/cursors.js")),
             "/draw.js" => ("text/javascript", include_bytes!("../assets/draw.js")),
@@ -306,19 +451,24 @@ async fn handle(req: Request<Incoming>, doc: Shared, room: cursors::Room) -> Res
     if !can_edit && !allows(&rights, "view") {
         return error(StatusCode::FORBIDDEN);
     }
+    let param = |key: &str| {
+        req.uri().query()?.split('&').find_map(|pair| {
+            let (name, value) = pair.split_once('=')?;
+            (name == key).then_some(value)
+        })
+    };
+    let requested = param("tab").unwrap_or_default();
     if path == "/api/cursors" {
-        return cursors::upgrade(req, room, can_edit);
+        let doc = doc.borrow();
+        let Some(index) = doc.book.index(requested) else { return error(StatusCode::NOT_FOUND) };
+        return cursors::upgrade(req, room, can_edit, doc.book.tabs[index].id.clone());
     }
     if path != "/api/board" {
         return error(StatusCode::NOT_FOUND);
     }
     match *req.method() {
         Method::GET => {
-            let after = req
-                .uri()
-                .query()
-                .and_then(|q| q.strip_prefix("after="))
-                .and_then(|s| s.parse::<u64>().ok());
+            let after = param("after").and_then(|s| s.parse::<u64>().ok());
             let mut events = doc.borrow().changed.subscribe();
             let rev = *events.borrow_and_update();
             if after == Some(rev)
@@ -328,10 +478,13 @@ async fn handle(req: Request<Incoming>, doc: Shared, room: cursors::Room) -> Res
             {
                 return response(StatusCode::NO_CONTENT, "application/json", "");
             }
+            let doc = doc.borrow();
+            let index = doc.book.index(requested);
+            let since = if index.is_some() && !requested.is_empty() { after } else { None };
             let mut res = response(
                 StatusCode::OK,
                 "application/json",
-                serde_json::to_vec(&doc.borrow().board).unwrap(),
+                doc.book.view(index.unwrap_or(0), since),
             );
             res.headers_mut().insert("x-edit", if can_edit { "1" } else { "0" }.parse().unwrap());
             res
@@ -349,13 +502,20 @@ async fn handle(req: Request<Incoming>, doc: Shared, room: cursors::Room) -> Res
             let Ok(body) = Limited::new(req.into_body(), MAX).collect().await else {
                 return error(StatusCode::PAYLOAD_TOO_LARGE);
             };
-            let Ok(edit) = serde_json::from_slice(&body.to_bytes()) else {
+            let Ok(edit) = serde_json::from_slice::<Edit>(&body.to_bytes()) else {
                 return error(StatusCode::BAD_REQUEST);
             };
-            match doc.borrow_mut().commit(edit) {
-                Ok(rev) => {
-                    response(StatusCode::OK, "application/json", json!({"rev":rev}).to_string())
+            let structural = edit.action.is_some();
+            let mut doc = doc.borrow_mut();
+            match doc.commit(edit) {
+                Ok(index) if structural => {
+                    response(StatusCode::OK, "application/json", doc.book.view(index, None))
                 }
+                Ok(_) => response(
+                    StatusCode::OK,
+                    "application/json",
+                    json!({"rev":doc.book.rev}).to_string(),
+                ),
                 Err(status) => error(status),
             }
         }
@@ -420,17 +580,18 @@ mod tests {
         let doc = Document::open(dir.0.clone()).unwrap();
         let mut d = doc.borrow_mut();
         let events = d.changed.subscribe();
-        assert!(d.board.items.iter().all(Item::valid));
-        let mut note = d.board.items.iter().find(|i| matches!(i.kind, Kind::Note)).unwrap().clone();
+        assert!(d.book.tabs[0].items.iter().all(Item::valid));
+        let mut note =
+            d.book.tabs[0].items.iter().find(|i| matches!(i.kind, Kind::Note)).unwrap().clone();
         note.text = "Pack an extra blanket".into();
         let change =
             json!({"base":0,"title":"Camp","put":[note],"order":[note.id],"remove":["camp-1"]});
-        assert_eq!(d.commit(edit(change.clone())), Ok(1));
+        assert_eq!(d.commit(edit(change.clone())), Ok(0));
         assert_eq!(d.commit(edit(change)), Err(StatusCode::CONFLICT));
         assert_eq!(*events.borrow(), 1);
         let restored = Document::open(dir.0.clone()).unwrap();
-        let board = &restored.borrow().board;
-        assert_eq!(board.rev, 1);
+        let board = &restored.borrow().book.tabs[0];
+        assert_eq!(board.updated, 1);
         assert_eq!(board.title, "Camp");
         assert_eq!(board.items[0].text, note.text);
         assert!(!board.items.iter().any(|i| i.id == "camp-1"));
@@ -445,9 +606,9 @@ mod tests {
             {"id":"label","kind":"rect","x":90,"y":0,"w":100,"h":80,"size":3,"color":"#232634",
              "text":"Plan","font":"print","textAlign":"right","verticalAlign":"bottom"}
         ]}));
-        assert_eq!(doc.borrow_mut().commit(change), Ok(1));
+        assert_eq!(doc.borrow_mut().commit(change), Ok(0));
         let restored = Document::open(dir.0.clone()).unwrap();
-        let board = &restored.borrow().board;
+        let board = &restored.borrow().book.tabs[0];
         let plain =
             serde_json::to_value(board.items.iter().find(|s| s.id == "plain").unwrap()).unwrap();
         assert!(plain.get("textAlign").is_none() && plain.get("verticalAlign").is_none());
@@ -492,7 +653,41 @@ mod tests {
         }
         assert!(!events.has_changed().unwrap());
         assert!(!d.path.exists());
-        assert_eq!(d.board.title, "Weekend getaway");
+        assert_eq!(d.book.tabs[0].title, "Weekend getaway");
+    }
+
+    #[test]
+    fn migrates_and_preserves_tabs_by_id() {
+        let dir = Fixture::new();
+        std::fs::create_dir_all(&dir.0).unwrap();
+        let path = dir.0.join("board.json");
+        let old = br#"{"rev":14,"title":"From v0.5","items":[]}"#;
+        std::fs::write(&path, old).unwrap();
+        let doc = Document::open(dir.0.clone()).unwrap();
+        let mut d = doc.borrow_mut();
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        assert_eq!(
+            d.commit(edit(json!({"base":14,"tab":"main","action":"delete"}))),
+            Err(StatusCode::UNPROCESSABLE_ENTITY)
+        );
+        assert_eq!(
+            d.commit(edit(json!({"base":14,"tab":"main","action":"duplicate","title":"Copy"}))),
+            Ok(1)
+        );
+        let id = d.book.tabs[1].id.clone();
+        assert_eq!(d.commit(edit(json!({"base":15,"tab":id,"action":"move","index":0}))), Ok(0));
+        assert_eq!(d.commit(edit(json!({"base":16,"tab":id,"title":"Other"}))), Ok(0));
+        assert_eq!(d.book.tabs[1].title, "From v0.5");
+        assert_eq!(d.book.tabs[1].updated, 14);
+        let restored = Document::open(dir.0.clone()).unwrap();
+        assert_eq!(restored.borrow().book.tabs[0].title, "Other");
+        assert_eq!(d.commit(edit(json!({"base":17,"tab":id,"action":"delete"}))), Ok(0));
+        assert_eq!(
+            d.commit(edit(json!({"base":18,"tab":id,"title":"Lost"}))),
+            Err(StatusCode::NOT_FOUND)
+        );
+        assert_eq!(d.book.rev, 18);
+        assert_eq!(d.book.tabs[0].id, "main");
     }
 
     #[test]
@@ -503,7 +698,7 @@ mod tests {
         std::fs::create_dir(d.path.with_extension("tmp")).unwrap();
         let change = edit(json!({"base":0,"title":"Lost"}));
         assert_eq!(d.commit(change), Err(StatusCode::INSUFFICIENT_STORAGE));
-        assert_eq!(d.board.rev, 0);
+        assert_eq!(d.book.rev, 0);
         assert_eq!(*d.changed.borrow(), 0);
     }
 }

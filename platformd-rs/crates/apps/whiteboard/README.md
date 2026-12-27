@@ -1,10 +1,28 @@
 # Whiteboard
 
-One grain holds one shared, zoomable canvas. Launch **Whiteboard** from the
+One grain holds a set of shared, zoomable canvases. Launch **Whiteboard** from the
 Darude app catalog. The first board is an editable camping sketch. Open the
 board menu and choose **Start blank** to clear it. The example fits the first
 editor’s orientation when they make a change. Saved objects keep their world
 coordinates on every device.
+
+## Tabs
+
+- Click **+** next to the tabs to add a blank canvas after the current one.
+  Use the down arrow beside the tabs for the full list, including **New tab**
+  on phones. Swipe the tab name on compact screens, use Shift+Page Up or
+  Shift+Page Down, or focus a tab and use the arrow keys.
+- Double-click the active tab to rename it, or use **Rename tab** in the tab
+  menu. **Duplicate tab** copies the whole canvas with its arrow connections.
+  Drag tabs into order on desktop or use **Move left** and **Move right**.
+  **Delete tab** asks for confirmation and keeps at least one tab.
+- Everyone sees the same tab names, order and contents. Viewers can switch
+  tabs. Editors can manage them. Cursors and the editor list are scoped to
+  the current tab.
+- Switching saves pending edits. Your browser remembers the active tab across
+  reloads. Each tab has its own camera and undo history during the session.
+  Copy a selection and paste into another tab to place it at the center of
+  your view. Import, export and clearing operate on the current tab only.
 
 ## Controls
 
@@ -44,8 +62,8 @@ coordinates on every device.
   to fit the selection.
 - Paste, drop or upload a PNG, JPEG or WebP. Images are embedded with a maximum
   edge of 2,048 pixels. Export the board or selection as PNG, or export the
-  editable board as JSON. **Open board file** replaces the shared board after
-  confirmation. Undo and redo keep up to 100 local steps in the current session.
+  editable board as JSON. **Open board file** replaces the current tab after
+  confirmation. Undo and redo keep up to 100 local steps per tab in the current session.
 
 ## Diagrams
 
@@ -80,12 +98,17 @@ notifying readers. Clients submit changed objects and long-poll for updates.
 A revision conflict causes the client to reapply outstanding edits on the
 new snapshot. Independent edits survive. Concurrent edits to the same object
 use the last accepted change. There is no character-level merging.
-The saved document is limited to 24 MiB and 6,000 objects.
+The grain can hold 100 tabs and up to 24 MiB in total, with up to 6,000 objects
+per tab. Older single-board files open as the first tab. The first accepted
+edit writes the new format. The editable JSON export remains a single board.
 
 Other grains can request `whiteboard.v1`. The interface exposes `snapshot`
 (title, revision, object layout, text, font, connected object IDs, route and
 sketch styles), `addNote` (edit access), and `watch` (a coalesced revision signal
-for a durable Trigger). A snapshot omits image data and pen samples.
+for a durable Trigger). A snapshot includes the tab directory and omits image
+data and pen samples. Pass `tabId` to `snapshot` or `addNote` to target a tab
+by stable ID. Both methods default to the first tab. Revisions and change
+notifications cover all tabs.
 See [the schema](whiteboard-v1.capnp) for details.
 
 **Live cursors** uses a separate same-origin WebSocket at `/api/cursors`.
@@ -106,6 +129,7 @@ cargo build --locked -p darude-whiteboard
 cargo test --locked -p darude-whiteboard
 python3 crates/apps/whiteboard/tests/board_browser.py
 python3 crates/apps/whiteboard/tests/diagram_browser.py
+python3 crates/apps/whiteboard/tests/tabs_browser.py
 ```
 
 The browser test runs the compiled binary on a temporary Unix socket with a

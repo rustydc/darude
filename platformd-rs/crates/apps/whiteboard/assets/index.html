@@ -12,6 +12,7 @@
   <script defer src="/diagram.js"></script>
   <script defer src="/interactions.js"></script>
   <script defer src="/cursors.js"></script>
+  <script defer src="/tabs.js"></script>
   <script defer src="/board.js"></script>
 </head>
 <body>
@@ -27,10 +28,14 @@
   </div>
   <header>
     <div class="panel" id="project">
-      <button id="menu" aria-label="Board menu" aria-haspopup="true">
+      <button id="menu" aria-label="Board menu" aria-haspopup="true" title="Board menu">
         <img width="31" height="31" src="/icon.svg" alt="">
-        <span id="name">Whiteboard</span><i data-i="down"></i>
+        <i data-i="down"></i>
       </button>
+      <b class="divider"></b>
+      <div id="tabs" role="tablist" aria-label="Whiteboard tabs"></div>
+      <button id="tabMenu" aria-label="Tab menu" title="All tabs and tab actions" aria-haspopup="true"><i data-i="down"></i></button>
+      <button id="newTab" class="icon" title="New tab" aria-label="New tab" hidden><i data-i="plus"></i></button>
       <b class="divider"></b>
       <button id="sync" aria-label="Saved" class="icon"></button>
     </div>

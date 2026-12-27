@@ -165,6 +165,7 @@ function createCursors() {
   function connect() {
     if (!enabled || suspended || document.hidden || socket) return;
     const url = new URL("/api/cursors", window.location.href);
+    url.searchParams.set("tab", activeTab);
     url.protocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     // A host that disallows WebSockets should still be able to load and edit.
     try {
@@ -194,6 +195,10 @@ function createCursors() {
   connect();
   let previousView;
   return {
+    switchTab() {
+      disconnect();
+      connect();
+    },
     suspend() {
       suspended = true;
       disconnect();

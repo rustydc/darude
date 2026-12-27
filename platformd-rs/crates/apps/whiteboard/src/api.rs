@@ -18,7 +18,7 @@ pub(super) fn serve(doc: Shared) {
     tokio::task::spawn_local(watches.clone().poll_loop(
         std::time::Duration::from_secs(1),
         move |(), cursor| {
-            let now = board.borrow().board.rev as i64;
+            let now = board.borrow().book.rev as i64;
             async move { Ok((now > cursor).then(|| Hit::cursor(now))) }
         },
     ));
@@ -60,16 +60,30 @@ struct BoardApi {
 impl wb::Server for BoardApi {
     fn snapshot(
         &mut self,
-        _: wb::SnapshotParams,
+        params: wb::SnapshotParams,
         mut results: wb::SnapshotResults,
     ) -> Promise<(), Error> {
         if !self.view {
             return Promise::err(Error::failed("View access required".into()));
         }
-        let board = &self.doc.borrow().board;
+        let req = pry!(params.get());
+        let id = pry!(pry!(req.get_tab_id()).to_str());
+        let book = &self.doc.borrow().book;
+        let Some(index) = book.index(id) else {
+            return Promise::err(Error::failed("Unknown tab".into()));
+        };
+        let board = &book.tabs[index];
         let mut out = results.get();
         out.set_title(&board.title);
-        out.set_revision(board.rev);
+        out.set_revision(book.rev);
+        out.set_tab_id(&board.id);
+        let mut tabs = out.reborrow().init_tabs(book.tabs.len() as u32);
+        for (i, t) in book.tabs.iter().enumerate() {
+            let mut tab = tabs.reborrow().get(i as u32);
+            tab.set_id(&t.id);
+            tab.set_title(&t.title);
+            tab.set_count(t.items.len() as u32);
+        }
         let mut list = out.init_items(board.items.len() as u32);
         for (i, s) in board.items.iter().enumerate() {
             let mut a = list.reborrow().get(i as u32);
@@ -124,10 +138,8 @@ impl wb::Server for BoardApi {
         };
         let id = uuid::Uuid::new_v4().to_string();
         let edit = Edit {
-            base: self.doc.borrow().board.rev,
-            remove: vec![],
-            title: None,
-            order: None,
+            base: self.doc.borrow().book.rev,
+            tab: pry!(pry!(p.get_tab_id()).to_str()).to_owned(),
             put: vec![Item {
                 id: id.clone(),
                 kind: Kind::Note,
@@ -153,12 +165,13 @@ impl wb::Server for BoardApi {
                 p: vec![],
                 src: String::new(),
             }],
+            ..Edit::default()
         };
-        let rev =
-            pry!(self.doc.borrow_mut().commit(edit).map_err(|s| Error::failed(s.to_string())));
+
+        pry!(self.doc.borrow_mut().commit(edit).map_err(|s| Error::failed(s.to_string())));
         let mut out = results.get();
         out.set_id(&id);
-        out.set_revision(rev);
+        out.set_revision(self.doc.borrow().book.rev);
         Promise::ok(())
     }
     fn watch(
@@ -173,7 +186,7 @@ impl wb::Server for BoardApi {
             .get_notify_me()
             .get_as_capability::<darude_runtime::cap_v1::Client>());
         let watches = self.watches.clone();
-        let cursor = self.doc.borrow().board.rev as i64;
+        let cursor = self.doc.borrow().book.rev as i64;
         Promise::from_future(async move {
             let token = watches.register(notify.into_client_hook(), (), cursor).await?;
             results.get().set_watch(capnp_rpc::new_client(Watch { token, watches }));
@@ -235,7 +248,32 @@ mod tests {
                 assert_eq!(note.get_id().unwrap(), result.get_id().unwrap());
                 assert_eq!(note.get_text().unwrap().to_str().unwrap(), "Field notes");
                 assert_eq!(note.get_x(), 55.);
-                assert_eq!(doc.borrow().board.items.last().unwrap().fill, "#bdefda");
+                assert_eq!(doc.borrow().book.tabs[0].items.last().unwrap().fill, "#bdefda");
+                doc.borrow_mut()
+                    .commit(Edit {
+                        base: 1,
+                        tab: "main".into(),
+                        action: Some(Action::Create),
+                        title: Some("Ideas".into()),
+                        ..Edit::default()
+                    })
+                    .unwrap();
+                let id = doc.borrow().book.tabs[1].id.clone();
+                let mut note = editor.add_note_request();
+                note.get().set_tab_id(&id);
+                note.get().set_text("On the second tab");
+                note.send().promise.await.unwrap();
+                let mut req = viewer.snapshot_request();
+                req.get().set_tab_id(&id);
+                let snap = req.send().promise.await.unwrap();
+                let data = snap.get().unwrap();
+                assert_eq!(data.get_tabs().unwrap().len(), 2);
+                assert_eq!(data.get_items().unwrap().len(), 1);
+                assert_eq!(data.get_title().unwrap().to_str().unwrap(), "Ideas");
+                assert_eq!(doc.borrow().book.tabs[0].items.last().unwrap().text, "Field notes");
+                let mut req = viewer.snapshot_request();
+                req.get().set_tab_id("unknown");
+                assert!(req.send().promise.await.is_err());
             })
             .await;
     }

@@ -4,11 +4,18 @@ interface WhiteboardV1 {
   # Read the current title, revision and item layout. Coordinates are
   # world units from each item's top left before rotation. Re-read this
   # snapshot after a change notification. No image bytes or stroke data.
-  snapshot @0 () -> (title :Text, revision :UInt64, items :List(Item));
+  # Empty tabId selects the first tab. Revisions and watches span the grain.
+  snapshot @0 (tabId :Text) -> (title :Text, revision :UInt64, items :List(Item), tabId :Text, tabs :List(Tab));
+
+  struct Tab {
+    id @0 :Text;
+    title @1 :Text;
+    count @2 :UInt32;
+  }
 
   # Add a sticky note at x, y. Requires edit rights. Text is plain text
   # up to 500 characters. Color can be yellow, mint, pink or lilac.
-  addNote @1 (text :Text, x :Float64, y :Float64, color :Text) -> (id :Text, revision :UInt64);
+  addNote @1 (text :Text, x :Float64, y :Float64, color :Text, tabId :Text) -> (id :Text, revision :UInt64);
 
   # Notify a durable Trigger when this board changes. Coalesced while
   # awake. whiteboard.changed carries the latest revision. Read snapshot

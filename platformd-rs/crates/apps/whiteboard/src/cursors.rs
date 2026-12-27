@@ -31,6 +31,8 @@ struct Point {
 
 #[derive(Serialize)]
 struct Editor {
+    #[serde(skip)]
+    tab: String,
     id: String,
     name: String,
     color: usize,
@@ -48,7 +50,12 @@ impl Default for Room {
     }
 }
 
-pub(super) fn upgrade(req: Request<Incoming>, room: Room, can_edit: bool) -> Response<Body> {
+pub(super) fn upgrade(
+    req: Request<Incoming>,
+    room: Room,
+    can_edit: bool,
+    tab: String,
+) -> Response<Body> {
     let header = |key: &str| req.headers().get(key).and_then(|v| v.to_str().ok());
     let (Some(host), Some(origin)) = (header("host"), header("origin")) else {
         return error(StatusCode::FORBIDDEN);
@@ -78,7 +85,7 @@ pub(super) fn upgrade(req: Request<Incoming>, room: Room, can_edit: bool) -> Res
         };
         let socket =
             WebSocketStream::from_raw_socket(TokioIo::new(io), Role::Server, Some(config)).await;
-        room.listen(socket, can_edit.then_some(name)).await;
+        room.listen(socket, can_edit.then_some(name), tab).await;
     });
     reply
 }
@@ -88,6 +95,7 @@ impl Room {
         &self,
         mut socket: WebSocketStream<TokioIo<hyper::upgrade::Upgraded>>,
         name: Option<String>,
+        tab: String,
     ) {
         let mut events = self.0.subscribe();
         let id = uuid::Uuid::new_v4().to_string();
@@ -100,7 +108,10 @@ impl Room {
                 let color = (0..=peers.len())
                     .find(|c| peers.values().all(|peer| peer.color != *c))
                     .unwrap_or_default();
-                peers.insert(id.clone(), Editor { id: id.clone(), name, color, point: None });
+                peers.insert(
+                    id.clone(),
+                    Editor { tab: tab.clone(), id: id.clone(), name, color, point: None },
+                );
             });
         } else {
             self.0.send_modify(|_| {});
@@ -144,7 +155,7 @@ impl Room {
                 } => {
                     let snapshot = {
                         let peers = events.borrow_and_update();
-                        let others: Vec<_> = peers.values().filter(|p| p.id != id).collect();
+                        let others: Vec<_> = peers.values().filter(|p| p.id != id && p.tab == tab).collect();
                         let watching = self.0.receiver_count() > 1;
                         serde_json::json!({"editors":others,"watching":watching}).to_string()
                     };

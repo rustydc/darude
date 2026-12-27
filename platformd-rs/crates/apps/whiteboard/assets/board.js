@@ -7,6 +7,8 @@ const canvas = $("board"),
 const live = $("live"),
   ink = live.getContext("2d");
 const paths = {
+  prevTab: "M20 12H4M10 6l-6 6 6 6",
+  nextTab: "M4 12H20M14 6l6 6-6 6",
   cleanEdge: "M3 14L21 10",
   sketchEdge: "M2 15Q9 9 21 11M5 14Q12 15 22 9",
   straight: "M3 18L21 6M13 5L21 6L19 14",
@@ -157,7 +159,7 @@ let W = 0,
   oy = 0,
   frame = 0,
   autoFit = true;
-const historyBack = [],
+let historyBack = [],
   historyFwd = [];
 const uid = () =>
   crypto.randomUUID?.() ||
@@ -252,6 +254,14 @@ function saveError(message) {
   clearTimeout(retryTimer);
   retryTimer = setTimeout(save, 4500);
 }
+function postEdit(data) {
+  return fetch("/api/board", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    signal: AbortSignal.timeout(25000),
+    body: JSON.stringify(data),
+  });
+}
 async function save() {
   if (!ready || !edit || saving || doc === saved) return;
   const next = doc,
@@ -259,20 +269,20 @@ async function save() {
   saving = true;
   try {
     if (offline) {
-      localStorage.setItem("wb-demo", JSON.stringify(next));
+      next.rev = saveLocal(next);
       saved = next;
     } else {
-      const r = await fetch("/api/board", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ...change(base.rev === 0 ? starter : base, next), base: base.rev }),
+      const r = await postEdit({
+        ...change(base.rev === 0 && starter ? starter : base, next),
+        tab: activeTab,
+        base: base.rev,
       });
-      if (r.status === 409) {
+      if (r.status === 409 || r.status === 404) {
         const update = await read();
         while (gesture || editor) await pause(100);
         accept(update);
-        queueSave();
-        return;
+        if (doc !== saved) queueSave();
+        return true;
       }
       if (!r.ok) {
         const text =
@@ -292,14 +302,18 @@ async function save() {
     }
     if (doc === next) syncUI("cloud", offline ? "Saved on this device" : "All changes saved");
     else queueSave();
+    return true;
   } catch {
     saveError(offline ? "Device storage unavailable. Export a copy." : "Offline. Retrying save…");
   } finally {
     saving = false;
   }
 }
-function accept(remote) {
-  if (remote.rev <= saved.rev) return;
+function accept(view) {
+  if (view.rev <= saved.rev) return;
+  if (view.tab !== activeTab) return removedTab(view);
+  directory(view);
+  const remote = viewBoard(view);
   const first = autoFit && saved.rev === 0;
   doc = doc === saved ? remote : apply(remote, change(saved, doc));
   saved = remote;
@@ -307,16 +321,17 @@ function accept(remote) {
   sel = new Set(selected().map((s) => s.id));
   refresh();
 }
-async function read(after) {
-  const r = await fetch("/api/board" + (after == null ? "" : "?after=" + after), { cache: "no-store" });
+async function read(after, tab = activeTab, signal = AbortSignal.timeout(25000)) {
+  const params = new URLSearchParams();
+  if (tab) params.set("tab", tab);
+  if (after != null) params.set("after", after);
+  const r = await fetch("/api/board?" + params, { cache: "no-store", signal });
   if (r.status === 401 || r.status === 403) cursors?.suspend();
   if (!r.ok) throw Error("Board unavailable");
   cursors?.resume();
   if (r.status === 204) return null;
   if (!ready) edit = r.headers.get("x-edit") === "1";
-  const board = await r.json();
-  board.items = reconnect(board.items);
-  return board;
+  return r.json();
 }
 const pause = (ms) => new Promise((ok) => setTimeout(ok, ms));
 async function updates() {
@@ -325,20 +340,21 @@ async function updates() {
       await pause(1000);
       continue;
     }
+    const controller = (pollController = new AbortController());
     try {
-      const remote = await read(saved.rev);
+      const remote = await read(saved.rev, activeTab, controller.signal);
       if (remote) {
-        while (gesture || editor || saving) await pause(100);
-        accept(remote);
+        while (gesture || editor || saving || switching || modal.open) await pause(75);
+        if (!controller.signal.aborted) accept(remote);
       }
       await pause(200);
     } catch {
-      await pause(3200);
+      if (!controller.signal.aborted) await pause(3200);
     }
   }
 }
 window.addEventListener("beforeunload", (e) => {
-  if (doc !== saved || editor || gesture?.type === "draw") {
+  if (doc !== saved || switching || editor || gesture?.type === "draw") {
     e.preventDefault();
     e.returnValue = "";
   }
@@ -356,7 +372,7 @@ $("sync").onclick = () => {
 function refresh() {
   const used = new Set(doc.items.filter((s) => s.kind === "image").map((s) => s.src));
   for (const src of images.keys()) if (!used.has(src)) images.delete(src);
-  $("name").textContent = doc.title;
+  refreshTabs();
   document.title = doc.title + " · Whiteboard";
   $("undo").disabled = !historyBack.length;
   $("redo").disabled = !historyFwd.length;
@@ -403,6 +419,7 @@ function resize() {
   if (autoFit) fit();
   else zoomTo(z, viewport(), prev);
   if (editor) positionEditor();
+  showActiveTab();
   closePop();
   redraw();
 }
@@ -1077,6 +1094,8 @@ function help() {
     ["Shift + click", "Select multiple"],
     ["Ctrl / ⌘ D", "Duplicate"],
     ["Ctrl / ⌘ Z", "Undo"],
+    ["Shift + PgUp / PgDn", "Previous / next tab"],
+    ["Swipe tab name", "Switch tabs on small screens"],
     ["Shift 1", "Fit board"],
     ["Esc", "Cancel / deselect"],
   ]) {
@@ -1090,27 +1109,17 @@ $("help").onclick = help;
 $("menu").onclick = (e) =>
   menu(e.currentTarget, () => {
     if (edit) {
-      option("Rename board", "pen", () => {
-        const input = el("input");
-        input.type = "text";
-        input.value = doc.title;
-        input.maxLength = 100;
-        input.required = true;
-        input.setAttribute("aria-label", "Board name");
-        dialog("Rename board", [input], "Rename", () => {
-          if (!input.value.trim()) return false;
-          commit(doc.items, input.value.trim());
-        });
-        input.select();
-      });
-      option("Start blank", "plus", () =>
+      const single = tabList.length === 1;
+      if (!$("newTab").offsetWidth) option("New tab", "plus", () => newTab());
+      option(single ? "Rename board" : "Rename tab", "pen", () => renameTab(single));
+      option(single ? "Start blank" : "Clear tab", single ? "plus" : "eraser", () =>
         dialog(
-          "Clear this board?",
-          [el("p", "", "This clears the shared canvas for everyone. You can undo it in this session.")],
-          "Start blank",
+          "Clear this tab?",
+          [el("p", "", "This clears the current tab for everyone. You can undo it in this session.")],
+          single ? "Start blank" : "Clear tab",
           () => {
             choose("select");
-            commit([], "Untitled board", []);
+            commit([], single ? "Untitled board" : doc.title, []);
             fit();
           },
         ),
@@ -1783,7 +1792,12 @@ window.addEventListener("keydown", (e) => {
     }
     return;
   }
-  if (gesture) return;
+  if (gesture || switching) return;
+  if (e.shiftKey && (key === "pageup" || key === "pagedown")) {
+    e.preventDefault();
+    stepTab(key === "pageup" ? -1 : 1);
+    return;
+  }
   if (mod) {
     if (key === "s") exportBoard();
     else if (!edit) return;
@@ -1834,17 +1848,18 @@ window.addEventListener("blur", () => {
   redraw();
 });
 
-function download(blob, suffix) {
+function download(blob, suffix, title = doc.title) {
   const a = el("a");
   a.href = URL.createObjectURL(blob);
-  a.download = doc.title.replace(/[\\/:*?"<>|]/g, "-") + suffix;
+  a.download = title.replace(/[\\/:*?"<>|]/g, "-") + suffix;
   a.click();
   setTimeout(() => URL.revokeObjectURL(a.href), 30000);
 }
-function exportBoard() {
-  download(new Blob([JSON.stringify(doc)], { type: "application/json" }), ".board.json");
+function exportBoard(board = doc) {
+  download(new Blob([JSON.stringify(board)], { type: "application/json" }), ".board.json", board.title);
 }
 async function exportPNG(items) {
+  const title = doc.title;
   if (!items.length) {
     notice("Add something to the canvas first");
     return;
@@ -1866,7 +1881,7 @@ async function exportPNG(items) {
     c.scale(k, k);
     c.translate(pad - b.x, pad - b.y);
     for (const s of items) paint(c, s, k);
-    copy.toBlob((blob) => (blob ? download(blob, ".png") : notice("Couldn't export image")));
+    copy.toBlob((blob) => (blob ? download(blob, ".png", title) : notice("Couldn't export image")));
   } catch {
     notice("Couldn't export image");
   }
@@ -1883,11 +1898,13 @@ async function addImage(file, p = world(viewport())) {
     notice("Use a PNG, JPEG or WebP up to 24 MB");
     return;
   }
+  const target = activeTab;
   const url = URL.createObjectURL(file);
   try {
     const img = new Image();
     img.src = url;
     await img.decode();
+    if (switching || target !== activeTab) return notice("Tab changed. Insert the image again.");
     const w = img.naturalWidth,
       h = img.naturalHeight,
       scale = Math.min(1, 2048 / Math.max(w, h));
@@ -1925,9 +1942,10 @@ canvas.ondrop = (e) => {
   e.preventDefault();
   addImage(e.dataTransfer.files[0], world(point(e)));
 };
-let clipboard;
+let clipboard, clipboardTab;
 document.addEventListener("copy", (e) => {
   if (!edit || !sel.size || editor || modal.open) return;
+  clipboardTab = activeTab;
   clipboard = selected();
   e.preventDefault();
   e.clipboardData.setData("text/plain", clipboard.map((s) => s.text || s.kind).join("\n"));
@@ -1943,7 +1961,12 @@ document.addEventListener("paste", (e) => {
   }
   if (clipboard && data.getData("application/x-whiteboard") === clipboard.map((s) => s.id).join(",")) {
     e.preventDefault();
-    duplicate(clipboard);
+    if (clipboardTab === activeTab) duplicate(clipboard);
+    else {
+      const from = center(bounds(clipboard)),
+        to = world(viewport());
+      duplicate(clipboard, { x: to.x - from.x, y: to.y - from.y });
+    }
     return;
   }
   const text = data.getData("text/plain").trim().slice(0, 4000);
@@ -2019,7 +2042,9 @@ $("upload").onchange = async (e) => {
   if (!file || !edit) return;
   try {
     if (file.size > 24 * 1024 ** 2) throw Error();
+    const target = activeTab;
     const { items, title } = JSON.parse(await file.text());
+    if (switching || target !== activeTab) return notice("Tab changed. Open the file again.");
     if (
       typeof title !== "string" ||
       !title.trim() ||
@@ -2033,7 +2058,13 @@ $("upload").onchange = async (e) => {
       throw Error();
     dialog(
       "Open board?",
-      [el("p", "", "Opening “" + title + "” replaces the shared canvas. You can undo it in this session.")],
+      [
+        el(
+          "p",
+          "",
+          "Opening “" + title + "” replaces only the current tab. You can undo it in this session.",
+        ),
+      ],
       "Open",
       () => {
         choose("select");
@@ -2083,21 +2114,11 @@ function initialView(base, portrait = H / W >= 1.16) {
 }
 async function boot() {
   try {
-    if (offline) {
-      edit = true;
-      doc = JSON.parse(localStorageGet("demo") || "null") || window.LOCAL_BOARD;
-      doc.items = reconnect(doc.items);
-    } else doc = await read();
-    if (doc.rev === 0 && (!offline || doc === window.LOCAL_BOARD)) {
-      starter = doc;
-      doc = initialView(starter);
-    }
-    saved = doc;
+    const id = previousTab();
+    if (offline) edit = true;
+    const view = offline ? openLocal(id) : await read(null, id);
     ready = true;
-    tool = edit ? "select" : "hand";
-    fit();
-    refresh();
-    syncUI("cloud", edit ? (offline ? "Saved on this device" : "All changes saved") : "View only");
+    enterTab(view, true);
     if (!offline) {
       updates();
       cursors = createCursors();
@@ -2112,6 +2133,10 @@ async function boot() {
   }
 }
 window.addEventListener("resize", resize);
+document.fonts.addEventListener("loadingdone", () => {
+  labelCache = new WeakMap();
+  redraw();
+});
 resize();
 const fontsReady = Promise.allSettled(
   ["600 30px Caveat", "700 34px Caveat", "520 24px Inter", '400 26px "Patrick Hand"'].map((f) =>
