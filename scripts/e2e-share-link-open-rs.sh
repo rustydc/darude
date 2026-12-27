@@ -20,7 +20,7 @@ LOG=${LOG:-/tmp/darude-rs-slo.log}
 ACOOK=$(mktemp); ANON1=$(mktemp); ANON2=$(mktemp); DAVECOOK=$(mktemp)
 BIN=${BIN:-platformd-rs/target/release/platformd}
 
-rm -rf "$DATA_DIR"
+e2e_rm_data_dir "$DATA_DIR"
 pkill -9 -f "$BIN" 2>/dev/null || true
 pkill -9 -f llm-openai-provider 2>/dev/null || true
 pkill -9 -f llm-enforcer 2>/dev/null || true

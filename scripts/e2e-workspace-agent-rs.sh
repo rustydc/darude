@@ -78,7 +78,7 @@ COOK=$(mktemp)
 BIN=${BIN:-platformd-rs/target/release/platformd}
 DB="$DATA_DIR/control.sqlite"
 
-rm -rf "$DATA_DIR"
+e2e_rm_data_dir "$DATA_DIR"
 pkill -9 -f "$BIN" 2>/dev/null || true
 sleep 1
 

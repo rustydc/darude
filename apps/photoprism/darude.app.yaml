@@ -10,8 +10,9 @@ rights: [read, write]
 # (https://www.photoprism.app). Replaces the immich compose
 # experiment as the catalog's photos app: one Go process, SQLite
 # index, bundled CPU libtensorflow — no container engine, no
-# Postgres, no Redis. apps/photoprism/fetch.sh downloads upstream's
-# official prebuilt package (no source build, no patches).
+# Postgres, no Redis. apps/photoprism/fetch.sh extracts it from
+# upstream's official image, pinned by digest (no source build, no
+# patches).
 #
 # Identity (the hedgedoc "anonymous single-user grain" model): the
 # shell owns auth; photoprism runs with PHOTOPRISM_AUTH_MODE=public
@@ -20,13 +21,11 @@ rights: [read, write]
 # photoprism accounts.
 #
 # Packaging: a self-contained OCI image (runtime: image), built
-# daemonlessly by fetch.sh -> scripts/pack-app-image.sh from host
-# artifacts (the photoprism binary + its glibc closure, the bundled
-# libtensorflow, the embedded assets, the capnp bridge, ffmpeg when
-# the build host has it, and a static busybox /bin/sh). The binary's
-# ldd closure carries libvips (photoprism won't start without it),
-# which used to arrive via the host /usr bind. It binds no host /usr,
-# so it runs under gVisor with nothing host-specific.
+# daemonlessly by fetch.sh -> scripts/pack-app-image.sh: photoprism,
+# ffmpeg and their shared-lib closure (glibc, libvips, ...) from
+# upstream's image, the bundled libtensorflow, the embedded assets,
+# the capnp bridge, and a static busybox /bin/sh. It binds no host
+# /usr, so it runs under gVisor with nothing host-specific.
 # Optional feature deps the old command grain picked up from the
 # host's /usr are NOT all bundled: exiftool, darktable and
 # rawtherapee are absent, so extended metadata and RAW conversion

@@ -219,6 +219,11 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
         compiled!("cap.v1", cap_v1_capnp::cap::Client, CAP_V1_SCHEMA);
         compiled!("cap_echo.v1", cap_echo_v1_capnp::cap_echo::Client, CAP_ECHO_V1_SCHEMA);
         compiled!(
+            "session_trigger_source.v1",
+            cap_echo_v1_capnp::session_trigger_source::Client,
+            CAP_ECHO_V1_SCHEMA
+        );
+        compiled!(
             "change_listener.v1",
             change_listener_capnp::change_listener::Client,
             CHANGE_LISTENER_SCHEMA

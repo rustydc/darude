@@ -30,10 +30,11 @@ PORT=2342
 STATE="${DARUDE_STATE_DIR:-/darude/state}"
 mkdir -p "$STATE/storage" "$STATE/originals" "$STATE/import" "$STATE/tmp"
 
-# The upstream package bundles libtensorflow under lib/; the binary links it
-# dynamically. CPU-only — classification/face models are slower than a GPU box
-# but fully functional.
-export LD_LIBRARY_PATH="$APP/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+# lib/ is upstream's bundled ML libs (CPU-only libtensorflow etc.); syslib/ is
+# the glibc/libvips/ffmpeg closure taken from the same upstream image. ffmpeg
+# sits next to the server, so put that dir on PATH.
+export LD_LIBRARY_PATH="$APP/lib:$APP/syslib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export PATH="$APP/bin:${PATH:-/usr/bin:/bin}"
 
 export PHOTOPRISM_ASSETS_PATH="$APP/assets"
 export PHOTOPRISM_STORAGE_PATH="$STATE/storage"

@@ -37,7 +37,8 @@ use darude_broker::Db;
 use hkdf::Hkdf;
 use p256::ecdsa::signature::Signer;
 use p256::ecdsa::{Signature, SigningKey};
-use p256::elliptic_curve::sec1::ToEncodedPoint;
+use p256::elliptic_curve::sec1::ToSec1Point;
+use p256::elliptic_curve::Generate;
 use p256::{PublicKey, SecretKey};
 use rusqlite::params;
 use sha2::Sha256;
@@ -58,7 +59,7 @@ pub const MAX_PLAINTEXT: usize = (RECORD_SIZE as usize) - 17;
 pub fn encrypt(ua_public: &[u8], auth_secret: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
     let mut salt = [0u8; 16];
     rand::RngCore::fill_bytes(&mut rand::thread_rng(), &mut salt);
-    let as_secret = SecretKey::random(&mut rand::rngs::OsRng);
+    let as_secret = SecretKey::generate();
     encrypt_with(&as_secret, &salt, ua_public, auth_secret, plaintext)
 }
 
@@ -74,7 +75,7 @@ fn encrypt_with(
         return Err(anyhow!("push payload {} bytes exceeds {MAX_PLAINTEXT}", plaintext.len()));
     }
     let ua_pub = PublicKey::from_sec1_bytes(ua_public).context("subscription p256dh key")?;
-    let as_public = as_secret.public_key().to_encoded_point(false);
+    let as_public = as_secret.public_key().to_sec1_point(false);
     let as_public = as_public.as_bytes(); // 65-byte uncompressed point
 
     // ecdh_secret, then IKM = HKDF(salt: auth_secret, ecdh) expanded
@@ -138,7 +139,7 @@ impl Vapid {
             let secret = SecretKey::from_slice(&bytes).context("vapid_key.txt: bad key")?;
             return Ok(Self { secret });
         }
-        let secret = SecretKey::random(&mut rand::rngs::OsRng);
+        let secret = SecretKey::generate();
         std::fs::write(&p, B64.encode(secret.to_bytes()))?;
         Ok(Self { secret })
     }
@@ -146,7 +147,7 @@ impl Vapid {
     /// Uncompressed public point, base64url — the applicationServerKey
     /// the client passes to pushManager.subscribe().
     pub fn public_key_b64(&self) -> String {
-        B64.encode(self.secret.public_key().to_encoded_point(false).as_bytes())
+        B64.encode(self.secret.public_key().to_sec1_point(false).as_bytes())
     }
 
     /// The Authorization header for one delivery: a 12h ES256 JWT bound
@@ -583,7 +584,7 @@ mod tests {
         .unwrap();
         // Sanity: the fixed key derives the vector's public point.
         assert_eq!(
-            B64.encode(as_secret.public_key().to_encoded_point(false).as_bytes()),
+            B64.encode(as_secret.public_key().to_sec1_point(false).as_bytes()),
             "BP4z9KsN6nGRTbVYI_c7VJSPQTBtkgcy27mlmlMoZIIgDll6e3vCYLocInmYWAmS6TlzAC8wEqKK6PBru3jl7A8"
         );
         let plaintext =
@@ -597,8 +598,8 @@ mod tests {
 
     #[test]
     fn encrypt_rejects_oversized_payload() {
-        let ua = SecretKey::random(&mut rand::rngs::OsRng);
-        let ua_pub = ua.public_key().to_encoded_point(false);
+        let ua = SecretKey::generate();
+        let ua_pub = ua.public_key().to_sec1_point(false);
         let auth = [7u8; 16];
         assert!(encrypt(ua_pub.as_bytes(), &auth, &vec![0u8; MAX_PLAINTEXT]).is_ok());
         assert!(encrypt(ua_pub.as_bytes(), &auth, &vec![0u8; MAX_PLAINTEXT + 1]).is_err());
@@ -609,8 +610,8 @@ mod tests {
     // subscription performs.
     #[test]
     fn encrypt_roundtrips_against_ua_keys() {
-        let ua_secret = SecretKey::random(&mut rand::rngs::OsRng);
-        let ua_public_pt = ua_secret.public_key().to_encoded_point(false);
+        let ua_secret = SecretKey::generate();
+        let ua_public_pt = ua_secret.public_key().to_sec1_point(false);
         let ua_public = ua_public_pt.as_bytes();
         let auth_secret = [42u8; 16];
         let plaintext = br#"{"title":"hi","body":"there"}"#;
@@ -726,8 +727,8 @@ mod tests {
             })
             .unwrap();
         }
-        let ua = SecretKey::random(&mut rand::rngs::OsRng);
-        let p256dh = B64.encode(ua.public_key().to_encoded_point(false).as_bytes());
+        let ua = SecretKey::generate();
+        let p256dh = B64.encode(ua.public_key().to_sec1_point(false).as_bytes());
         let auth = B64.encode([9u8; 16]);
         let ep = "https://fcm.googleapis.com/fcm/send/tok";
 

@@ -7895,13 +7895,13 @@ mod tests {
 
         // A well-formed subscription without a session is refused (the
         // Json extractor 422s malformed bodies before auth — fine).
-        let ua_secret = p256::SecretKey::random(&mut rand::rngs::OsRng);
+        let ua_secret = <p256::SecretKey as p256::elliptic_curve::Generate>::generate();
         let payload = serde_json::json!({
             "endpoint": "https://fcm.googleapis.com/fcm/send/tok1",
             "expirationTime": null,
             "keys": {
                 "p256dh": B64.encode(
-                    p256::elliptic_curve::sec1::ToEncodedPoint::to_encoded_point(
+                    p256::elliptic_curve::sec1::ToSec1Point::to_sec1_point(
                         &ua_secret.public_key(), false).as_bytes()),
                 "auth": B64.encode([3u8; 16]),
             },

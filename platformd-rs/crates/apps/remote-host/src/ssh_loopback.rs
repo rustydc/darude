@@ -35,9 +35,9 @@ impl server::Handler for FakeSshd {
     async fn auth_publickey(
         &mut self,
         user: &str,
-        key: &russh::keys::PublicKey,
+        key: server::VerifiedPublicKey<'_>,
     ) -> Result<Auth, Self::Error> {
-        let presented = key.to_openssh().unwrap_or_default();
+        let presented = key.public_key.to_openssh().unwrap_or_default();
         Ok(if user == self.user && presented == self.authorized {
             Auth::Accept
         } else {

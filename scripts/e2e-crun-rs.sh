@@ -68,7 +68,8 @@ if [ ! -x "$BRIDGE" ]; then
   (cd platformd-rs && cargo build --release -p darude-egress-bridge --target x86_64-unknown-linux-musl)
 fi
 
-rm -rf "$DATA_DIR" "$COOKIES" "$APP_DIR"
+e2e_rm_data_dir "$DATA_DIR"
+rm -rf "$COOKIES" "$APP_DIR"
 pkill -9 -f "$BIN" 2>/dev/null || true
 pkill -9 -f "$CRUN" 2>/dev/null || true
 sleep 1

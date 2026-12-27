@@ -109,7 +109,7 @@ version = "0.17"
 version = "2"
 
 [dependencies.ruzstd]
-version = "0.8"
+version = "0.9.1"
 
 [dependencies.serde]
 version = "1"

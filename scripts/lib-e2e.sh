@@ -40,13 +40,26 @@ e2e_kill_stale() {
   done
 }
 
+# Remove a data dir from an earlier run. runsc bind-mounts a
+# `null-netns` under its state root and leaves it behind, and rm can't
+# unlink a mountpoint (EBUSY), so detach that first.
+# Usage: e2e_rm_data_dir <dir>
+e2e_rm_data_dir() {
+  local ns="$1/runsc/null-netns"
+  if grep -qF " $(realpath -m "$ns") " /proc/self/mountinfo; then
+    umount "$ns"
+  fi
+  rm -rf "$1"
+}
+
 # Fresh-run reset: build if needed, wipe DATA_DIR + the given cookie
 # jars, reap stale processes, truncate LOG.
 # Usage: e2e_reset [cookie-jar...]
 e2e_reset() {
   e2e_build_bin
-  rm -rf "$DATA_DIR" "$@"
   e2e_kill_stale
+  e2e_rm_data_dir "$DATA_DIR"
+  rm -f "$@"
   sleep 1
   : > "$LOG"
 }

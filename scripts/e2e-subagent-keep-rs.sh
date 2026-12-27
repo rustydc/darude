@@ -177,9 +177,18 @@ import json, sys
 print(json.dumps([{"mimeType": "text/plain", "fileName": "note.txt", "data": sys.argv[1]}]))
 EOF
 )
-# The attachment on THIS message registers as blob://1 for the turn.
-send_turn 'pass the file along
-!tool worker_run {"task": "read the attached note", "blobs": ["blob://1"]}' "$ATTACHMENTS" >/dev/null
+# The attachment on THIS message registers under its content id:
+# blob://f + FNV-1a-64 of the base64 (agent-core content_blob_id_b64).
+NOTE_REF=$(python3 - "$NOTE_B64" <<'EOF'
+import sys
+h = 0xcbf29ce484222325
+for b in sys.argv[1].encode():
+    h = ((h ^ b) * 0x100000001b3) & (2**64 - 1)
+print(f"blob://f{h:016x}")
+EOF
+)
+send_turn "pass the file along
+!tool worker_run {\"task\": \"read the attached note\", \"blobs\": [\"$NOTE_REF\"]}" "$ATTACHMENTS" >/dev/null
 BLOB_FILE=$(python3 - "$CHILD_DB" <<'EOF'
 import json, sqlite3, sys
 c = sqlite3.connect(sys.argv[1])

@@ -1,3 +1,15 @@
+diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/geiserx_ts_control/Cargo.toml b/geiserx_ts_control/Cargo.toml
+--- a/geiserx_ts_control/Cargo.toml
++++ b/geiserx_ts_control/Cargo.toml
+@@ -109,7 +109,7 @@
+ version = "2"
+ 
+ [dependencies.ruzstd]
+-version = "0.8"
++version = "0.9.1"
+ 
+ [dependencies.serde]
+ version = "1"
 diff -ruN -x .cargo-ok -x .cargo-checksum.json -x Cargo.lock -x .cargo_vcs_info.json -x target a/geiserx_ts_control/src/control_dialer.rs b/geiserx_ts_control/src/control_dialer.rs
 --- a/geiserx_ts_control/src/control_dialer.rs
 +++ b/geiserx_ts_control/src/control_dialer.rs

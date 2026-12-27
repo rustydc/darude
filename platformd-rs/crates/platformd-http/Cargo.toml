@@ -62,5 +62,5 @@ tokio-tungstenite = { version = "0.24", default-features = false, features = ["h
 futures-util = "0.3"
 sha1 = "0.10"
 # The push-route test fabricates a browser-side subscription keypair.
-p256 = { version = "0.13", features = ["ecdh", "ecdsa"] }
+p256 = { version = "0.14", features = ["ecdh", "ecdsa", "getrandom"] }
 rand.workspace = true
