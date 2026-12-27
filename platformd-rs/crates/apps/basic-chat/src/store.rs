@@ -306,6 +306,11 @@ impl Store {
     }
 
     pub fn tasks(&self) -> rusqlite::Result<Vec<TaskRow>> {
+        fn message_index(column: usize, value: i64) -> rusqlite::Result<usize> {
+            usize::try_from(value)
+                .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(column, value))
+        }
+
         let conn = self.conn.borrow();
         let mut s = conn.prepare(
             "SELECT id,owner,conversation,request_idx,reply_idx,status,updated_at FROM tasks
@@ -318,8 +323,8 @@ impl Store {
                 id: r.get(0)?,
                 owner: r.get(1)?,
                 conversation: r.get(2)?,
-                request: r.get(3)?,
-                reply: r.get(4)?,
+                request: message_index(3, r.get(3)?)?,
+                reply: r.get::<_, Option<i64>>(4)?.map(|v| message_index(4, v)).transpose()?,
                 status: r.get(5)?,
                 updated_at: r.get(6)?,
             })
@@ -870,6 +875,18 @@ mod tests {
             cache_write_tokens: 4,
             blobs: Vec::new(),
         }
+    }
+
+    #[test]
+    fn task_indices_round_trip_and_reject_negative_values() {
+        let store = Store::open(None).unwrap();
+        store.start_task("task", "owner", "c1", 2).unwrap();
+        let running = store.tasks().unwrap().pop().unwrap();
+        assert_eq!((running.request, running.reply), (2, None));
+        store.finish_task("task", "completed", 3).unwrap();
+        assert_eq!(store.tasks().unwrap()[0].reply, Some(3));
+        store.conn.borrow().execute("UPDATE tasks SET reply_idx = -1", []).unwrap();
+        assert!(matches!(store.tasks(), Err(rusqlite::Error::IntegralValueOutOfRange(4, -1))));
     }
 
     #[test]
