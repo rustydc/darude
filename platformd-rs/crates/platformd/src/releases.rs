@@ -461,6 +461,15 @@ pub fn added_access(old: &GrainConfig, new: &GrainConfig) -> Vec<String> {
     out
 }
 
+/// Everything a new app asks for: what it adds to a grain with no access.
+pub fn all_access(grain: &GrainConfig) -> Vec<String> {
+    let mut none = grain.clone();
+    none.requires.clear();
+    none.caps.clear();
+    none.egress_provider = false;
+    added_access(&none, grain)
+}
+
 /// The interfaces the platform grants from the manifest alone.
 pub fn platform_cap(req: &Requirement) -> Option<(&str, &[String])> {
     match req {
@@ -470,6 +479,7 @@ pub fn platform_cap(req: &Requirement) -> Option<(&str, &[String])> {
                 "spawn.v1"
                     | "shelf.v1"
                     | "powerbox_request.v1"
+                    | "publish.v1"
                     | "user-notify.v1"
                     | "delegate.v1"
                     | "self.v1"
@@ -511,6 +521,7 @@ fn describe(interface: &str, rights: &[&str]) -> String {
         }
         "shelf.v1" => "See and organize your shelf".into(),
         "powerbox_request.v1" => "Ask you for access to other grains".into(),
+        "publish.v1" => "Submit apps and updates for an admin to publish".into(),
         "user-notify.v1" => "Send you notifications".into(),
         "delegate.v1" => "Pass its access on to other grains".into(),
         _ => format!("Manage its own connections ({})", rights.join(", ")),

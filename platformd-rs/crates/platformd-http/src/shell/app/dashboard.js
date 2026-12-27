@@ -22,20 +22,70 @@ import { acceptsTools } from "@app/agents.js";
 // Pending capability and network requests share the shell's live
 // subscriptions. Keep the two decisions and their API payloads distinct.
 export function Requests() {
-  const { pending, domains, requests, grains, goTab } = useApp();
-  const failed = domains.error || requests.error;
-  const loading = !domains.data || !requests.data;
+  const { pending, domains, requests, submissions, grains, goTab } = useApp();
+  const failed = domains.error || requests.error || submissions.error;
+  const loading = !domains.data || !requests.data || !submissions.data;
   return html`<section>
     ${failed && html`<div class="load-error" role="alert">Some requests couldn’t be loaded.
-      <button onClick=${() => { requests.reload(); domains.reload(); }}>Retry</button></div>`}
+      <button onClick=${() => { requests.reload(); submissions.reload(); domains.reload(); }}>Retry</button></div>`}
     ${!failed && !pending && (loading ? html`<p role="status">Checking for requests…</p>` : html`
       <${Empty} icon="check" title="No pending requests">
         New requests for tools and network access will appear here.
         <button onClick=${() => goTab("access/permissions")}>Review permissions</button>
       <//>`)}
+    <${PublishRequests} />
     <${ConsentRequests} sources=${offerSources(grains)} />
     <${EgressApprovals} />
   </section>`;
+}
+
+// App packages a grain has submitted (docs/grain-updates.md). Admins only:
+// the queue is empty for everyone else.
+function PublishRequests() {
+  const { submissions } = useApp();
+  const reqs = submissions.data?.requests || [];
+  if (!reqs.length) return null;
+  return html`<div class="consent-requests">
+    <h2>Apps to publish</h2>
+    <p class="status">A grain built these. Publish one only if you know what it’s for.</p>
+    ${reqs.map(req => html`<${PublishRequest} key=${req.id} req=${req} />`)}
+  </div>`;
+}
+
+function PublishRequest({ req }) {
+  const { submissions } = useApp();
+  const { busy, error, decide } = useDecision(submissions);
+  const update = !!req.packageId;
+  const from = req.instanceName || short(req.instanceId);
+  const path = "/api/publish/requests/" + req.id;
+  const grains = req.grains === 1 ? "1 grain uses" : `${req.grains} grains use`;
+  return html`<article class="consent-card">
+    <div class="consent-head">
+      <${AppIcon} instanceId=${req.instanceId} size=${32} />
+      <div><strong>${from}</strong> wants to ${update ? "update" : "add a new app,"} <strong>${req.currentName || req.appName}</strong>
+        <div class="status">${update ? `Version ${req.currentVersion} → ${req.version}` : `Version ${req.version || "unknown"}`}
+          ${" · "}<code>${req.appId}</code>
+          ${update && req.appName !== req.currentName && ` · Renamed to “${req.appName}”`}</div>
+      </div>
+    </div>
+    ${req.note && html`<p class="consent-reason">“${req.note}”</p>`}
+    ${req.problem ? html`<p class="err">This package can’t be published: ${req.problem}</p>` : html`
+      ${req.access.length > 0 ? html`<div class="status">${update ? "New access it asks for:" : "Access it asks for:"}
+          <ul>${req.access.map(a => html`<li key=${a}>${a}</li>`)}</ul></div>`
+        : html`<p class="status">${update ? "It asks for no new access." : "It asks for no special access."}</p>`}
+      <p class="status">${update
+        ? `${grains} this app. Nothing changes until each owner updates.`
+        : "Publishing adds it to the app library and starts a grain for you."}</p>`}
+    <div class="consent-actions">
+      ${!req.problem && html`<button class="primary" disabled=${!!busy}
+        onClick=${() => decide("approve", path + "/approve", {}, `Published ${req.appName} ${req.version}.`)}>
+        ${busy === "approve" ? "Publishing…" : "Publish"}</button>`}
+      <button class="danger" disabled=${!!busy}
+        onClick=${() => decide("deny", path + "/deny", {}, `Denied ${req.appName}.`)}>
+        ${busy === "deny" ? "Denying…" : "Deny"}</button>
+    </div>
+    ${error && html`<p class="err" role="alert">${error}</p>`}
+  </article>`;
 }
 
 // Each card owns its pending/error state, so a slow decision for one

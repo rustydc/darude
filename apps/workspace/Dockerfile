@@ -17,6 +17,7 @@ RUN curl -fsSL -o /usr/local/bin/ttyd \
 # workspace-init: built static-musl by ./build.sh and dropped in next to
 # this Dockerfile just before the build.
 COPY workspace-init /usr/local/bin/workspace-init
+RUN ln -sf workspace-init /usr/local/bin/darude-publish
 
 # No ENTRYPOINT/CMD: the platform runs the manifest `command`
 # (/usr/local/bin/workspace-init) as the grain entrypoint — the image's

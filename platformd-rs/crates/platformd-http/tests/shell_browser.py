@@ -70,6 +70,11 @@ def check(browser):
         "grain-handoff": dict(url=ORIGIN + "/app/chat"),
         "egress/pending": dict(pending=domains),
         "powerbox/requests": dict(requests=requests),
+        "publish/requests": dict(requests=[dict(
+            id="sub1", instanceId="helper", instanceName="Workspace", packageId="chat",
+            appId="chat", appName="Chat room", currentName="Chat room", currentVersion="1.1",
+            version="1.2", digest="sha256:cc", note="Fixes <b>login</b>.", createdAt=1700000000000,
+            grains=2, access=["Internet access to example.com"])]),
     }
     actions = []
 
@@ -101,6 +106,8 @@ def check(browser):
                     item["label"] = "Recipes"
             elif key == "powerbox/requests/request/approve":
                 requests.clear()
+            elif key == "publish/requests/sub1/approve":
+                api["publish/requests"]["requests"].clear()
             elif key == "instances/chat/share-link":
                 return route.fulfill(json={"url": "/shared/example"})
             elif key == "instances/chat/update":
@@ -214,7 +221,14 @@ def check(browser):
     page.keyboard.press("Control+k")
     page.get_by_role("combobox").fill("Requests")
     page.keyboard.press("Enter")
+    expect(page.locator(".consent-card")).to_have_count(3)
+    submitted = page.locator(".consent-card").first
+    for text in ("Version 1.1 → 1.2", "“Fixes <b>login</b>.”", "Internet access to example.com",
+                 "2 grains use this app"):
+        expect(submitted).to_contain_text(text)
+    submitted.get_by_role("button", name="Publish").click()
     expect(page.locator(".consent-card")).to_have_count(2)
+    assert actions[-1] == ("POST", "publish/requests/sub1/approve", {})
     before = len(actions)
     page.get_by_label("Source for groceries").select_option("book|recipes.v1")
     page.get_by_role("checkbox", name="write").uncheck()

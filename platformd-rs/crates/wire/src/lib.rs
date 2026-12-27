@@ -56,6 +56,9 @@ pub mod shelf_capnp {
 pub mod powerbox_request_capnp {
     include!(concat!(env!("OUT_DIR"), "/powerbox_request_capnp.rs"));
 }
+pub mod publish_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/publish_v1_capnp.rs"));
+}
 pub mod user_notify_v1_capnp {
     include!(concat!(env!("OUT_DIR"), "/user_notify_v1_capnp.rs"));
 }
@@ -143,6 +146,8 @@ pub const SCHEDULE_V1_SCHEMA: &[u8] =
 pub const SHELF_SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/shelf.schema.bin"));
 pub const POWERBOX_REQUEST_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/powerbox-request.schema.bin"));
+pub const PUBLISH_V1_SCHEMA: &[u8] =
+    include_bytes!(concat!(env!("OUT_DIR"), "/publish-v1.schema.bin"));
 pub const USER_NOTIFY_V1_SCHEMA: &[u8] =
     include_bytes!(concat!(env!("OUT_DIR"), "/user-notify-v1.schema.bin"));
 pub const OBSERVER_V1_SCHEMA: &[u8] =
@@ -270,6 +275,7 @@ fn compiled() -> &'static HashMap<&'static str, SchemaEntry> {
             powerbox_request_capnp::powerbox_request::Client,
             POWERBOX_REQUEST_SCHEMA
         );
+        compiled!("publish.v1", publish_v1_capnp::publisher::Client, PUBLISH_V1_SCHEMA);
         compiled!(
             "user-notify.v1",
             user_notify_v1_capnp::user_notify_v1::Client,
@@ -340,6 +346,8 @@ const PLATFORM_SEEDED: &[&str] = &[
     "fs.v1",
     // The consent flow's grain-side door; platform-served.
     "powerbox_request.v1",
+    // Submit an app package for an admin to publish; platform-served.
+    "publish.v1",
     // The attention channel (ping the grain owner's devices);
     // platform-served, lowered into agent tool lists.
     "user-notify.v1",

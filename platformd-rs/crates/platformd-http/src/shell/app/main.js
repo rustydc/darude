@@ -45,6 +45,7 @@ const PLATFORM_SYNTH = [
   "shelf.v1",
   "factory.v1",
   "powerbox_request.v1",
+  "publish.v1",
   "user-notify.v1",
 ];
 
@@ -102,8 +103,10 @@ function App() {
   // must never render as an empty inbox.
   const requests = useLoader(() => me && getJson("/api/powerbox/requests"), [me?.id]);
   const domains = useLoader(() => me && getJson("/api/egress/pending"), [me?.id]);
-  const pending = (requests.data?.requests?.length || 0) + (domains.data?.pending?.length || 0);
-  const inboxError = !!(requests.error || domains.error);
+  const submissions = useLoader(() => me && getJson("/api/publish/requests"), [me?.id]);
+  const pending = (requests.data?.requests?.length || 0) + (domains.data?.pending?.length || 0)
+    + (submissions.data?.requests?.length || 0);
+  const inboxError = !!(requests.error || domains.error || submissions.error);
   const [tick, setTick] = useState(0);
   const [share, setShare] = useState(null);
   const [launchDialog, setLaunchDialog] = useState(null); // {packageId, app, slots} | null
@@ -423,7 +426,7 @@ function App() {
       volume: () => {
         if (!pausedRef.current) refreshLists();
       },
-      powerbox: requests.reload,
+      powerbox: () => { requests.reload(); submissions.reload(); },
       egress: () => { domains.reload(); bump(); },
       membrane: bump,
     });
@@ -449,6 +452,7 @@ function App() {
   useInterval(() => {
     if (!me || pausedRef.current) return;
     requests.reload();
+    submissions.reload();
     domains.reload();
     refreshLists();
     setTick((t) => t + 1);
@@ -488,7 +492,7 @@ function App() {
   const ctx = {
     me, tick, page, goTab, openGrain: i => openGrain(i), openShare, launch, setPaused,
     refresh: refreshLists, grains, apps, shelf, namedShelves, launching,
-    visible: visibleGrains(grains, shelf), requests, domains, pending, inboxError,
+    visible: visibleGrains(grains, shelf), requests, submissions, domains, pending, inboxError,
     inspect: setDetailsId, promptRename, addToShelf, grainActionFor, deleteGrainFor,
     editName, notify, homeView, editProfile, agentId, selectAgent,
     manageAgent: id => { selectAgent(id); goTab("agents"); },

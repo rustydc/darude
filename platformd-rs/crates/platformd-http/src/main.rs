@@ -145,6 +145,7 @@ async fn run() -> Result<()> {
     // release every app is on and every grain runs.
     supervisor.recover_interrupted_updates().await?;
     darude_platformd_lib::releases::adopt_all(&db, &broker, &workspace_root)?;
+    darude_platformd_lib::submissions::recover(&db, &data_dir)?;
 
     // Command channel: HTTP handlers ask for "please start the
     // instance I just installed" without holding a direct ref to the

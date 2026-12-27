@@ -86,11 +86,42 @@ uploaded apps: they run under gVisor until approved again.
 
 The first three are for whoever manages the grain.
 
+## Publishing from a grain
+
+An agent can build an app and submit it, but only an admin can publish it.
+
+1. In a Workspace, `darude-publish DIR` packs the app and sends it.
+   `darude-publish --help` says what `DIR` holds.
+2. The submission waits under **Access → Requests**, showing admins which
+   grain sent it, its note, the version change and the access it asks for.
+3. **Publish** does what an admin's own upload would. For an existing app it
+   records a release and changes no running grain: owners are offered the
+   update as above. For a new app it adds the app and starts a grain for
+   the admin. **Deny** deletes the files.
+
+The Workspace holds `publish.v1`, which can submit and read the status of
+its own submissions, nothing else. It can be revoked like any capability,
+and spawned children don't get it. An existing Workspace gets it when its
+owner accepts the update that adds it.
+
+A submission is untrusted until an admin publishes it (`submissions.rs`):
+
+- It arrives as named files, never an archive the platform unpacks. The
+  manifest can only point at files that were sent.
+- Every blob in its image must match its digest (`oci_archive.rs`). Images
+  are cached by digest, so a false one could replace another app's files.
+- Its manifest `id` picks the uploaded app it updates. Apps that ship with
+  Darude can't be updated this way, and an id shared by several uploaded
+  apps is refused.
+- Size, file count, free disk and the number waiting per grain are limited.
+
+What an admin can't see is what the code does. Publish only what you would
+have uploaded yourself.
+
 ## Not yet
 
 - Choosing automatic, ask or pinned per grain.
-- Letting an agent publish: a publish permission on an app, held by a grain.
 - Removing old releases and their images.
 
-Tests: `scripts/e2e-update-rs.sh`, `supervisor/tests.rs`,
-`releases_tests.rs`.
+Tests: `scripts/e2e-update-rs.sh`, `scripts/e2e-publish-rs.sh`,
+`supervisor/tests.rs`, `releases_tests.rs`, `submissions_tests.rs`.

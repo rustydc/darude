@@ -301,6 +301,8 @@ pub async fn launch_auto_start_grains(
         grant_shelf_caps(db, broker, my_instance, grain, owner_id)?;
         // Powerbox-request caps (the consent flow's grain-side door).
         grant_powerbox_caps(broker, my_instance, grain)?;
+        // Publish caps (submit app packages for an admin to decide on).
+        grant_publish_caps(broker, my_instance, grain)?;
         // User-notify caps (the attention channel: ping the owner).
         grant_user_notify_caps(broker, my_instance, grain)?;
         // Delegate caps (share a held sub-cap with another grain).
@@ -458,6 +460,34 @@ pub fn grant_powerbox_caps(
             parent_id: None,
             logical: Some(logical.clone()),
             display_tag: Some("platform:powerbox".into()),
+            offerer_username: None,
+            offer_label: None,
+            offer_interface: None,
+        })?;
+    }
+    Ok(())
+}
+
+/// Auto-grant publish.v1 caps (docs/grain-updates.md). Same shape as
+/// grant_powerbox_caps, and likewise launch-only: a spawned child doesn't
+/// inherit its parent's say in what this server is asked to run.
+pub fn grant_publish_caps(
+    broker: &darude_broker::Broker,
+    instance_id: &str,
+    grain: &GrainConfig,
+) -> Result<()> {
+    use crate::manifest::Requirement;
+    for (logical, req) in &grain.requires {
+        if !matches!(req, Requirement::Interface { interface, .. } if interface == "publish.v1") {
+            continue;
+        }
+        broker.grant_capability(&darude_broker::GrantParams {
+            subject_id: instance_id.into(),
+            object_id: instance_id.into(),
+            rights: vec!["submit".into()],
+            parent_id: None,
+            logical: Some(logical.clone()),
+            display_tag: Some("platform:publish".into()),
             offerer_username: None,
             offer_label: None,
             offer_interface: None,
@@ -633,7 +663,9 @@ pub fn apply_platform_caps(
     added.requires.clear();
     for (logical, req) in &new.requires {
         let Some((interface, rights)) = crate::releases::platform_cap(req) else { continue };
-        if spawned && matches!(interface, "spawn.v1" | "shelf.v1" | "powerbox_request.v1") {
+        if spawned
+            && matches!(interface, "spawn.v1" | "shelf.v1" | "powerbox_request.v1" | "publish.v1")
+        {
             continue;
         }
         let was = old.requires.get(logical).and_then(crate::releases::platform_cap);
@@ -668,6 +700,7 @@ pub fn apply_platform_caps(
         grant_shelf_caps(db, broker, instance_id, &added, &owner)?;
     }
     grant_powerbox_caps(broker, instance_id, &added)?;
+    grant_publish_caps(broker, instance_id, &added)?;
     grant_user_notify_caps(broker, instance_id, &added)?;
     grant_delegate_caps(broker, instance_id, &added)?;
     grant_self_caps(broker, instance_id, &added)

@@ -70,6 +70,7 @@ fi
 # serves localhost git, and launches ttyd (the manifest `command`).
 install -D -m 0755 "$ROOT/platformd-rs/target/$T/release/workspace-init" \
   "$R/usr/local/bin/workspace-init"
+ln -sf workspace-init "$R/usr/local/bin/darude-publish"
 
 echo "build: repacking → $OUT…"
 umoci repack --image "$TMP/oci:base" "$TMP/bundle"

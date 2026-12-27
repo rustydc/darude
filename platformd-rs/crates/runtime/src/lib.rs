@@ -90,4 +90,5 @@ pub use darude_wire::text_writer_capnp::text_writer;
 pub use darude_wire::trigger_v1_capnp::trigger as trigger_iface;
 pub use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
 pub use darude_wire::web_search_v1_capnp::web_search_v1;
+pub use darude_wire::publish_v1_capnp::publisher;
 pub use darude_wire::workspace_v1_capnp::workspace_v1;
