@@ -5,7 +5,9 @@ const canvas = $("board"),
   pop = $("popup"),
   modal = $("modal");
 const live = $("live"),
-  ink = live.getContext("2d");
+  ink = live.getContext("2d"),
+  tip = $("inkTip"),
+  tipInk = tip.getContext("2d");
 const paths = {
   sparkles: "M9 3Q10 11 17 12Q10 13 9 21Q8 13 1 12Q8 11 9 3ZM19 2V8M16 5H22M19 16V20M17 18H21",
   prevTab: "M20 12H4M10 6l-6 6 6 6",
@@ -149,6 +151,11 @@ let sel = new Set(),
   editor = null,
   space = false,
   anchor = null;
+const smoothing = { ink: 55, calligraphy: 55, marker: 60 };
+for (const kind of Object.keys(smoothing)) {
+  const value = localStorageGet("smoothing-" + kind);
+  if (value !== null && Number.isFinite(+value)) smoothing[kind] = clamp(+value, 0, 100);
+}
 let snapping = localStorageGet("snap") !== "false";
 let penOnly = localStorageGet("stylus") === "true",
   grid = localStorageGet("grid") !== "false";
@@ -432,25 +439,51 @@ function resize() {
 function redraw() {
   if (!frame) frame = requestAnimationFrame(render);
 }
-// Keep incoming pen samples separate from the board. Only the new segments
-// need drawing each frame. The last midpoint is the start of the next batch.
+// The settled stroke accumulates on the live canvas. A small second canvas
+// follows the pointer so the last few samples can settle without leaving a
+// trail. Group opacity keeps a highlighter the same shade across both layers.
 let liveFrame = 0,
   hasInk = false;
 function previewStroke() {
   liveFrame = 0;
   const g = gesture;
   if (g?.type !== "draw") return;
-  if (!g.drawn) {
+  const points = g.input.flush();
+  const scale = dpr * z;
+  if (g.drawn === undefined) {
     ink.resetTransform();
     ink.clearRect(0, 0, live.width, live.height);
-    ink.setTransform(dpr * z, 0, 0, dpr * z, dpr * ox, dpr * oy);
-    live.style.opacity = g.kind === "marker" ? 0.36 : 1;
+    ink.setTransform(scale, 0, 0, scale, dpr * ox, dpr * oy);
+    $("inkLayer").style.opacity = g.kind === "marker" ? 0.36 : 1;
+    g.drawn = 0;
     hasInk = true;
   }
-  if (g.kind === "calligraphy") {
-    drawNib(ink, nibPath(g.points, g.size, g.angle, g.drawn || 0, true), g.size, g.color);
-  } else brush(ink, g.points, g.size, g.color, g.kind === "marker", g.drawn || 0, true);
-  g.drawn = g.points.length - 1;
+
+  // Quadratic rails share a midpoint with the previous segment.
+  const end = Math.min(g.input.stable, points.length - 1);
+  if (end > g.drawn + 1) {
+    const batch = points.slice(Math.max(0, g.drawn - 1), end);
+    paintInk(ink, g, inkPath(g, batch, g.drawn ? 1 : 0, true));
+    g.drawn = end - 1;
+  }
+  const tail = points.slice(Math.max(0, g.drawn - 1));
+  const box = extent(tail.map(([x, y]) => ({ x, y })));
+  const pad = Math.ceil((scale * g.size) / 2) + 2;
+  const x = Math.floor((box.x * z + ox) * dpr) - pad;
+  const y = Math.floor((box.y * z + oy) * dpr) - pad;
+  // Grow in chunks to avoid reallocating for every pen movement.
+  const capacity = (length) => Math.ceil((length * scale + 2 * pad + 1) / 128) * 128;
+  if (tip.width < capacity(box.w)) tip.width = capacity(box.w);
+  if (tip.height < capacity(box.h)) tip.height = capacity(box.h);
+  tip.style.width = tip.width / dpr + "px";
+  tip.style.height = tip.height / dpr + "px";
+  tip.style.transform = `translate3d(${x / dpr}px,${y / dpr}px,0)`;
+  tip.hidden = false;
+  tipInk.resetTransform();
+  tipInk.clearRect(0, 0, tip.width, tip.height);
+  tipInk.setTransform(scale, 0, 0, scale, dpr * ox - x, dpr * oy - y);
+  paintInk(tipInk, g, inkPath(g, tail, g.drawn ? 1 : 0));
+  if (g.kind === "calligraphy") positionNib();
 }
 function border(items) {
   if (!items.length) return null;
@@ -509,6 +542,7 @@ function render() {
   if (hasInk && g?.type !== "draw") {
     ink.resetTransform();
     ink.clearRect(0, 0, live.width, live.height);
+    tip.hidden = true;
     hasInk = false;
   }
   if (g?.shape) paint(ctx, g.shape, z * dpr);
@@ -715,43 +749,74 @@ function alignSelection(at) {
     });
   });
 }
-function nibSettings(first, color) {
-  const sample = el("canvas", "nib-sample");
+function brushSlider(name, min, max, value, unit, onInput) {
+  const line = el("label", "brush-slider", name);
+  const slider = el("input");
+  slider.type = "range";
+  slider.min = min;
+  slider.max = max;
+  slider.value = value;
+  slider.setAttribute("aria-label", name);
+  const label = el("output");
+  const update = () => {
+    label.value = slider.value + unit;
+    slider.setAttribute("aria-valuetext", label.value);
+  };
+  slider.oninput = () => {
+    update();
+    onInput(slider.valueAsNumber);
+  };
+  update();
+  line.append(slider, label);
+  pop.append(line);
+  return slider;
+}
+function brushSettings(kind, first, color) {
+  const sample = el("canvas", "brush-sample");
   if (color === "#ffffff") sample.style.backgroundColor = "#555666";
   sample.width = 480;
   sample.height = 128;
-  const line = el("label", "nib-angle", "Nib angle");
-  const slider = el("input");
-  slider.type = "range";
-  slider.min = -90;
-  slider.max = 90;
-  slider.step = 1;
-  slider.value = first?.angle ?? prefs.angle;
-  slider.setAttribute("aria-label", "Nib angle");
-  const label = el("output");
-  line.append(slider, label);
-  pop.append(sample, line);
+  pop.append(sample);
+  const key = kind === "ink" ? "size" : kind;
+  const style = {
+    kind,
+    color,
+    size: Math.min(18, first?.size ?? prefs[key]),
+    angle: first?.angle ?? prefs.angle,
+  };
   const preview = () => {
-    const angle = slider.valueAsNumber;
-    label.value = angle + "°";
     const c = sample.getContext("2d");
     c.setTransform(2, 0, 0, 2, 0, 0);
     c.clearRect(0, 0, 240, 64);
-    const points = [];
-    for (let i = 0; i <= 160; i++) {
-      const t = i / 160,
-        a = t * Math.PI * 6;
-      points.push([13 + t * 214, 32 + Math.sin(a) * 18, 0.68 + 0.32 * Math.cos(a)]);
+    const input = new InkStroke(kind, style.size, 1, smoothing[kind], true);
+    // Use the actual filter on the same slightly uneven hand motion each time.
+    for (let i = 0; i <= 200; i++) {
+      const t = i / 200;
+      const a = t * Math.PI * 5;
+      const wobble = Math.sin(i * 0.84) * 1.4 + Math.cos(i * 1.75) * 0.8;
+      input.add(14 + t * 212, 32 + 16 * Math.cos(a) + wobble, 0.65 + 0.35 * Math.sin(a), i * 6);
     }
-    const width = Math.min(18, (first?.size ?? prefs.calligraphy) * 0.65);
-    drawNib(c, nibPath(points, width, angle), width, color);
+    if (kind === "marker") c.globalAlpha = 0.36;
+    paintInk(c, style, inkPath(style, input.flush()));
   };
-  slider.oninput = preview;
-  slider.onchange = () => {
-    prefs.angle = slider.valueAsNumber;
-    if (first) modify((s) => (s.kind === "calligraphy" ? { ...s, angle: prefs.angle } : s));
-    positionNib();
-  };
+  if (!first) {
+    brushSlider("Smoothing", 0, 100, smoothing[kind], "%", (value) => {
+      smoothing[kind] = value;
+      setting("smoothing-" + kind, value);
+      preview();
+    });
+  }
+  if (kind === "calligraphy") {
+    const angle = brushSlider("Nib angle", -90, 90, style.angle, "°", (value) => {
+      style.angle = value;
+      preview();
+    });
+    angle.onchange = () => {
+      prefs.angle = angle.valueAsNumber;
+      if (first) modify((s) => (s.kind === "calligraphy" ? { ...s, angle: prefs.angle } : s));
+      positionNib();
+    };
+  }
   preview();
 }
 function palette(at) {
@@ -770,7 +835,9 @@ function palette(at) {
         : marker
           ? prefs.highlight
           : prefs.color;
-    if (broad) nibSettings(first, current);
+    if (broad || (!first && (kind === "pen" || marker))) {
+      brushSettings(kind === "pen" ? "ink" : kind, first, current);
+    }
     section(note ? "Paper" : "Color");
     const inks = note ? papers : colors;
     for (let start = 0; start < inks.length; start += note ? 6 : 5) {
@@ -1026,7 +1093,7 @@ function positionNib() {
     gesture?.type === "pan" ||
     gesture?.type === "pinch";
   if (nib.hidden) return;
-  const pressure = gesture?.kind === "calligraphy" ? gesture.points.at(-1)[2] : 1;
+  const pressure = gesture?.kind === "calligraphy" ? gesture.input.points.at(-1)[2] : 1;
   const width = prefs.calligraphy * z * (0.26 + 0.74 * pressure);
   nib.style.width = Math.max(4, width) + "px";
   nib.style.height = Math.max(1.5, hairline(width)) + "px";
@@ -1080,7 +1147,7 @@ function help() {
     el(
       "p",
       "",
-      "Use two fingers to pan and pinch to zoom. Double-tap a shape to edit its text, font and alignment. Pen pressure controls ink width. Turn on Pen only to pan with one finger.",
+      "Use two fingers to pan and pinch to zoom. Double-tap a shape to edit its text, font and alignment. Adjust smoothing for each brush in Style. Pen pressure controls ink width. Turn on Pen only to pan with one finger.",
     ),
   ];
   for (const [key, desc] of [
@@ -1383,14 +1450,12 @@ const midpoint = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
 const topAt = (p, tol, skip) => doc.items.findLast((s) => !skip?.has(s.id) && hit(s, p, tol));
 const selectedMap = (fn) => doc.items.map((s) => (sel.has(s.id) ? fn(s) : s));
 function sample(g, e) {
-  const p = world(point(e)),
-    last = g.points.at(-1);
-  if (last && Math.hypot(last[0] - p.x, last[1] - p.y) * z < 0.45) return;
-  const pressure = e.pointerType === "pen" ? e.pressure || last?.[2] || 0.45 : 1;
-  if (g.points.length < 100000) g.points.push([p.x, p.y, pressure]);
+  const p = world(point(e));
+  g.input.add(p.x, p.y, e.pressure, e.timeStamp, e.type === "pointerup");
 }
 function stroke(g) {
-  const b = extent(g.points.map(([x, y]) => ({ x, y })));
+  const points = g.input.flush();
+  const b = extent(points.map(([x, y]) => ({ x, y })));
   if (g.kind === "calligraphy") {
     // Keep the entire broad edge inside the selection, even for a single dab.
     const angle = (g.angle * Math.PI) / 180;
@@ -1409,7 +1474,7 @@ function stroke(g) {
     color: g.color,
     size: g.size,
     ...(g.kind === "calligraphy" ? { angle: g.angle } : {}),
-    p: g.points.map(([x, y, f]) => [(x - b.x) / b.w, (y - b.y) / b.h, f]),
+    p: points.map(([x, y, f]) => [clamp((x - b.x) / b.w, 0, 1), clamp((y - b.y) / b.h, 0, 1), f]),
   };
 }
 function figure(g, p, constrain) {
@@ -1575,12 +1640,12 @@ canvas.onpointerdown = (e) => {
       const high = active === "marker";
       Object.assign(g, {
         type: "draw",
-        points: [],
         kind: active === "pen" ? "ink" : active,
         size: active === "pen" ? prefs.size : prefs[active],
         angle: prefs.angle,
         color: high ? prefs.highlight : prefs.color,
       });
+      g.input = new InkStroke(g.kind, g.size, z, smoothing[g.kind], pen);
       sample(g, e);
       previewStroke();
       break;
@@ -1791,8 +1856,10 @@ window.addEventListener("keydown", (e) => {
   const key = e.key.toLowerCase(),
     mod = e.ctrlKey || e.metaKey;
   if (key === "escape") {
-    if (!pop.hidden) closePop();
-    else {
+    if (!pop.hidden) {
+      if (pop.contains(document.activeElement)) anchor?.focus({ preventScroll: true });
+      closePop();
+    } else {
       touches.clear();
       gesture = null;
       choose(edit ? "select" : "hand");

@@ -128,6 +128,7 @@ button.active {
     inset 0 1px 0 #ffffff25;
 }
 #board,
+#inkLayer,
 #live {
   display: block;
   touch-action: none;
@@ -137,8 +138,14 @@ button.active {
   width: 100%;
   height: 100%;
 }
-#live {
+#inkLayer {
   pointer-events: none;
+  overflow: hidden;
+}
+#inkTip {
+  position: absolute;
+  left: 0;
+  top: 0;
 }
 #editing {
   transform-origin: 0 0;
@@ -816,29 +823,38 @@ kbd {
     0 0 0 1px #fff,
     0 0 0 2px #23263473;
 }
-.nib-sample {
-  width: 240px;
+#popup:has(.brush-sample) {
+  width: 264px;
+}
+.brush-sample {
+  width: 100%;
   height: 64px;
+  flex: none;
+  margin-bottom: 4px;
   border-radius: 10px;
   background: #f6f6f9;
-  background-image: linear-gradient(transparent 49%, #dbdde6 50%, transparent 51%);
+  background-image: radial-gradient(#a6a9c14d 0.9px, transparent 1px);
+  background-size: 12px 12px;
+  background-position: center;
 }
-.nib-angle {
-  display: flex;
+.brush-slider {
   align-items: center;
   font-size: 12px;
   font-weight: 550;
-  gap: 6px;
-  padding: 6px 7px;
+  gap: 8px;
+  padding: 2px 7px;
+  display: grid;
+  grid-template-columns: 70px minmax(0, 1fr) 36px;
 }
-.nib-angle input {
-  width: 116px;
+.brush-slider input {
+  width: 100%;
+  height: 30px;
+  margin: 0;
   accent-color: var(--accent);
   touch-action: none;
   cursor: pointer;
 }
-.nib-angle output {
-  width: 32px;
+.brush-slider output {
   text-align: right;
   color: var(--muted);
   font-variant-numeric: tabular-nums;
