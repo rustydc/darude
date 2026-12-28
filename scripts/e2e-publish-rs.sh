@@ -18,7 +18,9 @@ skip() {
 }
 fail() { echo "FAIL: $*"; tail -40 "$LOG"; exit 1; }
 
-DATA_DIR=${DARUDE_DATA_DIR:-/tmp/darude-publish-e2e}
+# The data dir is inside the workspace root, as in the Docker deployment.
+WS=${DARUDE_E2E_ROOT:-/tmp/darude-publish-e2e}
+DATA_DIR=$WS/data
 PORT=${DARUDE_PORT:-7824}
 LOG=${LOG:-/tmp/darude-publish-e2e.log}
 COOKIES=/tmp/darude-publish-e2e.cookies
@@ -44,9 +46,9 @@ MUSL=x86_64-unknown-linux-musl
 (cd platformd-rs && cargo build -q --release --target "$MUSL" -p darude-workspace-init)
 
 e2e_rm_data_dir "$DATA_DIR"
+rm -rf "$WS"
 rm -f "$COOKIES"
 WORK=$(mktemp -d)
-WS=$WORK/ws
 mkdir -p "$DATA_DIR" "$WS/apps/workspace"
 
 PLATFORMD_PID=""

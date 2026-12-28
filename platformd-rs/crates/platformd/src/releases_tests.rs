@@ -155,6 +155,28 @@ fn uploads_never_pick_up_changes_or_approvals_by_themselves() {
     assert!(!new && again.id == second.id);
 }
 
+/// The Docker deployment keeps its data dir inside the workspace root.
+#[test]
+fn an_upload_is_an_upload_even_under_the_workspace_root() {
+    let (root, _) = app_dir(&manifest("1", ""), None);
+    let data = root.join("data");
+    let dir = data.join("packages/p");
+    std::fs::create_dir_all(&dir).unwrap();
+    write_app(&dir, &manifest("1", ""), Some("sha256:one"));
+    let db = Db::memory().unwrap();
+    let broker = Broker::new(db.clone()).unwrap();
+    let id = crate::install::install_app_external(&db, &root, &dir).unwrap().package_id;
+    assert!(!updates_itself(&db, &id).unwrap());
+
+    // One misfiled earlier is put right at boot, adopted already or not.
+    for reset in ["", ", current_release_id = NULL"] {
+        db.with(|c| c.execute(&format!("UPDATE app_packages SET origin = 'workspace'{reset}"), []))
+            .unwrap();
+        adopt_all(&db, &broker, &root, &data).unwrap();
+        assert!(!updates_itself(&db, &id).unwrap());
+    }
+}
+
 #[test]
 fn packages_from_before_releases_are_adopted_with_their_approval() {
     let (ws, dir) = app_dir(&manifest("1", ""), Some("sha256:one"));
@@ -177,7 +199,7 @@ fn packages_from_before_releases_are_adopted_with_their_approval() {
     broker.grant_privileged_isolation("sha256:manifest-only", "host-kernel", "", "admin").unwrap();
 
     for _ in 0..2 {
-        adopt_all(&db, &broker, &ws).unwrap();
+        adopt_all(&db, &broker, &ws, Path::new("/nonexistent-data")).unwrap();
     }
     let r = for_instance(&db, "i").unwrap().unwrap();
     assert_eq!(r.image_digest.as_deref(), Some("sha256:one"));

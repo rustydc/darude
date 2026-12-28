@@ -144,7 +144,7 @@ async fn run() -> Result<()> {
     // Before anything can start: undo half-done updates, then settle which
     // release every app is on and every grain runs.
     supervisor.recover_interrupted_updates().await?;
-    darude_platformd_lib::releases::adopt_all(&db, &broker, &workspace_root)?;
+    darude_platformd_lib::releases::adopt_all(&db, &broker, &workspace_root, &data_dir)?;
     darude_platformd_lib::submissions::recover(&db, &data_dir)?;
 
     // Command channel: HTTP handlers ask for "please start the
