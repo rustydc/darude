@@ -84,7 +84,8 @@ coordinates on every device.
   Choose **Sketch** for hand-drawn edges, **Clean** for precise outlines,
   or **Hatch** for a shaded fill. Sketch strokes are seeded by object ID so
   collaborators and PNG exports see the same marks.
-- Pink guides show matching centers, edges and equal gaps during a drag.
+- Pink guides align centers with centers and edges with edges. They also show
+  equal gaps. Small pointer movements keep the current guide active.
   Hold Ctrl or Command to bypass snaps and magnets. Toggle **Smart guides**
   in the board menu to switch off alignment snapping on this device.
 - Select two or more objects and choose **Arrange** to align edges or centers,
