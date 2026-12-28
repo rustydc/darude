@@ -188,6 +188,36 @@ async fn an_image_cannot_claim_anothers_digest() {
     w.submit(&manifest("notes", "1", ""), "mine").await.unwrap();
 }
 
+/// The same check for what an admin uploads, where an image may also be a
+/// layout directory, or absent.
+#[test]
+fn an_uploaded_image_must_match_its_digest() {
+    let w = World::new();
+    let dir = w.data.join("pkg");
+    std::fs::create_dir_all(&dir).unwrap();
+    let digest = sha("theirs");
+    let blob = format!("blobs/sha256/{digest}");
+    std::fs::write(dir.join(MANIFEST), manifest("notes", "1", "")).unwrap();
+    releases::verify_upload(&dir).unwrap();
+
+    std::fs::write(dir.join("img.tar"), image("theirs")).unwrap();
+    releases::verify_upload(&dir).unwrap();
+    let forged = archive(&digest, &[entry(&blob, b'0', b"mine")]);
+    std::fs::write(dir.join("img.tar"), forged).unwrap();
+    refused(releases::verify_upload(&dir), "don't match");
+
+    std::fs::remove_file(dir.join("img.tar")).unwrap();
+    let layout = dir.join("img.tar");
+    std::fs::create_dir_all(layout.join("blobs/sha256")).unwrap();
+    let index = format!(r#"{{"manifests":[{{"digest":"sha256:{digest}"}}]}}"#);
+    std::fs::write(layout.join("index.json"), index).unwrap();
+    refused(releases::verify_upload(&dir), "doesn't contain");
+    std::fs::write(layout.join(&blob), "theirs").unwrap();
+    releases::verify_upload(&dir).unwrap();
+    std::fs::write(layout.join(&blob), "mine").unwrap();
+    refused(releases::verify_upload(&dir), "don't match");
+}
+
 #[tokio::test]
 async fn a_grain_can_only_queue_so_much() {
     let w = World::new();

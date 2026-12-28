@@ -14,9 +14,12 @@ use std::path::Path;
 
 const BLOCK: u64 = 512;
 
-/// Check every blob in the archive, and that it holds the image `digest`
-/// (`sha256:…`).
+/// Check every blob in an image archive or layout directory, and that it
+/// holds the image `digest` (`sha256:…`).
 pub fn verify(archive: &Path, digest: &str) -> Result<()> {
+    if archive.is_dir() {
+        return verify_layout(archive, digest);
+    }
     let mut tar = BufReader::with_capacity(1 << 20, std::fs::File::open(archive)?);
     let mut seen = HashSet::new();
     let mut header = [0u8; BLOCK as usize];
@@ -56,6 +59,24 @@ pub fn verify(archive: &Path, digest: &str) -> Result<()> {
         !image.is_empty() && seen.contains(&format!("blobs/sha256/{image}")),
         "the image archive doesn't contain the image it names"
     );
+    Ok(())
+}
+
+fn verify_layout(dir: &Path, digest: &str) -> Result<()> {
+    let mut found = false;
+    for blob in std::fs::read_dir(dir.join("blobs/sha256")).context("read the image's blobs")? {
+        let blob = blob?;
+        ensure!(blob.file_type()?.is_file(), "unexpected entry among the image's blobs");
+        let mut hash = Sha256::new();
+        std::io::copy(&mut std::fs::File::open(blob.path())?, &mut hash)?;
+        let actual = format!("{:x}", hash.finalize());
+        ensure!(
+            blob.file_name().to_str() == Some(actual.as_str()),
+            "the image's contents don't match their digests"
+        );
+        found |= digest.strip_prefix("sha256:") == Some(actual.as_str());
+    }
+    ensure!(found, "the package doesn't contain the image it names");
     Ok(())
 }
 

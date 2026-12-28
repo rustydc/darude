@@ -110,6 +110,7 @@ A submission is untrusted until an admin publishes it (`submissions.rs`):
   manifest can only point at files that were sent.
 - Every blob in its image must match its digest (`oci_archive.rs`). Images
   are cached by digest, so a false one could replace another app's files.
+  Packages an admin uploads get the same check.
 - Its manifest `id` picks the uploaded app it updates. Apps that ship with
   Darude can't be updated this way, and an id shared by several uploaded
   apps is refused.

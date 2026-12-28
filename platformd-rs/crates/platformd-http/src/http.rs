@@ -3102,6 +3102,16 @@ async fn receive_package(
         let _ = tokio::fs::remove_dir_all(&dest).await;
         return Err(err(StatusCode::BAD_REQUEST, "package has no darude.app.yaml at the tar root"));
     }
+    let dir = dest.clone();
+    let verified =
+        tokio::task::spawn_blocking(move || darude_platformd_lib::releases::verify_upload(&dir))
+            .await
+            .map_err(anyhow::Error::from)
+            .and_then(|r| r);
+    if let Err(e) = verified {
+        let _ = tokio::fs::remove_dir_all(&dest).await;
+        return Err(err(StatusCode::BAD_REQUEST, format!("{e:#}")));
+    }
     Ok(dest)
 }
 
