@@ -81,7 +81,7 @@ curl -sf -c "$BCOOK" -X POST -H 'content-type: application/json' \
   "http://localhost:$PORT/login" > /dev/null
 
 # Logged-in redeem follows redirects to the grain URL.
-FINAL=$(follow_handoff "$BCOOK" "http://localhost:$PORT$TOKEN_PATH")
+FINAL=$(accept_share_link "$BCOOK" "http://localhost:$PORT$TOKEN_PATH")
 echo "$FINAL" | grep -q "$ACHAT_URL" \
   || { echo "FAIL: redeem didn't land at grain URL; got '$FINAL'"; exit 1; }
 echo "PASS: logged-in redeem landed at the grain ($FINAL)"
@@ -97,7 +97,7 @@ echo "PASS: bob has access; X-Darude-Share-Tag=review reaches the app"
 curl -sf -c "$CCOOK" -X POST -H 'content-type: application/json' \
   --data '{"handle":"carol","password":"password456"}' \
   "http://localhost:$PORT/login" > /dev/null
-follow_handoff "$CCOOK" "http://localhost:$PORT$TOKEN_PATH" > /dev/null
+accept_share_link "$CCOOK" "http://localhost:$PORT$TOKEN_PATH" > /dev/null
 CWHO=$(curl -s -b "$CCOOK" "${ACHAT_URL}api/whoami")
 echo "$CWHO" | grep -q '"username":"carol"' \
   || { echo "FAIL: carol whoami: $CWHO"; exit 1; }

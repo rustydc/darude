@@ -67,11 +67,11 @@ echo "$LOC" | grep -q "/login?next=" \
   || { echo "FAIL: default link should bounce to /login, got '$LOC'"; exit 1; }
 echo "PASS: default link (no anon, no signup) bounces logged-out to /login"
 
-# Anon link mints an anon session + 302s straight to grain.
-FINAL=$(follow_handoff "$ANON1" "http://localhost:$PORT/shared/$ANON")
+# Accepting the invitation mints a guest session and opens the grain.
+FINAL=$(accept_share_link "$ANON1" "http://localhost:$PORT/shared/$ANON")
 echo "$FINAL" | grep -q "$ACHAT_URL" \
   || { echo "FAIL: anon redirect to grain; got '$FINAL'"; exit 1; }
-echo "PASS: anon link redirects logged-out visitor straight to grain"
+echo "PASS: accepting as a guest opens the grain"
 
 ANON_WHO=$(curl -s -b "$ANON1" "${ACHAT_URL}api/whoami")
 echo "$ANON_WHO" | grep -qE '"username":"anon-' \
@@ -81,7 +81,7 @@ echo "$ANON_WHO" | grep -qE '"shareTag":"guest"' \
 echo "PASS: anonymous visitor has ephemeral handle and inherits the link's tag"
 
 # Second anon visitor gets a different opaque id.
-follow_handoff "$ANON2" "http://localhost:$PORT/shared/$ANON" > /dev/null
+accept_share_link "$ANON2" "http://localhost:$PORT/shared/$ANON" > /dev/null
 ANON1_UID=$(echo "$ANON_WHO" | python3 -c "import sys,json;print(json.load(sys.stdin)['userId'])")
 ANON2_UID=$(curl -s -b "$ANON2" "${ACHAT_URL}api/whoami" | python3 -c "import sys,json;print(json.load(sys.stdin)['userId'])")
 [ "$ANON1_UID" != "$ANON2_UID" ] \
@@ -110,7 +110,8 @@ echo "$RESP" | grep -q '"user"' \
 echo "PASS: signup created dave + redeemed in one shot"
 
 # Dave can read alice's shared grain.
-warm_grain "$DAVECOOK" "$ACHAT_URL"
+SIGNUP_TARGET=$(echo "$RESP" | python3 -c "import sys,json;print(json.load(sys.stdin)['routeUrl'])")
+follow_handoff "$DAVECOOK" "$SIGNUP_TARGET" > /dev/null
 DWHO=$(curl -s -b "$DAVECOOK" "${ACHAT_URL}api/whoami")
 echo "$DWHO" | grep -q '"username":"dave"' \
   || { echo "FAIL: dave whoami; got $DWHO"; exit 1; }

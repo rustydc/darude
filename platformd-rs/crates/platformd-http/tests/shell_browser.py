@@ -51,7 +51,8 @@ def check(browser):
         "shelf": dict(entries=shelf),
         "shelves": dict(shelves=[]),
         "volumes": dict(volumes=[]),
-        "share-links": [],
+        "share-links": [dict(instance_id="chat", token="full", capability_id="link", rights_json='["read"]',
+                             status="exhausted", uses=1, max_uses=1, allow_anonymous=True)],
         "capabilities": [],
         "service-accounts": [],
         "instances/chat/profile": dict(persona="", notes="A pinned note."),
@@ -110,6 +111,9 @@ def check(browser):
                 api["publish/requests"]["requests"].clear()
             elif key == "instances/chat/share-link":
                 return route.fulfill(json={"url": "/shared/example"})
+            elif key == "share-links/full":
+                api["share-links"][0]["status"] = "revoked"
+                api["capabilities"][0].update(severed=True)
             elif key == "instances/chat/update":
                 release = api["instances/chat/release"]
                 release.update(current=release["available"], available=None,
@@ -295,10 +299,34 @@ def check(browser):
     expect(page.get_by_text("Link selected.", exact=False)).to_be_visible()
     assert page.locator(".share-dialog").evaluate("node => node.scrollWidth <= node.clientWidth")
     button("Done").click()
+    api["capabilities"].append(dict(id="guest", parent_id="link", subject_id="visitor",
+                                    subject_handle="anon-abc", subject_is_anonymous=True,
+                                    object_id="chat", rights_json='["read"]'))
     button("Manage Assistant").click()
     button("Share & access").click()
     button("Create link").click()
     expect(page.get_by_label("Share link", exact=True)).to_have_count(0)
+    page.get_by_role("radio", name="Allow guests").check()
+    page.get_by_label("Let visitors create").check()
+    page.locator(".share-dialog form").get_by_role("button", name="Create link").click()
+    expect(page.get_by_text("Guests and new accounts welcome", exact=False)).to_be_visible()
+    assert actions[-1] == ("POST", "instances/chat/share-link", dict(
+        permissions=["read"], allowAnonymous=True, allowSignup=True,
+    ))
+    button("Manage access").click()
+    expect(page.get_by_text("Limit reached", exact=True)).to_be_visible()
+    expect(page.locator(".recipient")).to_contain_text("Guest @anon-abc")
+    expect(page.locator(".recipient")).to_contain_text("Via link")
+    expect(button("Copy link")).to_have_count(0)
+    button("Revoke").click()
+    page.locator(".share-link").get_by_text("Cancel").click()
+    button("Revoke").click()
+    button("Revoke link").click()
+    expect(page.locator(".share-link .pill")).to_have_text("Revoked")
+    expect(page.locator(".recipient .pill")).to_have_text("Revoked")
+    assert page.locator(".share-dialog").evaluate("node => node.scrollWidth <= node.clientWidth")
+    api["capabilities"].clear()
+    assert actions[-1][:2] == ("DELETE", "share-links/full")
     page.keyboard.press("Escape")
     # A partial inbox failure should never look like a count of zero.
     page.route("**/api/egress/pending", lambda route: route.fulfill(status=503), times=1)

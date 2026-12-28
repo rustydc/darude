@@ -273,6 +273,16 @@ print(m[0]['route_url'] if m and m[0].get('route_url') else '')
 "
 }
 
+# Previewing a share is read-only. Submit the invitation before following
+# the grain's cookie handoff (curl -L with -X POST would repeat the POST).
+accept_share_link() {
+  local jar="$1" url="$2" target
+  curl -fsS -b "$jar" -c "$jar" "$url" | grep -q 'method="post"' || return 1
+  target=$(curl -fsS -b "$jar" -c "$jar" -X POST -o /dev/null -w '%{redirect_url}' "$url") || return 1
+  [ -n "$target" ] || return 1
+  follow_handoff "$jar" "$target"
+}
+
 # Follow a redirect chain BY HAND (max 8 hops), echoing
 # "<final_http_code> <final_url>". Replaces `curl -L` for any chain
 # that crosses a grain subdomain: the platform sets darude_grain with

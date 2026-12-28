@@ -320,10 +320,12 @@ button.arrange-btn { color: var(--muted); padding: 7px 9px; }
 }
 
 /* Activity, access and administration */
-.share-link { padding: 16px 0; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
-.share-link .pill { margin-left: 10px; }
-.share-link .status { margin: 5px 0; }
+.recipient, .share-link { padding: 16px 0; display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; border-bottom: 1px solid var(--border); overflow-wrap: anywhere; }
+.recipient .pill, .share-link .pill { margin-left: 10px; }
+.recipient .status, .share-link .status { margin: 5px 0; }
 .share-link .chain { font-size: 12px; }
+.share-link .row-actions p { flex-basis: 100%; font-size: 13px; }
+.share-link .row-actions { max-width: 100%; }
 .grants { overflow-wrap: anywhere; }
 .grant summary { gap: 14px; }
 .grants h2 { display: flex; gap: 10px; align-items: baseline; }
@@ -395,6 +397,15 @@ dialog .row { justify-content: flex-end; margin-top: 20px; margin-bottom: 0; }
 .tab-btn, .chip { border: 0; color: var(--muted); font-size: 12px; padding: 6px 8px; }
 .tab-btn.active, .chip.active { background: var(--tint); color: var(--accent); }
 .share-dialog fieldset { padding: 0; margin: 0; min-width: 0; border: none; }
+.link-audience legend { padding: 8px 0; font-weight: 600; }
+.audience-options { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.audience-options label {
+  display: flex; align-items: start; gap: 9px; margin: 0; padding: 12px;
+  border: 1px solid var(--border); border-radius: 10px; color: var(--fg); cursor: pointer;
+}
+.audience-options input { margin: 3px 0; }
+.audience-options small { display: block; }
+.audience-options label:has(:checked) { border-color: var(--accent); background: var(--tint); }
 .share-dialog .ok, .link-ready { margin-top: 20px; }
 .link-ready strong { color: var(--ok); }
 .link-copy { display: flex; align-items: center; gap: 10px; }
@@ -497,6 +508,9 @@ tr.log-row > td { padding: 0 8px; background: transparent; }
   .share-dialog .perm-row label { min-height: 30px; }
   .share-dialog .body { overflow-x: auto; }
   .link-limits { gap: 10px; }
+  .audience-options { grid-template-columns: 1fr; gap: 6px; }
+  .audience-options label { padding: 9px 12px; }
+  .share-link .row-actions button { min-height: 40px; }
   .consent-rights label { min-height: 32px; }
   .network details { padding-inline: 12px; }
   .package-title { gap: 9px; }

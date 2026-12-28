@@ -259,9 +259,12 @@ fn direct_grant(
 ) -> Result<Option<(String, String, Option<String>, Option<String>)>> {
     let caps: Vec<(String, String, Option<String>, Option<String>)> =
         db.with(|c| -> Result<Vec<(String, String, Option<String>, Option<String>)>> {
+            // A link's parent capability names its creator as subject. It
+            // delegates access to others and must not replace their own grant.
             let mut stmt = c.prepare(
                 "SELECT id, rights_json, parent_id, display_tag FROM capabilities
                  WHERE subject_id = ?1 AND object_id = ?2 AND revoked_at IS NULL
+                 AND NOT EXISTS (SELECT 1 FROM share_tokens WHERE capability_id = capabilities.id)
                  ORDER BY (logical = 'owner') DESC, created_at DESC",
             )?;
             let rows = stmt.query_map(params![user_id, object_id], |r| {

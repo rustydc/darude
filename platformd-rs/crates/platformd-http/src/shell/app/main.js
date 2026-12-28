@@ -1877,10 +1877,13 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
             if (menuOpen) runMenu(() => {});
             setAcctOpen((o) => !o);
           }}
-        ><${Avatar} user=${me} size=${30} /><span>${me.display_name || me.handle}</span><${Icon} name="down" size=${14} /></button>
+        ><${Avatar} user=${me} size=${30} /><span>${me.is_anonymous ? "Guest" : me.display_name || me.handle}</span><${Icon} name="down" size=${14} /></button>
         ${acctOpen
           ? html`<div class="grain-menu acct-menu">
-              <div class="acct-who">${who}</div>
+              ${me.is_anonymous ? html`
+                <div class="acct-who">Guest access stays in this browser. Signing in replaces this guest session.</div>
+                <button onClick=${() => location.assign("/login")}>Sign in</button>
+              ` : html`<div class="acct-who">${who}</div>`}
               <button onClick=${() => {
                 setAcctOpen(false);
                 fileRef.current && fileRef.current.click();
