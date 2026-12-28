@@ -364,6 +364,12 @@ are still REST-only / reporting-only).
   account creation. Each new recipient gets a child capability and uses
   one place. Expiry and use limits leave existing grants intact. Revoking
   the link also revokes the access it granted.
+- **Notifications.** Register each device once from the Darude account
+  menu and choose individual grains under **Notifications**. Owners,
+  collaborators and guests each control their own alerts. A grain with
+  [user-notify.v1](platformd-rs/schemas/user-notify-v1.capnp) can target
+  a user or reach all subscribers. Darude rechecks consent and access
+  before delivery. [Device setup and guest sessions](platformd-rs/crates/platformd-http/src/shell/README.md#notifications).
 - **Delegation tags.** A grant carries an optional `display_tag`
   ("agent", "automation"); the audit log shows it inline, and tagged
   children are severable independently of the parent.

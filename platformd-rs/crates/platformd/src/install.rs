@@ -500,10 +500,8 @@ pub fn grant_publish_caps(
 
 /// Auto-grant UserNotify caps for `requires:` entries whose interface
 /// is "user-notify.v1". Same shape as grant_powerbox_caps: platform-
-/// vended, self-referenced, parentless — so a grain's ability to ping
-/// its owner is severable on its own (mute = sever) without touching
-/// anything else. The owner is resolved at CALL time, not captured
-/// here, so ownership transfer moves the pings with it.
+/// vended, self-referenced and independently revocable. Every recipient
+/// must also opt in and still have access at delivery time.
 pub fn grant_user_notify_caps(
     broker: &darude_broker::Broker,
     instance_id: &str,

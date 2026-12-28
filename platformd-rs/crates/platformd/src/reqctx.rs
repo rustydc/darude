@@ -193,6 +193,9 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
                 .as_ref()
                 .map(|m| crate::manifest::grain_declared_roles(&m.grain))
                 .unwrap_or_default();
+            let can_notify = mani.as_ref().is_some_and(|m| m.grain.requires.values().any(|req| {
+                matches!(req, crate::manifest::Requirement::Interface { interface, .. } if interface == "user-notify.v1")
+            }));
             serde_json::json!({
                 "id": e.instance_id,
                 "name": e.name,
@@ -212,6 +215,7 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
                 "primary_interface": mani.as_ref().and_then(|m| m.grain.api.as_deref()),
                 "embodied": mani.as_ref().is_some_and(|m| m.grain.embodied),
                 "accepts_tools": accepts_tools,
+                "can_notify": can_notify,
                 "provides_rights": provides_rights,
                 "permissions": permissions,
                 "slots": slots,

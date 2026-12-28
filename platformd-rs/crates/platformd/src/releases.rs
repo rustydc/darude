@@ -542,7 +542,7 @@ fn describe(interface: &str, rights: &[&str]) -> String {
         "shelf.v1" => "See and organize your shelf".into(),
         "powerbox_request.v1" => "Ask you for access to other grains".into(),
         "publish.v1" => "Submit apps and updates for an admin to publish".into(),
-        "user-notify.v1" => "Send you notifications".into(),
+        "user-notify.v1" => "Send notifications to users who opt in".into(),
         "delegate.v1" => "Pass its access on to other grains".into(),
         _ => format!("Manage its own connections ({})", rights.join(", ")),
     }
