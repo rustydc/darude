@@ -31,6 +31,8 @@ use darude_platformd_lib::users::{
     count_admins, create_user, get_password_hash, get_user_by_handle, list_users, UserRow,
 };
 
+mod sharing;
+
 // --- Shell asset bundling ---------------------------------------------------
 
 const INDEX_HTML: &str = include_str!("shell/index.html");
@@ -80,6 +82,8 @@ fn shell_asset(name: &str) -> Option<(&'static str, &'static str)> {
         "login.html" => (CT_HTML, LOGIN_HTML),
         "signup.html" => (CT_HTML, SIGNUP_HTML),
         "setup.html" => (CT_HTML, SETUP_HTML),
+        "invite.css" => ("text/css; charset=utf-8", include_str!("shell/invite.css")),
+        "invite.js" => (CT_JS, include_str!("shell/invite.js")),
         "shell.css" => ("text/css; charset=utf-8", include_str!("shell/shell.css")),
         "app/main.js" => (CT_JS, APP_MAIN_JS),
         "app/preact.js" => (CT_JS, APP_PREACT_JS),
@@ -605,11 +609,11 @@ async fn route_login_get(
     if admin_count == 0 {
         return redirect("/setup");
     }
-    if session_user(&state, req.headers()).is_some() {
+    if session_user(&state, req.headers()).is_some_and(|u| !u.is_anonymous) {
         let next = sanitize_next_path(q.next.as_deref()).unwrap_or_else(|| "/shell/".to_string());
         return redirect(&next);
     }
-    html(LOGIN_HTML)
+    sharing::private(html(LOGIN_HTML))
 }
 
 #[derive(Deserialize)]
@@ -783,24 +787,6 @@ async fn route_setup_post(
         json(StatusCode::OK, serde_json::json!({ "ok": true, "user": sanitize_user(&user, None) }));
     resp.headers_mut().insert("set-cookie", session_cookie(&session.id, cookie_secure(&state)));
     resp
-}
-
-// Signup is share-link gated. /shared/:token 302s here for logged-out
-// visitors on an allow_signup link; serve the form (it reads ?token=
-// itself and POSTs back to /signup).
-async fn route_signup_get(Query(q): Query<HashMap<String, String>>) -> Response {
-    if q.get("token").map(|t| t.is_empty()).unwrap_or(true) {
-        return err(StatusCode::BAD_REQUEST, "signup requires a share-link token");
-    }
-    ([(axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8")], SIGNUP_HTML).into_response()
-}
-
-// /signup POST — full signup-via-share-token flow.
-async fn route_signup_post(
-    State(state): State<AppState>,
-    Json(body): Json<SignupPayload>,
-) -> Response {
-    route_signup_with_token(State(state), Json(body)).await
 }
 
 async fn route_api_me(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -3548,7 +3534,7 @@ async fn route_api_share_links_get(State(state): State<AppState>, headers: Heade
                     })
                 })
                 .collect();
-            json(StatusCode::OK, json_rows)
+            sharing::private(json(StatusCode::OK, json_rows))
         }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     }
@@ -4794,7 +4780,7 @@ struct SharePayload {
 struct ShareLinkPayload {
     #[serde(default)]
     permissions: Vec<String>,
-    #[serde(default)]
+    #[serde(default, alias = "displayTag")]
     tag: Option<String>,
     #[serde(rename = "maxUses", default)]
     max_uses: Option<i64>,
@@ -4804,6 +4790,21 @@ struct ShareLinkPayload {
     allow_anonymous: bool,
     #[serde(rename = "allowSignup", default)]
     allow_signup: bool,
+}
+
+// A recipient can pass along at most the rights in their own grant, whether
+// they send a link or share directly with another account.
+fn can_delegate(
+    user: &UserRow,
+    access: Option<&darude_platformd_lib::owners::AccessGrant>,
+    permissions: &[String],
+) -> bool {
+    if user.is_admin {
+        return true;
+    }
+    let Some(grant) = access else { return false };
+    let held: Vec<String> = serde_json::from_str(&grant.rights_json).unwrap_or_default();
+    held.iter().any(|p| p == "owner") || permissions.iter().all(|p| held.contains(p))
 }
 
 async fn route_share_link_create(
@@ -4829,6 +4830,27 @@ async fn route_share_link_create(
     if access.is_none() && !user.is_admin {
         return err(StatusCode::FORBIDDEN, "no access to instance");
     }
+    if body.max_uses.is_some_and(|v| v < 1)
+        || body.expires_in_ms.is_some_and(|v| v < 1 || now_millis().checked_add(v).is_none())
+    {
+        return err(
+            StatusCode::BAD_REQUEST,
+            "Enter a positive use limit and lifetime, or omit them.",
+        );
+    }
+    if body.permissions.iter().any(|p| p == "owner") {
+        return err(StatusCode::BAD_REQUEST, "Ownership cannot be shared by link.");
+    }
+    if !can_delegate(&user, access.as_ref(), &body.permissions) {
+        return err(StatusCode::FORBIDDEN, "You can only share permissions you have.");
+    }
+    if state
+        .snapshot
+        .get(&instance_id)
+        .is_some_and(|s| !http_route_allows(&body.permissions, &s.http_require))
+    {
+        return err(StatusCode::BAD_REQUEST, "Select a permission that opens this grain.");
+    }
     let (token, _cap_id) = match darude_platformd_lib::share_links::create_share_link(
         &state.broker,
         &darude_platformd_lib::share_links::CreateShareLinkOpts {
@@ -4846,201 +4868,14 @@ async fn route_share_link_create(
         Ok(v) => v,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
-    json(
+    sharing::private(json(
         StatusCode::OK,
         serde_json::json!({
             "ok": true,
             "token": token,
             "url": format!("/shared/{token}"),
         }),
-    )
-}
-
-async fn route_shared_redeem(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    axum::extract::Path(token): axum::extract::Path<String>,
-) -> Response {
-    // Logged-out has three sub-cases depending on the token's flags:
-    //   allow_anonymous=1 → create an ephemeral anon user, mint a
-    //     session for them, then continue as if they had one.
-    //   allow_signup=1    → bounce to /signup?token=...
-    //   otherwise         → bounce to /login?next=/shared/<token>
-    let user_opt = session_user(&state, &headers);
-    let (user, anon_session): (
-        darude_platformd_lib::users::UserRow,
-        Option<darude_platformd_lib::auth::SessionRow>,
-    ) = match user_opt {
-        Some(u) => (u, None),
-        None => {
-            let token_row =
-                darude_platformd_lib::share_links::find_share_token(&state.broker, &token)
-                    .ok()
-                    .flatten();
-            if let Some(row) = &token_row {
-                // Validate BEFORE minting anything: a revoked, expired, or
-                // exhausted anonymous-enabled link used to create a user row,
-                // an objects row, a root cap, and a session on every hit —
-                // unauthenticated, unbounded — and only then refuse.
-                let status = darude_platformd_lib::share_links::status_for_token(Some(row));
-                if status != darude_platformd_lib::share_links::TokenStatus::Ok {
-                    return err(StatusCode::BAD_REQUEST, format!("share-link {}", status.as_str()));
-                }
-                if row.allow_anonymous {
-                    let anon = match darude_platformd_lib::users::create_anonymous_user(&state.db) {
-                        Ok(u) => u,
-                        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-                    };
-                    let s =
-                        match darude_platformd_lib::auth::create_session(&state.db, &anon.id, None)
-                        {
-                            Ok(s) => s,
-                            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-                        };
-                    (anon, Some(s))
-                } else if row.allow_signup {
-                    let target = format!("/signup?token={}", urlencoding::encode(&token));
-                    return Response::builder()
-                        .status(StatusCode::FOUND)
-                        .header("location", target)
-                        .body(Body::empty())
-                        .unwrap();
-                } else {
-                    let next = format!("/shared/{}", token);
-                    let target = format!("/login?next={}", urlencoding::encode(&next));
-                    return Response::builder()
-                        .status(StatusCode::FOUND)
-                        .header("location", target)
-                        .body(Body::empty())
-                        .unwrap();
-                }
-            } else {
-                return err(StatusCode::BAD_REQUEST, "share-link unknown");
-            }
-        }
-    };
-    // Validate + create the redeemer's child cap.
-    let outcome = match darude_platformd_lib::share_links::redeem_share_token(
-        &state.broker,
-        &token,
-        &user.id,
-    ) {
-        Ok(o) => o,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    let (instance_id, _cap_id) = match outcome {
-        darude_platformd_lib::share_links::RedeemOutcome::Ok { instance_id, capability_id } => {
-            (instance_id, capability_id)
-        }
-        darude_platformd_lib::share_links::RedeemOutcome::Refused(s) => {
-            return err(StatusCode::BAD_REQUEST, format!("share-link {}", s.as_str()))
-        }
-    };
-    // Look up the parent token cap's display_tag so we can thread it
-    // into the handoff (X-Darude-Share-Tag).
-    let parent_tag: Option<String> =
-        darude_platformd_lib::share_links::find_share_token(&state.broker, &token)
-            .ok()
-            .flatten()
-            .and_then(|t| state.broker.get_capability(&t.capability_id).ok().flatten())
-            .and_then(|c| c.display_tag);
-    let Some(snap) = state.snapshot.get(&instance_id) else {
-        return err(StatusCode::SERVICE_UNAVAILABLE, "instance not running");
-    };
-    let Some(slug) = snap.route_host else {
-        return err(StatusCode::BAD_REQUEST, "instance has no http route");
-    };
-    let handoff = darude_platformd_lib::handoff::mint_handoff_token_tagged(
-        &state.server_salt,
-        &user.id,
-        &instance_id,
-        parent_tag.as_deref(),
-    );
-    let url = format!(
-        "{}://{}.{}/_handoff_redeem?token={}&next=/",
-        state.public_scheme,
-        slug,
-        state.public_host,
-        urlencoding::encode(&handoff)
-    );
-    let mut resp = Response::builder()
-        .status(StatusCode::FOUND)
-        .header("location", url)
-        .body(Body::empty())
-        .unwrap();
-    if let Some(s) = anon_session {
-        resp.headers_mut().insert("set-cookie", session_cookie(&s.id, cookie_secure(&state)));
-    }
-    resp
-}
-
-#[derive(Deserialize)]
-struct SignupPayload {
-    token: String,
-    handle: String,
-    #[serde(rename = "displayName")]
-    display_name: String,
-    password: String,
-}
-
-async fn route_signup_with_token(
-    State(state): State<AppState>,
-    Json(body): Json<SignupPayload>,
-) -> Response {
-    let token_row =
-        match darude_platformd_lib::share_links::find_share_token(&state.broker, &body.token) {
-            Ok(Some(r)) => r,
-            _ => return err(StatusCode::BAD_REQUEST, "share-link unknown"),
-        };
-    if !token_row.allow_signup {
-        return err(StatusCode::BAD_REQUEST, "signup not allowed for this link");
-    }
-    let status = darude_platformd_lib::share_links::status_for_token(Some(&token_row));
-    if status != darude_platformd_lib::share_links::TokenStatus::Ok {
-        return err(StatusCode::BAD_REQUEST, format!("share-link {}", status.as_str()));
-    }
-    let new_user = match darude_platformd_lib::users::create_user(
-        &state.db,
-        &body.handle,
-        &body.display_name,
-        &body.password,
-        false,
-    ) {
-        Ok(u) => u,
-        Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
-    };
-    // No auto-chat on signup; the user picks what to launch from the
-    // shell's apps tab. The share-link redemption below still gives
-    // them an entry point to the grain that invited them.
-    //
-    // Redeem the share so the signup also lands on the SHARED grain.
-    let outcome = darude_platformd_lib::share_links::redeem_share_token(
-        &state.broker,
-        &body.token,
-        &new_user.id,
-    );
-    let route_url = match outcome {
-        Ok(darude_platformd_lib::share_links::RedeemOutcome::Ok { instance_id, .. }) => state
-            .snapshot
-            .get(&instance_id)
-            .and_then(|s| s.route_host)
-            .map(|h| format!("{}://{}.{}/", state.public_scheme, h, state.public_host)),
-        _ => None,
-    };
-    let session = match darude_platformd_lib::auth::create_session(&state.db, &new_user.id, None) {
-        Ok(s) => s,
-        Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
-    };
-    let mut resp = json(
-        StatusCode::OK,
-        serde_json::json!({
-            "ok": true,
-            "user": sanitize_user(&new_user, None),
-            "routeUrl": route_url,
-        }),
-    );
-    resp.headers_mut().insert("set-cookie", session_cookie(&session.id, cookie_secure(&state)));
-    resp
+    ))
 }
 
 async fn route_share_instance(
@@ -5067,6 +4902,9 @@ async fn route_share_instance(
     .flatten();
     if access.is_none() && !user.is_admin {
         return err(StatusCode::FORBIDDEN, "no access to instance");
+    }
+    if body.via_agent.is_none() && !can_delegate(&user, access.as_ref(), &body.permissions) {
+        return err(StatusCode::FORBIDDEN, "You can only share permissions you have.");
     }
     let target = match darude_platformd_lib::users::get_user_by_handle(&state.db, &body.handle) {
         Ok(Some(u)) => u,
@@ -5678,11 +5516,11 @@ async fn route_api_capabilities(State(state): State<AppState>, headers: HeaderMa
             .map(|(u, _)| u.id)
             .collect()
     };
-    let handle_by_id: std::collections::HashMap<String, String> =
+    let subjects: std::collections::HashMap<_, _> =
         darude_platformd_lib::users::list_users(&state.db)
             .unwrap_or_default()
             .into_iter()
-            .map(|u| (u.id, u.handle))
+            .map(|u| (u.id, (u.handle, u.is_anonymous)))
             .collect();
     let rows: Vec<_> = caps
         .into_iter()
@@ -5700,11 +5538,12 @@ async fn route_api_capabilities(State(state): State<AppState>, headers: HeaderMa
             // render "@bob" in access lists without /api/users (which
             // is admin-only). Grain subjects resolve client-side from
             // the instances list; this is None for them.
-            let subject_handle = handle_by_id.get(&c.subject_id);
+            let subject = subjects.get(&c.subject_id);
             serde_json::json!({
                 "id": c.id,
                 "subject_id": c.subject_id,
-                "subject_handle": subject_handle,
+                "subject_handle": subject.map(|(handle, _)| handle),
+                "subject_is_anonymous": subject.is_some_and(|(_, guest)| *guest),
                 "object_id": c.object_id,
                 "rights_json": c.rights_json,
                 "parent_id": c.parent_id,
@@ -7068,7 +6907,7 @@ pub fn build_router(state: AppState) -> Router {
         .route("/login", get(route_login_get).post(route_login_post))
         .route("/logout", post(route_logout))
         .route("/setup", get(route_setup_get).post(route_setup_post))
-        .route("/signup", get(route_signup_get).post(route_signup_post))
+        .route("/signup", get(sharing::signup_get).post(sharing::signup_post))
         // API.
         .route("/healthz", get(route_healthz))
         // PWA plumbing at root scope (see the handlers' comment).
@@ -7213,7 +7052,7 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/api/instances/:instance_id/share", post(route_share_instance))
         .route("/api/instances/:instance_id/share-link", post(route_share_link_create))
-        .route("/shared/:token", get(route_shared_redeem))
+        .route("/shared/:token", get(sharing::open).post(sharing::open))
         // Powerbox-offer: the receiver-grain's frontend POSTs here
         // when the user picks a source grain to introduce.
         .route("/api/powerbox/offer", post(route_api_powerbox_offer))

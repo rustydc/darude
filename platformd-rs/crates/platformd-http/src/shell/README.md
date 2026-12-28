@@ -7,6 +7,19 @@ via tagged template literals (no transpile). Everything here is embedded
 into the platformd binary with `include_str!` (see `http.rs`,
 `shell_asset`) and served as static assets under `/shell/`.
 
+## Sharing a grain
+
+Open **Share & access → Create link**. Links require an existing account
+by default. Choose **Allow guests** for browser-local guest access, or
+enable account creation to let visitors sign up with this link. Enabling
+both gives visitors a choice. Leave either limit blank to skip it.
+
+Opening the invitation alone never uses a place. A guest needs the same
+browser session to return once the limit is reached. An account holder can
+sign in again. After expiry, existing recipients can still open the grain
+from their shelf. **Access** lets the sender revoke the link, including
+after expiry or the last use. Other grants remain intact.
+
 ## Working in the shell
 
 | Page | Path | Main task |

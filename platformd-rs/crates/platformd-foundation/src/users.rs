@@ -39,8 +39,18 @@ pub fn create_user(
     password: &str,
     is_admin: bool,
 ) -> Result<UserRow> {
-    let now = wall_clock_millis();
-    let id = Uuid::new_v4().to_string();
+    prepare_user(db, handle, display_name, password, is_admin)?(db)
+}
+
+/// Validate and hash before reserving a limited-use invitation. The returned
+/// operation only does local database work and owns no plaintext credentials.
+pub fn prepare_user(
+    db: &Db,
+    handle: &str,
+    display_name: &str,
+    password: &str,
+    is_admin: bool,
+) -> Result<impl FnOnce(&Db) -> Result<UserRow> + Send + 'static + use<>> {
     let handle = handle.trim().to_lowercase();
     if !is_valid_handle(&handle) {
         return Err(anyhow!("handle must be 2-32 chars of [a-z0-9_-]"));
@@ -55,6 +65,19 @@ pub fn create_user(
         return Err(anyhow!("handle {handle} is taken"));
     }
     let hashed = hash_password(password)?;
+    let display_name = display_name.to_owned();
+    Ok(move |db: &Db| insert_user(db, handle, display_name, hashed, is_admin))
+}
+
+fn insert_user(
+    db: &Db,
+    handle: String,
+    display_name: String,
+    hashed: String,
+    is_admin: bool,
+) -> Result<UserRow> {
+    let now = wall_clock_millis();
+    let id = Uuid::new_v4().to_string();
     db.with(|c| -> Result<()> {
         let tx = c.unchecked_transaction()?;
         tx.execute(
@@ -79,7 +102,7 @@ pub fn create_user(
     Ok(UserRow {
         id,
         handle,
-        display_name: display_name.into(),
+        display_name,
         is_admin,
         is_anonymous: false,
         created_at: now,

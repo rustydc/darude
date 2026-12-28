@@ -354,10 +354,12 @@ are still REST-only / reporting-only).
   acts-as cap, so unbind drops it immediately) — presentation only,
   which is how an embodied chat's assistant bubbles wear the agent's
   name and avatar; authority still rides the capability layer.
-- **Sharing by URL (powerbox + share links).** `/shared/<token>` *is* the
-  capability; each redemption creates a child cap parented to the token,
-  so revoking one recipient and revoking the whole link are both single
-  severs. Links can allow anonymous redemption or signup-via-link.
+- **Sharing by URL.** Treat `/shared/<token>` as a credential. GET previews
+  the invitation or sends the visitor to sign in. POST accepts it and
+  redirects to the grain. Senders can independently allow guests and
+  account creation. Each new recipient gets a child capability and uses
+  one place. Expiry and use limits leave existing grants intact. Revoking
+  the link also revokes the access it granted.
 - **Delegation tags.** A grant carries an optional `display_tag`
   ("agent", "automation"); the audit log shows it inline, and tagged
   children are severable independently of the parent.

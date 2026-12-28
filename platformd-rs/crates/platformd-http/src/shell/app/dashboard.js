@@ -339,6 +339,65 @@ function CopyLink({ url, field }) {
   <//>`;
 }
 
+function audience(guest, signup) {
+  if (guest) return signup ? "Guests and new accounts welcome" : "Guests welcome";
+  return signup ? "Sign in or create an account" : "Existing account required";
+}
+
+function LinkCard({ link, onChange, showGrain }) {
+  const [confirming, setConfirming] = useState(false);
+  const [error, setError] = useState("");
+  const cap = showGrain && caches.capsById.get(link.capability_id);
+  const active = link.status === "ok";
+  const status = { ok: "Active", expired: "Expired", exhausted: "Limit reached", revoked: "Revoked" };
+  const who = audience(link.allow_anonymous, link.allow_signup);
+  const rights = rightsLabel(link.rights_json);
+  const uses = link.max_uses == null
+    ? `${link.uses} ${link.uses === 1 ? "use" : "uses"} · Unlimited`
+    : `${link.uses} of ${link.max_uses} used`;
+  const expiry = link.expires_at == null ? "No expiry"
+    : `${link.expires_at <= Date.now() ? "Expired" : "Expires"} ${new Date(link.expires_at).toLocaleString()}`;
+
+  async function revoke() {
+    setError("");
+    try {
+      const r = await del("/api/share-links/" + link.token);
+      if (!r.ok) return setError(r.data.error || "Couldn’t revoke this link.");
+      setConfirming(false);
+      onChange();
+    } catch {
+      setError("Couldn’t confirm revocation. Refresh to check access.");
+    }
+  }
+  return html`<article class="share-link">
+    <div>
+      <strong>${showGrain ? nameFor(link.instance_id) : link.display_tag || who}</strong>
+      <${Pill} kind=${active ? "alive" : "revoked"}>${status[link.status] || link.status}<//>
+      <div class="status">
+        ${showGrain && link.display_tag && link.display_tag + " · "}
+        ${(showGrain || link.display_tag) && who + " · "}
+        ${rights === "—" ? "Grain access" : rights}
+      </div>
+      <div class="status">${uses} · ${expiry}</div>
+      ${link.created_at && html`<div class="status">Created ${new Date(link.created_at).toLocaleString()}</div>`}
+      ${cap && html`<${Chain} cap=${cap} />`}
+    </div>
+    ${link.status !== "revoked" && html`<div class="row-actions">
+      ${confirming ? html`
+        <p role="alert">Revoke this link? Everyone who used it will lose access through this link.</p>
+        <button onClick=${() => { setConfirming(false); setError(""); }}>Cancel</button>
+        <${AsyncButton} class="danger" onClick=${revoke}>Revoke link<//>
+      ` : html`
+        ${active && html`<${CopyLink} url=${location.origin + "/shared/" + link.token} />`}
+        <button class="danger" onClick=${() => setConfirming(true)}>Revoke</button>
+      `}
+      ${error && html`<p class="err" role="alert">${error}</p>`}
+    </div>`}
+  </article>`;
+}
+
+const linkHelp = "Limits and expiry stop new people from joining. Revoke a link to remove access it already granted.";
+
 export function ShareLinksTab() {
   const app = useApp();
   const { data, reload, error } = useLoader(async () => {
@@ -346,35 +405,13 @@ export function ShareLinksTab() {
     if (caches.instanceNames.size === 0) await loadInstances();
     return getJson("/api/share-links");
   }, [app.tick]);
-  const rows = data || [];
   return html`<section>
-    <p class="intro">Revoking a link also removes access for everyone who used it.</p>
+    <p class="intro">${linkHelp}</p>
     ${error && html`<p role="alert">Couldn’t load links. <button onClick=${reload}>Retry</button></p>`}
-    ${data && !rows.length && html`<${Empty} icon="link" title="No share links">
+    ${data && !data.length && html`<${Empty} icon="link" title="No share links">
       Open a grain’s share menu to create a link.
     <//>`}
-    ${rows.map(t => {
-      const cap = caches.capsById.get(t.capability_id);
-      const url = location.origin + "/shared/" + t.token;
-      const uses = t.max_uses != null ? `${t.uses} / ${t.max_uses}` : t.uses;
-      return html`<article class="share-link" key=${t.token}>
-        <div>
-          <strong>${nameFor(t.instance_id)}</strong>
-          <${Pill} kind=${t.status === "ok" ? "alive" : "revoked"}>${t.status === "ok" ? "Active" : t.status}<//>
-          <div class="status">${rightsLabel(t.rights_json)} · Uses ${uses}</div>
-          ${cap && html`<${Chain} cap=${cap} />`}
-        </div>
-        <div class="row-actions">
-          ${t.status === "ok" && html`<${CopyLink} url=${url} />`}
-          ${t.status === "ok" && html`<${AsyncButton} class="danger" onClick=${async () => {
-            if (!confirm("Revoke this link? Everyone who redeemed it will lose access through the link.")) return;
-            const r = await del("/api/share-links/" + t.token);
-            if (!r.ok) alert(r.data.error || "Couldn’t revoke the link.");
-            reload();
-          }}>Revoke<//>`}
-        </div>
-      </article>`;
-    })}
+    ${data?.map(t => html`<${LinkCard} key=${t.token} link=${t} onChange=${reload} showGrain />`)}
   </section>`;
 }
 
@@ -1092,10 +1129,17 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
   // Selected roles (name -> bool). The options are the grain's own declared
   // roles (manifest `permissions:`), so each app owns its vocabulary.
   const [sel, setSel] = useState(() => roles.length ? { [roles[0]]: true } : {});
+  const [linkSel, setLinkSel] = useState(() => {
+    const role = roles.find(r => r === "view" || r === "read") || roles[0];
+    return role ? { [role]: true } : {};
+  });
+  const selected = tab === "link" ? linkSel : sel;
+  const setSelected = tab === "link" ? setLinkSel : setSel;
+  const permissions = roles.filter(r => selected[r]);
   const [anon, setAnon] = useState(false);
   const [signup, setSignup] = useState(false);
-  const [maxUses, setMaxUses] = useState(0);
-  const [ttl, setTtl] = useState(0);
+  const [maxUses, setMaxUses] = useState("");
+  const [ttl, setTtl] = useState("");
   const [linkUrl, setLinkUrl] = useState("");
   const linkField = useRef(null);
   const [shareMsg, setShareMsg] = useState("");
@@ -1109,14 +1153,18 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
   const [offerSource, setOfferSource] = useState("");
   const [offerMsg, setOfferMsg] = useState("");
 
+  const panelRequest = useRef(0);
   async function refreshPanel() {
+    const request = ++panelRequest.current;
     const [caps, instances, links, agents] = await Promise.all([
       loadCaps().catch(() => []),
       loadInstances().catch(() => []),
-      getJson("/api/share-links").catch(() => []),
+      getJson("/api/share-links").catch(() => null),
       loadAgents().catch(() => []),
     ]);
-    setPanel({ caps, instances, links, agents: agents.filter((a) => !a.suspended) });
+    if (panelRequest.current === request) {
+      setPanel({ caps, instances, links: links || [], linkError: !links, agents: agents.filter(a => !a.suspended) });
+    }
   }
 
   useEffect(() => { refreshPanel(); }, []);
@@ -1139,14 +1187,19 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
     setShareError("");
     setSaving(true);
     setShareMsg("");
-    const permissions = roles.filter((r) => sel[r]);
     const link = tab === "link";
     try {
-      const body = { permissions, tag: tag || undefined };
+      const expiresInMs = ttl ? Math.round(Number(ttl) * 3600000) : undefined;
+      if (link && ttl && (!Number.isSafeInteger(expiresInMs) || expiresInMs < 1)) {
+        return setShareError("Enter a valid number of hours.");
+      }
+      if (link && maxUses && (!Number.isSafeInteger(Number(maxUses)) || Number(maxUses) < 1)) {
+        return setShareError("Enter a positive whole number of uses.");
+      }
+      const body = { permissions, tag: tag.trim() || undefined };
       const r = link
         ? await post(`/api/instances/${instanceId}/share-link`, {
-            ...body, maxUses: maxUses > 0 ? Number(maxUses) : undefined,
-            expiresInMs: ttl > 0 ? Number(ttl) * 3600 * 1000 : undefined,
+            ...body, maxUses: maxUses ? Number(maxUses) : undefined, expiresInMs,
             allowAnonymous: anon, allowSignup: signup,
           })
         : await post(`/api/instances/${instanceId}/share`, { ...body, handle: recipient });
@@ -1169,7 +1222,7 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
 
   // --- derivations over the loaded cap graph ---------------------------
   const isGrain = (id) => caches.instanceNames.has(id);
-  const linkCapIds = new Set(panel.links.map((l) => l.capability_id));
+  const linksByCap = new Map(panel.links.map(l => [l.capability_id, l]));
   // Principals with access: caps on this instance whose subject is a
   // user/agent. Link token caps render under their link instead.
   const accessCaps = panel.caps.filter(
@@ -1177,7 +1230,7 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
       c.object_id === instanceId &&
       !isGrain(c.subject_id) &&
       c.logical !== "user-root" &&
-      !linkCapIds.has(c.id),
+      !linksByCap.has(c.id),
   );
   const myLinks = panel.links.filter((l) => l.instance_id === instanceId);
   // Grain connections: caps this grain holds (bindings, received
@@ -1208,7 +1261,7 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
     }
   }
 
-  const aliveCount = (arr) => arr.filter((c) => !c.revoked_at).length;
+  const aliveCount = (arr) => arr.filter((c) => !c.revoked_at && !c.severed).length;
   const liveLinks = myLinks.filter((l) => l.status === "ok").length;
   const statusPill = (revoked) =>
     revoked ? html`<${Pill} kind="revoked" />` : html`<${Pill} kind="alive" />`;
@@ -1233,12 +1286,15 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
 
     ${tab === "link" && linkUrl ? html`<div class="link-ready">
       <strong role="status"><${Icon} name="check" /> Share link created</strong>
-      <p class="status">You can copy or revoke the link later in Access.</p>
+      <p class="status">${audience(anon, signup)} · ${permissions.join(", ") || "Grain access"}<br/>
+        ${maxUses ? `${maxUses} ${Number(maxUses) === 1 ? "use" : "uses"}` : "Unlimited uses"}
+        · ${ttl ? `Expires in ${ttl} ${Number(ttl) === 1 ? "hour" : "hours"}` : "No expiry"}</p>
       <div class="link-copy">
         <input ref=${linkField} aria-label="Share link" readonly value=${linkUrl} onClick=${e => e.currentTarget.select()} />
         <${CopyLink} url=${linkUrl} field=${linkField} />
       </div>
       <div class="row">
+        <button onClick=${() => { setLinkUrl(""); setTab("access"); }}>Manage access</button>
         <button onClick=${() => setLinkUrl("")}>Create another</button>
         <button class="primary" onClick=${onClose}>Done</button>
       </div>
@@ -1259,27 +1315,34 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
                 onClick=${() => { setHandle(a.handle); setShareMsg(""); }}>@${a.handle}</button>`)}
             </div>`}
           ` : html`
-            <p class="status">Anyone with the link can use the permissions you select. By default, they’ll need an account.</p>
-            <div class="perm-row">
-              <label><input type="checkbox" checked=${anon} onChange=${e => setAnon(e.target.checked)} />
-                Allow access without signing in</label>
-            </div>
-            <div class="perm-row">
-              <label><input type="checkbox" checked=${signup} onChange=${e => setSignup(e.target.checked)} />
-                Let visitors create an account</label>
-            </div>
+            <fieldset class="link-audience">
+              <legend>Who can open this link?</legend>
+              <div class="audience-options">
+                <label><input type="radio" name="audience" checked=${!anon} onChange=${() => setAnon(false)} />
+                  <span><strong>Require an account</strong><small>Everyone signs in first.</small></span>
+                </label>
+                <label><input type="radio" name="audience" checked=${anon} onChange=${() => setAnon(true)} />
+                  <span><strong>Allow guests</strong><small>Anyone with the link can join.</small></span>
+                </label>
+              </div>
+              <div class="perm-row">
+                <label><input type="checkbox" checked=${signup} onChange=${e => setSignup(e.target.checked)} />
+                  Let visitors create a Darude account</label>
+              </div>
+            </fieldset>
             <div class="link-limits">
-              <label>Maximum uses<input type="number" min="0" value=${maxUses}
-                onInput=${e => setMaxUses(e.target.value)} /><small>0 for unlimited uses</small></label>
-              <label>Expires after (hours)<input type="number" min="0" step="any" value=${ttl}
-                onInput=${e => setTtl(e.target.value)} /><small>0 for no expiry</small></label>
+              <label>Maximum uses<input type="number" min="1" step="1" placeholder="Unlimited" value=${maxUses}
+                onInput=${e => setMaxUses(e.target.value)} /></label>
+              <label>Expires after (hours)<input type="number" min="0" step="any" placeholder="Never" value=${ttl}
+                onInput=${e => setTtl(e.target.value)} /></label>
             </div>
+            <small>${linkHelp}</small>
           `}
           <label>Permissions</label>
           <div class="perm-row">
             ${roles.length ? roles.map(r => html`<label key=${r}>
-              <input type="checkbox" checked=${!!sel[r]}
-                onChange=${e => setSel({ ...sel, [r]: e.target.checked })} /> ${r}</label>`)
+              <input type="checkbox" checked=${!!selected[r]}
+                onChange=${e => setSelected({ ...selected, [r]: e.target.checked })} /> ${r}</label>`)
               : html`<span class="status">This grain has no individual permissions to adjust.</span>`}
           </div>
           <label for="share-tag">Activity label (optional)</label>
@@ -1296,65 +1359,38 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
 
     ${tab === "access"
       ? html`<div>
-          <label>people & agents</label>
-          ${accessCaps.length === 0
-            ? html`<p class="status">no direct shares yet.</p>`
-            : html`<table class="inner">
-                <thead><tr><th>who</th><th>via</th><th>rights</th><th>tag</th><th>status</th><th></th></tr></thead>
-                <tbody>
-                  ${accessCaps.map((c) => {
-                    const isOwner = c.logical === "owner";
-                    const parent = c.parent_id ? caches.capsById.get(c.parent_id) : null;
-                    return html`<tr key=${c.id}>
-                      <td>${nameFor(c.subject_id)}${caches.agents.has(c.subject_id) ? html` <${Pill} kind="agent" />` : ""}</td>
-                      <td>${isOwner
-                        ? html`<${Pill} kind="owner" />`
-                        : html`<span class="status">shared by ${parent ? nameFor(parent.subject_id) : "?"}</span>`}</td>
-                      <td class="mono">${c.rights_json}</td>
-                      <td>${c.display_tag ? html`<span class="tag">${c.display_tag}</span>` : html`<span class="status">—</span>`}</td>
-                      <td>${statusPill(c.revoked_at)}</td>
-                      <td>${c.revoked_at || c.severed ? null
-                        : caches.agents.get(c.subject_id)?.grain_grants?.includes(c.id) ? agentLink(c.subject_id)
-                        : me.is_admin && html`<button
-                            class="danger"
-                            onClick=${() =>
-                              sever(
-                                c.id,
-                                isOwner
-                                  ? `Sever ${nameFor(c.subject_id)}'s OWNERSHIP of ${instanceName}? Everything they delegated beneath it dies transitively.`
-                                  : `Revoke ${nameFor(c.subject_id)}'s access to ${instanceName}? Anything they passed on beneath it dies too.`,
-                              )}
-                          >sever</button>`}</td>
-                    </tr>`;
-                  })}
-                </tbody>
-              </table>`}
-          <label>share links</label>
-          ${myLinks.length === 0
-            ? html`<p class="status">No links for this grain. Use Create link to add one.</p>`
-            : html`<table class="inner">
-                <thead><tr><th>link</th><th>rights</th><th>uses</th><th>status</th><th></th></tr></thead>
-                <tbody>
-                  ${myLinks.map((l) => html`<tr key=${l.token}>
-                    <td><code class="mono" style="font-size:11px">/shared/${l.token.slice(0, 10)}…</code>
-                      ${l.status === "ok" && html`<${CopyLink} url=${location.origin + "/shared/" + l.token} />`}</td>
-                    <td class="mono">${l.rights_json}</td>
-                    <td class="mono">${l.max_uses != null ? `${l.uses} / ${l.max_uses}` : l.uses}</td>
-                    <td><${Pill} kind=${l.status === "ok" ? "alive" : "revoked"}>${l.status}<//></td>
-                    <td>${l.status === "ok"
-                      ? html`<button
-                          class="danger"
-                          onClick=${async () => {
-                            if (!confirm("Revoke this link? Every redemption beneath it dies transitively.")) return;
-                            const r = await del("/api/share-links/" + l.token);
-                            if (!r.ok) alert(r.data.error || "error");
-                            changed();
-                          }}
-                        >revoke</button>`
-                      : null}</td>
-                  </tr>`)}
-                </tbody>
-              </table>`}
+          <h2>Share links</h2>
+          ${panel.linkError ? html`<p role="alert">Couldn’t load links. <button onClick=${refreshPanel}>Retry</button></p>`
+            : myLinks.length === 0
+              ? html`<p class="status">No links for this grain. Use Create link to add one.</p>`
+              : html`<small>${linkHelp}</small>
+                ${myLinks.map(l => html`<${LinkCard} key=${l.token} link=${l} onChange=${changed} />`)}`}
+          <h2>People & agents</h2>
+          ${accessCaps.length === 0 && html`<p class="status">No individual grants to show.</p>`}
+          ${accessCaps.map(c => {
+            const owner = c.logical === "owner";
+            const parent = caches.capsById.get(c.parent_id);
+            const source = linksByCap.get(c.parent_id);
+            const revoked = c.revoked_at || c.severed;
+            const holder = c.subject_is_anonymous ? "Guest " + nameFor(c.subject_id) : nameFor(c.subject_id);
+            const via = source ? "Via link" + (source.display_tag ? " · " + source.display_tag : "")
+              : parent ? "Shared by " + nameFor(parent.subject_id) : "Shared";
+            return html`<article class="recipient" key=${c.id}>
+              <div>
+                <strong>${holder}</strong>
+                ${caches.agents.has(c.subject_id) && html`<${Pill} kind="agent" />`}
+                <${Pill} kind=${revoked ? "revoked" : "alive"}>${revoked ? "Revoked" : owner ? "Owner" : "Active"}<//>
+                ${!owner && html`<div class="status">${via} · ${rightsLabel(c.rights_json)}
+                  ${c.display_tag && " · " + c.display_tag}</div>`}
+              </div>
+              ${!revoked && (caches.agents.get(c.subject_id)?.grain_grants?.includes(c.id) ? agentLink(c.subject_id)
+                : me.is_admin && html`<button class="danger" onClick=${() => sever(c.id,
+                    owner ? `Remove ${holder}’s ownership of ${instanceName}? All access they granted will end.`
+                      : `Revoke ${holder}’s access to ${instanceName}? All access they granted will end.`
+                  )}>${owner ? "Remove ownership" : "Revoke access"}</button>`)}
+            </article>`;
+          })}
+
         </div>`
       : null}
 
@@ -1374,7 +1410,7 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
                         ? html`<span class="tag">${c.display_tag}</span>`
                         : html`<span class="status">—</span>`}</td>
                     <td class="mono">${c.rights_json}</td>
-                    <td>${statusPill(c.revoked_at)}</td>
+                    <td>${statusPill(c.revoked_at || c.severed)}</td>
                     <td>${c.revoked_at || c.severed ? null
                       : c.logical === "acts-as" ? caches.agents.has(c.object_id) && agentLink(c.object_id)
                       : me.is_admin && html`<button
@@ -1398,7 +1434,7 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
                         ? html`<span class="tag">${c.display_tag}</span>`
                         : html`<span class="status">—</span>`}</td>
                     <td class="mono">${c.rights_json}</td>
-                    <td>${statusPill(c.revoked_at)}</td>
+                    <td>${statusPill(c.revoked_at || c.severed)}</td>
                     <td>${c.revoked_at || c.severed || !me.is_admin
                       ? null
                       : html`<button
