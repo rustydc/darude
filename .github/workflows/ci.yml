@@ -400,6 +400,9 @@ jobs:
     runs-on: ubuntu-latest
     needs: [e2e, images, grain-images]
     if: ${{ !cancelled() && needs.e2e.result == 'success' }}
+    env:
+      # Test the build the e2e job made and tested, downloaded below.
+      DARUDE_E2E_PREBUILT: "1"
     steps:
       - uses: actions/checkout@v4
 
