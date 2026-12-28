@@ -1685,6 +1685,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-relay"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "darude-runtime",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "darude-remote-host"
 version = "0.0.0"
 dependencies = [

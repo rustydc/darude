@@ -1,0 +1,61 @@
+PRAGMA foreign_keys=ON;
+BEGIN;
+CREATE TABLE IF NOT EXISTS people(
+    id INTEGER PRIMARY KEY,
+    identity TEXT UNIQUE NOT NULL,
+    name TEXT NOT NULL,
+    avatar INTEGER NOT NULL
+);
+CREATE TABLE IF NOT EXISTS rooms(
+    id INTEGER PRIMARY KEY,
+    name TEXT COLLATE NOCASE UNIQUE,
+    topic TEXT NOT NULL DEFAULT '',
+    a INTEGER REFERENCES people,
+    b INTEGER REFERENCES people,
+    UNIQUE(a,b),
+    CHECK ((name IS NOT NULL AND a IS NULL AND b IS NULL)
+        OR (name IS NULL AND a IS NOT NULL AND b IS NOT NULL AND a < b))
+);
+CREATE TABLE IF NOT EXISTS messages(
+    id INTEGER PRIMARY KEY,
+    room INTEGER NOT NULL REFERENCES rooms,
+    author INTEGER NOT NULL REFERENCES people,
+    parent INTEGER REFERENCES messages,
+    body TEXT NOT NULL,
+    created INTEGER NOT NULL,
+    edited INTEGER,
+    deleted INTEGER NOT NULL DEFAULT 0,
+    pinned INTEGER NOT NULL DEFAULT 0,
+    nonce TEXT NOT NULL,
+    UNIQUE(author,nonce)
+);
+CREATE INDEX IF NOT EXISTS history ON messages(room,parent,id);
+CREATE INDEX IF NOT EXISTS replies ON messages(parent,id);
+CREATE TABLE IF NOT EXISTS files(
+    message INTEGER PRIMARY KEY REFERENCES messages,
+    name TEXT NOT NULL,
+    mime TEXT NOT NULL,
+    data BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS reactions(
+    message INTEGER REFERENCES messages,
+    person INTEGER REFERENCES people,
+    emoji TEXT NOT NULL,
+    PRIMARY KEY(message,person,emoji)
+);
+CREATE TABLE IF NOT EXISTS saved(
+    person INTEGER REFERENCES people,
+    message INTEGER REFERENCES messages,
+    PRIMARY KEY(person,message)
+);
+CREATE TABLE IF NOT EXISTS cursors(
+    person INTEGER REFERENCES people,
+    room INTEGER REFERENCES rooms,
+    through INTEGER NOT NULL,
+    PRIMARY KEY(person,room)
+);
+INSERT OR IGNORE INTO rooms(id,name,topic) VALUES
+    (1,'general','Team updates and announcements'),
+    (2,'ideas','New ideas, big or small'),
+    (3,'random','A little bit of everything');
+COMMIT;

@@ -1,0 +1,13 @@
+id: relay
+name: Relay Chat
+version: 0.1.0
+icon: icon.svg
+rights: [edit, view]
+runtime:
+  type: image
+  image: "darude.local/relay"
+  archive: "img.tar"
+  command: ["/relay"]
+routes:
+  - path: /
+    type: http

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover,interactive-widget=resizes-content">
+  <meta name="theme-color" content="#272438">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <title>Relay Chat</title>
+  <link rel="manifest" href="./manifest.webmanifest" crossorigin="use-credentials">
+  <link rel="icon" href="./icon.svg">
+  <link rel="apple-touch-icon" href="./icon-192.png">
+  <link rel="stylesheet" href="./relay.css">
+  <script defer src="./art.js"></script>
+  <script defer src="./relay.js"></script>
+</head>
+<body>
+  <nav aria-label="Workspace">
+    <div class="brand"><img src="./icon.svg" width="33" height="33" alt="">Relay
+      <button data-act="new" title="New message" aria-label="New message"></button>
+    </div>
+    <button class="search" data-act="search"></button>
+    <div class="links"></div>
+    <div id="rooms"></div>
+    <div id="account"></div>
+  </nav>
+  <button id="scrim" aria-label="Close sidebar" data-act="menu"></button>
+  <main>
+    <header id="bar"></header>
+    <div id="feed" class="scroll" role="log" aria-label="Messages"></div>
+    <div class="jump"><button id="latest" hidden data-act="latest"></button></div>
+    <div id="composer"></div>
+  </main>
+  <aside hidden>
+    <header></header>
+    <div class="scroll" id="detail"></div>
+    <div id="reply"></div>
+  </aside>
+  <dialog id="modal"></dialog>
+  <div id="popup" hidden></div>
+  <div id="toast" role="status"></div>
+</body>
+</html>
