@@ -22,6 +22,7 @@ import {
 import { useInterval, useLoader, Avatar, AppIcon, Icon, LogPanel, NameDialog, Feedback } from "@app/ui.js";
 import { AppCtx, useApp } from "@app/ctx.js";
 import { ProfileDialog } from "@app/agents.js";
+import { Notifications } from "@app/notifications.js";
 import { ShareDialog } from "@app/dashboard.js";
 import { Nav, Page, Switcher, parsePath, routeToPath, pageFor } from "@app/nav.js";
 import { GrainDetails, visibleGrains } from "@app/workspace.js";
@@ -86,6 +87,7 @@ function App() {
   const [volumes, setVolumes] = useState([]); // /api/volumes: named file trees, owned or shared
   const [volumeManage, setVolumeManage] = useState(null); // volume id whose manage dialog is open
   const [switching, setSwitching] = useState(false);
+  const [notificationGrain, openNotifications] = useState(null);
   const [detailsId, setDetailsId] = useState(null);
   const [profileId, editProfile] = useState(null);
   const [agentId, selectAgent] = useState(null);
@@ -494,7 +496,7 @@ function App() {
     refresh: refreshLists, grains, apps, shelf, namedShelves, launching,
     visible: visibleGrains(grains, shelf), requests, submissions, domains, pending, inboxError,
     inspect: setDetailsId, promptRename, addToShelf, grainActionFor, deleteGrainFor,
-    editName, notify, homeView, editProfile, agentId, selectAgent,
+    editName, notify, openNotifications, homeView, editProfile, agentId, selectAgent,
     manageAgent: id => { selectAgent(id); goTab("agents"); },
     switchTo: () => setSwitching(true),
   };
@@ -558,6 +560,7 @@ function App() {
       </main>
     </div>
     ${switching && html`<${Switcher} close=${() => setSwitching(false)} />`}
+    ${notificationGrain !== null && html`<${Notifications} current=${notificationGrain} close=${() => openNotifications(null)} />`}
     ${details && html`<${GrainDetails} key=${details.id} grain=${details} close=${() => setDetailsId(null)} />`}
     ${profile && html`<${ProfileDialog} key=${profile.id} grain=${profile} close=${() => editProfile(null)} />`}
     ${editor && html`<${NameDialog} ...${editor} close=${() => editName(null)}
@@ -1668,7 +1671,7 @@ function GrainRow({ inst, depth, appName, me, active, onOpen, onRename, onCtx, s
 // --- top bar ----------------------------------------------------------
 
 function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, onAddToShelf, onRestart, onStop, onDelete, setPaused }) {
-  const { pending, inboxError, goTab, inspect, switchTo } = useApp();
+  const { pending, inboxError, goTab, inspect, switchTo, openNotifications } = useApp();
   const canManage = grain && (grain.owner_id === me.id || me.is_admin);
   // A grain with no HTTP route (a package's router/providers/tools) now
   // opens too, showing its log. It has no tab to pop out to and nothing
@@ -1779,35 +1782,6 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
 
   const who = `${me.display_name} (@${me.handle})${me.is_admin ? " · admin" : ""}`;
 
-  // Web Push state for the account menu: null = unknown/unsupported
-  // (controls hidden), else whether this browser holds a subscription.
-  const [pushOn, setPushOn] = useState(null);
-  const [pushBusy, setPushBusy] = useState(false);
-  useEffect(() => {
-    pushSubscription().then((s) => setPushOn(s === undefined ? null : !!s)).catch(() => {});
-  }, []);
-  async function togglePush() {
-    setPushBusy(true);
-    try {
-      if (pushOn) {
-        await disablePush();
-        setPushOn(false);
-      } else {
-        await enablePush();
-        setPushOn(true);
-      }
-    } catch (e) {
-      alert("notifications: " + (e && e.message ? e.message : e));
-    } finally {
-      setPushBusy(false);
-    }
-  }
-  async function testPush() {
-    setAcctOpen(false);
-    const res = await post("/api/push/test", {});
-    if (!res.ok) alert("test notification failed");
-  }
-
   return html`<header id="topbar">
     <button id="nav-btn" class="icon-btn" aria-controls="sidebar" aria-label="Toggle navigation" onClick=${onNav}><${Icon} name="menu" /></button>
     ${!grain ? html`<button class="jump" onClick=${switchTo}>
@@ -1891,12 +1865,10 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
               ${me.avatar_updated_at
                 ? html`<button onClick=${onRemoveAvatar}>Remove avatar</button>`
                 : null}
-              ${pushOn !== null
-                ? html`<button disabled=${pushBusy} onClick=${togglePush}>
-                    ${pushOn ? "Disable notifications" : "Enable notifications…"}
-                  </button>`
-                : null}
-              ${pushOn ? html`<button onClick=${testPush}>Test notification</button>` : null}
+              <button onClick=${() => {
+                setAcctOpen(false);
+                openNotifications(grain?.can_notify ? grain.id : "");
+              }}>Notifications</button>
               <button onClick=${logout}>Sign out</button>
             </div>`
           : null}
@@ -2017,44 +1989,6 @@ function closeLocalNotifications(pred) {
     .then((reg) => reg.getNotifications())
     .then((ns) => ns.filter(pred).forEach((n) => n.close()))
     .catch(() => {});
-}
-
-// The VAPID key arrives base64url; subscribe() wants raw bytes.
-function b64urlToBytes(b64) {
-  const pad = "=".repeat((4 - (b64.length % 4)) % 4);
-  const raw = atob((b64 + pad).replace(/-/g, "+").replace(/_/g, "/"));
-  return Uint8Array.from(raw, (c) => c.charCodeAt(0));
-}
-
-// undefined = this browser can't do push; null = supported, not
-// subscribed; else the live PushSubscription.
-async function pushSubscription() {
-  if (!("serviceWorker" in navigator) || !("PushManager" in window)) return undefined;
-  const reg = await navigator.serviceWorker.ready;
-  return reg.pushManager.getSubscription();
-}
-
-async function enablePush() {
-  const perm = await Notification.requestPermission();
-  if (perm !== "granted") throw new Error("permission was not granted");
-  const reg = await navigator.serviceWorker.ready;
-  const { key } = await getJson("/api/push/vapid-key");
-  const sub = await reg.pushManager.subscribe({
-    userVisibleOnly: true,
-    applicationServerKey: b64urlToBytes(key),
-  });
-  const res = await post("/api/push/subscribe", sub.toJSON());
-  if (!res.ok) {
-    await sub.unsubscribe();
-    throw new Error("the server rejected the subscription");
-  }
-}
-
-async function disablePush() {
-  const sub = await pushSubscription();
-  if (!sub) return;
-  await post("/api/push/unsubscribe", { endpoint: sub.endpoint });
-  await sub.unsubscribe();
 }
 
 installSessionGuard();

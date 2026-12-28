@@ -18,6 +18,7 @@ pub mod events;
 pub mod grain;
 pub mod grain_log;
 pub mod install;
+pub mod notifications;
 pub mod oci_archive;
 pub mod powerbox;
 pub mod push;

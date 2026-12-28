@@ -190,6 +190,108 @@ mod shared {
     }
 
     #[tokio::test]
+    async fn notification_preferences_are_private_and_bound_to_guest_sessions() {
+        let (state, session, owner) = seed_state();
+        let app = build_router(state.clone());
+        let admin = format!("{SESSION_COOKIE_NAME}={session}");
+        let path = format!("/api/push/grains/{INSTANCE_ID}");
+        let enable = json!({"enabled":true, "userId":owner});
+        let preferences = "/api/push/preferences";
+        let list = |cookie: String| {
+            let app = app.clone();
+            async move {
+                let r = send(&app, "POST", preferences, &cookie, json!({})).await;
+                assert_eq!(r.status(), StatusCode::OK);
+                let v: Value = serde_json::from_str(&text(r).await).unwrap();
+                v["grains"].clone()
+            }
+        };
+        assert_eq!(
+            send(&app, "POST", preferences, "", json!({})).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            send(&app, "PUT", &path, "", enable.clone()).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        // Without a notification capability even the owner can't enable alerts.
+        assert_eq!(
+            send(&app, "PUT", &path, &admin, enable.clone()).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let cap = state
+            .broker
+            .grant_capability(&darude_broker::GrantParams {
+                subject_id: INSTANCE_ID.into(),
+                object_id: INSTANCE_ID.into(),
+                logical: Some("alerts".into()),
+                rights: vec!["notify".into()],
+                parent_id: None,
+                display_tag: Some("platform:notify".into()),
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+        let token = invite(&state, &owner, true, false);
+        let response = send(&app, "POST", &format!("/shared/{token}"), "", Value::Null).await;
+        let cookie = response.headers()["set-cookie"]
+            .to_str()
+            .unwrap()
+            .split(';')
+            .next()
+            .unwrap()
+            .to_owned();
+        assert_eq!(list(cookie.clone()).await[0]["enabled"], false);
+        for _ in 0..2 {
+            assert_eq!(
+                send(&app, "PUT", &path, &cookie, enable.clone()).await.status(),
+                StatusCode::OK
+            );
+        }
+        assert_eq!(
+            list(cookie.clone()).await,
+            json!([{"id":INSTANCE_ID, "name":"wave", "enabled":true}])
+        );
+        assert_eq!(list(admin.clone()).await[0]["enabled"], false);
+        assert_eq!(
+            send(&app, "PUT", &path, &cookie, json!({"enabled":false})).await.status(),
+            StatusCode::OK
+        );
+        assert_eq!(list(cookie.clone()).await[0]["enabled"], false);
+        assert_eq!(
+            send(&app, "PUT", &path, &cookie, enable.clone()).await.status(),
+            StatusCode::OK
+        );
+
+        // A successful sign-in replacing the guest cookie ends the guest session.
+        let login = send(
+            &app,
+            "POST",
+            "/login",
+            &cookie,
+            json!({"handle":"alice","password":"hunter2hunter2"}),
+        )
+        .await;
+        assert_eq!(login.status(), StatusCode::OK);
+        assert_eq!(
+            send(&app, "POST", preferences, &cookie, json!({})).await.status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            state
+                .db
+                .with(|c| c.query_row("SELECT COUNT(*) FROM grain_notifications", [], |r| r
+                    .get::<_, i64>(0)))
+                .unwrap(),
+            0
+        );
+        assert_eq!(send(&app, "PUT", &path, &admin, enable).await.status(), StatusCode::OK);
+        state.broker.sever(&cap, "mute").unwrap();
+        assert_eq!(list(admin).await, json!([]));
+    }
+
+    #[tokio::test]
     async fn guest_must_accept_and_can_return_but_cannot_bypass_sign_in() {
         let (state, session, owner) = seed_state();
         let app = build_router(state.clone());

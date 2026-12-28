@@ -200,8 +200,8 @@ start @1 (task, model, conversationId, blobs, done :Trigger)
   child's transcript is the full record). The fire routes through the
   platform's saved-cap delivery: restore dials the *parent's*
   `restorable.v1`, rebuilds its SelfTrigger, and re-enters the chat.
-  Because a trigger-fired turn is unattended by definition, the
-  owner's phone hears about it via the existing notify path.
+  Triggered turns notify the user who set the reminder if they opted
+  into alerts for this chat and still have access.
 - Both grains can hibernate mid-run and the completion still lands:
   `save()` flips the platform-side wrapper to durable routing (the
   captured-save flip, docs/durable-held-caps.md), and three platform

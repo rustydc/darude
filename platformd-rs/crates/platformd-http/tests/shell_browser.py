@@ -26,7 +26,7 @@ def check(browser):
         dict(id="chat", name="Assistant", provides=["subagent.v1"], owner_id="me",
              accepts_tools=True, embodied=True, primary_interface="subagent.v1",
              app_id="chat", permissions=["owner", "read", "write"]),
-        dict(id="book", name="Recipes", provides=["recipes.v1"], owner_id="sam",
+        dict(id="book", name="Recipes", provides=["recipes.v1"], owner_id="sam", can_notify=True,
              provides_rights={"recipes.v1": ["read", "write"]}),
     ]
     for grain in grains:
@@ -78,6 +78,10 @@ def check(browser):
             grains=2, access=["Internet access to example.com"])]),
     }
     actions = []
+    alerts = dict(available=True, registered=False, grains=[
+        dict(id="chat", name="Assistant", enabled=False),
+        dict(id="book", name="Recipes", enabled=False),
+    ])
 
     def serve(route):
         request = route.request
@@ -97,7 +101,17 @@ def check(browser):
                 return route.fulfill(json=api[key])
         else:
             actions.append((request.method, key, request.post_data_json))
-            if key == "shelf/reorder":
+            if key == "push/preferences":
+                return route.fulfill(json=alerts)
+            elif key == "push/grains/book":
+                alerts["grains"][1]["enabled"] = request.post_data_json["enabled"]
+            elif key == "push/subscribe":
+                alerts["registered"] = True
+            elif key == "push/unsubscribe":
+                alerts["registered"] = False
+            elif key == "push/test":
+                return route.fulfill(json=dict(delivered=1))
+            elif key == "shelf/reorder":
                 ids = request.post_data_json["entryIds"]
                 shelf.sort(key=lambda entry: ids.index(entry["entryId"]))
             elif key == "shelf/g:book":
@@ -182,6 +196,42 @@ def check(browser):
     expect(page.get_by_role("dialog")).to_be_visible()
     expect(button("Delete grain")).to_have_count(0)
     expect(button("Rename")).to_have_count(0)
+    # Device registration belongs to the current login. It is independent
+    # of grain consent, which is also available to a non-owner.
+    page.evaluate("""() => {
+      const sub = {endpoint: 'https://push.example/device', unsubscribe: async () => true,
+        toJSON: () => ({endpoint: sub.endpoint, keys: {}})};
+      const reg = {pushManager: {getSubscription: async () => sub}};
+      Object.defineProperty(navigator.serviceWorker, 'getRegistration', {value: async () => reg});
+      Object.defineProperty(window, 'Notification', {value: {
+        permission: 'granted', requestPermission: async () => 'granted'
+      }});
+    }""")
+    button("Notifications").click()
+    grain_alerts = page.get_by_role("switch", name="Family recipes")
+    expect(grain_alerts).to_have_attribute("aria-checked", "false")
+    button("Enable on this device").click()
+    expect(button("Test all devices")).to_be_visible()
+    expect(grain_alerts).to_have_attribute("aria-checked", "false")
+    button("Test all devices").click()
+    expect(page.get_by_text("Test sent to 1 device.")).to_be_visible()
+    grain_alerts.click()
+    expect(grain_alerts).to_have_attribute("aria-checked", "true")
+    expect(page.get_by_role("switch", name="Assistant")).to_have_attribute("aria-checked", "false")
+    button("Disable on this device").click()
+    expect(button("Enable on this device")).to_be_visible()
+    button("Close").click()
+    button("Account menu").click()
+    button("Notifications").click()
+    expect(grain_alerts).to_have_attribute("aria-checked", "true")
+    page.route("**/api/push/grains/book", lambda r: r.fulfill(status=403, json={"error": "Access ended"}), times=1)
+    grain_alerts.click()
+    expect(page.get_by_role("alert")).to_contain_text("Access ended")
+    expect(grain_alerts).to_have_attribute("aria-checked", "true")
+    grain_alerts.click()
+    expect(grain_alerts).to_have_attribute("aria-checked", "false")
+    button("Close").click()
+    button("Manage Family recipes").click()
     button("Edit personal label").click()
     page.get_by_label("Personal label", exact=True).fill("Cookbook")
     button("Save").click()

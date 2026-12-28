@@ -155,6 +155,11 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (52, "0052_principal_profiles.sql", include_str!("../migrations/0052_principal_profiles.sql")),
     (53, "0053_app_releases.sql", include_str!("../migrations/0053_app_releases.sql")),
     (54, "0054_app_submissions.sql", include_str!("../migrations/0054_app_submissions.sql")),
+    (
+        55,
+        "0055_grain_notifications.sql",
+        include_str!("../migrations/0055_grain_notifications.sql"),
+    ),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {
