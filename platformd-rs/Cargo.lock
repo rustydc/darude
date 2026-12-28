@@ -1886,7 +1886,7 @@ dependencies = [
 
 [[package]]
 name = "darude-whiteboard"
-version = "0.8.1"
+version = "0.8.2"
 dependencies = [
  "anyhow",
  "base64",

@@ -415,18 +415,24 @@ function fit(items = doc.items) {
   );
   autoFit = items === doc.items;
 }
+// Match the bitmap to the canvas’s laid-out size. Returns whether it changed.
 function resize() {
+  const width = canvas.clientWidth,
+    height = canvas.clientHeight;
+  if (!width || !height) return false;
+  const density = Math.min(devicePixelRatio || 1, 3, Math.sqrt(15000000 / (width * height)));
+  if (width === W && height === H && density === dpr) return false;
   const prev = world(viewport());
   if (gesture) {
     gesture = null;
     touches.clear();
   }
-  W = canvas.clientWidth;
-  H = canvas.clientHeight;
+  W = width;
+  H = height;
   if (starter && doc === saved && doc.rev === 0 && autoFit && !gesture && !editor && !historyBack.length) {
     doc = saved = initialView(starter);
   }
-  dpr = Math.min(devicePixelRatio || 1, 3, Math.sqrt(15000000 / (W * H)));
+  dpr = density;
   live.width = canvas.width = Math.round(W * dpr);
   live.height = canvas.height = Math.round(H * dpr);
   if (autoFit) fit();
@@ -435,6 +441,7 @@ function resize() {
   showActiveTab();
   closePop();
   redraw();
+  return true;
 }
 function redraw() {
   if (!frame) frame = requestAnimationFrame(render);
@@ -2191,6 +2198,9 @@ async function boot() {
     const id = previousTab();
     if (offline) edit = true;
     const view = offline ? openLocal(id) : await read(null, id);
+    // Avoid a first drawing in fallback lettering, but don't hold the board
+    // for fonts that are slow or missing.
+    await Promise.race([fontsReady, new Promise((done) => setTimeout(done, 1200))]);
     ready = true;
     enterTab(view, true);
     if (!offline) {
@@ -2207,14 +2217,33 @@ async function boot() {
   }
 }
 window.addEventListener("resize", resize);
-document.fonts.addEventListener("loadingdone", () => {
+// A page opened in a small preview can grow to full screen without a window
+// resize event, which would leave the old bitmap stretched over the new size.
+function repaint() {
+  cancelAnimationFrame(frame);
+  render();
+}
+new ResizeObserver(() => {
+  // Resizing clears the canvas, so draw again before this frame is shown.
+  if (resize()) repaint();
+}).observe(canvas);
+// Frames requested while the page was hidden may never have run.
+function resume() {
+  if (document.hidden) return;
+  resize();
+  repaint();
+}
+document.addEventListener("visibilitychange", resume);
+window.addEventListener("pageshow", resume);
+function relabel() {
   labelCache = new WeakMap();
   redraw();
-});
+}
+document.fonts.addEventListener("loadingdone", relabel);
 resize();
 const fontsReady = Promise.allSettled(
   ["600 30px Caveat", "700 34px Caveat", "520 24px Inter", '400 26px "Patrick Hand"'].map((f) =>
     document.fonts.load(f),
   ),
-).then(redraw);
+).then(relabel);
 boot();
