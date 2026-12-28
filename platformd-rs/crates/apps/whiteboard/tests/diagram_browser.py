@@ -11,6 +11,73 @@ import board_browser as t
 from board_browser import click, drag, saved, shot, until
 
 
+def smart_guides(p):
+    js = p.evaluate
+    key = p.keyboard.press
+    key("r")
+    drag(p, (200, 200), (400, 340))
+    key("r")
+    p.mouse.move(540, 490)
+    p.mouse.down()
+    p.mouse.move(303, 273)
+    assert js("gesture.guides.length===0"), "drawing a corner snapped to a center"
+    p.mouse.move(620, 550)
+    p.mouse.up()
+    key("v")
+    p.mouse.move(580, 520)
+    p.mouse.down()
+    for x, y in [(403, 343), (343, 303)]:
+        p.mouse.move(x, y)
+        assert js("gesture.guides.length===0"), "mixed edge and center guides"
+        assert js("screen(center(gesture.draft[1]))") == {"x": x, "y": y}
+    p.mouse.move(303, 273)
+    assert js("screen(center(gesture.draft[1]))") == {"x": 300, "y": 270}
+    p.mouse.move(443, 373)
+    assert js("screen(gesture.draft[1])") == {"x": 400, "y": 340}
+    p.mouse.move(448, 378)
+    p.mouse.up()
+    saved(p)
+    assert js("screen(doc.items[1])") == {"x": 400, "y": 340}
+
+    # Two nearby left edges compete. Jitter around the halfway point
+    # should keep the current guide until the pointer clearly switches.
+    key("r")
+    drag(p, (208, 435), (408, 575))
+    key("v")
+    p.mouse.move(440, 370)
+    p.mouse.down()
+
+    def move(left):
+        p.mouse.move(left + 40, 650)
+        return js("screen(gesture.draft[1]).x")
+
+    assert [move(x) for x in (201, 205, 203, 205, 207, 203, 205, 203, 201)] == [
+        200, 200, 200, 200, 208, 208, 208, 208, 200
+    ]
+    p.keyboard.down("Control")
+    assert move(205) == 205 and js("!gesture.guides.length")
+    p.keyboard.up("Control")
+    assert [move(x) for x in (206, 216, 218, 216)] == [208, 208, 218, 216]
+    p.mouse.up()
+    saved(p)
+
+    # A repeated gap at 120 competes with an edge at 128. The gap marker
+    # moves vertically with the drag, even while the horizontal snap holds.
+    for zoom in (0.5, 2):
+        assert p.evaluate("""scale => {
+            zoomTo(scale);
+            const box = (x, y) => ({x:x/z, y:y/z, w:40/z, h:40/z});
+            const g = {neighbors:[box(0,0), box(60,0), box(128,150)]};
+            return [121,125,127,123,121,112,110,112].map((x,y) => {
+                const d = snapOffset(g, box(x,y), sel);
+                return [x + d.x*z, g.guides.filter(l=>l.gap).length];
+            });
+        }""", zoom) == [
+            [120, 2], [120, 2], [128, 0], [128, 0], [120, 2], [120, 2], [110, 0], [112, 0]
+        ]
+    print("PASS center and edge guides, stable switching, equal gaps, zoom, release and bypass")
+
+
 def diagrams(browser, url):
     errors = []
 
@@ -37,6 +104,8 @@ def diagrams(browser, url):
         click(p, "Zoom to fit")
         assert js("doc.items.length===0 && z===1")
 
+    clear()
+    smart_guides(p)
     clear()
     other = page(True)
     key("r")

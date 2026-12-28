@@ -6,13 +6,16 @@ const gapSize = 32;
 // Measure in board space, but give snaps a fixed capture radius on the screen.
 function snapOffset(g, box, exclude, bypass, lockedAxis) {
   const out = { x: 0, y: 0 };
+  const previous = g.guides || [];
   g.guides = [];
   if (!snapping || bypass) return out;
   if (!g.neighbors)
     g.neighbors = doc.items.filter((s) => !exclude.has(s.id) && !connector(s)).map((s) => bounds([s]));
-  const tol = 6 / z;
+  const tol = 6 / z,
+    bias = 3 / z;
   for (const axis of ["x", "y"]) {
     if (lockedAxis === axis) continue;
+    const held = previous.find((line) => line.axis === axis);
     const horizontal = axis === "x",
       cross = horizontal ? "y" : "x",
       len = horizontal ? "w" : "h",
@@ -20,14 +23,27 @@ function snapOffset(g, box, exclude, bypass, lockedAxis) {
     const lo = box[axis],
       hi = lo + box[len],
       mid = (lo + hi) / 2;
+    // Shape corners represent edges. Free line endpoints can also aim at centers.
+    const allowCenter = box[len] > 0 || g.type === "endpoint" || connector(g);
     const top = box[cross],
       bottom = top + box[span];
-    let best = tol + 0.0001,
+    let best = Infinity,
       guides = [];
     const offer = (delta, lines) => {
-      if (Math.abs(delta) >= best) return;
-      best = Math.abs(delta);
+      // Match the snapped leading edge, since the raw delta changes as the pointer moves.
+      // A gap's mark follows the pointer on the other axis.
+      const target = lo + delta,
+        line = lines[0];
+      const same =
+        held &&
+        Math.abs(held.target - target) < 1e-6 &&
+        held.gap === line.gap &&
+        (line.gap || held.mark === line.mark);
+      const score = Math.abs(delta) - (same ? bias : 0);
+      if (score > tol || score > best || (score === best && !same)) return;
+      best = score;
       out[axis] = delta;
+      line.target = target;
       guides = lines;
     };
     // Nearest two non-overlapping neighbors on either side suffice for a repeated gap.
@@ -39,12 +55,15 @@ function snapOffset(g, box, exclude, bypass, lockedAxis) {
         start = b[cross],
         end = start + b[span];
       if (start > bottom + 600 / z || end < top - 600 / z) continue;
-      for (const mark of [low, (low + high) / 2, high]) {
-        for (const pos of [lo, mid, hi]) {
-          if (Math.abs(mark - pos) < best)
-            offer(mark - pos, [{ axis, mark, start: Math.min(top, start), end: Math.max(bottom, end) }]);
-        }
+      const align = (mark, pos) => {
+        if (Math.abs(mark - pos) <= tol + bias)
+          offer(mark - pos, [{ axis, mark, start: Math.min(top, start), end: Math.max(bottom, end) }]);
+      };
+      for (const edge of [low, high]) {
+        align(edge, lo);
+        if (box[len]) align(edge, hi);
       }
+      if (allowCenter) align((low + high) / 2, mid);
       if (!box[len] || start > bottom + tol || end < top - tol) continue;
       if (high <= lo + tol) left.push({ low, high });
       else if (low >= hi - tol) right.push({ low, high });
