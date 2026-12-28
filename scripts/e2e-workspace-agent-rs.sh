@@ -174,7 +174,7 @@ cap_invoke() { # <cap-ref> <method> <params-json>
 ws_run() { # <workspace-grain-id> <command> [timeout-s]
   local grain="$1" cmd="$2" t="${3:-90}"
   local params resp ref code
-  params=$(python3 -c "import json,sys;print(json.dumps({'req':{'argv':['bash','-lc','( '+sys.argv[1]+' ) >/proc/1/fd/1 2>&1'],'pty':False}}))" "$cmd")
+  params=$(python3 -c "import json,sys;print(json.dumps({'argv':['bash','-lc','( '+sys.argv[1]+' ) >/proc/1/fd/1 2>&1'],'pty':False}))" "$cmd")
   resp=$(console_invoke "$grain" workspace.v1 launch "$params")
   ref=$(echo "$resp" | python3 -c "import sys,json
 d=json.load(sys.stdin)
@@ -187,7 +187,7 @@ import json, sys
 try:
     d = json.load(sys.stdin)
     if not d.get('ok'): print('ERR'); sys.exit()
-    info = d['result']['info']
+    info = d['result']
     print('RUNNING' if info.get('running') else info.get('exitCode'))
 except Exception:
     print('ERR')
@@ -255,11 +255,9 @@ echo "PASS: git push from inside the sandbox — the cap is the only credential"
 GETF=$(console_invoke "$FORGE_ID" forgejo.v1 getFile '{"path":"AGENT.md","ref":""}')
 echo "$GETF" | grep -q '"ok":true' || { echo "FAIL: getFile: $GETF"; exit 1; }
 echo "$GETF" | python3 -c "
-import sys, json, base64
-d = json.load(sys.stdin)
-c = d['result']['file']['content']
-raw = base64.b64decode(c) if isinstance(c, str) else bytes(c)
-assert b'hello from the agent' in raw, raw
+import sys, json
+text = json.load(sys.stdin)['result']['text']
+assert 'hello from the agent' in text, text
 " || { echo "FAIL: AGENT.md content mismatch: $GETF"; exit 1; }
 echo "PASS: pushed content readable back through forgejo.v1"
 

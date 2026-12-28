@@ -107,7 +107,7 @@ rm -f /tmp/darude-wave-page.html
 echo "PASS: identity headers (alice) reach the JVM app through the proxy"
 
 # The capnp surface comes up on the same session as the web UI.
-loggrep '(session opened|platform channel opened).*wave\.v1' \
+loggrep '(session opened|platform channel opened|grain v2: announced).*wave\.v1' \
   || { echo "FAIL: wave-bridge never provided wave.v1"; tail -30 "$LOG"; exit 1; }
 echo "PASS: wave-bridge provides wave.v1 alongside the web UI"
 
