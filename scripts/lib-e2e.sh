@@ -26,7 +26,14 @@ fi
 # Build the release platformd. Always invoke cargo — its own freshness
 # check makes the no-op case sub-second, and gating on `[ -x "$BIN" ]`
 # meant an edited source tree silently tested last build's binary.
+# DARUDE_E2E_PREBUILT=1 is for a CI job handed another job's build: it has
+# no build toolchain, and must test the build it was given.
 e2e_build_bin() {
+  if [ "${DARUDE_E2E_PREBUILT:-0}" = "1" ]; then
+    [ -x platformd-rs/target/release/platformd ] || {
+      echo "FAIL: DARUDE_E2E_PREBUILT=1 but no built platformd"; exit 1; }
+    return 0
+  fi
   (cd platformd-rs && cargo build --release --bin platformd --bins) || {
     echo "FAIL: cargo build"; exit 1; }
 }
