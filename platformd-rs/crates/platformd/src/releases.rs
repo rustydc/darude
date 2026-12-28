@@ -120,6 +120,17 @@ pub fn read_candidate(app_dir: &Path) -> Result<Candidate> {
     Ok(Candidate { manifest, manifest_yaml, image_digest, digest })
 }
 
+/// Check that an uploaded package's image, if it brings one, is what its
+/// digest says. Reads the whole image, so call it off the async threads.
+pub fn verify_upload(app_dir: &Path) -> Result<()> {
+    let candidate = read_candidate(app_dir)?;
+    let archive = candidate.manifest.grain.runtime.image_archive().map(|rel| app_dir.join(rel));
+    match (archive.filter(|a| a.exists()), &candidate.image_digest) {
+        (Some(archive), Some(digest)) => crate::oci_archive::verify(&archive, digest),
+        _ => Ok(()),
+    }
+}
+
 /// A release's identity: the manifest bytes and the image's OCI manifest
 /// digest, which itself covers the image config and every layer. This is
 /// what a host-kernel approval keys on. A `template:` directory is not

@@ -196,6 +196,25 @@ echo "PASS: an update that adds internet access needs that accepted"
 sed -i 's/^id: .*/id: something-else/' "$WORK/uploaded/darude.app.yaml"
 upload "/api/apps/$PKG/releases" | grep -q 'something-else' || fail "foreign package accepted"
 echo "PASS: another app's package can't be published here"
+# Change the image but keep the digest it claims.
+python3 - "$WORK/uploaded/img.tar" <<'PY'
+import io, json, sys, tarfile
+files = {m.name: tarfile.open(sys.argv[1]).extractfile(m).read()
+         for m in tarfile.open(sys.argv[1]) if m.isfile()}
+digest = json.loads(files["index.json"])["manifests"][0]["digest"].removeprefix("sha256:")
+files["blobs/sha256/" + digest] += b" "
+with tarfile.open(sys.argv[1], "w", format=tarfile.USTAR_FORMAT) as out:
+    for name, data in files.items():
+        info = tarfile.TarInfo(name)
+        info.size = len(data)
+        out.addfile(info, io.BytesIO(data))
+PY
+BEFORE=$(ls "$DATA_DIR/packages")
+for path in "/api/apps/$PKG/releases" /api/apps/upload; do
+  upload "$path" | grep -q "don't match their digests" || fail "forged image accepted at $path"
+done
+[ "$(ls "$DATA_DIR/packages")" = "$BEFORE" ] || fail "a refused upload left files behind"
+echo "PASS: an image that doesn't match its digest is refused"
 
 # ---- Built-in app: updates itself ------------------------------------------
 post /api/apps '{"appDir":"apps/builtin"}' >/dev/null
