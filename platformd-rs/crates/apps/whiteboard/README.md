@@ -29,6 +29,12 @@ coordinates on every device.
 - Draw with a mouse, touch, or a stylus. Pointer Events supply pressure and
   coalesced samples when available. The stylus eraser or barrel button temporarily
   erases whole objects. **Pen only** reserves single-finger drags for panning.
+- With the pen, calligraphy brush or highlighter active, open **Style** and
+  drag **Smoothing**. Watch the sample change as you drag. At 0% the brush
+  follows the raw path. Higher values steady the line and pressure. Each
+  brush remembers its own setting on this device for future strokes.
+- A stylus controls width with pressure. With a mouse or finger, draw slowly
+  for a heavier line or flick for a thinner one. The highlighter stays even.
 - Pan and zoom with two fingers. On desktop, drag with Space held, use the hand
   tool, or drag with the middle button. Scroll to zoom under the cursor.
 - Select with V, drag a box, or Shift-click additional objects. Drag a corner

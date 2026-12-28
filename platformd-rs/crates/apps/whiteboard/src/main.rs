@@ -466,6 +466,7 @@ async fn handle(req: Request<Incoming>, doc: Shared, room: cursors::Room) -> Res
             "/tabs.js" => ("text/javascript", include_bytes!("../assets/tabs.js")),
             "/board.js" => ("text/javascript", include_bytes!("../assets/board.js")),
             "/cursors.js" => ("text/javascript", include_bytes!("../assets/cursors.js")),
+            "/ink.js" => ("text/javascript", include_bytes!("../assets/ink.js")),
             "/draw.js" => ("text/javascript", include_bytes!("../assets/draw.js")),
             "/agent.js" => ("text/javascript", include_bytes!("../assets/agent.js")),
             "/diagram.js" => ("text/javascript", include_bytes!("../assets/diagram.js")),

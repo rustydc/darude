@@ -393,6 +393,92 @@ def labels(p, viewer):
     print("PASS all nine alignments, label removal, all shapes, connector hits and multi-selection")
 
 
+def ink_engine(p):
+    # Compare the same hand motion at different zooms and event batch sizes.
+    p.evaluate("""() => {
+        const check = (ok, message) => { if (!ok) throw Error(message); };
+        function trace(zoom, batch, amount, kind = "ink") {
+            const input = new InkStroke(kind, 4, zoom, amount, true);
+            for (let i = 0; i <= 240; i++) {
+                const y = Math.sin(i * 1.69) + Math.sin(i * .93) + .7 * Math.sin(i * .43);
+                input.add(i / zoom, y / zoom, .6 + .1 * y, i * 4);
+                if (i % batch === 0) input.flush();
+            }
+            return input.flush().map(([x, y, f]) => [x * zoom, y * zoom, f]);
+        }
+        const raw = trace(1, 1, 0), pen = trace(1, 4, smoothing.ink);
+        check(JSON.stringify(pen) === JSON.stringify(trace(2, 500, smoothing.ink)), "batch or zoom drift");
+        check(pen[0][0] === 0 && pen.at(-1)[0] === 240 && pen.at(-1)[1] === raw.at(-1)[1], "endpoints");
+        const rms = (pts, f) => Math.sqrt(pts.reduce((sum, q) => sum + f(q)**2, 0) / pts.length);
+        check(rms(raw, q => q[1]) > 1, "zero smoothing changed the trace");
+        for (const kind of ["ink", "calligraphy", "marker"]) {
+            const pts = trace(1, 7, smoothing[kind], kind).slice(30, -30);
+            check(rms(pts, q => q[1]) < .1, kind + " position jitter");
+            check(rms(pts, q => q[2] - (kind === "marker" ? 1 : .6)) < .01, kind + " pressure jitter");
+            const dot = new InkStroke(kind, 8, 1, smoothing[kind], false);
+            dot.add(12, 12, 0, 0);
+            dot.add(12, 12, 0, 8, true);
+            const c = document.createElement("canvas").getContext("2d");
+            const style = {kind, size: 8, angle: 35, color: "#232634"};
+            paintInk(c, style, inkPath(style, dot.flush()));
+            check(dot.points.length === 1 && c.getImageData(12, 12, 1, 1).data[3], kind + " dot");
+            const item = {...style, x: 12, y: 12, w: .1, h: .1, p: [[0, 0, 1]]};
+            check(hit(item, {x: 12, y: 12}, 2), kind + " dot hit");
+        }
+        const elbow = new InkStroke("ink", 4, 1, smoothing.ink, true);
+        const loop = new InkStroke("ink", 4, 1, smoothing.ink, true);
+        for (let i = 0; i <= 100; i++) {
+            elbow.add(Math.min(50, i), Math.max(0, i - 50), .8, i);
+            loop.add(8 * Math.cos(i / 8), 8 * Math.sin(i / 8), .8, i);
+        }
+        elbow.add(50, 54, 0, 104, true);
+        check(elbow.flush()[50][1] < 2 && elbow.points.at(-1)[2] > .79, "corner or lift");
+        check(loop.flush().every(([x,y]) => Math.hypot(x,y) > 6), "lost handwriting loop");
+        function mouse(dt) {
+            const input = new InkStroke("ink", 4, 1, smoothing.ink, false);
+            for (let i = 0; i <= 100; i++) input.add(i * 2, 0, 0, i * dt);
+            return input.flush();
+        }
+        const slow = mouse(30);
+        check(slow[50][2] - mouse(1)[50][2] > .2, "mouse speed");
+        check(slow[0][2] < slow[50][2] && slow.at(-1)[2] < slow[50][2], "taper");
+    }""")
+
+    slider = p.get_by_role("slider", name="Smoothing")
+    defaults = {}
+    for key, value in [("p", "0"), ("m", "75"), ("b", "93")]:
+        p.keyboard.press(key)
+        click(p, "Style")
+        defaults[key] = slider.input_value()
+        sample = p.locator(".brush-sample")
+        before = sample.evaluate("s => s.toDataURL()")
+        slider.fill(value)
+        assert sample.evaluate("s => s.toDataURL()") != before
+        p.keyboard.press("Escape")
+    p.reload()
+    until(p, "ready")
+    assert p.evaluate("smoothing") == {"ink": 0, "marker": 75, "calligraphy": 93}
+    for key, value in defaults.items():
+        p.keyboard.press(key)
+        click(p, "Style")
+        slider.fill(value)
+        p.keyboard.press("Escape")
+
+    p.keyboard.press("p")
+    p.mouse.move(280, 240)
+    p.mouse.down()
+    p.mouse.move(470, 340, steps=20)
+    until(p, "gesture.drawn > 0 && !tip.hidden && !liveFrame")
+    preview = p.evaluate("stroke(gesture).p")
+    p.mouse.up()
+    saved(p)
+    until(p, "!hasInk && tip.hidden")
+    assert p.evaluate("doc.items[0].p") == preview
+    click(p, "Undo")
+    saved(p)
+    print("PASS smooth ink, pressure, corners, zoom, per-brush settings and live-to-saved geometry")
+
+
 def calligraphy(p, viewer):
     p.keyboard.press("b")
     click(p, "Style")
@@ -521,6 +607,7 @@ def browser_test(browser, url):
     p.keyboard.press("Delete")
     saved(p)
     assert not board()["items"]
+    ink_engine(p)
     calligraphy(p, viewer)
     fonts(p, viewer)
     labels(p, viewer)

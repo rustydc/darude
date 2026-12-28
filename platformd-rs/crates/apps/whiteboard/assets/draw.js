@@ -66,21 +66,14 @@ function hit(s, pos, tol) {
   const radius = tol + s.size / 2;
   if (connector(s)) return wire(s).some((q, i, pts) => i > 0 && onSegment(p, pts[i - 1], q, radius));
   if (!contains(s, p, s.p?.length ? radius : tol)) return false;
-  if (s.kind === "calligraphy") {
-    const path = letterPath(s),
+  if (s.p?.length) {
+    const { path, fill, width } = savedInkPath(s),
       x = p.x - s.x,
       y = p.y - s.y;
-    hitContext.lineWidth = hairline(s.size) + 2 * tol;
-    return hitContext.isPointInPath(path, x, y) || hitContext.isPointInStroke(path, x, y);
-  }
-  if (s.p?.length) {
-    let prev;
-    for (const [x, y] of s.p) {
-      const q = { x: s.x + x * s.w, y: s.y + y * s.h };
-      if (onSegment(p, prev || q, q, radius)) return true;
-      prev = q;
-    }
-    return false;
+    if (fill && hitContext.isPointInPath(path, x, y)) return true;
+    if (width + 2 * tol <= 0) return false;
+    hitContext.lineWidth = width + 2 * tol;
+    return hitContext.isPointInStroke(path, x, y);
   }
   const dx = Math.abs(p.x - center(s).x) / (s.w / 2 + tol),
     dy = Math.abs(p.y - center(s).y) / (s.h / 2 + tol);
@@ -281,53 +274,59 @@ function layout(c, s) {
     y += lh;
   }
 }
-// Pen samples are normalized to the stroke's box. Quadratic interpolation
-// follows the midpoints, with a variable radius and overlapping round caps.
-function brush(c, p, size, color, marker, start = 0, preview = false) {
-  if (!p.length) return;
-  c.strokeStyle = c.fillStyle = color;
-  c.lineJoin = c.lineCap = "round";
-  const width = (q) => (marker ? size : size * (0.17 + q[2] * 0.83));
-  const disk = (q) => {
-    c.beginPath();
-    c.arc(q[0], q[1], width(q) / 2, 0, Math.PI * 2);
-    c.fill();
+// Sweep a changing radius along the stroke. The common tangents between
+// successive disks give a continuous edge even across large pressure changes.
+// All pieces wind the same way so loops and reversals survive a single fill.
+// Fill closes each piece implicitly. Calling closePath for every sample
+// makes Chromium walk the entire path repeatedly on long strokes.
+function penPath(points, size, start) {
+  const path = new Path2D();
+  const radius = (p) => (size * (0.17 + p[2] * 0.83)) / 2;
+  const dot = (p, r) => {
+    path.moveTo(p[0] + r, p[1]);
+    path.arc(p[0], p[1], r, 0, 2 * Math.PI);
   };
-  if (p.length === 1) {
-    disk(p[0]);
-    return;
+  if (points.length === 1) dot(points[0], radius(points[0]));
+  for (let i = start + 1; i < points.length; i++) {
+    const a = points[i - 1],
+      b = points[i];
+    const r = radius(a),
+      s = radius(b);
+    const dx = b[0] - a[0],
+      dy = b[1] - a[1];
+    const d = Math.hypot(dx, dy);
+    if (d <= Math.abs(r - s)) {
+      dot(r > s ? a : b, Math.max(r, s));
+      continue;
+    }
+    const angle = Math.atan2(dy, dx),
+      offset = Math.acos((r - s) / d);
+    const left = angle - offset,
+      right = angle + offset;
+    path.moveTo(a[0] + r * Math.cos(left), a[1] + r * Math.sin(left));
+    path.arc(b[0], b[1], s, left, right);
+    path.arc(a[0], a[1], r, right, left + 2 * Math.PI);
   }
-  c.beginPath();
-  if (start) c.moveTo((p[start - 1][0] + p[start][0]) / 2, (p[start - 1][1] + p[start][1]) / 2);
-  else c.moveTo(p[0][0], p[0][1]);
-  const varying = !marker && (start || p.some((q) => q[2] !== p[0][2]));
-  c.lineWidth = width(p[0]);
+  return path;
+}
+
+function markerPath(p, start, preview) {
+  const path = new Path2D();
+  if (start) path.moveTo((p[start - 1][0] + p[start][0]) / 2, (p[start - 1][1] + p[start][1]) / 2);
+  else path.moveTo(p[0][0], p[0][1]);
   for (let i = start + 1; i < p.length; i++) {
     const a = p[i - 1],
-      b = p[i],
-      x = (a[0] + b[0]) / 2,
-      y = (a[1] + b[1]) / 2;
-    c.quadraticCurveTo(a[0], a[1], x, y);
-    if (varying) {
-      c.lineWidth = width(a);
-      c.stroke();
-      c.beginPath();
-      c.moveTo(x, y);
-    }
+      b = p[i];
+    path.quadraticCurveTo(a[0], a[1], (a[0] + b[0]) / 2, (a[1] + b[1]) / 2);
   }
-  if (preview) {
-    if (!varying) c.stroke();
-    return;
-  }
-  if (varying) c.lineWidth = width(p.at(-1));
-  c.lineTo(p.at(-1)[0], p.at(-1)[1]);
-  c.stroke();
+  if (!preview) path.lineTo(p.at(-1)[0], p.at(-1)[1]);
+  return path;
 }
 // A broad nib sweeps a ribbon. Each side follows a smoothed quadratic rail,
 // offset along the fixed nib axis by the pressure at that sample. Strokes
 // parallel to the nib still leave a fine line from its physical thickness.
 const hairline = (size) => size * 0.095;
-const letterPaths = new WeakMap();
+const inkPaths = new WeakMap();
 const hitContext = document.createElement("canvas").getContext("2d");
 hitContext.lineJoin = hitContext.lineCap = "round";
 function nibPath(points, size, angle, start = 0, preview = false) {
@@ -358,31 +357,41 @@ function nibPath(points, size, angle, start = 0, preview = false) {
     path.quadraticCurveTo(a[0] + a[2] * x, a[1] + a[2] * y, to[0] + to[2] * x, to[1] + to[2] * y);
     path.lineTo(to[0] - to[2] * x, to[1] - to[2] * y);
     path.quadraticCurveTo(a[0] - a[2] * x, a[1] - a[2] * y, from[0] - from[2] * x, from[1] - from[2] * y);
-    path.closePath();
+    if (i === 0) path.lineTo(from[0] + from[2] * x, from[1] + from[2] * y);
     from = to;
     a = b;
   }
   return path;
 }
-function letterPath(s) {
-  if (!letterPaths.has(s)) {
-    letterPaths.set(
-      s,
-      nibPath(
-        s.p.map(([x, y, f]) => [x * s.w, y * s.h, f]),
-        s.size,
-        s.angle,
-      ),
-    );
+function inkPath(s, points, start = 0, preview = false) {
+  if (s.kind === "calligraphy")
+    return { path: nibPath(points, s.size, s.angle, start, preview), fill: true, width: hairline(s.size) };
+  if (s.kind === "marker") {
+    // A zero-length canvas stroke can disappear even with round caps.
+    if (points.length === 1) {
+      const path = new Path2D();
+      path.arc(points[0][0], points[0][1], s.size / 2, 0, 2 * Math.PI);
+      return { path, fill: true, width: 0 };
+    }
+    return { path: markerPath(points, start, preview), fill: false, width: s.size };
   }
-  return letterPaths.get(s);
+  return { path: penPath(points, s.size, start), fill: true, width: 0 };
 }
-function drawNib(c, path, size, color) {
+function savedInkPath(s) {
+  if (!inkPaths.has(s)) {
+    const points = s.p.map(([x, y, f]) => [x * s.w, y * s.h, f]);
+    inkPaths.set(s, inkPath(s, points));
+  }
+  return inkPaths.get(s);
+}
+function paintInk(c, s, { path, fill, width }) {
   c.lineJoin = c.lineCap = "round";
-  c.fillStyle = c.strokeStyle = color;
-  c.lineWidth = hairline(size);
-  c.fill(path);
-  c.stroke(path);
+  c.fillStyle = c.strokeStyle = s.color;
+  if (fill) c.fill(path);
+  if (width) {
+    c.lineWidth = width;
+    c.stroke(path);
+  }
 }
 function getImage(src) {
   let img = images.get(src);
@@ -406,18 +415,10 @@ function paint(c, s, z = 1) {
   c.fillStyle = s.fill || s.color;
   switch (kind) {
     case "calligraphy":
-      drawNib(c, letterPath(s), size, s.color);
-      break;
     case "ink":
     case "marker":
       if (kind === "marker") c.globalAlpha = 0.36;
-      brush(
-        c,
-        s.p.map(([x, y, f]) => [x * w, y * h, f]),
-        size,
-        s.color,
-        kind === "marker",
-      );
+      paintInk(c, s, savedInkPath(s));
       break;
     case "arrow":
     case "line": {
