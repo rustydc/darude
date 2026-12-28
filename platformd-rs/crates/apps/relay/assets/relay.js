@@ -39,7 +39,7 @@ function toast(text) {
   toastTimer=setTimeout(()=>$('#toast').textContent='',3400)
 }
 async function api(op, data={}, signal) {
-  const res=await fetch('./api',{method:'POST',signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({op,me,...data})})
+  const res=await fetch('./api',{method:'POST',signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({op,me,syncKey,...data})})
   if (res.redirected || !res.headers.get('content-type')?.startsWith('application/json')) {
     const status=res.redirected ? 401 : res.status
     throw Object.assign(new Error('Reconnect to your workspace to continue'),{status})
@@ -57,13 +57,29 @@ function setConnection(ok) {
   connected=ok
   document.body.classList.toggle('offline',!ok)
   if (state) account()
+  statusLine()
 }
 async function begin(invite) {
   try {
-    me=(await api('join',{invite})).me
+    await loadDevice(await api('join',{invite}))
     modal.close()
     openHash()
   } catch(e) {
+    if (e instanceof TypeError) {
+      const identity=await storedAccount().catch(()=>null)
+      if (identity) {
+        await loadDevice(identity,true)
+        const recent=await record(t=>t.get('recent'))
+        if (!location.hash && recent) history.replaceState(null,'',`#room/${recent.room}`)
+        modal.close()
+        openHash()
+        return
+      }
+    }
+    if ([401,403,409].includes(e.status)) {
+      const previous=await storedAccount().catch(()=>null)
+      if (previous) await clearLocal(previous.key)
+    }
     if (e.status===401) {
       form('Join Relay','join',`<label>Workspace invite code<input name="invite" required type="password" autocomplete="off"></label>`, 'Join workspace',false)
       if (invite) $('#error').textContent='That invite code didn’t match.'
@@ -87,11 +103,16 @@ async function follow(id,signal) {
       lookup=Object.fromEntries(state.people.map(p=>[p.id,p]))
       setConnection(true)
       render()
+      if (deviceOptIn) {
+        if (!before) await remember(next,room,thread)
+        if (outbox.length) drain()
+      }
       await api('wait',{version:state.version},signal)
     } catch(e) {
       if (id!==refreshId || e.name==='AbortError') return
       if (e.status===403 && room!==1) {go(1);toast('Conversation unavailable');return}
       if ([401,403,409].includes(e.status)) {
+        if (deviceOptIn) await clearLocal()
         modal.close()
         document.body.classList.add('locked')
         form('Reconnect to Relay','reload',`<p>${esc(e.message)}</p>`,'Reload',false)
@@ -99,6 +120,22 @@ async function follow(id,signal) {
       }
       if (!(e instanceof TypeError)) console.error(e)
       setConnection(false)
+      if (deviceOptIn) {
+        const snapshot=await cached(room,thread).catch(()=>null)
+        if (id!==refreshId) return
+        if (snapshot) {
+          state=snapshot
+          lookup=Object.fromEntries(state.people.map(p=>[p.id,p]))
+          account()
+          statusLine()
+          render()
+        } else if (!state || !current()) {
+          const last=await record(t=>t.get('recent')).catch(()=>null)
+          if (last && last.room!==room) {go(last.room);return}
+        }
+      } else if (!state || !current() || !$('#composer textarea')) {
+        paint(feed,'<p class="empty">Reconnect to open this conversation.</p>')
+      }
       await new Promise(resolve=>setTimeout(resolve,2500))
     }
   }
@@ -158,6 +195,7 @@ function navigation() {
   document.title=`${total?`(${total}) `:''}${label(current())} · Relay`
   const editable=state.edit
   $('.brand button').hidden=!editable
+  paint($('.settings-link'),icon('bell',17)+'<span>Notifications & offline</span>')
   paint($('.brand button'), icon('pen',18))
   paint($('.search'),`${icon('search',17)} Search <kbd>${apple?'⌘':'Ctrl'} K</kbd>`)
   paint($('.links'),['threads','saved'].map(k=>line(k,k==='threads'?'thread':'saved',k==='threads'?'Threads':'Saved','',panelName===k?'picked':'')).join(''))
@@ -169,7 +207,7 @@ function navigation() {
   paint($('#rooms'),heading('Channels','channel','New channel')+state.rooms.filter(r=>!r.peer).map(entry).join('')+
     heading('Direct messages','new','New direct message')+dms.map(entry).join('')+
     (!dms.length?editable?line('new','plus','Start a conversation','','quiet'):'<small>No conversations</small>':''))
-  const r=current(), members=r.peer?[me,r.peer]:[me,...state.people.filter(p=>p.id!==me).map(p=>p.id)]
+  const r=current(), members=r.peer?[me,r.peer]:[me,...state.people.filter(p=>!p.bot&&p.id!==me).map(p=>p.id)]
   paint($('#bar'),`${btn('menu','menu','Open sidebar','','mobile')}
     <button class="title" data-act="${r.peer?'members':'topic'}">
       ${r.peer?faces(r.peer,32,true):icon('hash',21)}<strong>${esc(r.peer?label(r):r.name)}</strong>${!r.peer?icon('down',15):''}
@@ -177,6 +215,8 @@ function navigation() {
     ${r.topic?`<span class="topic">${esc(r.topic)}</span>`:''}
     <div class="spacer"></div>
     <button class="roster" data-act="members" aria-label="Members" title="Members">${members.slice(0,3).map(id=>faces(id,26)).join('')}<b>${members.length}</b></button>
+    ${!r.peer?btn('agents','bot','Channel agents','',state.agents.length?'accent':''):''}
+    ${btn('settings','bell','Notifications & offline','',r.alerts==='all'?'accent':'')}
     ${btn('pins','pin','Pinned messages','',panelName==='pins'?'accent':'')}${btn('search','search','Search workspace')}`)
 }
 function rich(body) {
@@ -211,9 +251,10 @@ function message(m, compact=false, inThread=false) {
     ${info}
     <div class="pic">${compact?`<time>${time}</time>`:faces(m.author,38)}</div>
     <div class="content">
-      ${compact?'':`<div class="by"><b>${author}</b><time title="${esc(new Date(m.created).toLocaleString())}">${time}</time>${m.saved?icon('saved',14):''}</div>`}
+      ${compact?'':`<div class="by"><b>${author}</b>${person(m.author).bot?'<span class="agent-badge">Agent</span>':''}<time title="${esc(new Date(m.created).toLocaleString())}">${time}</time>${m.saved?icon('saved',14):''}</div>`}
       <div class="body">${m.deleted?'<i class="muted">Message deleted</i>':rich(m.body)}${m.edited&&!m.deleted?'<small> (edited)</small>':''}</div>
-      ${file}${reactions?`<div class="reactions">${reactions}${reply?btn('react-menu','smile','Add reaction',m.id):''}</div>`:''}
+      ${m.agentStatus==='working'||(!inThread&&m.working)?'<div class="working">Agent is working…</div>':['busy','cancelled','interrupted'].includes(m.agentStatus)?'<small>Agent request '+esc(m.agentStatus)+'. Ask again to retry.</small>':''}
+      ${connected?file:filename?`<small>${filename} · Reconnect to open</small>`:''}${reactions?`<div class="reactions">${reactions}${reply?btn('react-menu','smile','Add reaction',m.id):''}</div>`:''}
       ${!inThread && m.replies?`<button class="replies" data-act="thread" data-id="${m.id}">
         ${ids(m.faces).slice(0,3).map(id=>faces(id,21)).join('')} <b>${m.replies} ${m.replies===1?'reply':'replies'}</b><small>${shortTime.format(m.latest)}</small>${icon('right',13)}</button>`:''}
     </div>
@@ -246,7 +287,7 @@ function intro() {
 
 
 const inputs = new Map()
-function draftKey(parent) {return `relay:${location.pathname}:${me}:${room}:${parent||0}`}
+function draftKey(parent) {return `relay:${location.pathname}:${syncKey}:${room}:${parent||0}`}
 function draft(parent) {
   const key=draftKey(parent)
   if (!inputs.has(key)) {
@@ -259,6 +300,14 @@ function draft(parent) {
 function resize(text) {
   text.style.height='auto'
   text.style.height=Math.min(text.scrollHeight,165)+'px'
+}
+function pendingMessages(parent) {
+  return outbox.filter(m=>m.room===room&&m.parent===parent&&(!connected||m.error)).map(m=>
+    `<article class="pending"><div class="pic">${faces(me,38)}</div><div class="content">
+      <div class="by"><b>${esc(person(me).name)}</b><time>${shortTime.format(m.created)}</time></div>
+      <div class="body">${esc(m.body)}</div>${m.file?`<small>${esc(m.file.name)}</small>`:''}
+      <button class="working" data-act="outbox">${m.error?'Review failed message':'Waiting for connection'}</button>
+    </div></article>`).join('')
 }
 function compose(box,parent) {
   if (!state.edit) {
@@ -305,7 +354,7 @@ function changed(text) {
   resize(text)
   composerState(box)
   try {sessionStorage.setItem(box.dataset.key,d.body)} catch {}
-  if (Date.now()-typingTime>1800 && d.body.trim()) {
+  if (connected && Date.now()-typingTime>1800 && d.body.trim()) {
     typingTime=Date.now()
     api('typing',{room}).catch(()=>{})
   }
@@ -327,7 +376,12 @@ async function send(box) {
   d.nonce ||= crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
   composerState(box)
   try {
-    await api('send',{room,parent,nonce:d.nonce,body:d.body,file:d.file})
+    const handle=d.body.trim().match(/^@([a-z0-9_-]+)[,:]?(?:\s|$)/i)?.[1]?.toLowerCase()
+    const agent=state.agents.find(a=>a.handle===handle)
+    if (agent && !state.owner && !agent.shared) throw new Error('Only the owner can ask this agent')
+    const outgoing={room,parent,nonce:d.nonce,body:d.body,file:d.file,agentTarget:agent?.bot||0}
+    if (deviceOptIn) await queueMessage(outgoing)
+    else await api('send',outgoing)
     d.body='';d.file=null;d.nonce=null
     try {sessionStorage.removeItem(key)} catch {}
     if (box.isConnected) {
@@ -370,7 +424,9 @@ function render() {
   const stay=endFeed||bottom(feed), stick=endThread||bottom(detail)
   const back=state.more?'<button class="page" data-act="older">Earlier messages</button>':''
   const forward=before?'<button class="page" data-act="later">Newer messages ↓</button>':''
-  paint(feed,state.feed.length?back+messages(state.feed)+forward:before?forward:intro())
+  const pending=pendingMessages(null)
+  const timeline=state.offlineMiss?'<p class="empty">No saved messages here yet. Open this conversation online to keep a copy.</p>':state.feed.length?back+messages(state.feed)+forward:before?forward:pending?'':intro()
+  paint(feed,timeline+pending)
   if (target) {
     const el=$(`[data-msg="${target}"]`,feed)
     if (el) {el.scrollIntoView({block:'center'});el.classList.add('flash')}
@@ -379,7 +435,7 @@ function render() {
   endFeed=false
   if (panelName==='thread') {
     if (state.thread.length) {
-      paint(detail,messages(state.thread,true))
+      paint(detail,messages(state.thread,true)+pendingMessages(thread))
       compose($('#reply'),thread)
       const highlight=highlightReply && $(`[data-msg="${highlightReply}"]`,detail)
       if (highlight) {
@@ -389,17 +445,18 @@ function render() {
       highlightReply=null
       endThread=false
     } else {
-      paint(detail,'<p class="empty">This thread is no longer available.</p>')
+      paint(detail,state.threadMiss?'<p class="empty">Open this thread online to save a copy.</p>':'<p class="empty">This thread is no longer available.</p>')
       paint($('#reply'),'')
     }
   } else if (panelName==='members') {
     const members=current().peer ? state.people.filter(p=>[me,current().peer].includes(p.id)) : state.people
     paint(detail,peopleList(members)+(!current().peer&&state.edit?line('invite','invite','Invite people'):''))
-  } else if (panelName) loadList(panelName)
+  } else if (panelName && connected) loadList(panelName)
+  else if(panelName) paint(detail,'<p class="empty">Reconnect to refresh this list.</p>')
   read()
 }
 function peopleList(members) {
-  return members.map(p=>`<button class="row member" data-act="${p.id===me?'profile':'direct'}" data-id="${p.id}" ${!state.edit&&p.id!==me?'disabled':''}>
+  return members.filter(p=>!p.bot).map(p=>`<button class="row member" data-act="${p.id===me?'profile':'direct'}" data-id="${p.id}" ${!state.edit&&p.id!==me?'disabled':''}>
     ${faces(p.id,36,true)}<span>${esc(p.name)}${p.id===me?' (you)':''}</span>${p.id!==me&&state.edit?icon('chat',17):''}</button>`).join('')
 }
 function results(list) {
@@ -437,7 +494,7 @@ function read() {
   const showJump=state && current() && !before && current().unread && !bottom(feed)
   $('#latest').hidden=!showJump
   if (showJump) $('#latest').textContent='New messages ↓'
-  if (!state || !current() || before || document.hidden || !bottom(feed) || (mobile.matches&&(!panel.hidden||document.body.classList.contains('drawer')))) return
+  if (!connected || !state || !current() || before || document.hidden || !bottom(feed) || (mobile.matches&&(!panel.hidden||document.body.classList.contains('drawer')))) return
   const r=current()
   const key=`${room}:${r.last}`
   if (r.unread && reading!==key) {
@@ -479,7 +536,7 @@ function profile() {
     <div class="theme">${theme.replace('<button','<button type="button"')}</div>`,'Save changes')
 }
 function chooseMember() {
-  const others=state.people.filter(p=>p.id!==me)
+  const others=state.people.filter(p=>!p.bot&&p.id!==me)
   show('New message',`<div class="pad">${others.length?peopleList(others):'<p>People will appear here once they open this workspace.</p>'}
     ${line('invite','invite','Invite people')}${line('channel','hash','Create a channel')}</div>`)
 }
@@ -497,6 +554,7 @@ async function act(el) {
   const box=el.closest('.compose')
   if (!el.closest('#popup') || !['emoji','mention'].includes(action)) closePopup()
   if (!state && !['close','reload'].includes(action)) return
+  if (!connected && ['agents','save','pin','edit','delete','react','channel','direct','search','new','older','later','topic'].includes(action)) return toast('Reconnect to use this action.')
   switch(action) {
     case 'close': modal.close();break
     case 'menu': document.body.classList.toggle('drawer');break
@@ -581,10 +639,13 @@ async function act(el) {
     }
     case 'wrap': insert(box,el.dataset.wrap,true);break
     case 'emoji': picker(el);break
-    case 'mention': pop(el,state.people.filter(p=>!current().peer||[current().peer,me].includes(p.id)).map(p=>
+    case 'mention': pop(el,state.agents.filter(a=>a.shared||state.owner).map(a=>
+      `<button class="row" data-act="insert" data-emoji="@${esc(a.handle)}">${icon('bot')} @${esc(a.handle)} <small>Agent</small></button>`).join('')+
+      state.people.filter(p=>!p.bot&&(!current().peer||[current().peer,me].includes(p.id))).map(p=>
       `<button class="row" data-act="insert" data-id="${p.id}">${faces(p.id,24)}<span>${esc(p.name)}</span></button>`).join(''));break
     case 'insert': insert(destination,(el.dataset.emoji||'@'+person(id).name.replace(/\s+/g,'_'))+' ');break
     case 'send': await send(box);break
+    default: await deviceAction(action,el,id)
   }
 }
 async function submit(form) {
@@ -594,7 +655,7 @@ async function submit(form) {
   if (kind==='join') return begin(data.invite)
   if (data.id) data.id=Number(data.id)
   if (data.avatar) data.avatar=Number(data.avatar)
-  const result=await api(kind,{room,...data})
+  const result=kind==='agent' ? await api('agents',{room,...data,shared:data.shared==='on'}) : await api(kind,{room,...data})
   modal.close()
   if (result.room) go(result.room)
   else refresh()
@@ -669,4 +730,3 @@ document.addEventListener('visibilitychange',()=>{if(!document.hidden&&state)ref
 try {
   document.body.classList.toggle('dark',(localStorage.getItem('relay-theme')|| (matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'))==='dark')
 } catch {}
-begin()

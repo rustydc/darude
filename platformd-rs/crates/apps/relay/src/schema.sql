@@ -58,4 +58,31 @@ INSERT OR IGNORE INTO rooms(id,name,topic) VALUES
     (1,'general','Team updates and announcements'),
     (2,'ideas','New ideas, big or small'),
     (3,'random','A little bit of everything');
+-- A fresh database, including a reinstall at the same origin, must have
+-- a distinct namespace for local drafts and queued writes.
+CREATE TABLE IF NOT EXISTS workspace(
+    id INTEGER PRIMARY KEY CHECK(id=1), token TEXT NOT NULL
+);
+INSERT OR IGNORE INTO workspace VALUES(1,lower(hex(randomblob(16))));
+CREATE TABLE IF NOT EXISTS alerts(
+    person INTEGER REFERENCES people, room INTEGER REFERENCES rooms,
+    level TEXT NOT NULL CHECK(level IN ('all','mentions','off')),
+    PRIMARY KEY(person,room)
+);
+CREATE TABLE IF NOT EXISTS devices(
+    endpoint TEXT PRIMARY KEY, person INTEGER NOT NULL REFERENCES people,
+    p256dh TEXT NOT NULL, auth TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS channel_agents(
+    room INTEGER REFERENCES rooms, bot INTEGER REFERENCES people,
+    handle TEXT COLLATE NOCASE NOT NULL, shared INTEGER NOT NULL,
+    PRIMARY KEY(room,bot), UNIQUE(room,handle)
+);
+CREATE TABLE IF NOT EXISTS agent_requests(
+    message INTEGER PRIMARY KEY REFERENCES messages,
+    bot INTEGER NOT NULL REFERENCES people,
+    status TEXT NOT NULL
+);
+-- Never replay a tool call whose result is unknown after a restart.
+UPDATE agent_requests SET status='interrupted' WHERE status='working';
 COMMIT;

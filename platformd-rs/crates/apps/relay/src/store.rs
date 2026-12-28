@@ -83,7 +83,7 @@ pub fn file(db: &Connection, me: i64, id: i64) -> Result<(String, Vec<u8>)> {
     .ok_or_else(denied)
 }
 
-fn list(db: &Connection, sql: &str, args: impl Params) -> Result<Vec<Value>> {
+pub(crate) fn list(db: &Connection, sql: &str, args: impl Params) -> Result<Vec<Value>> {
     let mut stmt = db.prepare_cached(sql)?;
     let keys: Vec<_> = stmt.column_names().map(str::to_owned).collect();
     let rows = stmt.query_map(args, |r| {
@@ -106,6 +106,9 @@ fn list(db: &Connection, sql: &str, args: impl Params) -> Result<Vec<Value>> {
 fn messages(db: &Connection, filter: &str, args: impl Params) -> Result<Vec<Value>> {
     let mut rows = list(db,&format!(
         "SELECT m.id,m.room,m.author,m.parent,m.body,m.created,m.edited,m.deleted,m.pinned,
+          (SELECT status FROM agent_requests WHERE message=m.id) AS agentStatus,
+          EXISTS(SELECT 1 FROM agent_requests j JOIN messages x ON x.id=j.message
+            WHERE coalesce(x.parent,x.id)=m.id AND j.status='working') AS working,
           f.name AS filename,f.mime,length(f.data) AS size,
           EXISTS(SELECT 1 FROM saved WHERE person=?1 AND message=m.id) AS saved,
           (SELECT count(*) FROM messages WHERE parent=m.id AND NOT deleted) AS replies,
@@ -138,6 +141,7 @@ pub fn state(
         db,
         &format!(
             "SELECT r.id,r.name,r.topic,
+        coalesce((SELECT level FROM alerts WHERE person=?1 AND room=r.id),'mentions') AS alerts,
         CASE WHEN r.a=?1 THEN r.b ELSE r.a END AS peer,
         coalesce((SELECT max(id) FROM messages WHERE room=r.id),0) AS last,
         coalesce(c.through,0) AS seen,
@@ -148,7 +152,7 @@ pub fn state(
         ),
         [me],
     )?;
-    let people = list(db, "SELECT id,name,avatar FROM people ORDER BY name COLLATE NOCASE", [])?;
+    let people = list(db, "SELECT id,name,avatar,identity LIKE 'bot:%' AS bot FROM people ORDER BY name COLLATE NOCASE", [])?;
     let mut feed = messages(
         db,
         "m.room=?2 AND m.parent IS NULL AND (?3 IS NULL OR m.id<?3)
@@ -163,8 +167,11 @@ pub fn state(
     } else {
         vec![]
     };
-    Ok(json!({"me":me,"edit":user.edit,"local":user.local,"rooms":rooms,"people":people,
-        "feed":feed,"more":more,"thread":thread}))
+    let agents=list(db,"SELECT a.bot, a.handle, a.shared, p.name FROM channel_agents a JOIN people p ON p.id=a.bot WHERE room=? ORDER BY a.handle",[room])?;
+    Ok(
+        json!({"agents":agents,"me":me,"edit":user.edit,"local":user.local,"rooms":rooms,"people":people,
+        "feed":feed,"more":more,"thread":thread}),
+    )
 }
 
 pub fn find(db: &Connection, me: i64, kind: &str, room: i64, query: &str) -> Result<Vec<Value>> {
@@ -277,7 +284,7 @@ pub fn change(db: &mut Connection, user: User, action: Action) -> Result<Value> 
         Direct { person } => {
             if person == me
                 || !tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM people WHERE id=?)",
+                    "SELECT EXISTS(SELECT 1 FROM people WHERE id=? AND identity NOT LIKE 'bot:%')",
                     [person],
                     |r| r.get::<_, bool>(0),
                 )?
@@ -343,6 +350,7 @@ pub fn change(db: &mut Connection, user: User, action: Action) -> Result<Value> 
             if tx.execute("UPDATE messages SET deleted=1,body='',pinned=0 WHERE id=? AND author=? AND NOT deleted",[id,me])?==0 {
                 return Err(denied());
             }
+            tx.execute("DELETE FROM agent_requests WHERE message=?", [id])?;
             tx.execute("DELETE FROM files WHERE message=?", [id])?;
             tx.execute("DELETE FROM saved WHERE message=?", [id])?;
             tx.execute("DELETE FROM reactions WHERE message=?", [id])?;

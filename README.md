@@ -92,7 +92,8 @@ First-party grains (`platformd-rs/crates/apps/`):
   a hold that survives hibernation on both ends) until its grant is
   severed (`docs/subagents.md`).
 - [**Relay Chat**](platformd-rs/crates/apps/relay/) provides team channels,
-  private direct messages, threads, search and attachments. Run one workspace
+  private direct messages, threads, offline sends, Web Push and optional
+  channel agents. Run one workspace
   per grain with Darude identities, or run the standalone server with
   `cargo run -p darude-relay` from `platformd-rs`.
 - [**Whiteboard**](platformd-rs/crates/apps/whiteboard/) supports multiple

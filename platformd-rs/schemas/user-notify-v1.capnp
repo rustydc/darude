@@ -17,4 +17,9 @@ interface UserNotifyV1 {
   # Close matching notifications on the selected recipient's devices.
   # Use the same recipient and tag as notify. Dismiss only on acknowledgement.
   dismiss @1 (tag :Text, recipient :Text) -> ();
+
+  # Explicit list of Darude user IDs for one event. No wildcard or
+  # owner default. Older servers reject the new method, so confidential
+  # messages can never be misrouted to a legacy owner-only receiver.
+  notifyUsers @2 (title :Text, body :Text, tag :Text, recipients :List(Text)) -> (delivered :UInt32);
 }

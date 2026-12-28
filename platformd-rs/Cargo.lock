@@ -1570,7 +1570,6 @@ dependencies = [
 name = "darude-platformd"
 version = "0.0.0"
 dependencies = [
- "aes-gcm 0.10.3",
  "anyhow",
  "async-trait",
  "axum",
@@ -1583,19 +1582,18 @@ dependencies = [
  "darude-platformd-foundation",
  "darude-runtime",
  "darude-sandbox",
+ "darude-web-push",
  "darude-wire",
  "fuser",
  "futures",
  "futures-util",
  "hex",
- "hkdf 0.12.4",
  "hmac 0.12.1",
  "http-body-util",
  "hyper",
  "hyper-util",
  "libc",
  "notify",
- "p256",
  "pathdiff",
  "rand 0.8.6",
  "reqwest",
@@ -1686,18 +1684,23 @@ dependencies = [
 
 [[package]]
 name = "darude-relay"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "anyhow",
  "base64",
  "darude-runtime",
+ "darude-web-push",
+ "darude-wire",
+ "futures",
  "http-body-util",
  "hyper",
  "hyper-util",
+ "reqwest",
  "rusqlite",
  "serde",
  "serde_json",
  "tokio",
+ "url",
  "uuid",
 ]
 
@@ -1882,6 +1885,22 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "darude-web-push"
+version = "0.1.0"
+dependencies = [
+ "aes-gcm 0.10.3",
+ "anyhow",
+ "base64",
+ "hkdf 0.12.4",
+ "p256",
+ "rand 0.8.6",
+ "reqwest",
+ "serde_json",
+ "sha2 0.10.9",
+ "url",
 ]
 
 [[package]]

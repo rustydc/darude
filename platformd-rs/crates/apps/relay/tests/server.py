@@ -16,8 +16,9 @@ BINARY = Path(sys.argv[1] if len(sys.argv) > 1 else "../../../target/debug/relay
 
 
 @contextmanager
-def serve(directory, grain, port=0, invite=None):
+def serve(directory, grain, port=0, invite=None, agent_env=None):
     env = {k: v for k, v in os.environ.items() if not k.startswith(("DARUDE_", "RELAY_"))}
+    env.update(agent_env or {})
     path = str(Path(directory) / "http.sock")
     if grain:
         env.update(DARUDE_HTTP_SOCKET=path, DARUDE_STATE_DIR=directory)

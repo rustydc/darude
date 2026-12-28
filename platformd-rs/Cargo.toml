@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/platformd",
+    "crates/web-push",
     "crates/platformd-foundation",
     "crates/platformd-http",
     "crates/broker",

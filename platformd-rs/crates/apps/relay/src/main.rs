@@ -1,3 +1,5 @@
+mod agents;
+mod alerts;
 mod store;
 
 use darude_runtime::rights::allows;
@@ -51,6 +53,10 @@ struct Presence {
 }
 
 struct App {
+    workspace: String,
+    wiring: agents::Wiring,
+    vapid: Option<darude_web_push::Vapid>,
+    client: reqwest::Client,
     mode: Mode,
     db: RefCell<Connection>,
     changed: watch::Sender<String>,
@@ -164,7 +170,7 @@ impl App {
         }
     }
 
-    async fn api(&self, headers: &HeaderMap, body: Value) -> Result<Reply> {
+    async fn api(self: &Rc<Self>, headers: &HeaderMap, body: Value) -> Result<Reply> {
         let op = body["op"].as_str().unwrap_or_default();
         let join = (op == "join").then(|| body["invite"].as_str().unwrap_or_default());
         let (user, cookie) = self.identify(headers, join)?;
@@ -172,12 +178,31 @@ impl App {
         if op != "join" && body["me"].as_i64() != Some(me) {
             return Err(Error(StatusCode::CONFLICT, "Your identity changed. Reload to continue."));
         }
+        let owner = if user.local {
+            me == 1
+        } else {
+            darude_runtime::rights::owner(
+                &header(headers, "x-darude-permissions")
+                    .split(',')
+                    .map(str::trim)
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let sync_key = format!("{}-{me}", self.workspace);
+        if body.get("syncKey").is_some_and(|key| key != &sync_key) {
+            return Err(Error(
+                StatusCode::CONFLICT,
+                "Workspace or account changed. Reload to continue.",
+            ));
+        }
         let room = body["room"].as_i64().unwrap_or(1);
         let value = match op {
             "join" => {
                 self.pulse(me, None);
-                json!({"me":me})
+                json!({"me":me,"syncKey":sync_key})
             }
+            "agents" => agents::manage(self, room, owner && user.edit, &body).await?,
+            "alerts" => alerts::settings(self, me, room, &body)?,
             "state" => {
                 self.pulse(me, None);
                 let mut value = store::state(
@@ -196,6 +221,8 @@ impl App {
                         (channel == room && *id != me && end > now()).then_some(id)
                     })
                     .collect::<Vec<_>>());
+                value["owner"] = owner.into();
+                value["syncKey"] = sync_key.into();
                 value["version"] = json!(*self.changed.borrow());
                 value
             }
@@ -226,16 +253,23 @@ impl App {
                 body["query"].as_str().unwrap_or("")
             )?),
             _ => {
+                let target = body["agentTarget"].as_i64();
                 let action: store::Action =
                     serde_json::from_value(body).map_err(|_| bad("Invalid request"))?;
                 let send = matches!(action, store::Action::Send { .. });
                 let mut db = self.db.borrow_mut();
                 let previous = db.total_changes();
                 let result = store::change(&mut db, user, action)?;
-                if send {
+                let changed = db.total_changes() != previous;
+                drop(db);
+                if changed && send {
                     self.pulse(me, Some(0));
+                    if let Some(id) = result["id"].as_i64() {
+                        alerts::dispatch(self, id);
+                        agents::trigger(self, id, owner, target);
+                    }
                 }
-                if db.total_changes() != previous {
+                if changed {
                     self.update();
                 }
                 result
@@ -248,7 +282,7 @@ impl App {
         Ok(reply)
     }
 
-    async fn route(&self, req: Request<Incoming>) -> Result<Reply> {
+    async fn route(self: &Rc<Self>, req: Request<Incoming>) -> Result<Reply> {
         if let Mode::Standalone { invite: None, .. } = self.mode {
             let host = header(req.headers(), "host").split(':').next().unwrap_or("");
             if !matches!(host, "localhost" | "127.0.0.1")
@@ -274,6 +308,8 @@ impl App {
                     ("text/html; charset=utf-8", include_bytes!("../assets/index.html"))
                 }
                 "/relay.css" => ("text/css", include_bytes!("../assets/relay.css")),
+                "/worker.js" => ("text/javascript", include_bytes!("../assets/worker.js")),
+                "/device.js" => ("text/javascript", include_bytes!("../assets/device.js")),
                 "/relay.js" => ("text/javascript", include_bytes!("../assets/relay.js")),
                 "/art.js" => ("text/javascript", include_bytes!("../assets/art.js")),
                 "/welcome.svg" => ("image/svg+xml", include_bytes!("../assets/welcome.svg")),
@@ -361,7 +397,18 @@ async fn run() -> anyhow::Result<()> {
     std::fs::create_dir_all(&dir)?;
     let db = store::open(&dir.join("relay.sqlite3"))
         .map_err(|_| anyhow::anyhow!("Cannot open Relay data in {}", dir.display()))?;
+    let workspace = db.query_row("SELECT token FROM workspace WHERE id=1", [], |r| r.get(0))?;
+    let vapid =
+        if tcp.is_some() { Some(darude_web_push::Vapid::load_or_create(&dir)?) } else { None };
     let app = Rc::new(App {
+        workspace,
+        vapid,
+        wiring: agents::Wiring::default(),
+        client: reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy()
+            .timeout(Duration::from_secs(90))
+            .build()?,
         mode,
         db: RefCell::new(db),
         here: RefCell::new(HashMap::new()),
@@ -370,6 +417,9 @@ async fn run() -> anyhow::Result<()> {
     if let Some(socket) = socket {
         let _ = std::fs::remove_file(&socket);
         let listener = tokio::net::UnixListener::bind(socket)?;
+        if env::var_os("DARUDE_PLATFORM_SOCKET").is_some() {
+            agents::register(app.clone());
+        }
         loop {
             serve(listener.accept().await?.0, app.clone());
         }
