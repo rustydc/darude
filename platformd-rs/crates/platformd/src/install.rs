@@ -120,7 +120,9 @@ fn install_app_inner(
     })?;
     // Its first release. The release digest is the identity an admin's
     // host-kernel grant keys on (docs/isolation-tiers.md).
-    crate::releases::set_origin(db, &package_id, !app_dir_rel.starts_with(".."))?;
+    // By how it was installed, not where it is: a deployment can keep its
+    // data dir, uploads included, under the workspace root.
+    crate::releases::set_origin(db, &package_id, !allow_external)?;
     crate::releases::record(db, &package_id, &app_dir_abs, &candidate, None)?;
     Ok(InstalledPackage {
         package_id,

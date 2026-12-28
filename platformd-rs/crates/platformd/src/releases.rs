@@ -358,17 +358,25 @@ fn carry_host_kernel_grant(broker: &Broker, from: &str, to: &str) -> Result<()> 
 /// Boot-time catch-up: give every package a current release, sync the
 /// workspace ones, and pin grains that predate releases to what they would
 /// have run anyway. One package's failure never blocks the rest.
-pub fn adopt_all(db: &Db, broker: &Broker, workspace_root: &Path) -> Result<()> {
-    let root = std::fs::canonicalize(workspace_root).unwrap_or_else(|_| workspace_root.into());
+pub fn adopt_all(db: &Db, broker: &Broker, workspace_root: &Path, data_dir: &Path) -> Result<()> {
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.into());
+    let (root, data_dir) = (real(workspace_root), real(data_dir));
     let rows: Vec<(String, Option<String>, Option<String>)> = db.with(|c| {
         c.prepare("SELECT id, content_digest, current_release_id FROM app_packages")?
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
             .collect::<rusqlite::Result<_>>()
     })?;
     for (id, old_digest, release) in rows {
+        // Uploads live in the data dir, which may itself be under the root.
+        // Checked for every package, because that was once overlooked.
+        let uploaded = crate::install::app_dir_for_package(db, &id)
+            .is_ok_and(|dir| dir.starts_with(&data_dir));
+        if uploaded {
+            set_origin(db, &id, false)?;
+        }
         let step = match release {
             Some(_) => sync(db, broker, &id),
-            None => adopt_one(db, broker, &root, &id, old_digest.as_deref()),
+            None => adopt_one(db, broker, &root, uploaded, &id, old_digest.as_deref()),
         };
         if let Err(e) = step {
             tracing::warn!(package = %id, "releases: {e:#}");
@@ -389,11 +397,12 @@ fn adopt_one(
     db: &Db,
     broker: &Broker,
     root: &Path,
+    uploaded: bool,
     package_id: &str,
     old_digest: Option<&str>,
 ) -> Result<()> {
     let app_dir = crate::install::app_dir_for_package(db, package_id)?;
-    set_origin(db, package_id, app_dir.starts_with(root))?;
+    set_origin(db, package_id, !uploaded && app_dir.starts_with(root))?;
     let (release, _) = record(db, package_id, &app_dir, &read_candidate(&app_dir)?, None)?;
     // Approvals used to name the manifest alone. Re-key each onto the exact
     // release it has been covering, so nothing changes tier on upgrade.
