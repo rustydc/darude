@@ -434,6 +434,32 @@ def ink_engine(p):
         elbow.add(50, 54, 0, 104, true);
         check(elbow.flush()[50][1] < 2 && elbow.points.at(-1)[2] > .79, "corner or lift");
         check(loop.flush().every(([x,y]) => Math.hypot(x,y) > 6), "lost handwriting loop");
+        // A tall loop should keep turning in one direction through its shoulders.
+        const oval = new InkStroke("ink", 3, 1, smoothing.ink, true);
+        for (let i = 0; i <= 120; i++) {
+            const t = i * .08;
+            oval.add(6 * Math.cos(t), 22 * Math.sin(t), .5 + .4 * Math.cos(t), i * 10);
+            if (i % 5 === 0) oval.flush();
+        }
+        const curve = oval.flush();
+        for (let i = 1; i < curve.length - 1; i++) {
+            const [ax, ay] = curve[i-1], [x, y] = curve[i], [bx, by] = curve[i+1];
+            check((x-ax)*(by-y) - (y-ay)*(bx-x) >= -1e-6, "inflection on a smooth loop");
+        }
+        // Both pen renderers should follow the quadratic through the same
+        // midpoint, including when the curve straddles a live preview batch.
+        const style = {kind: "ink", size: 4, color: "#232634"};
+        const c = document.createElement("canvas").getContext("2d");
+        for (const force of [.8, .3]) {
+            const p = [[20,80,.8], [60,0,force], [100,80,.8]];
+            for (const split of [false, true]) {
+                c.clearRect(0, 0, 120, 90);
+                if (split) paintInk(c, style, inkPath(style, p.slice(0, 2), 0, true));
+                paintInk(c, style, inkPath(style, p, split ? 1 : 0));
+                const inkAt = (x,y) => c.getImageData(x,y,1,1).data[3] > 0;
+                check(inkAt(40,40) && inkAt(60,20) && !inkAt(60,0), "broken pen curve");
+            }
+        }
         function mouse(dt) {
             const input = new InkStroke("ink", 4, 1, smoothing.ink, false);
             for (let i = 0; i <= 100; i++) input.add(i * 2, 0, 0, i * dt);

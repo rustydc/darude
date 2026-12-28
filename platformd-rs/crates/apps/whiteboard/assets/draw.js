@@ -274,30 +274,44 @@ function layout(c, s) {
     y += lh;
   }
 }
+const inkMid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
+const penWidth = (size, pressure) => size * (0.17 + pressure * 0.83);
+
 // Sweep a changing radius along the stroke. The common tangents between
 // successive disks give a continuous edge even across large pressure changes.
 // All pieces wind the same way so loops and reversals survive a single fill.
 // Fill closes each piece implicitly. Calling closePath for every sample
 // makes Chromium walk the entire path repeatedly on long strokes.
-function penPath(points, size, start) {
+function penPath(points, size, start, preview) {
   const path = new Path2D();
-  const radius = (p) => (size * (0.17 + p[2] * 0.83)) / 2;
+  const radius = (p) => penWidth(size, p[2]) / 2;
   const dot = (p, r) => {
     path.moveTo(p[0] + r, p[1]);
     path.arc(p[0], p[1], r, 0, 2 * Math.PI);
   };
-  if (points.length === 1) dot(points[0], radius(points[0]));
-  for (let i = start + 1; i < points.length; i++) {
-    const a = points[i - 1],
-      b = points[i];
+  // Follow the same midpoint quadratics as a constant-width pen. Subdivide
+  // only where the chord would visibly flatten the curve or the pressure.
+  function sweep(a, control, b, depth = 0) {
     const r = radius(a),
       s = radius(b);
     const dx = b[0] - a[0],
       dy = b[1] - a[1];
+    const cx = control[0] - a[0],
+      cy = control[1] - a[1];
+    const t = clamp((cx * dx + cy * dy) / (dx * dx + dy * dy || 1), 0, 1);
+    const error = Math.hypot(cx - t * dx, cy - t * dy) + Math.abs(radius(control) - (r + t * (s - r)));
+    if (error > size * 0.012 && depth < 4) {
+      const left = inkMid(a, control),
+        right = inkMid(control, b),
+        mid = inkMid(left, right);
+      sweep(a, left, mid, depth + 1);
+      sweep(mid, right, b, depth + 1);
+      return;
+    }
     const d = Math.hypot(dx, dy);
     if (d <= Math.abs(r - s)) {
       dot(r > s ? a : b, Math.max(r, s));
-      continue;
+      return;
     }
     const angle = Math.atan2(dy, dx),
       offset = Math.acos((r - s) / d);
@@ -307,10 +321,16 @@ function penPath(points, size, start) {
     path.arc(b[0], b[1], s, left, right);
     path.arc(a[0], a[1], r, right, left + 2 * Math.PI);
   }
+  let from = start ? inkMid(points[start - 1], points[start]) : points[start];
+  for (let i = start; i < points.length - (preview ? 1 : 0); i++) {
+    const to = i + 1 < points.length ? inkMid(points[i], points[i + 1]) : points[i];
+    sweep(from, points[i], to);
+    from = to;
+  }
   return path;
 }
 
-function markerPath(p, start, preview) {
+function roundPath(p, start, preview) {
   const path = new Path2D();
   if (start) path.moveTo((p[start - 1][0] + p[start][0]) / 2, (p[start - 1][1] + p[start][1]) / 2);
   else path.moveTo(p[0][0], p[0][1]);
@@ -338,9 +358,8 @@ function nibPath(points, size, angle, start = 0, preview = false) {
     const [x, y, p] = points[i];
     return [x, y, ((size - hairline(size)) * (0.18 + 0.82 * p)) / 2];
   };
-  const mid = (a, b) => [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2, (a[2] + b[2]) / 2];
   let a = sampleAt(start);
-  let from = start ? mid(sampleAt(start - 1), a) : a;
+  let from = start ? inkMid(sampleAt(start - 1), a) : a;
   if (points.length === 1) {
     path.moveTo(a[0] - a[2] * dx, a[1] - a[2] * dy);
     path.lineTo(a[0] + a[2] * dx, a[1] + a[2] * dy);
@@ -348,7 +367,7 @@ function nibPath(points, size, angle, start = 0, preview = false) {
   const end = points.length - (preview ? 1 : 0);
   for (let i = start; i < end; i++) {
     const b = i + 1 < points.length ? sampleAt(i + 1) : a;
-    const to = mid(a, b);
+    const to = inkMid(a, b);
     // Consistent winding keeps loops and reversals filled where they overlap.
     const sign = (to[0] - from[0]) * dy - (to[1] - from[1]) * dx < 0 ? -1 : 1;
     const x = dx * sign,
@@ -366,16 +385,19 @@ function nibPath(points, size, angle, start = 0, preview = false) {
 function inkPath(s, points, start = 0, preview = false) {
   if (s.kind === "calligraphy")
     return { path: nibPath(points, s.size, s.angle, start, preview), fill: true, width: hairline(s.size) };
-  if (s.kind === "marker") {
+  const marker = s.kind === "marker";
+  const pressure = points[0][2];
+  if (marker || points.every((p) => Math.abs(p[2] - pressure) < 1e-6)) {
+    const width = marker ? s.size : penWidth(s.size, pressure);
     // A zero-length canvas stroke can disappear even with round caps.
     if (points.length === 1) {
       const path = new Path2D();
-      path.arc(points[0][0], points[0][1], s.size / 2, 0, 2 * Math.PI);
+      path.arc(points[0][0], points[0][1], width / 2, 0, 2 * Math.PI);
       return { path, fill: true, width: 0 };
     }
-    return { path: markerPath(points, start, preview), fill: false, width: s.size };
+    return { path: roundPath(points, start, preview), fill: false, width };
   }
-  return { path: penPath(points, s.size, start), fill: true, width: 0 };
+  return { path: penPath(points, s.size, start, preview), fill: true, width: 0 };
 }
 function savedInkPath(s) {
   if (!inkPaths.has(s)) {

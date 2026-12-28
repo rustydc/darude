@@ -10,6 +10,8 @@ class InkStroke {
     this.radius = 42 * (smoothing / 100) ** 0.9;
     this.guide = [];
     this.guided = 0;
+    this.path = [];
+    this.measured = 0;
     this.taper = !pen && kind === "ink" ? clamp(size * zoom * 1.5, 5, 12) : 0;
     this.raw = [];
     this.points = [];
@@ -68,19 +70,36 @@ class InkStroke {
       this.guide[i] = q;
       if (end - this.raw[i].length >= span) this.guided = i + 1;
     }
-    // Only repaint the tip. The first pass must be settled across the
-    // entire second window before we can keep a point on the live canvas.
+
+    // Give a tight bend more space along the path. Integrating the stretch
+    // between samples lets a fixed smoothing window enter and leave a bend
+    // gradually. Changing the window at each point can put a kink in a loop.
+    // Pressure still follows the physical distance along the guide.
     const total = this.guide.at(-1).length;
     const fixed = this.guide[this.guided - 1]?.length ?? 0;
-    const horizon = Math.max(this.radius, 2 * this.taper);
+    for (let i = this.measured; i < this.guide.length; i++) {
+      const q = this.guide[i];
+      const { force, straight = 1 } = smoothAt(this.guide, i, this.radius, this.zoom);
+      const t = clamp((straight - 0.8) / 0.14, 0, 1);
+      const stretch = 1 / (0.28 + 0.72 * t * t * (3 - 2 * t));
+      const prev = this.path[i - 1];
+      const step = prev ? q.length - this.guide[i - 1].length : 0;
+      const length = prev ? prev.length + (step * (stretch + prev.stretch)) / 2 : 0;
+      this.path[i] = { x: q.x, y: q.y, force, stretch, length };
+      if (fixed - q.length >= this.radius) this.measured = i + 1;
+    }
+
+    // Freeze a point on the live canvas only when all the samples used
+    // for its position, pressure and taper have settled.
+    const settled = this.path[this.measured - 1]?.length ?? 0;
     const ramp = this.taper ? Math.min(1, total / (2 * this.taper)) : 0;
     for (let i = this.stable; i < this.guide.length; i++) {
       const at = this.guide[i].length;
-      const { x, y, force } = smoothAt(this.guide, i, this.radius, this.zoom);
+      const { x, y } = smoothAt(this.path, i, this.radius);
       const edge = Math.min(at, total - at);
       const taper = ramp ? 0.44 * ramp * Math.max(0, 1 - edge / this.taper) ** 2 : 0;
-      this.points[i] = [x, y, force * (1 - taper)];
-      if (fixed - at >= horizon) this.stable = i + 1;
+      this.points[i] = [x, y, this.path[i].force * (1 - taper)];
+      if (settled - this.path[i].length >= this.radius && fixed - at >= 2 * this.taper) this.stable = i + 1;
     }
     return this.points;
   }
@@ -101,7 +120,8 @@ function smoothAt(points, i, span, zoom) {
     tx = 0,
     ty = 0;
   function accumulate(q, t, width, mirror) {
-    const w = width * (1 - (t / radius) ** 2) ** 4;
+    const base = 1 - (t / radius) ** 2;
+    const w = width * (base * base) * (base * base);
     x += w * (mirror ? 2 * mirror.x - q.x : q.x);
     y += w * (mirror ? 2 * mirror.y - q.y : q.y);
     force += w * q.force;
@@ -128,16 +148,9 @@ function smoothAt(points, i, span, zoom) {
   }
   if (!weight) return { ...p };
   if (zoom) {
-    // The average unit tangent is shorter on sharp turns. Reduce the
-    // smoothing span there so that corners and small loops keep their shape.
-    const straight = (zoom * Math.hypot(tx, ty)) / weight;
-    const t = clamp((straight - 0.8) / 0.14, 0, 1);
-    if (t < 1) {
-      const bend = smoothAt(points, i, radius * (0.28 + 0.72 * t * t * (3 - 2 * t)));
-      // Keep pressure on the full window so the nib stays even through turns.
-      bend.force = clamp(force / weight, 0, 1);
-      return bend;
-    }
+    // The average unit tangent has length one along a straight line and
+    // gets shorter as the neighbors turn away from each other.
+    return { straight: (zoom * Math.hypot(tx, ty)) / weight, force: clamp(force / weight, 0, 1) };
   }
   return {
     x: i === 0 || p === b ? p.x : x / weight,
