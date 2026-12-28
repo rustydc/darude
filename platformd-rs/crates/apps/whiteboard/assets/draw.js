@@ -81,9 +81,10 @@ function hit(s, pos, tol) {
 }
 // Comparable apparent sizes at board zoom. The handwritten faces have
 // shorter lowercase letters and need extra room above and below the line.
+// Not "cursive" as a fallback: on Apple devices it is a formal script.
 const lettering = {
-  hand: { name: "Caveat", family: "Caveat, cursive", size: 29, line: 33, weight: 700, noteWeight: 600 },
-  print: { name: "Patrick Hand", family: '"Patrick Hand", cursive', size: 26, line: 32, weight: 400 },
+  hand: { name: "Caveat", family: "Caveat, system-ui, sans-serif", size: 29, line: 33, weight: 700, noteWeight: 600 },
+  print: { name: "Patrick Hand", family: '"Patrick Hand", system-ui, sans-serif', size: 26, line: 32, weight: 400 },
   sans: {
     name: "Inter",
     family: "Inter, system-ui, sans-serif",

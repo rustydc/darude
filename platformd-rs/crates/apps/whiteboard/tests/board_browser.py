@@ -545,6 +545,53 @@ def calligraphy(p, viewer):
     print("PASS angled nib geometry, live preview, selection, angle editing, undo and erasure")
 
 
+def preview(browser, url):
+    # Links can open in a small preview that grows to full screen without a
+    # window resize event. The board must follow, not stretch its old bitmap.
+    who = [{"name": name, "value": value, "url": url}
+           for name, value in (("test-user", "Sam"), ("test-rights", "edit"))]
+    ctx = browser.new_context(viewport={"width": 300, "height": 190}, device_scale_factor=3,
+                              is_mobile=True, has_touch=True)
+    ctx.add_cookies(who)
+    p = ctx.new_page()
+    p.add_init_script("""
+        addEventListener('resize', e => e.stopImmediatePropagation(), true);
+        window.stalled = false;
+        const frame = window.requestAnimationFrame.bind(window);
+        window.requestAnimationFrame = f => stalled ? 987654 : frame(f);
+    """)
+    p.goto(url)
+    until(p, "ready")
+    small = p.evaluate("z")
+    p.set_viewport_size({"width": 402, "height": 874})
+    until(p, """W===402 && H===874 && canvas.width===1206 && canvas.height===2622
+        && live.width===1206 && live.height===2622""")
+    assert p.evaluate("z") > small
+    # A frame requested while hidden may never run. Coming back must repaint.
+    until(p, "!frame")
+    p.evaluate("stalled = true; zoomTo(2)")
+    p.wait_for_timeout(100)
+    expect(p.locator("#percent")).not_to_have_text("200%")
+    p.evaluate("stalled = false; dispatchEvent(new Event('pageshow'))")
+    expect(p.locator("#percent")).to_have_text("200%")
+    ctx.close()
+
+    # Missing fonts delay the board, but don't stop it.
+    ctx = browser.new_context()
+    ctx.add_cookies(who)
+    p = ctx.new_page()
+    held = []
+    p.route("**/*.woff2", lambda route: held.append(route))
+    p.goto(url, wait_until="domcontentloaded")
+    until(p, "ready")
+    assert p.evaluate("Object.values(lettering).every(face=>!face.family.includes('cursive'))")
+    assert held
+    for route in held:
+        route.abort()
+    ctx.close()
+    print("PASS grows from a small preview, repaints on return and opens without fonts")
+
+
 def browser_test(browser, url):
     errors = []
 
@@ -763,6 +810,7 @@ if __name__ == "__main__":
             threading.Thread(target=httpd.serve_forever, daemon=True).start()
             browser = pw.chromium.launch(executable_path=shutil.which("chromium"))
             try:
+                preview(browser, f"http://127.0.0.1:{httpd.server_port}/")
                 browser_test(browser, f"http://127.0.0.1:{httpd.server_port}/")
                 before = board()
             finally:
