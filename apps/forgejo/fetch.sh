@@ -30,15 +30,9 @@ set -euo pipefail
 ROOT="$(cd "$(dirname "$0")" && pwd)"
 cd "$ROOT"
 
-REPO="${FORGEJO_REPO:-https://codeberg.org/forgejo/forgejo.git}"
-# Pinned to a release tag for reproducible builds (the rolling
-# `forgejo` branch churns under us — Makefile and Go API changes have
-# both broken this script before). When bumping: re-check the authz
-# patch still applies (`git apply --check`) and that the APIs it calls
-# (GetRepositoryByOwnerAndName, AddCollaborator,
-# ChangeCollaborationAccessMode) still exist, then rebuild with
-# FORGEJO_CLEAN=1.
-REF="${FORGEJO_REF:-v15.0.3}"
+# REPO, the pinned REF, and checkout_source.
+# shellcheck source=apps/forgejo/source.sh
+source ./source.sh
 SRC="dist/forgejo-src"
 PATCH="$(pwd)/patches/0001-darude-grain-authz.patch"
 # Serve every user's avatar from the platform (by handle) instead of
@@ -60,8 +54,7 @@ fi
 
 mkdir -p dist
 if [ ! -d "$SRC/.git" ]; then
-  echo "forgejo: cloning $REPO @ $REF ..."
-  git clone --depth 1 --branch "$REF" "$REPO" "$SRC"
+  checkout_source "$SRC"
 fi
 
 cd "$SRC"

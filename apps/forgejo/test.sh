@@ -21,18 +21,17 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
-REPO="${FORGEJO_REPO:-https://codeberg.org/forgejo/forgejo.git}"
-# Same pinned tag as fetch.sh so the test proves the patch against the
+# The same source as fetch.sh, so the test proves the patch against the
 # ref we actually ship.
-REF="${FORGEJO_REF:-v15.0.3}"
+# shellcheck source=apps/forgejo/source.sh
+source ./source.sh
 SRC="${FORGEJO_TEST_SRC:-dist/forgejo-src-test}"
 
 mkdir -p "$(dirname "$SRC")"
 
 # 1. checkout (shallow). Reused across runs.
 if [ ! -d "$SRC/.git" ]; then
-  echo "forgejo-test: cloning $REPO @ $REF ..."
-  git clone --depth 1 --branch "$REF" "$REPO" "$SRC"
+  checkout_source "$SRC"
 fi
 
 # 2. apply patches idempotently. `git apply --reverse --check` first so a
