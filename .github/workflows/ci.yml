@@ -542,6 +542,15 @@ jobs:
           cache-on-failure: true
           key: ${{ matrix.app }}
 
+      # Forgejo's host has been down for hours at a time. Keep its source,
+      # which only changes with the pin in source.sh.
+      - name: Cache forgejo source
+        if: matrix.app == 'forgejo'
+        uses: actions/cache@v4
+        with:
+          path: apps/forgejo/dist/source
+          key: forgejo-source-${{ hashFiles('apps/forgejo/source.sh') }}
+
       # Build upstream from source + pack img.tar. We do NOT build platformd, so
       # fetch.sh's state-template seal self-skips (it guards on `[ -x platformd
       # ]`) — keeping this leg off the flaky gVisor path. setup-ubuntu.sh put
@@ -591,6 +600,14 @@ jobs:
           workspaces: platformd-rs
           cache-on-failure: true
           key: patches-${{ matrix.app }}
+
+      # Shared with the grain-images leg, which says why.
+      - name: Cache forgejo source
+        if: matrix.app == 'forgejo'
+        uses: actions/cache@v4
+        with:
+          path: apps/forgejo/dist/source
+          key: forgejo-source-${{ hashFiles('apps/forgejo/source.sh') }}
 
       - name: apps/${{ matrix.app }}/test.sh
         run: |

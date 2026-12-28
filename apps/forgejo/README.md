@@ -166,7 +166,7 @@ compiler (the `sqlite` build tag is cgo).
 
 Forgejo's home is [Codeberg](https://codeberg.org/forgejo/forgejo), which
 `fetch.sh` / `test.sh` clone by default, pinned to a release tag
-(`FORGEJO_REF`, see `fetch.sh`) for reproducible builds. In environments
+(`FORGEJO_REF`, see `source.sh`) for reproducible builds. In environments
 that can't reach Codeberg, point them at a mirror:
 
 ```sh
