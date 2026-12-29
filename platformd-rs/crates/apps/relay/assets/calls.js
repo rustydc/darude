@@ -4,7 +4,7 @@
 const calls = (() => {
   const stage = $('#call')
   // Wire order shared with calls/media.rs. The display track stays idle
-  // until its owner has both browser consent and the room's presenter slot.
+  // until the browser grants consent and Relay confirms there are viewers.
   const slots=['audio','video','screen']
   const mediaKind=slot=>slot==='audio'?'audio':'video'
   let active = null
@@ -72,7 +72,8 @@ const calls = (() => {
       return toast('Video calls require HTTPS or localhost and a browser with WebRTC.')
     }
     const c=active={room, peers:new Map(), pending:new Set(), out:[], localStream:new MediaStream(),
-      audio:null,video:null,screen:null,presenter:null,session:null,joining:false}
+      audio:null,video:null,screen:null,sharing:false,session:null,joining:false,
+      presenters:[],focus:null,views:new Map()}
     stage.hidden=false
     stage.className='preview'
     stage.innerHTML=`<div class="call-head">
@@ -80,8 +81,12 @@ const calls = (() => {
       <div class="spacer"></div><button data-call="sound" hidden>Play audio</button>
       <button data-call="size" class="icon" title="Expand call" aria-label="Expand call">${icon('expand')}</button>
       <button data-call="cancel" class="icon" title="Cancel" aria-label="Cancel">${icon('x')}</button>
-      </div><div class="call-body">
-        <button data-call="focus" hidden><video autoplay playsinline muted></video></button>
+      </div>
+      <div class="screen-picker" role="group" aria-label="Choose a shared screen" hidden>
+        <button data-call="overview">All screens</button>
+      </div>
+      <div class="call-body">
+        <div class="call-screens" hidden></div>
         <div class="call-grid"></div>
       </div>
       <p class="call-hint">Only you can see this preview. Calls may route through Relay or connect directly and reveal your IP address to other participants.</p>
@@ -97,7 +102,7 @@ const calls = (() => {
 
   function resize() {
     const full=stage.classList.toggle('expanded')
-    if (!full) stage.classList.remove('focused')
+    if (!full) active.focus=null
     const b=$('[data-call=size]',stage)
     b.title=full?'Show chat':'Expand call'
     b.setAttribute('aria-label',b.title)
@@ -105,28 +110,68 @@ const calls = (() => {
     presentation(active)
   }
 
+  function screenView(c,session) {
+    const tile=document.createElement('button')
+    tile.dataset.call='focus'
+    tile.dataset.session=session
+    tile.innerHTML=`<span><b></b>${icon('expand',14)}</span><video autoplay playsinline muted></video>`
+    $('.call-screens',stage).append(tile)
+    const tab=document.createElement('button')
+    tab.dataset.call='switch'
+    tab.dataset.session=session
+    $('.screen-picker',stage).append(tab)
+    const view={tile,tab,video:$('video',tile)}
+    c.views.set(session,view)
+    return view
+  }
+
   function presentation(c) {
     const share=$('[data-call=screen]',stage)
-    const remote=c.peers.get(c.presenter)
-    const stream=c.display || remote?.display || null
     share.hidden=!c.session || !navigator.mediaDevices?.getDisplayMedia
-    share.disabled=c.pending.has('screen') || (!c.screen && (!c.peers.size || !!remote))
+    share.disabled=c.pending.has('screen') || (!c.screen && !c.peers.size)
     const title=c.screen?'Stop sharing':'Share screen'
-    share.title=remote?'Someone is already sharing':!c.peers.size?'Waiting for others':title
+    share.title=!c.screen && !c.peers.size?'Waiting for others':title
     share.setAttribute('aria-label',title)
     share.setAttribute('aria-pressed',String(!!c.screen))
     paint(share,icon(c.screen?'stopScreen':'screen',20)+'<span>'+title+'</span>')
-    const focus=$('[data-call=focus]',stage)
-    const video=$('video',focus)
-    if (video.srcObject!==stream) video.srcObject=stream
-    focus.hidden=!stream
-    stage.classList.toggle('presenting',!!stream)
-    if (!stream) stage.classList.remove('focused')
-    focus.title=stage.classList.contains('focused')?'Show participants':'Focus on shared screen'
-    focus.setAttribute('aria-label',focus.title)
+    // Key by call session so a roster refresh or a new media connection
+    // never reshuffles the tiles or changes the viewer's selection.
+    const screens=new Map()
+    if (c.display) screens.set(c.session,{name:'Your screen',stream:c.display})
+    for (const {session,id} of c.presenters) {
+      screens.set(session,{name:person(id).name+'’s screen',stream:c.peers.get(session)?.display || null})
+    }
+    for (const [session,view] of c.views) {
+      if (screens.has(session)) continue
+      view.video.srcObject=null
+      view.tile.remove()
+      view.tab.remove()
+      c.views.delete(session)
+    }
+    if (!screens.has(c.focus)) c.focus=null
+    const grid=$('.call-screens',stage)
+    const count=screens.size
+    grid.hidden=!count
+    grid.dataset.count=c.focus?1:count
+    stage.classList.toggle('presenting',!!count)
+    stage.classList.toggle('focused',!!c.focus)
+    $('.screen-picker',stage).hidden=!c.focus || count<2
+    for (const [session,{name,stream}] of screens) {
+      const {tile,video,tab}=c.views.get(session) || screenView(c,session)
+      if (video.srcObject!==stream) video.srcObject=stream
+      tile.hidden=!!c.focus && session!==c.focus
+      tile.title=c.focus?(count>1?'Show all screens':'Show participants'):
+        session===c.session?'Focus on your screen':'Focus on '+name
+      tile.setAttribute('aria-label',tile.title)
+      if (tab.textContent!==name) {
+        $('b',tile).textContent=name
+        tab.textContent=tab.title=name
+      }
+      tab.setAttribute('aria-pressed',String(session===c.focus))
+    }
     const heading=$('.call-head strong',stage)
-    const text=c.screen?(c.presenter===c.session?'You’re sharing':'Starting screen share…'):
-      remote?person(remote.id).name+'’s screen':label(current())
+    const text=c.screen?(c.sharing?'You’re sharing':'Starting screen share…'):
+      count>1?count+' shared screens':count?screens.values().next().value.name:label(current())
     if (heading.textContent!==text) heading.textContent=text
   }
 
@@ -160,7 +205,7 @@ const calls = (() => {
   }
 
   function outgoing(c,slot) {
-    if (slot==='screen' && c.presenter!==c.session) return null
+    if (slot==='screen' && !c.sharing) return null
     return c[slot]
   }
 
@@ -183,14 +228,14 @@ const calls = (() => {
     c.screen.stop()
     c.screen=null
     c.display=null
-    if (c.presenter===c.session) c.presenter=null
+    c.sharing=false
     replace(c,'screen')
     controls(c)
   }
 
   async function shareScreen(c) {
     if (c.screen) return stopScreen(c)
-    if (!c.session || c.pending.has('screen') || !c.peers.size || c.presenter) return
+    if (!c.session || c.pending.has('screen') || !c.peers.size) return
     c.pending.add('screen')
     controls(c)
     try {
@@ -199,7 +244,7 @@ const calls = (() => {
         video:{frameRate:{ideal:15,max:30}},audio:false,selfBrowserSurface:'exclude'
       })
       const [track]=stream.getVideoTracks()
-      if (active!==c || !c.peers.size || c.presenter || track.readyState==='ended') {
+      if (active!==c || !c.peers.size || track.readyState==='ended') {
         track.stop()
         return
       }
@@ -453,14 +498,13 @@ const calls = (() => {
       const requested=c.screen
       const data=await exchange(c,'sync')
       if (active!==c) return
-      const previous=c.presenter
-      c.presenter=data.presenter
-      if (c.presenter===c.session && c.screen!==requested) c.presenter=null
+      c.presenters=data.peers.filter(p=>p.screen)
       if (requested && c.screen===requested) {
-        if (c.presenter!==c.session) {
-          stopScreen(c)
-          if (data.peers.length) toast('Someone else is already sharing.')
-        } else if (previous!==c.presenter) replace(c,'screen')
+        if (!data.screen) stopScreen(c)
+        else if (!c.sharing) {
+          c.sharing=true
+          replace(c,'screen')
+        }
       }
       c.media=data.media
       await media(c,data.peers,data.signals,data.sfu)
@@ -498,14 +542,15 @@ const calls = (() => {
   }
 
   stage.addEventListener('click',e=>{
-    const c=active, action=e.target.closest('[data-call]')?.dataset.call
+    const c=active, {call:action,session}=e.target.closest('[data-call]')?.dataset || {}
     if (!c || !action) return
     if (action==='leave'||action==='cancel') leave()
     if (action==='size') resize()
-    if (action==='focus') {
+    if (action==='focus' || action==='switch' || action==='overview') {
       if (!stage.classList.contains('expanded')) resize()
-      stage.classList.toggle('focused')
+      c.focus=action==='overview' || (action==='focus' && c.focus===session)?null:session
       presentation(c)
+      c.views.get(c.focus)?.tab.scrollIntoView({block:'nearest',inline:'nearest'})
     }
     if (action==='screen') shareScreen(c)
     if (action==='audio'||action==='video') toggle(c,action)

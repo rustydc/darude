@@ -21,20 +21,22 @@ def signaling(port, grain):
     call(a, "sync", first, signals=[dict(to=second, kind="offer", data="sdp")])
     assert call(b, "sync", second)["signals"] == [{"from": first, "kind": "offer", "data": "sdp"}]
     assert not call(b, "sync", second)["signals"]
-    assert call(a, "sync", first, screen=True)["presenter"] == first
-    assert call(b, "sync", second, screen=True)["presenter"] == first
-    assert call(a, "sync", first)["presenter"] is None
-    assert call(b, "sync", second, screen=True)["presenter"] == second
-    assert call(b, "sync", second)["presenter"] is None
-    assert call(a, "sync", first, screen=True)["presenter"] == first
+    assert call(a, "sync", first, screen=True)["screen"]
+    both = call(b, "sync", second, screen=True)
+    assert both["screen"] and both["peers"][0]["screen"]
+    stopped = call(a, "sync", first)
+    assert not stopped["screen"] and stopped["peers"][0]["screen"]
+    assert not call(b, "sync", second, screen=True)["peers"][0]["screen"]
+    assert call(a, "sync", first, screen=True)["screen"]
     assert not a("state", room=room)["feed"]
     call(a, "sync", first, status=400, signals=[dict(to=second, kind="ice", data="x"*33000)])
     replacement = call(a, "join")["session"]
-    assert call(b, "sync", second)["presenter"] is None
+    moved = call(b, "sync", second, screen=True)
+    assert moved["screen"] and not moved["peers"][0]["screen"]
     call(a, "leave", first, status=409)
     call(a, "leave", replacement)
     assert not call(b, "sync", second)["peers"]
-    assert call(b, "sync", second, screen=True)["presenter"] is None
+    assert not call(b, "sync", second, screen=True)["screen"]
     if grain:
         b.headers["X-Darude-Permissions"] = "view"
         call(b, "sync", second, status=403, screen=True)
@@ -50,9 +52,9 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
     errors = []
     media = bool(grain or os.environ.get("RELAY_TEST_UDP_SOCKET"))
     base = f"http://127.0.0.1:{port}"
-    def wait(page, condition):
+    def wait(page, condition, arg=None):
         for _ in range(100):
-            if page.evaluate(condition):
+            if page.evaluate(condition, arg):
                 return
             page.wait_for_timeout(100)
         raise AssertionError((condition, errors, page.locator("#call").inner_text()))
@@ -72,8 +74,9 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
             window.displayTrack=stream.getVideoTracks()[0]
             const timer=setInterval(()=>{
                 if (!stream.active) return clearInterval(timer)
-                ctx.fillStyle='#1848bb';ctx.fillRect(0,0,960,540)
-                ctx.fillStyle='white';ctx.font='bold 44px sans-serif';ctx.fillText('Relay screen share',60,100)
+                ctx.fillStyle=window.secondScreen?'#a52b54':'#1848bb';ctx.fillRect(0,0,960,540)
+                ctx.fillStyle='white';ctx.font='bold 44px sans-serif'
+                ctx.fillText(window.secondScreen?'Design notes':'Project plan',60,100)
                 ctx.fillRect(60,140,performance.now()/10%820,8)
             },90)
             return stream
@@ -105,19 +108,24 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
         page.click("[data-call=join]")
         expect(page.locator("[data-call=leave]")).to_be_visible()
 
-    def screen_visible(page):
+    def screens_visible(page, colors):
         expect(page.locator("#call.presenting")).to_be_visible()
-        wait(page, """() => {
-            const v=document.querySelector('[data-call=focus] video')
-            if (v.videoWidth!==960 || v.videoHeight!==540) return false
+        expect(page.locator("[data-call=focus]:visible")).to_have_count(len(colors))
+        # Check the decoded frames, including in the non-presenting client.
+        wait(page, """expected => {
             const ctx=document.createElement('canvas').getContext('2d')
-            ctx.drawImage(v,0,0)
-            const [r,g,b]=ctx.getImageData(8,8,1,1).data
-            return r<60 && b>150 && g<120
-        }""")
+            const screens=document.querySelectorAll('[data-call=focus]:not([hidden]) video')
+            return Array.from(screens,v=>{
+                if (v.videoWidth!==960 || v.videoHeight!==540) return '?'
+                ctx.drawImage(v,0,0)
+                const [r,g,b]=ctx.getImageData(8,8,1,1).data
+                return r<60 && b>150 && g<120?'B':r>130 && g<90 && b<120?'R':'?'
+            }).sort().join('')===expected
+        }""", colors)
         assert page.eval_on_selector("#call", "el=>el.scrollWidth<=el.clientWidth")
 
     a, b, c = client(1140), client(390), client(820)
+    b.evaluate("window.secondScreen=true")
     c.evaluate("navigator.mediaDevices.getDisplayMedia=undefined")
     start(a, True)
     expect(a.locator("[data-call=screen]")).to_be_disabled()
@@ -130,10 +138,12 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
     assert not a.evaluate("!!window.displayTrack")
     a.evaluate("window.cancelPicker=false")
     a.click("[data-call=screen]")
-    screen_visible(b)
-    expect(b.locator("[data-call=screen]")).to_be_disabled()
+    screens_visible(b, "B")
+    b.click("[data-call=screen]")
+    for page in (a, b):
+        screens_visible(page, "BR")
     assert b.evaluate("document.querySelector('.call-tile:not(.local) video').videoWidth>0")
-    # A late joiner should see the presentation even without a capture API.
+    # Both screens should survive a topology change and reach a late joiner.
     start(c, False)
     for page in (a, b, c):
         expect(page.locator(".call-tile")).to_have_count(3)
@@ -151,21 +161,30 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
             }""")
     expect(c.locator("[data-call=screen]")).to_be_hidden()
     for page in (a, b, c):
-        screen_visible(page)
+        screens_visible(page, "BR")
     if dest := os.environ.get("RELAY_SHOTS"):
         for page, name in [(a, "desktop"), (b, "mobile")]:
             page.screenshot(path=str(Path(dest) / f"share-{name}.png"))
-    b.click("[data-call=focus]")
+    b.locator("[data-call=focus]").filter(has_text="Your screen").click()
     expect(b.locator("#call.expanded.focused")).to_be_visible()
     expect(b.locator(".call-grid")).to_be_hidden()
+    screens_visible(b, "R")
+    screens_visible(c, "BR")
+    b.locator("[data-call=switch][aria-pressed=false]").click()
+    screens_visible(b, "B")
+    b.click("[data-call=overview]")
+    screens_visible(b, "BR")
     b.keyboard.press("Escape")
     expect(b.locator(".call-grid")).to_be_visible()
+    # If the focused presenter stops, return to the remaining live screen.
+    a.locator("[data-call=focus]").filter(has_text="Your screen").click()
     a.evaluate("displayTrack.stop();displayTrack.dispatchEvent(new Event('ended'))")
     for page in (a, b, c):
-        expect(page.locator("[data-call=focus]")).to_be_hidden()
+        screens_visible(page, "R")
+    expect(a.locator("#call.focused")).to_have_count(0)
+    a.keyboard.press("Escape")
     expect(a.locator("[data-call=video]")).to_have_attribute("aria-pressed", "true")
-    b.click("[data-call=screen]")
-    screen_visible(c)
+    assert b.evaluate("displayTrack.readyState==='live'")
     b.click("[data-call=screen]")
     assert b.evaluate("displayTrack.readyState==='ended'")
     expect(c.locator("[data-call=focus]")).to_be_hidden()
@@ -211,13 +230,13 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
                 && pc.getTransceivers().length===6 && pc.remoteDescription.sdp.includes('a=ice-lite'))""")
         wait(c, "document.querySelector('.call-tile:not(.local) video')?.videoWidth>0")
     b.click("[data-call=screen]")
-    screen_visible(c)
+    screens_visible(c, "R")
     c.click("[data-call=leave]")
     wait(b, "displayTrack.readyState==='ended'")
     expect(b.locator("[data-call=screen]")).to_be_disabled()
     start(c, False)
     b.click("[data-call=screen]")
-    screen_visible(c)
+    screens_visible(c, "R")
     b.evaluate("location.hash='#room/2'")
     expect(b.locator("#call")).to_be_hidden()
     assert b.evaluate("displayTrack.readyState==='ended'")
@@ -242,4 +261,4 @@ if __name__ == "__main__":
                                           "--use-fake-device-for-media-stream"])
         browser_calls(browser, port)
         browser.close()
-    print("Three-way WebRTC media, screen sharing, mobile controls and leave passed")
+    print("Three-way WebRTC media, concurrent screen sharing, mobile controls and leave passed")

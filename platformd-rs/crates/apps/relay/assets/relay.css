@@ -322,10 +322,23 @@ main:has(#call:not([hidden])) .welcome{padding-block:12px}
 .presenting .call-head strong{color:#99f2cf}
 #call [data-call=screen]{color:white}
 #call [data-call=screen][aria-pressed=true]{color:#113b30;background:#93ebc7}
-#call [data-call=screen][aria-pressed=true]:hover{background:#b3f6dc}
-#call [data-call=focus]{position:relative;flex:1;min-width:0;min-height:0;background:#0e0d15;overflow:hidden;cursor:zoom-in}
+#call .call-controls [data-call=screen][aria-pressed=true]:hover{background:#b3f6dc}
+.call-screens{display:grid;flex:1;min-width:0;min-height:0;gap:7px;grid-auto-rows:minmax(0,1fr);
+  grid-template-columns:repeat(2,minmax(0,1fr))}
+.call-screens:is([data-count="5"],[data-count="6"]){grid-template-columns:repeat(3,minmax(0,1fr))}
+.call-screens[data-count="1"]{grid-template-columns:1fr}
+#call [data-call=focus]{flex-direction:column;gap:0;min-width:0;min-height:0;background:#0e0d15;overflow:hidden;cursor:zoom-in}
+#call [data-call=focus]:hover{outline:2px solid #93ebc7;outline-offset:-2px}
 #call.focused [data-call=focus]{cursor:zoom-out}
-[data-call=focus] video{position:absolute;inset:0;width:100%;height:100%;object-fit:contain}
+[data-call=focus] video{width:100%;min-height:0;flex:1;object-fit:contain}
+[data-call=focus] span{display:flex;align-items:center;justify-content:space-between;gap:8px;width:100%;
+  padding:5px 10px;background:#302d42;color:#e5e1f7;font-size:12px}
+[data-call=focus] b,.screen-picker button{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.call-screens[data-count="1"] span{display:none}
+.screen-picker{display:flex;gap:5px;flex:none;overflow-x:auto;scrollbar-width:thin;justify-content:safe center}
+.screen-picker button{display:block;flex:none;max-width:165px;padding:7px 12px;font-size:12px;color:#d3cfe4;
+  background:#ffffff10;border-radius:18px;font-weight:600}
+.screen-picker button[aria-pressed=true]{background:#e0d7ff;color:#30244d}
 #call.focused .call-grid{display:none}
 .presenting .call-grid{display:flex;flex-direction:column;justify-content:safe center;
   flex:0 0 clamp(114px,18cqw,218px);overflow:auto;scrollbar-width:thin}
@@ -335,6 +348,8 @@ main:has(#call:not([hidden])) .welcome{padding-block:12px}
 .presenting .call-name{font-size:11px;bottom:4px;left:4px;padding:2px 5px}
 @container (max-width:650px) {
   .presenting .call-body{flex-direction:column}
+  .call-screens[data-count="2"]{grid-template-columns:1fr}
+  .call-screens:is([data-count="5"],[data-count="6"]){grid-template-columns:repeat(2,minmax(0,1fr))}
   .presenting .call-grid{flex-direction:row;flex-basis:clamp(56px,12dvh,96px)}
   #call.presenting .call-tile{min-width:84px;max-width:160px;min-height:0}
 }
@@ -360,6 +375,8 @@ main:has(#call:not([hidden])) .welcome{padding-block:12px}
   .call-head{gap:5px}
 }
 @media(max-height:550px){
+  .call-screens[data-count="2"]{grid-template-columns:repeat(2,minmax(0,1fr))}
+  .call-screens:is([data-count="5"],[data-count="6"]){grid-template-columns:repeat(3,minmax(0,1fr))}
   #call:not(.expanded),#call.presenting:not(.expanded){height:min(260px,65dvh)}
   .presenting .call-body{flex-direction:row}
   .presenting .call-grid{flex-direction:column;flex-basis:84px}

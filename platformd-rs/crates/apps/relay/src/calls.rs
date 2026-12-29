@@ -207,12 +207,9 @@ impl App {
                 peer.leg = None;
             }
         }
-        // The room's first accepted request owns the screen until the next
-        // stop, leave, replacement or heartbeat expiry. Resolve simultaneous
-        // requests before either client starts sending the display track.
-        let presenting = req.screen
-            && peers.len() > 1
-            && !peers.values().any(|p| p.presenting && p.id != req.session);
+        // Each session publishes its own display independently. Stop
+        // capture when the presenter is the last person in the call.
+        let presenting = req.screen && peers.len() > 1;
         let caller = peers.get_mut(&user.id).unwrap();
         caller.seen = at;
         caller.presenting = presenting;
@@ -235,11 +232,13 @@ impl App {
         let roster: Vec<_> = peers
             .iter()
             .filter(|(id, _)| **id != user.id)
-            .map(|(id, p)| json!({"id":id,"session":p.id,"mic":p.mic,"camera":p.camera}))
+            .map(|(id, p)| {
+                json!({"id":id,"session":p.id,"mic":p.mic,"camera":p.camera,
+                "screen":p.presenting})
+            })
             .collect();
-        let presenter = peers.values().find(|p| p.presenting).map(|p| &p.id);
         Ok(json!({"peers":roster,"signals":inbox,"sfu":sfu,"media":public.is_some(),
-            "presenter":presenter}))
+            "screen":presenting}))
     }
 }
 
