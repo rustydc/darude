@@ -142,6 +142,7 @@ async function follow(id,signal) {
         paint(detail,'')
       }
       state=next
+      linkCards.sync()
       lookup=Object.fromEntries(state.people.map(p=>[p.id,p]))
       setConnection(true)
       render()
@@ -303,6 +304,7 @@ function message(m, compact=false, inThread=false) {
     <div class="content">
       ${compact?'':`<div class="by"><b>${author}</b>${badge(person(m.author))}<time title="${esc(new Date(m.created).toLocaleString())}">${time}</time>${m.saved?icon('saved',14):''}</div>`}
       <div class="body${customEmoji.jumbo(m.body)?' jumbo':''}">${m.deleted?'<i class="muted">Message deleted</i>':rich(m.body)}${m.edited&&!m.deleted?'<small> (edited)</small>':''}</div>
+      ${linkCards.card(m)}
       ${m.agentStatus==='working'||(!inThread&&m.working)?'<div class="working">Agent is working…</div>':['busy','cancelled','interrupted'].includes(m.agentStatus)?'<small>Agent request '+esc(m.agentStatus)+'. Ask again to retry.</small>':''}
       ${connected?file:filename?`<small>${filename} · Reconnect to open</small>`:''}${reactions?`<div class="reactions">${reactions}${reply?btn('react-menu','smile','Add reaction',m.id):''}</div>`:''}
       ${!inThread && m.replies?`<button class="replies" data-act="thread" data-id="${m.id}">
@@ -639,7 +641,7 @@ async function act(el) {
   const box=el.closest('.compose')
   if (!el.closest('#popup') || !['emoji','mention'].includes(action)) closePopup()
   if (!state && !['close','reload'].includes(action)) return
-  if (!connected && ['agents','save','pin','edit','delete','react','channel','direct','group','add-member','remove-member','search','new','older','later','topic'].includes(action)) return toast('Reconnect to use this action.')
+  if (!connected && ['agents','save','pin','edit','delete','preview','removePreview','play-link','react','channel','direct','group','add-member','remove-member','search','new','older','later','topic'].includes(action)) return toast('Reconnect to use this action.')
   switch(action) {
     case 'close': modal.close();break
     case 'call': calls.open();break
@@ -707,7 +709,7 @@ async function act(el) {
       break
     case 'actions': {
       const m=byId(id)
-      pop(el,line('copy','copy','Copy message',id)+(state.edit?line('pin','pin',m.pinned?'Unpin message':'Pin message',id):'')+
+      pop(el,line('copy','copy','Copy message',id)+linkCards.actions(m)+(state.edit?line('pin','pin',m.pinned?'Unpin message':'Pin message',id):'')+
         (state.edit&&m.author===me?line('edit','pen','Edit message',id)+line('delete','trash','Delete message',id,'danger'):''))
       break
     }
@@ -715,6 +717,9 @@ async function act(el) {
       if (navigator.clipboard) {await navigator.clipboard.writeText(byId(id).body);toast('Copied')}
       else {show('Copy message',`<div class="pad"><textarea readonly>${esc(byId(id).body)}</textarea></div>`);$('textarea',modal).select()}
       break
+    case 'play-link': linkCards.play(byId(id));break
+    case 'preview': linkCards.confirm(byId(id));break
+    case 'removePreview': await api(action,{id});refresh();break
     case 'picture':
       show(byId(id).filename,`<a href="./files/${id}" download="${esc(byId(id).filename)}"><img class="large" alt="Download image" src="./files/${id}"></a>`)
       break

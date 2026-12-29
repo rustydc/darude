@@ -1,6 +1,6 @@
 id: relay
 name: Relay Chat
-version: 0.6.0
+version: 0.7.0
 icon: icon.svg
 rights: [edit, view]
 runtime:
@@ -14,6 +14,9 @@ routes:
 service_worker: /worker.js
 api: relay.v1
 requires:
-  net: { udp: [media] }
+  net:
+    udp: [media]
+    # Public HTTPS metadata for user-posted links, subject to Darude's egress policy.
+    egress: true
   self: { interface: self.v1, rights: [read] }
   notify: { interface: user-notify.v1, rights: [notify] }

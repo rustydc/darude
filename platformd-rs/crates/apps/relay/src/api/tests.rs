@@ -1,7 +1,6 @@
 use super::*;
 use darude_runtime::introspect::SchemaCache;
 use serde_json::json;
-use std::{cell::RefCell, path::Path};
 
 #[test]
 fn published_schema_lowers_without_a_relay_adapter() {
@@ -23,21 +22,6 @@ fn published_schema_lowers_without_a_relay_adapter() {
     }
 }
 
-fn workspace() -> Rc<App> {
-    Rc::new(App {
-        dir: Default::default(),
-        workspace: "Team".into(),
-        mode: crate::Mode::Grain,
-        db: RefCell::new(store::open(Path::new(":memory:")).unwrap()),
-        vapid: None,
-        notify: Default::default(),
-        client: reqwest::Client::new(),
-        changed: tokio::sync::watch::channel(String::new()).0,
-        calls: Default::default(),
-        here: Default::default(),
-    })
-}
-
 async fn post(client: &relay::Client, room: i64, parent: i64, text: &str) -> capnp::Result<i64> {
     let mut req = client.post_request();
     let mut p = req.get();
@@ -52,7 +36,7 @@ async fn post(client: &relay::Client, room: i64, parent: i64, text: &str) -> cap
 async fn delegated_access() {
     tokio::task::LocalSet::new()
         .run_until(async {
-            let app = workspace();
+            let app = crate::test_workspace(None);
             let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
             let watches = WatchSet::load("relay.message", path.clone());
             let client = |id: &str, handle: &str, right: &str| -> relay::Client {
@@ -235,7 +219,7 @@ async fn delegated_access() {
 
 #[test]
 fn mention_watch_skips_own_posts_and_other_peoples_dms() {
-    let app = workspace();
+    let app = crate::test_workspace(None);
     let db = &mut *app.db.borrow_mut();
     let user = |name: &str| User {
         id: store::person(db, name, Some(name)).unwrap().unwrap(),

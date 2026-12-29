@@ -1,5 +1,7 @@
 """Browser checks using real, isolated Relay sessions. Requires Playwright and Chromium."""
 import os
+import re
+import sqlite3
 from pathlib import Path
 import tempfile
 from playwright.sync_api import sync_playwright, expect
@@ -13,6 +15,119 @@ def send(page, text, area="#composer"):
     page.locator(area+" textarea").fill(text)
     page.locator(area+" .send").click()
     expect(page.locator(area+" textarea")).to_have_value("")
+
+def link_players(browser, port):
+    page = browser.new_page(viewport={"width": 1060, "height": 750})
+    page.set_default_timeout(4000)
+    requests, errors = [], []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+
+    def external(route):
+        requests.append(route.request.url)
+        route.fulfill(content_type="text/html", body="<video controls></video>")
+
+    # No requests to the real providers. Exercise CSP, frame navigation,
+    # start times and provider restrictions using the real client.
+    page.context.route(re.compile(r"^https://"), external)
+    page.goto(f"http://127.0.0.1:{port}/")
+    page.wait_for_selector(".welcome")
+    for link in ("https://www.youtube.com.untrusted.example/watch?v=abcdefghijk",
+                 "https://x.com/not_a_post", "https://youtu.be/too-short",
+                 "`https://youtu.be/abcdefghijk`", "<https://youtu.be/abcdefghijk>"):
+        send(page, link)
+    expect(page.locator(".link-card")).to_have_count(0)
+    other = Client(port, "Other")
+    frame = page.locator("dialog iframe")
+    for i, (suffix, seconds) in enumerate([
+        ("youtu.be/abcdefghijk?t=90", 90),
+        ("www.youtube.com/watch?v=abcdefghijk&t=1m30s", 90),
+        ("youtube.com/embed/abcdefghijk?start=90", 90),
+        ("m.youtube.com/shorts/abcdefghijk#t=1:30", 90),
+        ("youtube.com/live/abcdefghijk?si=drop&t=1h02m03s", 3723),
+        ("youtu.be/abcdefghijk?t=-1", 0),
+    ]):
+        link = "https://" + suffix
+        send(page, link)
+        card = page.locator(".link-card.video").nth(i)
+        expect(card).to_be_visible()
+        if seconds:
+            expect(card).to_contain_text("Play from " + ("1:02:03" if seconds == 3723 else "1:30"))
+        assert len(requests) == i, requests
+        card.click()
+        expected = "https://www.youtube-nocookie.com/embed/abcdefghijk?autoplay=1&playsinline=1"
+        if seconds:
+            expected += f"&start={seconds}"
+        expect(frame).to_have_attribute("src", expected)
+        expect(page.frame_locator("dialog iframe").locator("video")).to_have_count(1)
+        expect(page.locator(".player-source")).to_have_attribute("href", link)
+        if i == 0:
+            other.send(1, "Keep playing")
+            expect(page.locator("#feed")).to_contain_text("Keep playing")
+            expect(frame).to_be_visible()
+        assert requests[i:] == [expected], requests
+        page.click("dialog [data-act=close]")
+        expect(frame).to_have_count(0)
+    page.set_viewport_size({"width":390, "height":760})
+    for domain, post_id in (("twitter.com", "123"), ("x.com", "456")):
+        send(page, f"https://{domain}/team/status/{post_id}/video/1?s=20")
+        card = page.locator(".link-card.post").last
+        expect(card).to_have_text("XView post")
+        snapshot(page, "links")
+        card.click()
+        expect(page.frame_locator("dialog iframe").locator("video")).to_have_count(1)
+        assert requests[-1].startswith(f"https://platform.twitter.com/embed/Tweet.html?id={post_id}&dnt=true&")
+        assert page.locator("dialog").evaluate("el => el.scrollWidth <= el.clientWidth")
+        page.click("dialog [data-act=close]")
+        expect(frame).to_have_count(0)
+    assert not errors, errors
+    page.close()
+    print("Click-to-load YouTube timestamps and X post embeds passed")
+
+def link_preview_controls(browser, directory, port):
+    page = browser.new_page(viewport={"width": 1050, "height": 740})
+    page.set_default_timeout(3500)
+    page.goto(f"http://127.0.0.1:{port}/")
+    page.wait_for_selector(".welcome")
+    page.click("[data-act=channel]")
+    page.fill("input[name=name]", "preview-review")
+    page.check("input[name=private]")
+    page.click("form .primary")
+    expect(page.locator("#bar")).to_contain_text("preview-review")
+    url = "https://article.example/story?part=1&lang=en"
+    send(page, url)
+    article = page.locator("#feed article")
+    expect(article).to_contain_text(url)
+    expect(article.locator(".link-card")).to_have_count(0)
+    article.hover()
+    article.locator("[data-act=actions]").click()
+    page.click("[data-act=preview]")
+    expect(page.locator("dialog p")).to_contain_text("article.example")
+    page.click("form .primary")
+    expect(page.locator("#error")).to_contain_text("No preview available")
+    page.click("dialog [data-act=close]")
+
+    # The Rust HTTPS test covers ingestion. Seed the saved card directly
+    # to exercise display and removal without trusting an external site.
+    title = "News & ideas <img src=/untrusted>"
+    with sqlite3.connect(Path(directory) / "relay.sqlite3") as db:
+        db.execute("INSERT INTO link_previews(message,title,description,thumbnail) "
+                   "SELECT id,?,?,? FROM messages WHERE body=?",
+                   (title, "Latest updates from the team.",
+                    (Path(__file__).resolve().parents[1] / "assets/icon-192.png").read_bytes(), url))
+    page.reload()
+    card = article.locator(".link-card")
+    expect(card).to_have_attribute("href", url)
+    expect(card.locator("b")).to_have_text(title)
+    expect(card.locator("img")).to_have_count(1)
+    expect(card.locator("img")).to_have_js_property("naturalWidth", 192)
+    snapshot(page, "preview")
+    article.hover()
+    article.locator("[data-act=actions]").click()
+    page.click("[data-act=removePreview]")
+    expect(card).to_have_count(0)
+    expect(article).to_contain_text(url)
+    page.close()
+    print("Private preview confirmation, denied fetch, local thumbnail and removal passed")
 
 def checks(browser, port):
     url = f"http://127.0.0.1:{port}"
@@ -301,4 +416,9 @@ if __name__=="__main__":
         grain_avatars(browser,port)
         with tempfile.TemporaryDirectory() as tmp, serve(tmp, False) as fresh:
             custom_emoji(browser, fresh)
+        with tempfile.TemporaryDirectory() as tmp, serve(tmp, False) as fresh:
+            link_players(browser, fresh)
+        with tempfile.TemporaryDirectory() as tmp, serve(tmp, False, agent_env={
+                "RELAY_PREVIEW_PROXY": "http://127.0.0.1:0"}) as fresh:
+            link_preview_controls(browser, tmp, fresh)
         browser.close()

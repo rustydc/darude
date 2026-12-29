@@ -3,6 +3,7 @@ mod api;
 mod calls;
 mod emoji;
 mod files;
+mod links;
 mod standalone;
 mod store;
 
@@ -67,11 +68,29 @@ struct App {
     notify: RefCell<Option<darude_wire::user_notify_v1_capnp::user_notify_v1::Client>>,
     vapid: Option<darude_web_push::Vapid>,
     client: reqwest::Client,
+    previews: Option<reqwest::Client>,
     mode: Mode,
     db: RefCell<Connection>,
     changed: watch::Sender<String>,
     calls: RefCell<calls::Calls>,
     here: RefCell<HashMap<i64, Presence>>,
+}
+
+#[cfg(test)]
+fn test_workspace(previews: Option<reqwest::Client>) -> Rc<App> {
+    Rc::new(App {
+        dir: Default::default(),
+        workspace: "Team".into(),
+        mode: Mode::Grain,
+        db: RefCell::new(store::open(std::path::Path::new(":memory:")).unwrap()),
+        vapid: None,
+        notify: Default::default(),
+        client: reqwest::Client::new(),
+        previews,
+        changed: watch::channel(String::new()).0,
+        calls: Default::default(),
+        here: Default::default(),
+    })
 }
 
 fn header<'a>(headers: &'a HeaderMap, key: &str) -> &'a str {
@@ -214,6 +233,11 @@ impl App {
             "agents" if user.local => standalone::manage(self, room, owner, &body)?,
             "call" => self.call(user, body)?,
             "alerts" => alerts::settings(self, me, room, &body)?,
+            "preview" | "removePreview" => {
+                let id = body["id"].as_i64().ok_or_else(|| bad("Choose a message"))?;
+                links::manage(self, user, id, op == "removePreview", body["link"].as_str()).await?;
+                json!({})
+            }
             "addEmoji" | "removeEmoji" => {
                 if !user.edit {
                     return Err(denied());
@@ -251,6 +275,7 @@ impl App {
                     value["calls"] = self.calls.borrow().counts(&value["rooms"]);
                 }
                 value["owner"] = owner.into();
+                value["linkPreviews"] = self.previews.is_some().into();
                 value["emoji"] = emoji::catalog(&self.db.borrow())?;
                 value["syncKey"] = sync_key.into();
                 value["version"] = json!(*self.changed.borrow());
@@ -321,6 +346,10 @@ impl App {
         target: Option<i64>,
     ) -> Result<Value> {
         let send = matches!(action, store::Action::Send { .. });
+        let edited = match action {
+            store::Action::Edit { id, .. } => Some(id),
+            _ => None,
+        };
         let removed = match action {
             store::Action::Membership { room, person, add: false } => Some((room, person)),
             _ => None,
@@ -340,10 +369,13 @@ impl App {
             self.update();
             if send {
                 let id = result["id"].as_i64().unwrap();
+                links::posted(self, id);
                 alerts::dispatch(self, id);
                 if user.local {
                     standalone::trigger(self, id, user.id == 1, target);
                 }
+            } else if let Some(id) = edited {
+                links::posted(self, id);
             }
         }
         Ok(result)
@@ -360,6 +392,10 @@ impl App {
         }
         let path = req.uri().path();
         if req.method() == Method::GET {
+            if let Some(id) = path.strip_prefix("/previews/") {
+                let (user, _) = self.identify(req.headers(), None)?;
+                return links::image(&self.db.borrow(), user.id, id.parse().map_err(|_| denied())?);
+            }
             if let Some(id) = path.strip_prefix("/emoji/") {
                 self.identify(req.headers(), None)?;
                 return emoji::image(
@@ -379,6 +415,7 @@ impl App {
                 "/worker.js" => ("text/javascript", include_bytes!("../assets/worker.js")),
                 "/device.js" => ("text/javascript", include_bytes!("../assets/device.js")),
                 "/relay.js" => ("text/javascript", include_bytes!("../assets/relay.js")),
+                "/links.js" => ("text/javascript", include_bytes!("../assets/links.js")),
                 "/emoji.js" => ("text/javascript", include_bytes!("../assets/emoji.js")),
                 "/calls.js" => ("text/javascript", include_bytes!("../assets/calls.js")),
                 "/art.js" => ("text/javascript", include_bytes!("../assets/art.js")),
@@ -430,7 +467,7 @@ fn response(status: StatusCode, mime: &str, data: impl Into<Bytes>) -> Reply {
     Response::builder().status(status).header("content-type",mime)
         .header("cache-control","private, no-store").header("x-content-type-options","nosniff")
         .header("referrer-policy","no-referrer")
-        .header("content-security-policy","default-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'")
+        .header("content-security-policy","default-src 'self'; img-src 'self' blob:; frame-src https://www.youtube-nocookie.com https://platform.twitter.com; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'")
         .body(http_body_util::Either::Left(Full::new(data.into()))).unwrap()
 }
 fn json_response(status: StatusCode, value: Value) -> Reply {
@@ -489,6 +526,7 @@ async fn run() -> anyhow::Result<()> {
             .no_proxy()
             .timeout(Duration::from_secs(90))
             .build()?,
+        previews: links::client(&mode),
         mode,
         db: RefCell::new(db),
         calls: RefCell::new(calls::Calls::load(&dir)?),

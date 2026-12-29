@@ -163,14 +163,20 @@ pub(crate) fn messages(db: &Connection, filter: &str, args: impl Params) -> Resu
           EXISTS(SELECT 1 FROM agent_requests j JOIN messages x ON x.id=j.message
             WHERE coalesce(x.parent,x.id)=m.id AND j.status='working') AS working,
           f.name AS filename,f.mime,length(f.data) AS size,
+          lp.title AS linkTitle,lp.description AS linkDescription,
+          CASE WHEN lp.thumbnail IS NOT NULL THEN lp.id END AS thumbnail,
           EXISTS(SELECT 1 FROM saved WHERE person=?1 AND message=m.id) AS saved,
           (SELECT count(*) FROM messages WHERE parent=m.id AND NOT deleted) AS replies,
           (SELECT max(created) FROM messages WHERE parent=m.id AND NOT deleted) AS latest,
           (SELECT group_concat(DISTINCT author) FROM messages WHERE parent=m.id AND NOT deleted) AS faces
-         FROM messages m JOIN people p ON p.id=m.author JOIN conversations r ON r.id=m.room LEFT JOIN files f ON f.message=m.id
+         FROM messages m JOIN people p ON p.id=m.author JOIN conversations r ON r.id=m.room
+         LEFT JOIN files f ON f.message=m.id LEFT JOIN link_previews lp ON lp.message=m.id
          WHERE {VISIBLE} AND (NOT m.deleted OR EXISTS(
            SELECT 1 FROM messages WHERE parent=m.id AND NOT deleted)) AND {filter}"),args)?;
     for row in &mut rows {
+        if let Some(url) = row["body"].as_str().and_then(crate::links::first) {
+            row["link"] = url.as_str().into();
+        }
         row["reactions"] = Value::Array(list(
             db,
             "SELECT emoji,group_concat(person) AS people FROM reactions WHERE message=?

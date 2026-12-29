@@ -44,7 +44,7 @@ offline and keeps the portrait picker for standalone workspaces.
   stores data without end-to-end encryption. Protect databases and backups.
 - Read positions and saved messages are personal, including for viewers.
 - The grain uses Darude's notification and capability discovery interfaces.
-  It needs no direct network egress. Other grains can use the
+  It requests proxied egress for link previews. Other grains can use the
   [`relay.v1` API](relay-v1.capnp) through Darude's existing grants.
 
 ## Using Relay
@@ -64,6 +64,32 @@ and remove people from **Members**. New members see earlier messages
 and files. Other members with edit access can leave. Workspace rights
 still apply, so a viewer invited to the channel remains a viewer.
 Existing public channels stay public.
+
+### Link previews and video
+
+In public channels, Relay looks up the first eligible HTTPS link when
+someone posts or edits a message. To skip a link, put it in angle brackets
+like `<https://example.org/>` or use inline code. In private channels and
+DMs, the author must choose **More actions → Add link preview** and confirm.
+Fetching discloses the URL, including its query string, to the site. Avoid
+previewing sensitive links. The site may redirect or specify an image on
+another host. Relay sends no browser cookies and stores a small local
+thumbnail under the message's access rules. The author can remove the
+preview from the same menu. Editing or deleting the message clears it.
+
+Darude checks each connection against the grain's egress policy. In prompt
+mode, approve new sites in the shell and use **Add link preview** to retry.
+Blocked requests leave the message intact. Standalone previews are off by
+default. To enable them, set `RELAY_PREVIEW_PROXY` to a trusted HTTP CONNECT
+proxy that resolves destinations itself and blocks private, loopback and
+metadata addresses, including after DNS resolution.
+
+YouTube and Twitter/X links also have a click-to-load player, even without
+a metadata preview. **Play from 1:30** honors YouTube timestamps such as
+`?t=90`, `?t=1m30s`, `?start=90` and `#t=1:30`. **View post** loads X's
+embedded post, including video when available. Opening a player connects
+your browser to the provider and shares the Relay origin. Use the original
+link if embedding is restricted or the provider requires sign-in.
 
 ### Custom emoji
 

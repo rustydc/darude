@@ -151,6 +151,22 @@ def check(request, launched):
     assert last["author"] == me and not last.get("apiHandle") and last["body"] == "Via API"
     print("Relay shared account identity, service account isolation, callbacks and revocation passed")
 
+    # Prompt mode records this attempt before DNS. No Internet is required.
+    request("/api/egress/mode", dict(instanceId=source, mode="prompt"))
+    assert relay("state")["linkPreviews"]
+    relay("send", room=private, body="https://private.example/test", nonce="no-preview")
+    relay("send", room=1, body="https://public.example/test", nonce="preview")
+    for _ in range(50):
+        pending = [p["host"] for p in request("/api/egress/pending")["pending"]
+                   if p["instanceId"] == source]
+        if pending:
+            break
+        time.sleep(.1)
+    assert pending == ["public.example"], pending
+    message = relay("state")["feed"][-1]
+    assert message["link"] == "https://public.example/test" and not message.get("linkTitle")
+    print("Relay honored Darude egress prompts and kept private links local")
+
 
 def volume_transfer(request, chat, relay, endpoint, me, room):
     # A fake model emits two real tool calls per turn. Derive the same
