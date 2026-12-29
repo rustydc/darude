@@ -114,12 +114,24 @@ Participants need edit access. One tab or device can represent a member in
 each call. Joining from a second tab replaces the first. The room list
 shows active call counts to eligible members. Calls do not ring devices.
 
+After another person joins, choose **Share screen** and pick a tab, window
+or display in the browser. One person can present at a time. Your camera
+and microphone stay independent. Relay shares the picture only, with no
+tab or system audio. Everyone in the call can see it, including late joiners.
+Select the shared picture to focus on it, then select it again to show
+participants. Press Escape to return to chat.
+
+Use **Stop sharing** or the browser's stop control to end the presentation.
+Leaving the call or losing the last viewer also stops capture. Browsers
+without screen capture support can still view presentations.
+
 Use HTTPS (or localhost). Two callers try a direct WebRTC connection first.
 Other participants may see your IP address. With the optional Darude media
 listener, Relay also provides STUN address discovery and a selective forwarding
 unit (SFU). The pair switches to the SFU if a direct connection fails or
 hasn't connected within eight seconds. Groups of three or more use the SFU
-from the start. Each browser uploads one audio and video stream. Relay
+from the start. Each browser uploads its active tracks once, including
+the presenter's separate screen track. Relay
 terminates WebRTC encryption and forwards Opus audio and VP8 video to the
 other members of the room over separately encrypted connections. Membership
 changes can briefly interrupt media as the connections are rebuilt.
@@ -232,7 +244,8 @@ python3 tests/calls.py
 The server checks require only Python's standard library. The browser suite
 uses Python Playwright and Chromium at `/usr/bin/chromium` or `$CHROMIUM`.
 All five scripts accept a binary path as the first argument.
-The call test uses three isolated Chromium sessions with synthetic devices.
+The call test uses three isolated Chromium sessions with synthetic devices
+and a canvas as the shared screen. It doesn't capture your desktop.
 If direct WebRTC is disabled, set `RELAY_TEST_ICE_SERVERS` to an ICE server
 array containing a reachable TURN service.
 

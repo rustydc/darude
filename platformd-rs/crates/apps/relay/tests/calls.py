@@ -21,15 +21,23 @@ def signaling(port, grain):
     call(a, "sync", first, signals=[dict(to=second, kind="offer", data="sdp")])
     assert call(b, "sync", second)["signals"] == [{"from": first, "kind": "offer", "data": "sdp"}]
     assert not call(b, "sync", second)["signals"]
+    assert call(a, "sync", first, screen=True)["presenter"] == first
+    assert call(b, "sync", second, screen=True)["presenter"] == first
+    assert call(a, "sync", first)["presenter"] is None
+    assert call(b, "sync", second, screen=True)["presenter"] == second
+    assert call(b, "sync", second)["presenter"] is None
+    assert call(a, "sync", first, screen=True)["presenter"] == first
     assert not a("state", room=room)["feed"]
     call(a, "sync", first, status=400, signals=[dict(to=second, kind="ice", data="x"*33000)])
     replacement = call(a, "join")["session"]
+    assert call(b, "sync", second)["presenter"] is None
     call(a, "leave", first, status=409)
     call(a, "leave", replacement)
     assert not call(b, "sync", second)["peers"]
+    assert call(b, "sync", second, screen=True)["presenter"] is None
     if grain:
         b.headers["X-Darude-Permissions"] = "view"
-        call(b, "sync", second, status=403)
+        call(b, "sync", second, status=403, screen=True)
         call(b, "join", status=403)
         assert "calls" not in b("state")
     users = [Client(port, f"participant-{i}") for i in range(7)]
@@ -52,6 +60,24 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
         page = browser.new_page(viewport={"width": width, "height": 800})
         page.set_default_timeout(12000)
         page.on("pageerror", lambda error: errors.append(str(error)))
+        # Give the display a distinctive frame size and color. Only the
+        # picker is simulated. WebRTC still encodes and sends the frames.
+        page.add_init_script("""navigator.mediaDevices.getDisplayMedia=async options=>{
+            if (options.audio!==false) throw Error('unexpected display audio')
+            if (window.cancelPicker) throw new DOMException('cancelled','AbortError')
+            const canvas=document.createElement('canvas')
+            canvas.width=960;canvas.height=540
+            const ctx=canvas.getContext('2d')
+            const stream=canvas.captureStream(12)
+            window.displayTrack=stream.getVideoTracks()[0]
+            const timer=setInterval(()=>{
+                if (!stream.active) return clearInterval(timer)
+                ctx.fillStyle='#1848bb';ctx.fillRect(0,0,960,540)
+                ctx.fillStyle='white';ctx.font='bold 44px sans-serif';ctx.fillText('Relay screen share',60,100)
+                ctx.fillRect(60,140,performance.now()/10%820,8)
+            },90)
+            return stream
+        }""")
         if media:
             page.add_init_script("""window.activePCs = []
                 const PC=window.RTCPeerConnection
@@ -70,6 +96,7 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
     def start(page, capture):
         page.click("[data-act=call]")
         expect(page.locator("#call.preview")).to_be_visible()
+        expect(page.locator("[data-call=screen]")).to_be_hidden()
         assert page.eval_on_selector(".local video", "v=>!v.srcObject.getTracks().length")
         if capture:
             page.click("[data-call=video]")
@@ -78,12 +105,35 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
         page.click("[data-call=join]")
         expect(page.locator("[data-call=leave]")).to_be_visible()
 
+    def screen_visible(page):
+        expect(page.locator("#call.presenting")).to_be_visible()
+        wait(page, """() => {
+            const v=document.querySelector('[data-call=focus] video')
+            if (v.videoWidth!==960 || v.videoHeight!==540) return false
+            const ctx=document.createElement('canvas').getContext('2d')
+            ctx.drawImage(v,0,0)
+            const [r,g,b]=ctx.getImageData(8,8,1,1).data
+            return r<60 && b>150 && g<120
+        }""")
+        assert page.eval_on_selector("#call", "el=>el.scrollWidth<=el.clientWidth")
+
     a, b, c = client(1140), client(390), client(820)
+    c.evaluate("navigator.mediaDevices.getDisplayMedia=undefined")
     start(a, True)
+    expect(a.locator("[data-call=screen]")).to_be_disabled()
     expect(b.locator(".call-launch.live")).to_have_text("1")
     start(b, True)
-    if media:
-        wait(a, "document.querySelector('.call-tile:not(.local) video')?.videoWidth>0")
+    wait(a, "document.querySelector('.call-tile:not(.local) video')?.videoWidth>0")
+    a.evaluate("window.cancelPicker=true")
+    a.click("[data-call=screen]")
+    expect(a.locator("[data-call=screen]")).to_be_enabled()
+    assert not a.evaluate("!!window.displayTrack")
+    a.evaluate("window.cancelPicker=false")
+    a.click("[data-call=screen]")
+    screen_visible(b)
+    expect(b.locator("[data-call=screen]")).to_be_disabled()
+    assert b.evaluate("document.querySelector('.call-tile:not(.local) video').videoWidth>0")
+    # A late joiner should see the presentation even without a capture API.
     start(c, False)
     for page in (a, b, c):
         expect(page.locator(".call-tile")).to_have_count(3)
@@ -96,9 +146,29 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
         for page in (a, b, c):
             assert page.evaluate("""() => {
                 const live=activePCs.filter(pc=>pc.signalingState!=='closed')
-                return live.length===1 && live[0].getTransceivers().length===6
+                return live.length===1 && live[0].getTransceivers().length===9
                     && live[0].remoteDescription.sdp.includes('a=ice-lite')
             }""")
+    expect(c.locator("[data-call=screen]")).to_be_hidden()
+    for page in (a, b, c):
+        screen_visible(page)
+    if dest := os.environ.get("RELAY_SHOTS"):
+        for page, name in [(a, "desktop"), (b, "mobile")]:
+            page.screenshot(path=str(Path(dest) / f"share-{name}.png"))
+    b.click("[data-call=focus]")
+    expect(b.locator("#call.expanded.focused")).to_be_visible()
+    expect(b.locator(".call-grid")).to_be_hidden()
+    b.keyboard.press("Escape")
+    expect(b.locator(".call-grid")).to_be_visible()
+    a.evaluate("displayTrack.stop();displayTrack.dispatchEvent(new Event('ended'))")
+    for page in (a, b, c):
+        expect(page.locator("[data-call=focus]")).to_be_hidden()
+    expect(a.locator("[data-call=video]")).to_have_attribute("aria-pressed", "true")
+    b.click("[data-call=screen]")
+    screen_visible(c)
+    b.click("[data-call=screen]")
+    assert b.evaluate("displayTrack.readyState==='ended'")
+    expect(c.locator("[data-call=focus]")).to_be_hidden()
     if dest := os.environ.get("RELAY_SHOTS"):
         for page, name in [(a, "desktop"), (b, "mobile")]:
             page.screenshot(path=str(Path(dest) / f"call-{name}.png"))
@@ -113,12 +183,22 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
     expect(b.locator("#call.expanded")).to_have_count(0)
     a.evaluate("window.captured = document.querySelector('.local video').srcObject.getTracks()")
     a.click("[data-call=audio]")
+    # A picker can resolve after the presenter has already left.
+    a.evaluate("""() => {
+        const capture=navigator.mediaDevices.getDisplayMedia
+        navigator.mediaDevices.getDisplayMedia=options=>new Promise(resolve=>{
+            window.acceptPicker=()=>resolve(capture(options))
+        })
+    }""")
+    a.click("[data-call=screen]")
     a.click("[data-call=leave]")
+    a.evaluate("acceptPicker()")
+    wait(a, "displayTrack.readyState==='ended'")
     assert a.evaluate("window.captured.every(track=>track.readyState==='ended')")
     expect(b.locator(".call-tile")).to_have_count(2)
     if media:
         wait(c, "document.querySelector('.call-tile:not(.local) video')?.videoWidth>0")
-        wait(c, "activePCs.some(pc=>pc.connectionState==='connected' && pc.getTransceivers().length===2)")
+        wait(c, "activePCs.some(pc=>pc.connectionState==='connected' && pc.getTransceivers().length===3)")
         # Simulate a direct route failure at just one end. Both clients must
         # switch to the SFU and deliver real media over the new connection.
         c.evaluate("""() => {
@@ -128,10 +208,19 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
         }""")
         for page in (b, c):
             wait(page, """activePCs.some(pc=>pc.connectionState==='connected'
-                && pc.getTransceivers().length===4 && pc.remoteDescription.sdp.includes('a=ice-lite'))""")
+                && pc.getTransceivers().length===6 && pc.remoteDescription.sdp.includes('a=ice-lite'))""")
         wait(c, "document.querySelector('.call-tile:not(.local) video')?.videoWidth>0")
+    b.click("[data-call=screen]")
+    screen_visible(c)
+    c.click("[data-call=leave]")
+    wait(b, "displayTrack.readyState==='ended'")
+    expect(b.locator("[data-call=screen]")).to_be_disabled()
+    start(c, False)
+    b.click("[data-call=screen]")
+    screen_visible(c)
     b.evaluate("location.hash='#room/2'")
     expect(b.locator("#call")).to_be_hidden()
+    assert b.evaluate("displayTrack.readyState==='ended'")
     expect(c.locator(".call-tile")).to_have_count(1)
     c.click("[data-call=leave]")
     expect(a.locator(".call-launch.live")).to_have_count(0)
@@ -153,4 +242,4 @@ if __name__ == "__main__":
                                           "--use-fake-device-for-media-stream"])
         browser_calls(browser, port)
         browser.close()
-    print("Three-way WebRTC media, toggles, mobile controls and leave passed")
+    print("Three-way WebRTC media, screen sharing, mobile controls and leave passed")

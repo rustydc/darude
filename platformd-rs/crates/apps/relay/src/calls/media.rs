@@ -1,6 +1,6 @@
 //! Relay terminates ICE/DTLS/SRTP here. The platform only sees datagrams.
-//! A participant publishes one audio/video pair and subscribes to one pair
-//! per other live session. A membership change renegotiates the whole bundle.
+//! Each session has microphone, camera and display tracks in that order.
+//! A membership change renegotiates the whole bundle.
 use super::{Calls, Peer};
 use crate::App;
 use anyhow::{ensure, Context};
@@ -18,13 +18,17 @@ use str0m::{
     Candidate, Event, Input, Output, Rtc,
 };
 
+const CAMERA: usize = 1;
+const SCREEN: usize = 2;
+const TRACKS: usize = 3;
+
 pub(super) struct Leg {
     rtc: Rtc,
-    publish: [Mid; 2],
-    subscriptions: Vec<(String, [Mid; 2])>,
+    publish: [Mid; TRACKS],
+    subscriptions: Vec<(String, [Mid; TRACKS])>,
     deadline: Instant,
     pending: bool,
-    last_pli: Option<Instant>,
+    last_pli: [Option<Instant>; TRACKS],
 }
 
 impl Leg {
@@ -45,38 +49,39 @@ impl Leg {
         let mids: Vec<Mid> =
             offer.lines().filter_map(|s| s.strip_prefix("a=mid:")).map(Mid::from).collect();
         ensure!(
-            mids.len() == 2 * (1 + others.len())
+            mids.len() == TRACKS * (1 + others.len())
                 && offer.lines().filter(|s| s.starts_with("m=")).count() == mids.len(),
             "unexpected track count"
         );
         let answer = rtc.sdp_api().accept_offer(SdpOffer::from_sdp_string(offer)?)?;
         for (i, mid) in mids.iter().enumerate() {
             let media = rtc.media(*mid).context("missing track")?;
-            let expected = if i % 2 == 0 { MediaKind::Audio } else { MediaKind::Video };
+            let expected = if i % TRACKS == 0 { MediaKind::Audio } else { MediaKind::Video };
             ensure!(media.kind() == expected && !mids[..i].contains(mid), "invalid track");
         }
-        let subscriptions =
-            others.into_iter().zip(mids[2..].chunks_exact(2).map(|m| [m[0], m[1]])).collect();
+        let mut tracks = mids.chunks_exact(TRACKS).map(|m| [m[0], m[1], m[2]]);
+        let publish = tracks.next().context("missing sender tracks")?;
+        let subscriptions = others.into_iter().zip(tracks).collect();
         Ok((
             Self {
                 rtc,
-                publish: [mids[0], mids[1]],
+                publish,
                 subscriptions,
                 deadline: now,
                 pending: true,
-                last_pli: None,
+                last_pli: [None; TRACKS],
             },
             answer.to_sdp_string(),
         ))
     }
 
-    fn keyframe(&mut self) {
-        if self.last_pli.is_some_and(|last| last.elapsed() < Duration::from_millis(500)) {
+    fn keyframe(&mut self, kind: usize) {
+        if self.last_pli[kind].is_some_and(|last| last.elapsed() < Duration::from_millis(500)) {
             return;
         }
-        if let Some(mut w) = self.rtc.writer(self.publish[1]) {
+        if let Some(mut w) = self.rtc.writer(self.publish[kind]) {
             if w.request_keyframe(None, KeyframeRequestKind::Pli).is_ok() {
-                self.last_pli = Some(Instant::now());
+                self.last_pli[kind] = Some(Instant::now());
                 self.pending = true;
             }
         }
@@ -122,22 +127,28 @@ fn drive(peers: &mut HashMap<i64, Peer>, now: Instant, packets: &mut Packets) ->
                     Ok(Output::Event(e)) => match e {
                         Event::MediaData(data) => {
                             if let Some(kind) = leg.publish.iter().position(|m| *m == data.mid) {
-                                if kind == 1 && !data.contiguous {
-                                    leg.keyframe();
+                                if kind == SCREEN && !source.presenting {
+                                    continue;
+                                }
+                                if kind != 0 && !data.contiguous {
+                                    leg.keyframe(kind);
                                 }
                                 events.push((source.id.clone(), kind, Some(data)));
                             }
                         }
                         Event::KeyframeRequest(req) => {
-                            if let Some((id, _)) =
-                                leg.subscriptions.iter().find(|(_, pair)| pair[1] == req.mid)
-                            {
-                                events.push((id.clone(), 1, None));
+                            for (id, tracks) in &leg.subscriptions {
+                                for kind in [CAMERA, SCREEN] {
+                                    if tracks[kind] == req.mid {
+                                        events.push((id.clone(), kind, None));
+                                    }
+                                }
                             }
                         }
                         Event::Connected => {
                             for (id, _) in &leg.subscriptions {
-                                events.push((id.clone(), 1, None));
+                                events.push((id.clone(), CAMERA, None));
+                                events.push((id.clone(), SCREEN, None));
                             }
                         }
                         _ => {}
@@ -156,18 +167,18 @@ fn drive(peers: &mut HashMap<i64, Peer>, now: Instant, packets: &mut Packets) ->
             for target in peers.values_mut() {
                 let Some(leg) = target.leg.as_mut() else { continue };
                 let Some(ref data) = frame else {
-                    if target.id == id {
-                        leg.keyframe();
+                    if target.id == id && (kind != SCREEN || target.presenting) {
+                        leg.keyframe(kind);
                     }
                     continue;
                 };
                 if !leg.rtc.is_connected() {
                     continue;
                 }
-                let Some((_, pair)) = leg.subscriptions.iter().find(|(src, _)| src == &id) else {
+                let Some((_, tracks)) = leg.subscriptions.iter().find(|(src, _)| src == &id) else {
                     continue;
                 };
-                if let Some(w) = leg.rtc.writer(pair[kind]) {
+                if let Some(w) = leg.rtc.writer(tracks[kind]) {
                     if let Some(pt) = w.match_params(data.params) {
                         let _ = w.write(pt, data.network_time, data.time, data.data.clone());
                         leg.pending = true;

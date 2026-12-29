@@ -3,9 +3,15 @@
 // outside the chat renderer and offline outbox.
 const calls = (() => {
   const stage = $('#call')
+  // Wire order shared with calls/media.rs. The display track stays idle
+  // until its owner has both browser consent and the room's presenter slot.
+  const slots=['audio','video','screen']
+  const mediaKind=slot=>slot==='audio'?'audio':'video'
   let active = null
   Object.assign(strokes,{
     camera:'M3 5h11q2 0 2 2v10q0 2-2 2H3q-1 0-1-2V7q0-2 1-2ZM16 10l6-4v12l-6-4',
+    screen:'M4 3h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8 21h8M12 18v3M12 14V7m-3 3 3-3 3 3',
+    stopScreen:'M4 3h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8 21h8M12 18v3M9 8h6v5H9Z',
     mic:'M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0ZM5 10v2a7 7 0 0 0 14 0v-2m-7 9v3m-3 0h6',
     hangup:'M2 14q10-9 20 0v3l-5 1-1-4q-4-2-8 0l-1 4-5-1Z',
     expand:'M9 4H4v5M15 4h5v5M4 15v5h5m11-5v5h-5',
@@ -30,7 +36,7 @@ const calls = (() => {
     $('.call-grid',stage).append(el)
     const video=$('video',el)
     video.muted=local
-    return {el,video}
+    return {el,video,id}
   }
 
   function show(tile, mic, camera) {
@@ -51,6 +57,7 @@ const calls = (() => {
       button.disabled=c.pending.has(kind)
     }
     $('[data-call=join]',stage).disabled=c.pending.size>0 || c.joining
+    presentation(c)
     show(c.local, !!c.audio, !!c.video)
     const count=c.peers.size+1
     $('.call-grid',stage).dataset.count=count
@@ -65,17 +72,21 @@ const calls = (() => {
       return toast('Video calls require HTTPS or localhost and a browser with WebRTC.')
     }
     const c=active={room, peers:new Map(), pending:new Set(), out:[], localStream:new MediaStream(),
-      audio:null,video:null,session:null,joining:false}
+      audio:null,video:null,screen:null,presenter:null,session:null,joining:false}
     stage.hidden=false
     stage.className='preview'
     stage.innerHTML=`<div class="call-head">
-      <strong>${esc(label(current()))}</strong><span class="call-status" role="status"></span>
+      <strong aria-live="polite">${esc(label(current()))}</strong><span class="call-status" role="status"></span>
       <div class="spacer"></div><button data-call="sound" hidden>Play audio</button>
       <button data-call="size" class="icon" title="Expand call" aria-label="Expand call">${icon('expand')}</button>
       <button data-call="cancel" class="icon" title="Cancel" aria-label="Cancel">${icon('x')}</button>
-      </div><div class="call-grid"></div>
+      </div><div class="call-body">
+        <button data-call="focus" hidden><video autoplay playsinline muted></video></button>
+        <div class="call-grid"></div>
+      </div>
       <p class="call-hint">Only you can see this preview. Calls may route through Relay or connect directly and reveal your IP address to other participants.</p>
       <div class="call-controls"><button data-call="audio"></button><button data-call="video"></button>
+      <button data-call="screen" hidden></button>
       <button data-call="join">${state.calls?.[room]?'Join call':'Start call'}</button>
       <button data-call="leave" title="Leave call" aria-label="Leave call" hidden>${icon('hangup',21)} Leave</button></div>`
     c.local=tile(me,true)
@@ -86,10 +97,37 @@ const calls = (() => {
 
   function resize() {
     const full=stage.classList.toggle('expanded')
+    if (!full) stage.classList.remove('focused')
     const b=$('[data-call=size]',stage)
     b.title=full?'Show chat':'Expand call'
     b.setAttribute('aria-label',b.title)
     b.innerHTML=icon(full?'shrink':'expand')
+    presentation(active)
+  }
+
+  function presentation(c) {
+    const share=$('[data-call=screen]',stage)
+    const remote=c.peers.get(c.presenter)
+    const stream=c.display || remote?.display || null
+    share.hidden=!c.session || !navigator.mediaDevices?.getDisplayMedia
+    share.disabled=c.pending.has('screen') || (!c.screen && (!c.peers.size || !!remote))
+    const title=c.screen?'Stop sharing':'Share screen'
+    share.title=remote?'Someone is already sharing':!c.peers.size?'Waiting for others':title
+    share.setAttribute('aria-label',title)
+    share.setAttribute('aria-pressed',String(!!c.screen))
+    paint(share,icon(c.screen?'stopScreen':'screen',20)+'<span>'+title+'</span>')
+    const focus=$('[data-call=focus]',stage)
+    const video=$('video',focus)
+    if (video.srcObject!==stream) video.srcObject=stream
+    focus.hidden=!stream
+    stage.classList.toggle('presenting',!!stream)
+    if (!stream) stage.classList.remove('focused')
+    focus.title=stage.classList.contains('focused')?'Show participants':'Focus on shared screen'
+    focus.setAttribute('aria-label',focus.title)
+    const heading=$('.call-head strong',stage)
+    const text=c.screen?(c.presenter===c.session?'You’re sharing':'Starting screen share…'):
+      remote?person(remote.id).name+'’s screen':label(current())
+    if (heading.textContent!==text) heading.textContent=text
   }
 
   function stopPeer(p) {
@@ -105,6 +143,7 @@ const calls = (() => {
     active=null
     clearTimeout(c.timer)
     c.controller?.abort()
+    c.screen?.stop()
     for (const track of c.localStream.getTracks()) track.stop()
     resetMedia(c)
     stage.hidden=true
@@ -118,6 +157,63 @@ const calls = (() => {
     // client will instead disappear when its presence expires.
     fetch('./api',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json'},
       body:JSON.stringify({op:'call',action:'leave',room:c.room,me,syncKey,session:c.session})}).catch(()=>{})
+  }
+
+  function outgoing(c,slot) {
+    if (slot==='screen' && c.presenter!==c.session) return null
+    return c[slot]
+  }
+
+  function replace(c,slot) {
+    const track=outgoing(c,slot)
+    for (const link of c.sfu?[c.sfu]:c.peers.values()) {
+      link.senders[slot]?.replaceTrack(track).catch(()=>{
+        if (active!==c || link.pc.signalingState==='closed' || outgoing(c,slot)!==track) return
+        if (slot==='screen' && track) {
+          stopScreen(c)
+          toast('Unable to send your screen. Try sharing again.')
+        } else if (link.el) problem(link)
+        else toast('Could not change media device')
+      })
+    }
+  }
+
+  function stopScreen(c) {
+    if (!c.screen) return
+    c.screen.stop()
+    c.screen=null
+    c.display=null
+    if (c.presenter===c.session) c.presenter=null
+    replace(c,'screen')
+    controls(c)
+  }
+
+  async function shareScreen(c) {
+    if (c.screen) return stopScreen(c)
+    if (!c.session || c.pending.has('screen') || !c.peers.size || c.presenter) return
+    c.pending.add('screen')
+    controls(c)
+    try {
+      // Capture is always a user gesture. Never request system or tab audio.
+      const stream=await navigator.mediaDevices.getDisplayMedia({
+        video:{frameRate:{ideal:15,max:30}},audio:false,selfBrowserSurface:'exclude'
+      })
+      const [track]=stream.getVideoTracks()
+      if (active!==c || !c.peers.size || c.presenter || track.readyState==='ended') {
+        track.stop()
+        return
+      }
+      if ('contentHint' in track) track.contentHint='detail'
+      c.display=stream
+      c.screen=track
+      track.onended=()=>{if (active===c && c.screen===track) stopScreen(c)}
+    } catch(e) {
+      if (active===c && e.name!=='AbortError') toast(e.name==='NotAllowedError'
+        ? 'Screen sharing was cancelled or blocked.' : 'Could not share this screen.')
+    } finally {
+      c.pending.delete('screen')
+      controls(c)
+    }
   }
 
   async function toggle(c,kind) {
@@ -141,10 +237,7 @@ const calls = (() => {
         c.localStream.addTrack(track)
         if (kind==='video') c.local.video.play().catch(()=>{})
       }
-      for (const p of c.sfu?[c.sfu]:c.peers.values()) {
-        const sender=p.senders[kind]
-        if (sender) sender.replaceTrack(c[kind]).catch(()=>p.el?problem(p):toast('Could not change media device'))
-      }
+      replace(c,kind)
     } catch {
       if (active===c) toast(`Check ${kind==='audio'?'microphone':'camera'} permissions and device availability.`)
     } finally {
@@ -163,13 +256,22 @@ const calls = (() => {
     })
   }
 
-  // Allocate audio and video in the initial offer, even for a listen-only
-  // participant. Later device changes use replaceTrack without renegotiating.
-  async function bind(c,p,t) {
+  function incoming(c,p,slot,track) {
+    if (slot==='screen') {
+      p.display=new MediaStream([track])
+      if (active===c) presentation(c)
+    } else {
+      p.stream.addTrack(track)
+      track.onunmute=()=>play(p)
+      play(p)
+    }
+  }
+
+  // Reserve all three tracks even for a listen-only participant.
+  async function bind(c,p,t,slot) {
     t.direction='sendrecv'
-    const kind=t.receiver.track.kind
-    p.senders[kind]=t.sender
-    await t.sender.replaceTrack(c[kind])
+    p.senders[slot]=t.sender
+    await t.sender.replaceTrack(outgoing(c,slot))
   }
 
   async function connect(c,member) {
@@ -194,10 +296,9 @@ const calls = (() => {
         status.textContent=''
       }
     }
-    pc.ontrack=({track})=>{
-      p.stream.addTrack(track)
-      track.onunmute=()=>play(p)
-      play(p)
+    pc.ontrack=({track,transceiver})=>{
+      const slot=slots[pc.getTransceivers().indexOf(transceiver)]
+      if (slot) incoming(c,p,slot,track)
     }
     let hasRoute=false
     pc.onicecandidate=({candidate})=>{
@@ -211,7 +312,7 @@ const calls = (() => {
     // Stable session order gives each pair exactly one offerer.
     p.offerer=c.session<member.session
     if (p.offerer) {
-      for (const kind of ['audio','video']) await bind(c,p,pc.addTransceiver(kind))
+      for (const slot of slots) await bind(c,p,pc.addTransceiver(mediaKind(slot)),slot)
       await pc.setLocalDescription(await pc.createOffer())
       p.send('offer',pc.localDescription.sdp)
     }
@@ -229,14 +330,18 @@ const calls = (() => {
     if (pc.remoteDescription || kind!==(p.offerer?'answer':'offer')) return
     await pc.setRemoteDescription({type:kind,sdp:data})
     if (kind==='offer') {
-      for (const t of pc.getTransceivers()) await bind(c,p,t)
+      const tracks=pc.getTransceivers()
+      if (tracks.length!==slots.length || tracks.some((t,i)=>t.receiver.track.kind!==mediaKind(slots[i]))) {
+        return problem(p)
+      }
+      for (const [i,t] of tracks.entries()) await bind(c,p,t,slots[i])
       await pc.setLocalDescription(await pc.createAnswer())
       p.send('answer',pc.localDescription.sdp)
     }
     for (const candidate of p.waiting.splice(0)) await pc.addIceCandidate(candidate)
   }
 
-  // One bundled WebRTC connection publishes a single audio/video pair.
+  // One bundled WebRTC connection publishes the local tracks.
   // Both sides agree on receive order by session ID. A stale offer is
   // rejected by Relay if membership changed while the browser built it.
   async function connectSfu(c,peers,key) {
@@ -259,24 +364,21 @@ const calls = (() => {
       if (pc.connectionState!=='connected') status('Media server unreachable. Check your network or TURN service.')
     },18000)
     pc.ontrack=({track,transceiver})=>{
-      const p=targets.get(transceiver)
-      if (!p || c.sfu!==link) return
-      p.stream.addTrack(track)
-      track.onunmute=()=>play(p)
-      play(p)
+      const target=targets.get(transceiver)
+      if (target && c.sfu===link) incoming(c,target.p,target.slot,track)
     }
-    for (const kind of ['audio','video']) {
-      const {sender}=pc.addTransceiver(kind,{direction:'sendonly'})
-      link.senders[kind]=sender
-      await sender.replaceTrack(c[kind])
+    for (const slot of slots) {
+      const {sender}=pc.addTransceiver(mediaKind(slot),{direction:'sendonly'})
+      link.senders[slot]=sender
+      await sender.replaceTrack(outgoing(c,slot))
       if (active!==c) return
     }
     for (const m of peers) {
       const p={...tile(m.id),stream:new MediaStream()}
       c.peers.set(m.session,p)
       p.video.srcObject=p.stream
-      for (const kind of ['audio','video']) {
-        targets.set(pc.addTransceiver(kind,{direction:'recvonly'}),p)
+      for (const slot of slots) {
+        targets.set(pc.addTransceiver(mediaKind(slot),{direction:'recvonly'}),{p,slot})
       }
     }
     status('Connecting…')
@@ -338,6 +440,7 @@ const calls = (() => {
     const timeout=setTimeout(()=>controller.abort(),6000)
     const body={action,room:c.room,session:c.session||'',mic:!!c.audio,camera:!!c.video,...extra}
     if (action==='sync') {
+      body.screen=!!c.screen
       body.signals=c.out.splice(0,64)
       body.fallback=c.fallback
       c.fallback=null
@@ -347,8 +450,18 @@ const calls = (() => {
 
   async function sync(c) {
     try {
+      const requested=c.screen
       const data=await exchange(c,'sync')
       if (active!==c) return
+      const previous=c.presenter
+      c.presenter=data.presenter
+      if (c.presenter===c.session && c.screen!==requested) c.presenter=null
+      if (requested && c.screen===requested) {
+        if (c.presenter!==c.session) {
+          stopScreen(c)
+          if (data.peers.length) toast('Someone else is already sharing.')
+        } else if (previous!==c.presenter) replace(c,'screen')
+      }
       c.media=data.media
       await media(c,data.peers,data.signals,data.sfu)
       if (active!==c) return
@@ -389,6 +502,12 @@ const calls = (() => {
     if (!c || !action) return
     if (action==='leave'||action==='cancel') leave()
     if (action==='size') resize()
+    if (action==='focus') {
+      if (!stage.classList.contains('expanded')) resize()
+      stage.classList.toggle('focused')
+      presentation(c)
+    }
+    if (action==='screen') shareScreen(c)
     if (action==='audio'||action==='video') toggle(c,action)
     if (action==='join') join(c)
     if (action==='sound') {

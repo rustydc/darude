@@ -24,6 +24,7 @@ struct Peer {
     seen: i64,
     mic: bool,
     camera: bool,
+    presenting: bool,
     inbox: Vec<Value>,
     queued: usize,
     leg: Option<media::Leg>,
@@ -50,6 +51,8 @@ struct Request {
     mic: bool,
     #[serde(default)]
     camera: bool,
+    #[serde(default)]
+    screen: bool,
     #[serde(default)]
     signals: Vec<Signal>,
     #[serde(default)]
@@ -131,6 +134,7 @@ impl App {
                     id: id.clone(),
                     seen: at,
                     camera: req.camera,
+                    presenting: false,
                     mic: req.mic,
                     inbox: Vec::new(),
                     queued: 0,
@@ -203,8 +207,15 @@ impl App {
                 peer.leg = None;
             }
         }
+        // The room's first accepted request owns the screen until the next
+        // stop, leave, replacement or heartbeat expiry. Resolve simultaneous
+        // requests before either client starts sending the display track.
+        let presenting = req.screen
+            && peers.len() > 1
+            && !peers.values().any(|p| p.presenting && p.id != req.session);
         let caller = peers.get_mut(&user.id).unwrap();
         caller.seen = at;
+        caller.presenting = presenting;
         caller.mic = req.mic;
         caller.camera = req.camera;
         caller.queued = 0;
@@ -226,7 +237,9 @@ impl App {
             .filter(|(id, _)| **id != user.id)
             .map(|(id, p)| json!({"id":id,"session":p.id,"mic":p.mic,"camera":p.camera}))
             .collect();
-        Ok(json!({"peers":roster,"signals":inbox,"sfu":sfu,"media":public.is_some()}))
+        let presenter = peers.values().find(|p| p.presenting).map(|p| &p.id);
+        Ok(json!({"peers":roster,"signals":inbox,"sfu":sfu,"media":public.is_some(),
+            "presenter":presenter}))
     }
 }
 
@@ -245,6 +258,7 @@ mod tests {
                     seen: id,
                     mic: false,
                     camera: false,
+                    presenting: false,
                     inbox: vec![],
                     queued: 0,
                     leg: None,
