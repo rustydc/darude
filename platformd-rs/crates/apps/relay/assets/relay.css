@@ -266,3 +266,71 @@ nav .settings-link{margin:8px 0;color:#c8c3da;font-size:13px}
   .agent-badge{font-size:10px}
   .levels button{font-size:11px}
 }
+
+/* Video calls share the conversation pane. Expand for a full-window grid. */
+.call-launch{color:var(--muted);border:1px solid var(--edge);padding:7px 10px;border-radius:22px;flex:none}
+.call-launch.live,.call-launch.live:hover{background:#c9f5df;color:#136048;gap:5px;font-size:12px}
+.room .call-dot{display:inline-flex;align-items:center;gap:4px;color:#8de6c0;font-size:11px}
+.room.active .call-dot{color:#266555}
+nav .room .call-dot svg{color:inherit}
+#call{display:flex;flex-direction:column;background:#1b1928;color:#fff;padding:8px 12px 12px;gap:10px;
+  flex:none;height:clamp(275px,43dvh,480px);--soft:#ffffff20;--muted:#c4bfd6}
+#call.preview{height:clamp(306px,46dvh,438px)}
+#call.expanded{position:fixed;inset:0;height:100dvh;z-index:10;padding:calc(10px + env(safe-area-inset-top)) 16px calc(18px + env(safe-area-inset-bottom))}
+.call-head,.call-controls,.call-name,.call-status{display:flex;align-items:center;gap:8px}
+.call-head{min-height:30px;padding-left:5px}
+.call-head strong,.call-name b{overflow:hidden;white-space:nowrap;text-overflow:ellipsis}
+.call-status{font-size:12px;color:#d3cfe4;flex:none}
+.call-status:before{content:'';width:7px;height:7px;border-radius:50%;background:#55ce99}
+.preview .call-status:before{background:#b4a1ff}
+.call-grid{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));grid-auto-rows:minmax(0,1fr);gap:7px;flex:1;min-height:0}
+.call-grid[data-count="1"]{grid-template-columns:1fr}
+.call-grid:is([data-count="5"],[data-count="6"]){grid-template-columns:repeat(3,minmax(0,1fr))}
+@media(min-width:741px){
+  .call-grid[data-count="3"]{grid-template-columns:repeat(3,minmax(0,1fr))}
+  .call-grid[data-count="5"]{grid-template-columns:repeat(6,minmax(0,1fr))}
+  .call-grid[data-count="5"] .call-tile{grid-column:span 2}
+  .call-grid[data-count="5"] .call-tile:nth-child(4){grid-column:2 / span 2}
+}
+.call-tile{background:radial-gradient(ellipse at 44% 40%,#3d3854,#2b283d);border-radius:13px;overflow:hidden;position:relative;display:grid;place-items:center;min-height:0}
+.call-tile video{width:100%;height:100%;object-fit:contain;position:absolute;inset:0;opacity:0;background:#12111a}
+.call-tile.local video{transform:scaleX(-1)}
+.call-tile.show-video video{opacity:1}
+.call-tile.show-video .stand-in{visibility:hidden}
+.call-name,.call-link:not(:empty){position:absolute;padding:4px 9px;border-radius:8px;background:#16131dba;max-width:calc(100% - 16px);font-size:12px;bottom:8px;left:8px}
+.call-name svg{color:#ffb9ad}
+.call-link:not(:empty){bottom:auto;top:8px;font-size:11px}
+.call-hint{font-size:12px;color:#d3cfe4;text-align:center;text-wrap:balance}
+.call-controls{justify-content:center;gap:10px}
+.call-controls button{height:42px;min-width:44px;border-radius:24px;padding:0 14px;background:#3c384d;font-weight:610}
+.call-controls [aria-pressed=true]{background:white;color:#262535}
+.call-controls [aria-pressed=false]{color:#ffd2c7}
+.call-controls [data-call=leave]{background:#c83746}
+.call-controls [data-call=join]{background:#c6b7ff;color:#281c46}
+.call-controls button:not(:disabled):hover{filter:brightness(1.13)}
+.call-controls button:disabled{opacity:.6}
+[data-call=sound]{padding:4px 8px;background:#514972;font-size:12px}
+main:has(#call:not([hidden])) .call-launch,main:has(#call:not([hidden])) .welcome>img{display:none}
+main:has(#call:not([hidden])) .welcome{padding-block:12px}
+#call:not(.expanded) .call-tile video{object-fit:cover}
+#call .icon:is(:hover,:focus-visible){color:white}
+#call .call-controls button[aria-pressed=true]:hover{background:#efeafd}
+#call [data-call=leave]:hover{background:#bb2c39}
+#call [data-call=join]:hover{background:#bca8ff}
+@media(max-width:740px){
+  #bar .call-launch{padding:7px;border:0}
+  #call{padding:6px 8px 10px;gap:7px}
+  #call.expanded{padding-inline:8px}
+  .call-grid{gap:4px}
+  .call-grid:is([data-count="5"],[data-count="6"]){grid-template-columns:repeat(2,minmax(0,1fr))}
+  .call-grid[data-count="3"] .call-tile:last-child{grid-column:span 2;width:calc(50% - 2px);justify-self:center}
+  .call-tile:not(.show-video) .portrait{width:42px;height:42px;font-size:16px}
+  .call-name{font-size:11px;bottom:4px;left:4px;max-width:calc(100% - 8px);padding:2px 6px}
+  .call-hint{font-size:11px}
+  .call-head{gap:5px}
+}
+@media(max-height:550px){
+  #call:not(.expanded){height:min(260px,65dvh)}
+  #call:not(.expanded) .call-grid{min-height:30px}
+  .call-head,.call-controls{flex:none}
+}

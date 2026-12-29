@@ -1975,7 +1975,10 @@ function GrainFrame({ inst }) {
       live = false;
     };
   }, [inst.id]);
-  return html`<iframe id="grain-frame" title="grain" src=${src || undefined}></iframe>`;
+  // Only the Relay frame may prompt for media. The browser still requires
+  // user consent, and the delegation is restricted to the frame's source.
+  const media = inst.app_id === "relay" ? "camera 'src'; microphone 'src'; autoplay 'src'" : undefined;
+  return html`<iframe id="grain-frame" title="grain" allow=${media} src=${src || undefined}></iframe>`;
 }
 
 // --- web push (client half; server half is push.rs) -------------------

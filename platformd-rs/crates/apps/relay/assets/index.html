@@ -12,6 +12,7 @@
   <link rel="stylesheet" href="./relay.css">
   <script defer src="./art.js"></script>
   <script defer src="./relay.js"></script>
+  <script defer src="./calls.js"></script>
   <script defer src="./device.js"></script>
 </head>
 <body>
@@ -28,6 +29,7 @@
   <button id="scrim" aria-label="Close sidebar" data-act="menu"></button>
   <main>
     <header id="bar"></header>
+    <section id="call" aria-label="Video call" hidden></section>
     <button data-act="outbox" id="connection" hidden></button>
     <div id="feed" class="scroll" role="log" aria-label="Messages"></div>
     <div class="jump"><button id="latest" hidden data-act="latest"></button></div>

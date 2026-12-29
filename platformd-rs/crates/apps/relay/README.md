@@ -101,6 +101,51 @@ Message text and attachment names stay out of push payloads.
   it there before granting permission. Use Darude for grain notifications
   and Relay for standalone notifications.
 
+## Live calls
+
+Open a channel or a DM with another person and choose the video camera in
+the header. Preview yourself, choose your mic and camera, then select
+**Start call** or **Join call**. Both devices start off. You can join just
+to listen. Expand the grid or keep the conversation visible underneath.
+Leaving, switching rooms or closing the page ends your participation.
+
+Channels support up to six people per call. DMs are limited to the pair.
+Participants need edit access. One tab or device can represent a member in
+each call. Joining from a second tab replaces the first. The room list
+shows active call counts to eligible members. Calls do not ring devices.
+
+Use HTTPS (or localhost). Each browser connects to each other participant
+over WebRTC, so upload bandwidth grows with the number of peers. Peers may
+see one another's IP addresses. Relay forwards signaling in memory and
+doesn't record media. Signaling requests recheck access. Clients close
+connections on a failed check and remove unresponsive peers after a
+15-second heartbeat timeout. Direct media cannot be forcibly cut off by
+the server if both endpoints choose to keep exchanging it.
+
+### Network setup
+
+The default uses direct connections with no third-party servers. For calls
+across networks, configure STUN for address discovery and TURN for relaying
+media when direct connections fail. Include TURN over TCP or TLS for
+networks that block UDP.
+
+Set `RELAY_ICE_SERVERS` or put an `ice-servers.json` file in the workspace
+data directory (the grain state directory in Darude). Restart Relay after
+changing it. The environment value takes precedence. Use the browser's
+`RTCIceServer` array format, for example
+
+```json
+[
+  {"urls": "stun:rtc.example.org:3478"},
+  {"urls": ["turn:rtc.example.org:3478?transport=udp", "turns:rtc.example.org:443?transport=tcp"],
+   "username": "relay", "credential": "replace-with-a-scoped-credential"}
+]
+```
+
+Every member joining a call receives this configuration. Use dedicated,
+quota-limited credentials and rotate them. Never put a TURN server's
+administrative secret in this file.
+
 ## Sharing Relay with tools and agents
 
 In Darude, open **Agents** and choose an identity such as `@tars`. Bind a
@@ -169,11 +214,15 @@ python3 tests/server.py
 python3 tests/agents.py
 python3 tests/browser.py
 python3 tests/device.py
+python3 tests/calls.py
 ```
 
 The server checks require only Python's standard library. The browser suite
 uses Python Playwright and Chromium at `/usr/bin/chromium` or `$CHROMIUM`.
-All four scripts accept a binary path as the first argument.
+All five scripts accept a binary path as the first argument.
+The call test uses three isolated Chromium sessions with synthetic devices.
+If direct WebRTC is disabled, set `RELAY_TEST_ICE_SERVERS` to an ICE server
+array containing a reachable TURN service.
 
 Run `bash scripts/pack-first-party.sh` from the repository root to build
 `img.tar` alongside the manifest. For an upload package, run

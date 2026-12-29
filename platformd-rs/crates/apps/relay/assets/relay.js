@@ -74,6 +74,7 @@ function report(e) {
   else toast(e.message)
 }
 function setConnection(ok) {
+  if (!ok) calls.leave()
   connected=ok
   document.body.classList.toggle('offline',!ok)
   if (state) account()
@@ -132,6 +133,7 @@ async function follow(id,signal) {
       if (id!==refreshId || e.name==='AbortError') return
       if (e.status===403 && room!==1) {go(1);toast('Conversation unavailable');return}
       if ([401,403,409].includes(e.status)) {
+        calls.leave()
         if (deviceOptIn) await clearLocal()
         modal.close()
         document.body.classList.add('locked')
@@ -171,6 +173,7 @@ function go(next,parent=null,jump=null,push=true) {
   modal.close()
   closePopup()
   if (changed) {
+    calls.leave()
     paint(feed,'')
     paint($('#composer'),'')
     paint($('#bar'),'')
@@ -222,6 +225,7 @@ function navigation() {
   const heading=(name,act,title)=>`<div class="section">${name}${editable?btn(act,'plus',title):''}</div>`
   const entry=r=>`<button class="row room ${r.id===room?'active':''} ${r.unread?'unread':''}" data-act="room" data-id="${r.id}" ${r.id===room?'aria-current="page"':''}>
     ${r.peer?faces(r.peer,23,true):icon('hash',17)}<span>${esc(r.peer?label(r):r.name)}</span>${r.peer?badge(person(r.peer)):''}
+    ${connected&&state.calls?.[r.id]?`<b class="call-dot" title="In call">${icon('camera',14)} ${state.calls[r.id]}</b>`:''}
     ${r.unread?`<em>${r.unread}</em>`:''}</button>`
   const dms=state.rooms.filter(r=>r.peer)
   paint($('#rooms'),heading('Channels','channel','New channel')+state.rooms.filter(r=>!r.peer).map(entry).join('')+
@@ -235,6 +239,7 @@ function navigation() {
     ${r.topic?`<span class="topic">${esc(r.topic)}</span>`:''}
     <div class="spacer"></div>
     <button class="roster" data-act="members" aria-label="Members" title="Members">${members.slice(0,3).map(id=>faces(id,26)).join('')}<b>${members.length}</b></button>
+    ${calls.button(r)}
     ${state.local&&!r.peer?btn('agents','bot','Channel agents','',state.agents.length?'accent':''):''}
     ${btn('settings','bell','Notifications & offline','',r.alerts==='all'?'accent':'')}
     ${btn('pins','pin','Pinned messages','',panelName==='pins'?'accent':'')}${btn('search','search','Search workspace')}`)
@@ -580,6 +585,7 @@ async function act(el) {
   if (!connected && ['agents','save','pin','edit','delete','react','channel','direct','search','new','older','later','topic'].includes(action)) return toast('Reconnect to use this action.')
   switch(action) {
     case 'close': modal.close();break
+    case 'call': calls.open();break
     case 'menu': document.body.classList.toggle('drawer');break
     case 'room': go(id);break
     case 'jump': {
@@ -718,7 +724,7 @@ document.addEventListener('submit',e=>{
   submit(e.target).catch(report).finally(()=>button.disabled=false)
 })
 document.addEventListener('keydown',e=>{
-  if (e.isComposing) return
+  if (e.isComposing || calls.onKey(e)) return
   const mod=e.ctrlKey||e.metaKey
   if (mod&&e.key.toLowerCase()==='k'&&state&&!modal.open) {
     e.preventDefault()
