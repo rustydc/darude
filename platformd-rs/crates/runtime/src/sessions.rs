@@ -246,6 +246,8 @@ impl SessionRequires {
 /// extraction once so each grain doesn't have to.
 #[derive(Debug, Clone, Default)]
 pub struct PrincipalInfo {
+    pub user_id: String,
+    pub is_agent: bool,
     pub username: String,
     pub display_name: String,
 }
@@ -592,7 +594,12 @@ impl darude_wire::grain_v2_capnp::grain::Server for GrainV2Impl {
         let principal_reader = pry!(p.get_principal());
         let username = pry!(pry!(principal_reader.get_username()).to_str()).to_string();
         let display_name = pry!(pry!(principal_reader.get_display_name()).to_str()).to_string();
-        let principal = PrincipalInfo { username, display_name };
+        let principal = PrincipalInfo {
+            user_id: pry!(pry!(principal_reader.get_user_id()).to_str()).to_string(),
+            is_agent: principal_reader.get_is_agent(),
+            username,
+            display_name,
+        };
         let rights = pry!(read_rights(pry!(p.get_rights())));
         let is_platform = p.get_is_platform();
         tracing::debug!(user = %principal.username, rights = ?rights, "grain v2: initSession");

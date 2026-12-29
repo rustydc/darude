@@ -80,16 +80,33 @@ impl RequiresResolver for EmptyRequiresResolver {
 /// the first call.
 const REGISTRATION_WAIT: Duration = Duration::from_secs(2);
 
-/// Identity of a Principal as far as the pool is concerned: the
-/// stable username (the broker grant's offerer_username, typically)
-/// plus the human display name (looked up from the users table).
+/// The account ID and public profile travel together on the session.
+/// Synthetic principals may have a name without an account ID.
 #[derive(Debug, Clone, Default, Hash, Eq, PartialEq)]
 pub struct PrincipalKey {
+    pub user_id: String,
+    pub is_agent: bool,
     pub username: String,
     pub display_name: String,
 }
 
 impl PrincipalKey {
+    pub fn for_user(user: &crate::users::UserRow) -> Self {
+        Self {
+            user_id: user.id.clone(),
+            is_agent: user.is_agent(),
+            username: user.handle.clone(),
+            display_name: user.display_name.clone(),
+        }
+    }
+
+    pub(crate) fn for_offerer(db: &darude_broker::Db, handle: &str) -> Self {
+        match crate::users::get_user_by_handle(db, handle) {
+            Ok(Some(user)) => Self::for_user(&user),
+            _ => Self { username: handle.into(), ..Self::default() },
+        }
+    }
+
     pub fn anonymous() -> Self {
         Self::default()
     }
@@ -477,6 +494,8 @@ async fn open_session_v2(
             let mut pr = p.reborrow().init_principal();
             pr.set_username(&principal.username);
             pr.set_display_name(&principal.display_name);
+            pr.set_user_id(&principal.user_id);
+            pr.set_is_agent(principal.is_agent);
         }
         {
             let mut r = p.reborrow().init_rights(rights.len() as u32);
@@ -539,7 +558,11 @@ mod tests {
                 }),
             );
             let starter: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
-            let alice = PrincipalKey { username: "alice".into(), display_name: "Alice".into() };
+            let alice = PrincipalKey {
+                username: "alice".into(),
+                display_name: "Alice".into(),
+                ..Default::default()
+            };
             let entry = pool
                 .get_or_open("g1", &alice, &["edit".into()], &starter)
                 .await
@@ -548,7 +571,7 @@ mod tests {
             assert!(entry.get("accept_cap.v1").is_some());
             assert_eq!(entry.interface_names(), vec!["accept_cap.v1".to_string()]);
             // A second user needs no new platform channel.
-            let bob = PrincipalKey { username: "bob".into(), display_name: String::new() };
+            let bob = PrincipalKey { username: "bob".into(), ..Default::default() };
             pool.get_or_open("g1", &bob, &[], &starter).await.expect("bob opens");
 
             // Scoped so the RefCell borrow ends before the next await.
@@ -595,7 +618,7 @@ mod tests {
                 }),
             );
             let starter: Rc<dyn InstanceStarter> = Rc::new(NoopStarter);
-            let alice = PrincipalKey { username: "alice".into(), display_name: String::new() };
+            let alice = PrincipalKey { username: "alice".into(), ..Default::default() };
             pool.get_or_open("g1", &alice, &[], &starter).await.unwrap();
             assert_eq!(handshakes.borrow().as_slice(), [true, false]);
 

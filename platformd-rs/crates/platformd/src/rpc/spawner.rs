@@ -1149,7 +1149,7 @@ async fn do_spawn(
         interface.clone(),
         starter.clone(),
         sessions.clone(),
-        PrincipalKey { username: spawner_id.clone(), display_name: String::new() },
+        PrincipalKey { username: spawner_id.clone(), ..Default::default() },
         Vec::new(),
     );
     let hook = mint_caretaker(&broker, &cap_row, &interface, &spawner_id, &session_id, lp)

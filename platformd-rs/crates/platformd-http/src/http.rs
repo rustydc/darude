@@ -6862,10 +6862,7 @@ async fn route_api_grain_invoke(State(state): State<AppState>, req: Request<Body
             interface: body.interface,
             method: body.method,
             params: body.params,
-            principal: darude_platformd_lib::rpc::session_pool::PrincipalKey {
-                username: user.handle.clone(),
-                display_name: user.display_name.clone(),
-            },
+            principal: darude_platformd_lib::rpc::session_pool::PrincipalKey::for_user(&user),
             rights,
             authority_cap_id,
             user_id: user.id.clone(),

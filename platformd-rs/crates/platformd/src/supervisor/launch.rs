@@ -962,11 +962,9 @@ impl Supervisor {
             .get_capability(&grant.cap_id)?
             .ok_or_else(|| anyhow!("fs.v1 grant {} row is gone", grant.cap_id))?;
         let principal = match grant.offerer.as_deref() {
-            Some(u) if !u.is_empty() => crate::rpc::session_pool::PrincipalKey {
-                username: u.to_string(),
-                display_name: crate::rpc::offer::lookup_display_name(&self.db, u)
-                    .unwrap_or_default(),
-            },
+            Some(u) if !u.is_empty() => {
+                crate::rpc::session_pool::PrincipalKey::for_offerer(&self.db, u)
+            }
             _ => crate::rpc::session_pool::PrincipalKey::anonymous(),
         };
         let starter: Rc<dyn InstanceStarter> = Rc::new(SupervisorStarter { sup: self.clone() });

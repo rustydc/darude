@@ -560,10 +560,7 @@ async fn push_slot_bound(
     // exact rule, so the pushed cap is attributed identically to the
     // one a fresh registration would receive.
     let source_principal = match row.offerer_username.as_deref() {
-        Some(u) if !u.is_empty() => PrincipalKey {
-            username: u.to_string(),
-            display_name: lookup_display_name(db, u).unwrap_or_default(),
-        },
+        Some(u) if !u.is_empty() => PrincipalKey::for_offerer(db, u),
         _ => PrincipalKey::anonymous(),
     };
     let rights: Vec<String> = serde_json::from_str(&row.rights_json).unwrap_or_default();
@@ -611,20 +608,7 @@ pub fn owner_principal_for(db: &Db, instance_id: &str) -> PrincipalKey {
 fn lookup_owner_principal(db: &Db, instance_id: &str) -> Option<PrincipalKey> {
     let owner_id = crate::owners::get_owner(db, instance_id).ok().flatten()?;
     let user = crate::users::get_user_by_id(db, &owner_id).ok().flatten()?;
-    Some(PrincipalKey { username: user.handle, display_name: user.display_name })
-}
-
-/// Pull the human display name for a username out of the users
-/// table. Threaded into the SessionBootstrap handshake so the grain
-/// can render a sensible label without a second roundtrip. Returns
-/// None on any error or missing row — the principal still works,
-/// it just falls back to the username for display.
-pub(crate) fn lookup_display_name(db: &Db, username: &str) -> Option<String> {
-    crate::users::get_user_by_handle(db, username)
-        .ok()
-        .flatten()
-        .map(|u| u.display_name)
-        .filter(|name| !name.is_empty())
+    Some(PrincipalKey::for_user(&user))
 }
 
 fn instance_display_name(db: &Db, instance_id: &str) -> Result<Option<String>> {
