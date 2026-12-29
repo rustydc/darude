@@ -16,6 +16,47 @@ def send(page, text, area="#composer"):
     page.locator(area+" .send").click()
     expect(page.locator(area+" textarea")).to_have_value("")
 
+def attachment_sources(browser, port):
+    page = browser.new_page(viewport={"width":390, "height":800}, is_mobile=True, has_touch=True)
+    page.set_default_timeout(4000)
+    errors = []
+    page.on("pageerror", lambda err: errors.append(str(err)))
+    page.goto(f"http://127.0.0.1:{port}/")
+    page.wait_for_selector(".welcome")
+
+    def pick(label, accept=None, capture=None):
+        with page.expect_file_chooser() as chooser:
+            page.locator(".attachment-sources label", has_text=label).tap()
+        control = chooser.value.element
+        assert control.get_attribute("accept") == accept
+        assert control.get_attribute("capture") == capture
+        assert not chooser.value.is_multiple()
+        return chooser.value
+
+    page.locator("#composer textarea").fill("Photo draft")
+    page.locator("#composer .attach").tap()
+    snapshot(page, "attachment-sources")
+    pick("Take photo", "image/*", "environment").set_files([])
+    pick("Record video", "video/*", "environment").set_files([])
+    icon = Path(__file__).resolve().parents[1] / "assets" / "icon-192.png"
+    pick("Photos & videos", "image/*,video/*").set_files(str(icon))
+    expect(page.locator("dialog")).not_to_be_visible()
+    expect(page.locator("#composer .attachment")).to_contain_text(icon.name)
+    expect(page.locator("#composer textarea")).to_have_value("Photo draft")
+    page.locator("#composer .send").tap()
+    expect(page.locator("#feed .preview img")).to_be_visible()
+    page.locator("#feed .body").tap()
+    page.locator("#feed [data-act=thread]").tap()
+    page.locator("#reply .attach").tap()
+    pick("Files").set_files(dict(name="notes.txt", mimeType="text/plain", buffer=b"notes"))
+    expect(page.locator("#reply .attachment")).to_contain_text("notes.txt")
+    expect(page.locator("#composer .attachment")).to_be_empty()
+    page.locator("#reply .send").tap()
+    expect(page.locator("#detail a.file")).to_contain_text("notes.txt")
+    assert not errors, errors
+    page.close()
+    print("Touch attachment sources, photo uploads and file replies passed")
+
 def link_players(browser, port):
     page = browser.new_page(viewport={"width": 1060, "height": 750})
     page.set_default_timeout(4000)
@@ -24,7 +65,12 @@ def link_players(browser, port):
 
     def external(route):
         requests.append(route.request.url)
-        route.fulfill(content_type="text/html", body="<video controls></video>")
+        html = '<style>body{margin:0}video{width:100%;height:100%}</style><video controls></video>'
+        if "platform.twitter.com" in route.request.url:
+            html += """<script>parent.postMessage({"twttr.embed": {
+                method:"twttr.private.resize", params:[{height:321}]
+            }}, "*")</script>"""
+        route.fulfill(content_type="text/html", body=html)
 
     # No requests to the real providers. Exercise CSP, frame navigation,
     # start times and provider restrictions using the real client.
@@ -35,9 +81,10 @@ def link_players(browser, port):
                  "https://x.com/not_a_post", "https://youtu.be/too-short",
                  "`https://youtu.be/abcdefghijk`", "<https://youtu.be/abcdefghijk>"):
         send(page, link)
-    expect(page.locator(".link-card")).to_have_count(0)
+    expect(page.locator(".link-card, .link-player")).to_have_count(0)
+    assert not requests, requests
     other = Client(port, "Other")
-    frame = page.locator("dialog iframe")
+    videos = page.locator("#feed .media-embed.video")
     for i, (suffix, seconds) in enumerate([
         ("youtu.be/abcdefghijk?t=90", 90),
         ("www.youtube.com/watch?v=abcdefghijk&t=1m30s", 90),
@@ -48,40 +95,82 @@ def link_players(browser, port):
     ]):
         link = "https://" + suffix
         send(page, link)
-        card = page.locator(".link-card.video").nth(i)
-        expect(card).to_be_visible()
+        card = videos.nth(i)
+        frame = card.locator("iframe")
+        expect(frame).to_be_visible()
+        expect(frame).to_have_attribute("loading", "lazy")
+        expect(page.locator("dialog[open]")).to_have_count(0)
         if seconds:
-            expect(card).to_contain_text("Play from " + ("1:02:03" if seconds == 3723 else "1:30"))
-        assert len(requests) == i, requests
-        card.click()
-        expected = "https://www.youtube-nocookie.com/embed/abcdefghijk?autoplay=1&playsinline=1"
+            expect(card).to_contain_text("1:02:03" if seconds == 3723 else "1:30")
+        expected = "https://www.youtube-nocookie.com/embed/abcdefghijk?playsinline=1"
         if seconds:
             expected += f"&start={seconds}"
         expect(frame).to_have_attribute("src", expected)
-        expect(page.frame_locator("dialog iframe").locator("video")).to_have_count(1)
-        expect(page.locator(".player-source")).to_have_attribute("href", link)
+        expect(card.locator(".player-source")).to_have_attribute("href", link)
+        video = card.frame_locator("iframe").locator("video")
+        expect(video).to_be_visible()
         if i == 0:
+            # Feed a local video stream to the framed player. Watch the
+            # player itself through updates, beyond checking its URL.
+            video.evaluate("""el => {
+                const canvas = document.createElement('canvas')
+                const ctx = canvas.getContext('2d')
+                el.muted = true
+                el.srcObject = canvas.captureStream(10)
+                setInterval(() => ctx.fillRect(0, 0, 1, 1), 100)
+                el.play()
+            }""")
+            expect(video).to_have_js_property("paused", False)
             other.send(1, "Keep playing")
             expect(page.locator("#feed")).to_contain_text("Keep playing")
-            expect(frame).to_be_visible()
+            other("react", id=int(frame.get_attribute("data-id")), emoji="👍")
+            expect(page.locator("#feed .react")).to_contain_text("👍")
+            expect(video).to_have_js_property("paused", False)
         assert requests[i:] == [expected], requests
-        page.click("dialog [data-act=close]")
-        expect(frame).to_have_count(0)
+    expect(videos.first.frame_locator("iframe").locator("video")).to_have_js_property("paused", False)
+    snapshot(page, "youtube-inline")
     page.set_viewport_size({"width":390, "height":760})
-    for domain, post_id in (("twitter.com", "123"), ("x.com", "456")):
-        send(page, f"https://{domain}/team/status/{post_id}/video/1?s=20")
-        card = page.locator(".link-card.post").last
-        expect(card).to_have_text("XView post")
-        snapshot(page, "links")
-        card.click()
-        expect(page.frame_locator("dialog iframe").locator("video")).to_have_count(1)
+    for i, (domain, post_id) in enumerate((("twitter.com", "123"), ("x.com", "456"))):
+        link = f"https://{domain}/team/status/{post_id}/video/1?s=20"
+        send(page, link)
+        card = page.locator("#feed .media-embed.post").nth(i)
+        expect(card.frame_locator("iframe").locator("video")).to_be_visible()
+        expect(card.locator("iframe")).to_have_css("height", "321px")
+        expect(card.locator(".player-source")).to_have_attribute("href", link)
         assert requests[-1].startswith(f"https://platform.twitter.com/embed/Tweet.html?id={post_id}&dnt=true&")
-        assert page.locator("dialog").evaluate("el => el.scrollWidth <= el.clientWidth")
-        page.click("dialog [data-act=close]")
-        expect(frame).to_have_count(0)
+        assert page.locator("#feed").evaluate("el => el.scrollWidth <= el.clientWidth")
+        snapshot(page, "x-inline")
+    assert len(requests) == 8, requests
+
+    # Editing the URL changes the player. Deleting the post removes it.
+    root = other.send(1, "https://youtu.be/abcdefghijk?t=75")
+    post = page.locator(f"#feed article[data-msg='{root}']")
+    expect(post.locator("iframe")).to_have_attribute("src", re.compile(r"start=75$"))
+    other("edit", id=root, body="https://x.com/i/status/789")
+    expect(post.locator("iframe")).to_have_attribute("src", re.compile("id=789&"))
+    other("delete", id=root)
+    expect(post).to_have_count(0)
+
+    # Replies use the same inline renderer and survive a thread refresh.
+    root = other.send(1, "Thread with a clip")
+    post = page.locator(f"#feed article[data-msg='{root}']")
+    post.hover()
+    post.locator("[data-act=thread]").click()
+    send(page, "https://youtu.be/abcdefghijk?t=2m", "#reply")
+    clip = page.frame_locator("#detail iframe").locator("video")
+    expect(clip).to_be_visible()
+    clip.evaluate("el => el.dataset.session = 'thread'")
+    other.send(1, "Another reply", parent=root)
+    expect(page.locator("#detail")).to_contain_text("Another reply")
+    expect(clip).to_have_attribute("data-session", "thread")
+    page.click("[data-act=close-panel]")
+    expect(page.locator("#detail iframe")).to_have_count(0)
+    page.click(".mobile")
+    page.locator("nav .room", has_text="ideas").click()
+    expect(page.locator(".link-player")).to_have_count(0)
     assert not errors, errors
     page.close()
-    print("Click-to-load YouTube timestamps and X post embeds passed")
+    print("Inline YouTube timestamps, X embeds and playback across updates passed")
 
 def link_preview_controls(browser, directory, port):
     page = browser.new_page(viewport={"width": 1050, "height": 740})
@@ -183,7 +272,10 @@ def checks(browser, port):
     b.click("[data-act=close-panel]")
     send(b,"The spacing feels much better ✨")
     send(b,"What does it look like in dark mode?")
-    a.set_input_files("#composer input",str(Path(__file__).resolve().parents[1]/"assets"/"icon-192.png"))
+    with a.expect_file_chooser() as chooser:
+        a.locator("#composer .attach").click()
+    assert chooser.value.element.get_attribute("accept") is None
+    chooser.value.set_files(str(Path(__file__).resolve().parents[1]/"assets"/"icon-192.png"))
     send(a,"Here's the latest app icon")
     expect(b.locator(".preview img")).to_be_visible()
     a.mouse.move(750,720)
@@ -418,6 +510,8 @@ if __name__=="__main__":
             custom_emoji(browser, fresh)
         with tempfile.TemporaryDirectory() as tmp, serve(tmp, False) as fresh:
             link_players(browser, fresh)
+        with tempfile.TemporaryDirectory() as tmp, serve(tmp, False) as fresh:
+            attachment_sources(browser, fresh)
         with tempfile.TemporaryDirectory() as tmp, serve(tmp, False, agent_env={
                 "RELAY_PREVIEW_PROXY": "http://127.0.0.1:0"}) as fresh:
             link_preview_controls(browser, tmp, fresh)

@@ -54,6 +54,10 @@ Use **Ctrl/⌘ K** to find channels and search message text and filenames.
 conversation and bookmarks are personal. Hover, tab to or tap a message
 for actions. On desktop, Enter sends and Shift+Enter adds a line. On a
 phone, tap Send. Drag, paste or attach one file up to 100 MB per message.
+On a touch device, tap **+** in a message or reply to choose **Photos &
+videos**, **Files**, **Take photo** or **Record video**. The device and
+browser decide which picker or camera opens. On desktop **+** opens
+the file chooser directly.
 
 Choose **New message → New group message** and select at least two other
 people. Selecting the same people reopens their history. Changing the
@@ -84,12 +88,16 @@ default. To enable them, set `RELAY_PREVIEW_PROXY` to a trusted HTTP CONNECT
 proxy that resolves destinations itself and blocks private, loopback and
 metadata addresses, including after DNS resolution.
 
-YouTube and Twitter/X links also have a click-to-load player, even without
-a metadata preview. **Play from 1:30** honors YouTube timestamps such as
-`?t=90`, `?t=1m30s`, `?start=90` and `#t=1:30`. **View post** loads X's
-embedded post, including video when available. Opening a player connects
-your browser to the provider and shares the Relay origin. Use the original
-link if embedding is restricted or the provider requires sign-in.
+YouTube videos and Twitter/X posts appear inline in messages and threads.
+Use the player’s own controls to start playback. YouTube links keep their
+start time, including `?t=90`, `?t=1m30s`, `?start=90` and `#t=1:30`.
+The link below each player opens the original page if embedding is
+restricted or sign-in is required.
+
+The browser loads these embeds as you scroll, including in private channels
+and DMs. This connects to the provider and shares the Relay origin even
+when server-side previews are disabled. To send a plain link without an
+embed, wrap it in angle brackets or inline code.
 
 ### Custom emoji
 
