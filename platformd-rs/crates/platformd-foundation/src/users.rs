@@ -12,6 +12,8 @@ use uuid::Uuid;
 
 use crate::auth::{hash_password, wall_clock_millis};
 
+pub mod invites;
+
 #[derive(Debug, Clone)]
 pub struct UserRow {
     pub id: String,
@@ -58,19 +60,23 @@ pub fn prepare_user(
     if password.len() < 8 {
         return Err(anyhow!("password must be at least 8 characters"));
     }
-    let existing: i64 = db.with(|c| {
-        c.query_row("SELECT COUNT(*) FROM users WHERE handle = ?1", params![handle], |r| r.get(0))
-    })?;
-    if existing > 0 {
+    if handle_taken(db, &handle)? {
         return Err(anyhow!("handle {handle} is taken"));
     }
     let hashed = hash_password(password)?;
     let display_name = display_name.to_owned();
-    Ok(move |db: &Db| insert_user(db, handle, display_name, hashed, is_admin))
+    Ok(move |db: &Db| {
+        db.with(|c| {
+            let tx = c.unchecked_transaction()?;
+            let user = insert_user(&tx, handle, display_name, hashed, is_admin)?;
+            tx.commit()?;
+            Ok(user)
+        })
+    })
 }
 
 fn insert_user(
-    db: &Db,
+    tx: &rusqlite::Transaction,
     handle: String,
     display_name: String,
     hashed: String,
@@ -78,27 +84,22 @@ fn insert_user(
 ) -> Result<UserRow> {
     let now = wall_clock_millis();
     let id = Uuid::new_v4().to_string();
-    db.with(|c| -> Result<()> {
-        let tx = c.unchecked_transaction()?;
-        tx.execute(
-            "INSERT INTO objects (id, type, name, metadata_json, created_at)
-             VALUES (?1, 'user', ?2, '{}', ?3)",
-            params![id, display_name, now],
-        )?;
-        tx.execute(
-            "INSERT INTO users (id, handle, display_name, is_admin, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![id, handle, display_name, if is_admin { 1 } else { 0 }, now],
-        )?;
-        tx.execute(
-            "INSERT INTO user_credentials (user_id, kind, identifier, secret_blob, created_at)
-             VALUES (?1, 'password', '', ?2, ?3)",
-            params![id, hashed, now],
-        )?;
-        insert_root_cap(&tx, &id, now)?;
-        tx.commit()?;
-        Ok(())
-    })?;
+    tx.execute(
+        "INSERT INTO objects (id, type, name, metadata_json, created_at)
+         VALUES (?1, 'user', ?2, '{}', ?3)",
+        params![id, display_name, now],
+    )?;
+    tx.execute(
+        "INSERT INTO users (id, handle, display_name, is_admin, created_at)
+         VALUES (?1, ?2, ?3, ?4, ?5)",
+        params![id, handle, display_name, if is_admin { 1 } else { 0 }, now],
+    )?;
+    tx.execute(
+        "INSERT INTO user_credentials (user_id, kind, identifier, secret_blob, created_at)
+         VALUES (?1, 'password', '', ?2, ?3)",
+        params![id, hashed, now],
+    )?;
+    insert_root_cap(tx, &id, now)?;
     Ok(UserRow {
         id,
         handle,
@@ -370,10 +371,7 @@ pub fn create_service_account(
     if !is_valid_handle(&handle) {
         return Err(anyhow!("handle must be 2-32 chars of [a-z0-9_-]"));
     }
-    let existing: i64 = db.with(|c| {
-        c.query_row("SELECT COUNT(*) FROM users WHERE handle = ?1", params![handle], |r| r.get(0))
-    })?;
-    if existing > 0 {
+    if handle_taken(&db, &handle)? {
         return Err(anyhow!("handle {handle} is taken"));
     }
     let owner_root = ensure_user_root_cap(&db, owner_user_id)?;
@@ -794,7 +792,20 @@ fn row_to_user(r: &rusqlite::Row<'_>) -> rusqlite::Result<UserRow> {
     })
 }
 
-fn is_valid_handle(h: &str) -> bool {
+// Give ordinary signups a useful error before hashing. The database also
+// enforces the reservation if one is made after this check.
+fn handle_taken(db: &Db, handle: &str) -> Result<bool> {
+    Ok(db.with(|c| {
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM users WHERE handle = ?1)
+             OR EXISTS(SELECT 1 FROM account_invites WHERE handle = ?1 AND expires_at > ?2)",
+            params![handle, wall_clock_millis()],
+            |r| r.get(0),
+        )
+    })?)
+}
+
+pub fn is_valid_handle(h: &str) -> bool {
     if h.len() < 2 || h.len() > 32 {
         return false;
     }

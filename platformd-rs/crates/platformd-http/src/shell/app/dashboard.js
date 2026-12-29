@@ -658,15 +658,107 @@ function ServiceRequest({ req, options }) {
 
 // --- users (admin) -----------------------------------------------------
 
+function AccountInviteDialog({ close, created }) {
+  const ref = useModal();
+  const field = useRef(null);
+  const [result, setResult] = useState(null);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  async function issue(event) {
+    event.preventDefault();
+    if (busy) return;
+    const handle = event.currentTarget.elements.handle.value.trim();
+    setBusy(true);
+    setError("");
+    try {
+      const r = await post("/api/invites", { handle });
+      if (!r.ok) return setError(r.data.error || "Couldn’t create the invitation.");
+      setResult(r.data);
+      created();
+    } catch {
+      setError("Couldn’t reach Darude. Check pending invitations before trying again.");
+      created();
+    } finally {
+      setBusy(false);
+    }
+  }
+  const url = result && location.origin + result.path;
+  return html`<dialog ref=${ref} aria-labelledby="invite-title" onClose=${close}
+    onCancel=${e => { if (busy) e.preventDefault(); }}>
+    <div class="body">
+      ${result ? html`
+        <h3 id="invite-title" role="status">Invite @${result.invite.handle}</h3>
+        <p class="status">Send this link privately. Anyone with it can claim the account until
+          ${new Date(result.invite.expiresAt).toLocaleString()}.</p>
+        <div class="link-copy">
+          <input ref=${field} aria-label="Invitation link" readonly value=${url} onClick=${e => e.currentTarget.select()} />
+          <${CopyLink} url=${url} field=${field} />
+        </div>
+        <p class="status">Copy it now. Once you close this dialog, you’ll need to revoke the invitation to make a new link.</p>
+        <div class="row"><button class="primary" onClick=${close}>Done</button></div>
+      ` : html`<form onSubmit=${issue}>
+        <h3 id="invite-title">Invite someone to Darude</h3>
+        <p class="status">Reserve a username for 7 days. They’ll choose their display name and password. You can share grains with them once they join.</p>
+        <label for="invite-handle">Username</label>
+        <input id="invite-handle" name="handle" required autofocus autocomplete="off" autocapitalize="none"
+          spellcheck="false" disabled=${busy} maxlength="32" placeholder="alex" aria-describedby="handle-hint" />
+        <p class="status" id="handle-hint">2–32 letters, digits, hyphens or underscores. Saved in lowercase.</p>
+        ${error && html`<p class="err" role="alert">${error}</p>`}
+        <div class="row">
+          <button type="button" disabled=${busy} onClick=${close}>Cancel</button>
+          <button type="submit" class="primary" disabled=${busy}>${busy ? "Creating…" : "Create invite link"}</button>
+        </div>
+      </form>`}
+    </div>
+  </dialog>`;
+}
+
+function PendingInvites({ invites, refresh }) {
+  const [error, setError] = useState("");
+  async function revoke(invite) {
+    if (!confirm(`Revoke the invitation for @${invite.handle}? The link will stop working and the username will be released.`)) return;
+    setError("");
+    try {
+      const r = await del("/api/invites/" + invite.id);
+      if (!r.ok) setError(r.data.error || "Couldn’t revoke the invitation.");
+      refresh();
+    } catch {
+      setError("Couldn’t reach Darude. Try again.");
+    }
+  }
+  if (invites.error) return html`<p class="load-error" role="alert">Couldn’t load invitations. <button onClick=${refresh}>Retry</button></p>`;
+  if (!invites.data?.length) return null;
+  return html`<section class="pending-invites">
+    <h3>Pending invitations</h3>
+    ${invites.data.map(i => html`<div class="heading" key=${i.id}>
+      <div><strong>@${i.handle}</strong><small>Expires ${new Date(i.expiresAt).toLocaleString()}</small></div>
+      <${AsyncButton} onClick=${() => revoke(i)} busy="Revoking…" aria-label=${"Revoke invitation for @" + i.handle}>Revoke<//>
+    </div>`)}
+    ${error && html`<p class="err" role="alert">${error}</p>`}
+  </section>`;
+}
+
 export function UsersTab() {
   const app = useApp();
   const { data, reload, error } = useLoader(() => loadUsers(), [app.tick]);
+  const invites = useLoader(() => getJson("/api/invites"), [app.tick]);
+  const [inviting, setInviting] = useState(false);
+  const refresh = () => { reload(); invites.reload(); };
+  useEffect(() => {
+    window.addEventListener("focus", refresh);
+    return () => window.removeEventListener("focus", refresh);
+  }, []);
   const rows = data || [];
   const [dialogOpen, setDialogOpen] = useState(false);
   return html`<section>
     ${error && html`<p role="alert">Couldn’t load users. <button onClick=${reload}>Retry</button></p>`}
     <div class="heading"><p class="intro">People and agent accounts on this server.</p>
-      <button class="primary" onClick=${() => setDialogOpen(true)}>New user</button></div>
+      <div class="row-actions">
+        <button onClick=${() => setDialogOpen(true)}>New user</button>
+        <button class="primary" onClick=${() => setInviting(true)}>Invite user</button>
+      </div></div>
+    ${inviting && html`<${AccountInviteDialog} close=${() => setInviting(false)} created=${invites.reload} />`}
+    <${PendingInvites} invites=${invites} refresh=${refresh} />
     <div class="table-scroll"><table>
       <thead><tr>
         <th>user</th><th>handle</th><th>kind</th><th>id</th><th>created</th>

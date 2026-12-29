@@ -31,6 +31,7 @@ use darude_platformd_lib::users::{
     count_admins, create_user, get_password_hash, get_user_by_handle, list_users, UserRow,
 };
 
+mod invites;
 mod sharing;
 
 // --- Shell asset bundling ---------------------------------------------------
@@ -83,6 +84,7 @@ fn shell_asset(name: &str) -> Option<(&'static str, &'static str)> {
         "signup.html" => (CT_HTML, SIGNUP_HTML),
         "setup.html" => (CT_HTML, SETUP_HTML),
         "invite.css" => ("text/css; charset=utf-8", include_str!("shell/invite.css")),
+        "account-invite.js" => (CT_JS, include_str!("shell/account-invite.js")),
         "invite.js" => (CT_JS, include_str!("shell/invite.js")),
         "shell.css" => ("text/css; charset=utf-8", include_str!("shell/shell.css")),
         "app/main.js" => (CT_JS, APP_MAIN_JS),
@@ -7067,6 +7069,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/logout", post(route_logout))
         .route("/setup", get(route_setup_get).post(route_setup_post))
         .route("/signup", get(sharing::signup_get).post(sharing::signup_post))
+        .route("/invite/:handle", get(invites::page).post(invites::accept))
+        .route("/invite/:handle/check", post(invites::check))
         // API.
         .route("/healthz", get(route_healthz))
         // PWA plumbing at root scope (see the handlers' comment).
@@ -7137,6 +7141,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/api/audit", get(route_api_audit))
         .route("/api/capabilities/:id/observer", post(route_api_attach_observer))
         .route("/api/users", get(route_api_users_get).post(route_api_users_post))
+        .route("/api/invites", get(invites::list).post(invites::issue))
+        .route("/api/invites/:id", axum::routing::delete(invites::revoke))
         .route(
             "/api/service-accounts",
             get(route_api_service_accounts_get).post(route_api_service_accounts_post),
@@ -7910,6 +7916,91 @@ mod tests {
         let v: serde_json::Value = serde_json::from_slice(&body).unwrap();
         assert_eq!(v["user"]["handle"], "alice");
         assert_eq!(v["user"]["is_admin"], true);
+    }
+
+    #[tokio::test]
+    async fn account_invites_bind_the_handle_and_create_only_a_regular_session() {
+        use serde_json::{json, Value};
+        let state = test_state();
+        create_user(&state.db, "host", "Admin", "password123", true).unwrap();
+        create_user(&state.db, "peer", "Peer", "password123", false).unwrap();
+        let cookie = |name| format!("{SESSION_COOKIE_NAME}={}", login_token(&state, name, ""));
+        let admin = cookie("host");
+        let peer = cookie("peer");
+        let app = build_router(state.clone());
+        let request = |method: &str, path: &str, cookie: &str, body: Value| {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("cookie", cookie)
+                .header("content-type", "application/json")
+                .body(Body::from(body.to_string()))
+                .unwrap();
+            let service = app.clone();
+            async move { service.oneshot(req).await.unwrap() }
+        };
+        async fn value(response: Response) -> Value {
+            let bytes = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+            serde_json::from_slice(&bytes).unwrap()
+        }
+        let issue = json!({"handle":" Maple "});
+        let api = "/api/invites";
+        assert_eq!(request("POST", api, "", issue.clone()).await.status(), 401);
+        assert_eq!(request("POST", api, &peer, issue.clone()).await.status(), 403);
+        assert_eq!(request("GET", api, &peer, Value::Null).await.status(), 403);
+        let response = request("POST", api, &admin, issue.clone()).await;
+        assert_eq!(response.status(), 201);
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
+        let issued = value(response).await;
+        let (path, token) = issued["path"].as_str().unwrap().split_once('#').unwrap();
+        assert_eq!(path, "/invite/maple");
+        assert_eq!(request("POST", api, &admin, issue).await.status(), 409);
+        let list = value(request("GET", api, &admin, Value::Null).await).await;
+        assert_eq!(list, json!([issued["invite"]]));
+        assert!(!list.to_string().contains(token));
+        let revoke = format!("{api}/{}", list[0]["id"].as_str().unwrap());
+        assert_eq!(request("DELETE", &revoke, &peer, Value::Null).await.status(), 403);
+
+        let page = request("GET", path, "", Value::Null).await;
+        assert_eq!(page.headers()["referrer-policy"], "no-referrer");
+        let check = format!("{path}/check");
+        assert_eq!(request("POST", &check, "", json!({"token":token})).await.status(), 200);
+        assert!(get_user_by_handle(&state.db, "maple").unwrap().is_none());
+        let account = json!({"token":token,"displayName":"Maple Grove","password":"new password"});
+        assert_eq!(request("POST", path, &peer, account.clone()).await.status(), 409);
+        assert_eq!(request("POST", "/invite/different", "", account.clone()).await.status(), 410);
+        let mut bad = account.clone();
+        bad["isAdmin"] = true.into();
+        assert_eq!(request("POST", path, "", bad).await.status(), 422);
+        let mut bad = account.clone();
+        bad["password"] = "short".into();
+        assert_eq!(request("POST", path, "", bad).await.status(), 400);
+        let guest = darude_platformd_lib::users::create_anonymous_user(&state.db).unwrap();
+        let session = create_session(&state.db, &guest.id, None).unwrap();
+        let response = request(
+            "POST",
+            path,
+            &format!("{SESSION_COOKIE_NAME}={}", session.id),
+            account.clone(),
+        )
+        .await;
+        assert_eq!(response.status(), 200);
+        assert!(darude_platformd_lib::auth::find_session(&state.db, &session.id)
+            .unwrap()
+            .is_none());
+        let cookie = response.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+        let me = value(request("GET", "/api/me", cookie, Value::Null).await).await;
+        assert_eq!(me["handle"], "maple");
+        assert_eq!(me["display_name"], "Maple Grove");
+        assert_eq!(me["is_admin"], false);
+        assert_eq!(request("POST", path, "", account).await.status(), 410);
+        assert_eq!(value(request("GET", api, &admin, Value::Null).await).await, json!([]));
+        assert_eq!(
+            request("POST", "/login", "", json!({"handle":"maple","password":"new password"}))
+                .await
+                .status(),
+            200
+        );
     }
 
     #[tokio::test]

@@ -59,6 +59,10 @@ h3 { font-size: 17px; letter-spacing: -.02em; }
 .heading > button.primary { box-shadow: 0 2px 4px #1f45b61a, inset 0 1px #ffffff26; }
 .heading > a { display: flex; align-items: center; gap: 7px; color: var(--accent); text-decoration: none; border: 1px solid var(--border); padding: 8px 12px; font-size: 13px; font-weight: 550; border-radius: 8px; }
 .heading > a:hover, .heading > a[aria-current] { background: var(--tint); }
+.pending-invites { margin: 16px 0 24px; padding: 16px 18px; border: 1px solid var(--border); border-radius: 14px; }
+.pending-invites .heading { margin-top: 12px; }
+.pending-invites .heading > div { flex: 1; min-width: 140px; overflow-wrap: anywhere; }
+.pending-invites small { display: block; color: var(--muted); margin-top: 3px; }
 .heading + .table-scroll, .heading + .empty-state { margin-top: 24px; }
 .toolbar { margin: 24px 0 20px; }
 .status, small { font-size: 12px; color: var(--muted); }

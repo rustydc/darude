@@ -83,6 +83,9 @@ def check(browser):
         dict(id="book", name="Recipes", enabled=False),
     ])
 
+    secret = "a" * 43
+    invitation = "/invite/riley#" + secret
+
     def serve(route):
         request = route.request
         path = unquote(urlsplit(request.url).path)
@@ -91,6 +94,16 @@ def check(browser):
             if file.is_relative_to(SHELL) and file.is_file():
                 return route.fulfill(path=file)
             return route.fulfill(path=SHELL / "index.html")
+        if path == "/invite/riley" and request.method == "GET":
+            return route.fulfill(path=SHELL / "account-invite.html")
+        if path == "/invite/riley/check":
+            assert request.post_data_json == {"token": secret}
+            return route.fulfill(json={"handle": "riley", "signedInAs": None})
+        if path == "/invite/riley":
+            actions.append((request.method, path, request.post_data_json))
+            api["invites"].clear()
+            api["me"] = dict(id="riley", handle="riley", display_name="Riley Hart", is_admin=False)
+            return route.fulfill(json={"ok": True})
         if not path.startswith("/api/") or path.endswith("/icon"):
             return route.fulfill(status=204)
         key = path[5:]
@@ -101,7 +114,13 @@ def check(browser):
                 return route.fulfill(json=api[key])
         else:
             actions.append((request.method, key, request.post_data_json))
-            if key == "push/preferences":
+            if key == "invites":
+                invite = dict(handle="riley", id="inv2", expiresAt=2200000000000)
+                api["invites"].append(invite)
+                return route.fulfill(json={"invite": invite, "path": invitation})
+            elif key == "invites/inv1":
+                api["invites"].clear()
+            elif key == "push/preferences":
                 return route.fulfill(json=alerts)
             elif key == "push/grains/book":
                 alerts["grains"][1]["enabled"] = request.post_data_json["enabled"]
@@ -460,6 +479,37 @@ def check(browser):
     button("Access").click()
     expect(button("Bind grain")).to_have_count(0)
     expect(button("Grant access")).to_have_count(0)
+    # The admin supplies only the handle. A recipient can choose their
+    # profile and password without being able to change that handle.
+    api["me"]["is_admin"] = True
+    api["users"] = [dict(api["me"], created_at=1700000000000)]
+    api["invites"] = [dict(handle="pat", id="inv1", expiresAt=2200000000000)]
+    page.goto(ORIGIN + "/shell/admin")
+    page.once("dialog", lambda d: d.accept())
+    button("Revoke invitation for @pat").click()
+    expect(page.locator(".pending-invites")).to_have_count(0)
+    assert actions[-1][:2] == ("DELETE", "invites/inv1")
+    button("Invite user").click()
+    page.get_by_label("Username", exact=True).fill("riley")
+    button("Create invite link").click()
+    expect(page.get_by_label("Invitation link")).to_have_value(ORIGIN + invitation)
+    assert actions[-1] == ("POST", "invites", {"handle": "riley"})
+    button("Done").click()
+    expect(page.locator(".pending-invites")).to_contain_text("@riley")
+    recipient = browser.new_page(viewport={"width": 390, "height": 800})
+    recipient.route("**/*", serve)
+    recipient.on("pageerror", lambda error: errors.append(str(error)))
+    recipient.goto(ORIGIN + invitation)
+    username = recipient.get_by_label("Username")
+    expect(username).to_have_value("riley")
+    expect(username).not_to_be_editable()
+    recipient.get_by_label("Display name").fill("Riley Hart")
+    recipient.get_by_label("Password").fill("invited password")
+    recipient.get_by_role("button", name="Create account").click()
+    expect(recipient).to_have_url(ORIGIN + "/shell/")
+    assert actions[-1] == ("POST", "/invite/riley", dict(
+        token=secret, displayName="Riley Hart", password="invited password"))
+    recipient.close()
     assert not errors, errors
 
 
