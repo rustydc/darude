@@ -21,12 +21,16 @@ def signaling(port, grain):
     call(a, "sync", first, signals=[dict(to=second, kind="offer", data="sdp")])
     assert call(b, "sync", second)["signals"] == [{"from": first, "kind": "offer", "data": "sdp"}]
     assert not call(b, "sync", second)["signals"]
-    assert call(a, "sync", first, screen=True)["screen"]
+    call(a, "sync", first, screenAudio=True)
+    assert not call(b, "sync", second)["peers"][0]["screenAudio"]
+    assert call(a, "sync", first, screen=True, screenAudio=True)["screen"]
     both = call(b, "sync", second, screen=True)
-    assert both["screen"] and both["peers"][0]["screen"]
+    assert both["screen"] and both["peers"][0]["screen"] and both["peers"][0]["screenAudio"]
     stopped = call(a, "sync", first)
     assert not stopped["screen"] and stopped["peers"][0]["screen"]
-    assert not call(b, "sync", second, screen=True)["peers"][0]["screen"]
+    assert not stopped["peers"][0]["screenAudio"]
+    peer = call(b, "sync", second, screen=True)["peers"][0]
+    assert not peer["screen"] and not peer["screenAudio"]
     assert call(a, "sync", first, screen=True)["screen"]
     assert not a("state", room=room)["feed"]
     call(a, "sync", first, status=400, signals=[dict(to=second, kind="ice", data="x"*33000)])
@@ -62,16 +66,25 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
         page = browser.new_page(viewport={"width": width, "height": 800})
         page.set_default_timeout(12000)
         page.on("pageerror", lambda error: errors.append(str(error)))
-        # Give the display a distinctive frame size and color. Only the
-        # picker is simulated. WebRTC still encodes and sends the frames.
+        # Simulate picker output. WebRTC encodes and transports distinct
+        # video colors and audio tones for each presenter.
         page.add_init_script("""navigator.mediaDevices.getDisplayMedia=async options=>{
-            if (options.audio!==false) throw Error('unexpected display audio')
+            window.pickerOptions=options
             if (window.cancelPicker) throw new DOMException('cancelled','AbortError')
             const canvas=document.createElement('canvas')
             canvas.width=960;canvas.height=540
             const ctx=canvas.getContext('2d')
             const stream=canvas.captureStream(12)
             window.displayTrack=stream.getVideoTracks()[0]
+            if (options.audio && !window.noSound) {
+                const ac=new AudioContext(), tone=ac.createOscillator(), dest=ac.createMediaStreamDestination()
+                tone.frequency.value=window.secondScreen?880:440
+                tone.connect(dest)
+                tone.start()
+                window.displaySound=dest.stream.getAudioTracks()[0]
+                stream.addTrack(displaySound)
+                stream.oninactive=()=>ac.close()
+            }
             const timer=setInterval(()=>{
                 if (!stream.active) return clearInterval(timer)
                 ctx.fillStyle=window.secondScreen?'#a52b54':'#1848bb';ctx.fillRect(0,0,960,540)
@@ -114,7 +127,7 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
         # Check the decoded frames, including in the non-presenting client.
         wait(page, """expected => {
             const ctx=document.createElement('canvas').getContext('2d')
-            const screens=document.querySelectorAll('[data-call=focus]:not([hidden]) video')
+            const screens=document.querySelectorAll('.shared-screen:not([hidden]) video')
             return Array.from(screens,v=>{
                 if (v.videoWidth!==960 || v.videoHeight!==540) return '?'
                 ctx.drawImage(v,0,0)
@@ -123,6 +136,29 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
             }).sort().join('')===expected
         }""", colors)
         assert page.eval_on_selector("#call", "el=>el.scrollWidth<=el.clientWidth")
+
+    def audible(page, tones):
+        # Measure frequencies from the received tracks. This catches swapped
+        # microphone and display audio, duplicate feeds and silent streams.
+        wait(page, """expected => {
+            const playing=[...document.querySelectorAll('.screen-mix audio')]
+                .filter(a=>a.srcObject && !a.muted && a.volume && !a.paused)
+            if (playing.length!==expected.length) return false
+            const ac=window.meter ||= new AudioContext()
+            const heard=playing.map(a=>{
+                if (a.measured!==a.srcObject) {
+                    a.measured=a.srcObject
+                    a.source=ac.createMediaStreamSource(a.srcObject)
+                    a.analyser=ac.createAnalyser()
+                    a.source.connect(a.analyser)
+                }
+                const bins=new Float32Array(a.analyser.frequencyBinCount)
+                a.analyser.getFloatFrequencyData(bins)
+                const peak=Math.max(...bins)
+                return peak < -55 ? 0 : bins.indexOf(peak)*ac.sampleRate/a.analyser.fftSize
+            }).sort((x,y)=>x-y)
+            return heard.every((hz,i)=>Math.abs(hz-expected[i])<25)
+        }""", tones)
 
     a, b, c = client(1140), client(390), client(820)
     b.evaluate("window.secondScreen=true")
@@ -136,12 +172,30 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
     a.click("[data-call=screen]")
     expect(a.locator("[data-call=screen]")).to_be_enabled()
     assert not a.evaluate("!!window.displayTrack")
+    assert a.evaluate("pickerOptions.audio===false")
     a.evaluate("window.cancelPicker=false")
+    a.click("[data-call=screenAudio]")
+    expect(a.locator(".audio-hint")).to_be_visible()
     a.click("[data-call=screen]")
     screens_visible(b, "B")
+    assert a.evaluate("""() => {
+        const {audio,windowAudio}=pickerOptions
+        return windowAudio==='window' && audio.noiseSuppression===false
+            && audio.autoGainControl===false && audio.suppressLocalAudioPlayback===false
+    }""")
+    audible(a, [])
+    audible(b, [440])
+    a.click("[data-call=screenAudio]")
+    expect(b.locator(".screen-mix")).to_be_hidden()
+    assert a.evaluate("!displaySound.enabled && displayTrack.readyState==='live'")
+    a.click("[data-call=screenAudio]")
+    audible(b, [440])
+    b.click("[data-call=screenAudio]")
     b.click("[data-call=screen]")
     for page in (a, b):
         screens_visible(page, "BR")
+    audible(a, [880])
+    audible(b, [440])
     assert b.evaluate("document.querySelector('.call-tile:not(.local) video').videoWidth>0")
     # Both screens should survive a topology change and reach a late joiner.
     start(c, False)
@@ -156,12 +210,28 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
         for page in (a, b, c):
             assert page.evaluate("""() => {
                 const live=activePCs.filter(pc=>pc.signalingState!=='closed')
-                return live.length===1 && live[0].getTransceivers().length===9
+                return live.length===1 && live[0].getTransceivers().length===12
                     && live[0].remoteDescription.sdp.includes('a=ice-lite')
             }""")
     expect(c.locator("[data-call=screen]")).to_be_hidden()
     for page in (a, b, c):
         screens_visible(page, "BR")
+    audible(c, [440, 880])
+    audible(a, [880])
+    audible(b, [440])
+    a.click("[data-call=audio]")
+    assert a.evaluate("displaySound.enabled && displaySound.readyState==='live'")
+    audible(c, [440, 880])
+    a.click("[data-call=audio]")
+    # Local volume and mute only affect this screen on this viewer.
+    volume = c.locator(".screen-mix input").first
+    volume.fill("35")
+    assert c.eval_on_selector(".screen-mix audio", "a=>a.volume===0.35")
+    c.locator("[data-call=muteScreen]").first.click()
+    assert c.eval_on_selector(".screen-mix audio", "a=>a.muted")
+    assert c.evaluate("Array.from(document.querySelectorAll('.call-tile:not(.local) video')).every(v=>!v.muted && v.volume===1)")
+    c.locator("[data-call=muteScreen]").first.click()
+    audible(c, [440, 880])
     if dest := os.environ.get("RELAY_SHOTS"):
         for page, name in [(a, "desktop"), (b, "mobile")]:
             page.screenshot(path=str(Path(dest) / f"share-{name}.png"))
@@ -169,9 +239,12 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
     expect(b.locator("#call.expanded.focused")).to_be_visible()
     expect(b.locator(".call-grid")).to_be_hidden()
     screens_visible(b, "R")
+    audible(b, [])
+    audible(c, [440, 880])
     screens_visible(c, "BR")
     b.locator("[data-call=switch][aria-pressed=false]").click()
     screens_visible(b, "B")
+    audible(b, [440])
     b.click("[data-call=overview]")
     screens_visible(b, "BR")
     b.keyboard.press("Escape")
@@ -182,9 +255,14 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
     for page in (a, b, c):
         screens_visible(page, "R")
     expect(a.locator("#call.focused")).to_have_count(0)
+    assert a.evaluate("displaySound.readyState==='ended'")
+    audible(c, [880])
     a.keyboard.press("Escape")
     expect(a.locator("[data-call=video]")).to_have_attribute("aria-pressed", "true")
     assert b.evaluate("displayTrack.readyState==='live'")
+    b.evaluate("displaySound.stop();displaySound.dispatchEvent(new Event('ended'))")
+    expect(c.locator(".screen-mix")).to_be_hidden()
+    screens_visible(c, "R")
     b.click("[data-call=screen]")
     assert b.evaluate("displayTrack.readyState==='ended'")
     expect(c.locator("[data-call=focus]")).to_be_hidden()
@@ -203,6 +281,7 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
     a.evaluate("window.captured = document.querySelector('.local video').srcObject.getTracks()")
     a.click("[data-call=audio]")
     # A picker can resolve after the presenter has already left.
+    a.click("[data-call=screenAudio]")
     a.evaluate("""() => {
         const capture=navigator.mediaDevices.getDisplayMedia
         navigator.mediaDevices.getDisplayMedia=options=>new Promise(resolve=>{
@@ -212,12 +291,12 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
     a.click("[data-call=screen]")
     a.click("[data-call=leave]")
     a.evaluate("acceptPicker()")
-    wait(a, "displayTrack.readyState==='ended'")
+    wait(a, "displayTrack.readyState==='ended' && displaySound.readyState==='ended'")
     assert a.evaluate("window.captured.every(track=>track.readyState==='ended')")
     expect(b.locator(".call-tile")).to_have_count(2)
     if media:
         wait(c, "document.querySelector('.call-tile:not(.local) video')?.videoWidth>0")
-        wait(c, "activePCs.some(pc=>pc.connectionState==='connected' && pc.getTransceivers().length===3)")
+        wait(c, "activePCs.some(pc=>pc.connectionState==='connected' && pc.getTransceivers().length===4)")
         # Simulate a direct route failure at just one end. Both clients must
         # switch to the SFU and deliver real media over the new connection.
         c.evaluate("""() => {
@@ -227,19 +306,31 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
         }""")
         for page in (b, c):
             wait(page, """activePCs.some(pc=>pc.connectionState==='connected'
-                && pc.getTransceivers().length===6 && pc.remoteDescription.sdp.includes('a=ice-lite'))""")
+                && pc.getTransceivers().length===8 && pc.remoteDescription.sdp.includes('a=ice-lite'))""")
         wait(c, "document.querySelector('.call-tile:not(.local) video')?.videoWidth>0")
+    b.evaluate("window.noSound=true")
+    b.click("[data-call=screenAudio]")
     b.click("[data-call=screen]")
+    expect(b.locator("#toast")).to_contain_text("video only")
     screens_visible(c, "R")
+    expect(c.locator(".screen-mix")).to_be_hidden()
+    b.click("[data-call=screen]")
+    b.evaluate("window.noSound=false")
+    b.click("[data-call=screenAudio]")
+    b.click("[data-call=screen]")
+    audible(c, [880])
     c.click("[data-call=leave]")
-    wait(b, "displayTrack.readyState==='ended'")
+    wait(b, "displayTrack.readyState==='ended' && displaySound.readyState==='ended'")
     expect(b.locator("[data-call=screen]")).to_be_disabled()
     start(c, False)
+    expect(b.locator("[data-call=screenAudio]")).to_have_attribute("aria-pressed", "false")
+    b.click("[data-call=screenAudio]")
     b.click("[data-call=screen]")
     screens_visible(c, "R")
+    audible(c, [880])
     b.evaluate("location.hash='#room/2'")
     expect(b.locator("#call")).to_be_hidden()
-    assert b.evaluate("displayTrack.readyState==='ended'")
+    assert b.evaluate("displayTrack.readyState==='ended' && displaySound.readyState==='ended'")
     expect(c.locator(".call-tile")).to_have_count(1)
     c.click("[data-call=leave]")
     expect(a.locator(".call-launch.live")).to_have_count(0)
@@ -261,4 +352,4 @@ if __name__ == "__main__":
                                           "--use-fake-device-for-media-stream"])
         browser_calls(browser, port)
         browser.close()
-    print("Three-way WebRTC media, concurrent screen sharing, mobile controls and leave passed")
+    print("Three-way WebRTC media, simultaneous screens and audio, mobile controls and leave passed")

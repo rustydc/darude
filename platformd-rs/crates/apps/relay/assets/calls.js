@@ -3,12 +3,14 @@
 // outside the chat renderer and offline outbox.
 const calls = (() => {
   const stage = $('#call')
-  // Wire order shared with calls/media.rs. The display track stays idle
+  // Wire order shared with calls/media.rs. Display tracks stay idle
   // until the browser grants consent and Relay confirms there are viewers.
-  const slots=['audio','video','screen']
-  const mediaKind=slot=>slot==='audio'?'audio':'video'
+  const slots=['audio','video','screen','screenAudio']
+  const mediaKind=slot=>slot==='audio'||slot==='screenAudio'?'audio':'video'
   let active = null
   Object.assign(strokes,{
+    speaker:'M3 9h4l5-4v14l-5-4H3ZM16 9q3 3 0 6m3-9q6 6 0 12',
+    silent:'M3 9h4l5-4v14l-5-4H3Zm13 0 6 6m0-6-6 6',
     camera:'M3 5h11q2 0 2 2v10q0 2-2 2H3q-1 0-1-2V7q0-2 1-2ZM16 10l6-4v12l-6-4',
     screen:'M4 3h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8 21h8M12 18v3M12 14V7m-3 3 3-3 3 3',
     stopScreen:'M4 3h16a2 2 0 0 1 2 2v11a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM8 21h8M12 18v3M9 8h6v5H9Z',
@@ -73,7 +75,7 @@ const calls = (() => {
     }
     const c=active={room, peers:new Map(), pending:new Set(), out:[], localStream:new MediaStream(),
       audio:null,video:null,screen:null,sharing:false,session:null,joining:false,
-      presenters:[],focus:null,views:new Map()}
+      screenAudio:null,includeAudio:false,presenters:[],focus:null,views:new Map()}
     stage.hidden=false
     stage.className='preview'
     stage.innerHTML=`<div class="call-head">
@@ -90,8 +92,9 @@ const calls = (() => {
         <div class="call-grid"></div>
       </div>
       <p class="call-hint">Only you can see this preview. Calls may route through Relay or connect directly and reveal your IP address to other participants.</p>
+      <p class="call-hint audio-hint" role="status" hidden>Enable audio in the browser picker. System audio can include this call and other apps.</p>
       <div class="call-controls"><button data-call="audio"></button><button data-call="video"></button>
-      <button data-call="screen" hidden></button>
+      <div class="share-controls" hidden><button data-call="screen"></button><button data-call="screenAudio"></button></div>
       <button data-call="join">${state.calls?.[room]?'Join call':'Start call'}</button>
       <button data-call="leave" title="Leave call" aria-label="Leave call" hidden>${icon('hangup',21)} Leave</button></div>`
     c.local=tile(me,true)
@@ -111,40 +114,75 @@ const calls = (() => {
   }
 
   function screenView(c,session) {
-    const tile=document.createElement('button')
-    tile.dataset.call='focus'
+    const panel=document.createElement('div')
+    panel.className='shared-screen'
+    panel.innerHTML=`<button data-call="focus"><span><b></b>${icon('expand',14)}</span><video autoplay playsinline muted></video></button>
+      <div class="screen-mix" hidden><audio></audio><button data-call="muteScreen"></button>
+      <input type="range" min="0" max="100" value="100"></div>`
+    const tile=$('button',panel)
     tile.dataset.session=session
-    tile.innerHTML=`<span><b></b>${icon('expand',14)}</span><video autoplay playsinline muted></video>`
-    $('.call-screens',stage).append(tile)
+    $('.call-screens',stage).append(panel)
     const tab=document.createElement('button')
     tab.dataset.call='switch'
     tab.dataset.session=session
     $('.screen-picker',stage).append(tab)
-    const view={tile,tab,video:$('video',tile)}
+    const view={panel,tile,tab,video:$('video',tile),mix:$('.screen-mix',panel),
+      audio:$('audio',panel),mute:$('[data-call=muteScreen]',panel),volume:$('input',panel),muted:false}
+    view.mute.onclick=()=>{
+      view.muted=!view.muted
+      if (!view.muted && !view.volume.valueAsNumber) view.volume.value=100
+      mixScreen(view)
+    }
+    view.volume.oninput=()=>{
+      view.muted=!view.volume.valueAsNumber
+      mixScreen(view)
+    }
     c.views.set(session,view)
     return view
   }
 
+  function mixScreen({panel,tab,audio,mute,volume,muted}) {
+    audio.volume=volume.valueAsNumber/100
+    audio.muted=panel.hidden || muted
+    mute.title=(muted?'Unmute ':'Mute ')+tab.textContent
+    mute.setAttribute('aria-label',mute.title)
+    volume.setAttribute('aria-label','Volume for '+tab.textContent)
+    paint(mute,icon(muted?'silent':'speaker',17))
+  }
+
   function presentation(c) {
     const share=$('[data-call=screen]',stage)
-    share.hidden=!c.session || !navigator.mediaDevices?.getDisplayMedia
+    $('.share-controls',stage).hidden=!c.session || !navigator.mediaDevices?.getDisplayMedia
     share.disabled=c.pending.has('screen') || (!c.screen && !c.peers.size)
     const title=c.screen?'Stop sharing':'Share screen'
     share.title=!c.screen && !c.peers.size?'Waiting for others':title
     share.setAttribute('aria-label',title)
     share.setAttribute('aria-pressed',String(!!c.screen))
     paint(share,icon(c.screen?'stopScreen':'screen',20)+'<span>'+title+'</span>')
+    const toggleAudio=$('[data-call=screenAudio]',stage)
+    const on=c.screen?!!c.screenAudio?.enabled:c.includeAudio
+    toggleAudio.hidden=!!c.screen && !c.screenAudio
+    toggleAudio.disabled=share.disabled
+    toggleAudio.title=c.screen?(on?'Mute shared audio':'Unmute shared audio'):'Include audio when sharing your screen'
+    toggleAudio.setAttribute('aria-label',toggleAudio.title)
+    toggleAudio.setAttribute('aria-pressed',String(on))
+    const audioLabel=c.screen?(on?'Sharing audio':'Audio muted'):'Include audio'
+    paint(toggleAudio,icon(on?'speaker':'silent',18)+'<span>'+audioLabel+'</span>')
+    $('.audio-hint',stage).hidden=!!c.screen || !on
     // Key by call session so a roster refresh or a new media connection
     // never reshuffles the tiles or changes the viewer's selection.
     const screens=new Map()
     if (c.display) screens.set(c.session,{name:'Your screen',stream:c.display})
-    for (const {session,id} of c.presenters) {
-      screens.set(session,{name:person(id).name+'’s screen',stream:c.peers.get(session)?.display || null})
+    for (const {session,id,screenAudio} of c.presenters) {
+      const peer=c.peers.get(session)
+      screens.set(session,{name:person(id).name+'’s screen',stream:peer?.display || null,
+        sound:screenAudio?peer?.screenAudio:null})
     }
     for (const [session,view] of c.views) {
       if (screens.has(session)) continue
       view.video.srcObject=null
-      view.tile.remove()
+      view.audio.srcObject=null
+      view.panel.remove()
       view.tab.remove()
       c.views.delete(session)
     }
@@ -156,10 +194,11 @@ const calls = (() => {
     stage.classList.toggle('presenting',!!count)
     stage.classList.toggle('focused',!!c.focus)
     $('.screen-picker',stage).hidden=!c.focus || count<2
-    for (const [session,{name,stream}] of screens) {
-      const {tile,video,tab}=c.views.get(session) || screenView(c,session)
+    for (const [session,{name,stream,sound}] of screens) {
+      const view=c.views.get(session) || screenView(c,session)
+      const {panel,tile,video,tab,mix,audio}=view
       if (video.srcObject!==stream) video.srcObject=stream
-      tile.hidden=!!c.focus && session!==c.focus
+      panel.hidden=!!c.focus && session!==c.focus
       tile.title=c.focus?(count>1?'Show all screens':'Show participants'):
         session===c.session?'Focus on your screen':'Focus on '+name
       tile.setAttribute('aria-label',tile.title)
@@ -168,6 +207,12 @@ const calls = (() => {
         tab.textContent=tab.title=name
       }
       tab.setAttribute('aria-pressed',String(session===c.focus))
+      mix.hidden=!sound
+      if (sound) mixScreen(view)
+      if (audio.srcObject!==(sound || null)) {
+        audio.srcObject=sound || null
+        if (sound) play(audio)
+      }
     }
     const heading=$('.call-head strong',stage)
     const text=c.screen?(c.sharing?'You’re sharing':'Starting screen share…'):
@@ -189,6 +234,8 @@ const calls = (() => {
     clearTimeout(c.timer)
     c.controller?.abort()
     c.screen?.stop()
+    c.screenAudio?.stop()
+    for (const view of c.views.values()) view.audio.srcObject=null
     for (const track of c.localStream.getTracks()) track.stop()
     resetMedia(c)
     stage.hidden=true
@@ -205,7 +252,8 @@ const calls = (() => {
   }
 
   function outgoing(c,slot) {
-    if (slot==='screen' && !c.sharing) return null
+    if ((slot==='screen' || slot==='screenAudio') && !c.sharing) return null
+    if (slot==='screenAudio' && !c.screenAudio?.enabled) return null
     return c[slot]
   }
 
@@ -217,14 +265,26 @@ const calls = (() => {
         if (slot==='screen' && track) {
           stopScreen(c)
           toast('Unable to send your screen. Try sharing again.')
+        } else if (slot==='screenAudio' && track) {
+          stopScreenAudio(c)
+          toast('Could not send audio. Your screen is still shared.')
         } else if (link.el) problem(link)
         else toast('Could not change media device')
       })
     }
   }
 
+  function stopScreenAudio(c) {
+    if (!c.screenAudio) return
+    c.screenAudio.stop()
+    c.screenAudio=null
+    replace(c,'screenAudio')
+    controls(c)
+  }
+
   function stopScreen(c) {
     if (!c.screen) return
+    stopScreenAudio(c)
     c.screen.stop()
     c.screen=null
     c.display=null
@@ -239,19 +299,37 @@ const calls = (() => {
     c.pending.add('screen')
     controls(c)
     try {
-      // Capture is always a user gesture. Never request system or tab audio.
+      // The picker decides which sources can provide audio. Never substitute
+      // the microphone for an unavailable track or replay the share locally.
       const stream=await navigator.mediaDevices.getDisplayMedia({
-        video:{frameRate:{ideal:15,max:30}},audio:false,selfBrowserSurface:'exclude'
+        video:{frameRate:{ideal:15,max:30}},selfBrowserSurface:'exclude',
+        audio:c.includeAudio?{
+          suppressLocalAudioPlayback:false,restrictOwnAudio:true,channelCount:2,
+          echoCancellation:false,noiseSuppression:false,autoGainControl:false
+        }:false,
+        systemAudio:c.includeAudio?'include':'exclude',windowAudio:c.includeAudio?'window':'exclude'
       })
       const [track]=stream.getVideoTracks()
-      if (active!==c || !c.peers.size || track.readyState==='ended') {
-        track.stop()
+      if (active!==c || !c.peers.size || !track || track.readyState==='ended') {
+        for (const t of stream.getTracks()) t.stop()
         return
       }
+      const sound=c.includeAudio && stream.getAudioTracks().find(t=>t.readyState==='live')
+      for (const t of stream.getTracks()) if (t!==track && t!==sound) t.stop()
       if ('contentHint' in track) track.contentHint='detail'
-      c.display=stream
+      c.display=new MediaStream([track])
       c.screen=track
       track.onended=()=>{if (active===c && c.screen===track) stopScreen(c)}
+      if (sound) {
+        if ('contentHint' in sound) sound.contentHint='music'
+        c.screenAudio=sound
+        sound.onended=()=>{
+          if (active!==c || c.screenAudio!==sound) return
+          stopScreenAudio(c)
+          toast('Shared audio ended. Your screen is still shared.')
+        }
+      } else if (c.includeAudio) toast('Sharing video only. No audio was provided by the browser.')
+      c.includeAudio=false
     } catch(e) {
       if (active===c && e.name!=='AbortError') toast(e.name==='NotAllowedError'
         ? 'Screen sharing was cancelled or blocked.' : 'Could not share this screen.')
@@ -295,24 +373,25 @@ const calls = (() => {
     $('.call-link',p.el).textContent='Unable to connect. Try rejoining or ask about a TURN server.'
   }
 
-  function play(p) {
-    p.video.play().catch(e=>{
-      if (e.name==='NotAllowedError' && p.el.isConnected) $('[data-call=sound]',stage).hidden=false
+  function play(element) {
+    element.play().catch(e=>{
+      if (e.name==='NotAllowedError' && element.isConnected) $('[data-call=sound]',stage).hidden=false
     })
   }
 
   function incoming(c,p,slot,track) {
-    if (slot==='screen') {
-      p.display=new MediaStream([track])
+    if (slot==='screen' || slot==='screenAudio') {
+      if (slot==='screen') p.display=new MediaStream([track])
+      else p.screenAudio=new MediaStream([track])
       if (active===c) presentation(c)
     } else {
       p.stream.addTrack(track)
-      track.onunmute=()=>play(p)
-      play(p)
+      track.onunmute=()=>play(p.video)
+      play(p.video)
     }
   }
 
-  // Reserve all three tracks even for a listen-only participant.
+  // Reserve all four tracks even for a listen-only participant.
   async function bind(c,p,t,slot) {
     t.direction='sendrecv'
     p.senders[slot]=t.sender
@@ -486,6 +565,7 @@ const calls = (() => {
     const body={action,room:c.room,session:c.session||'',mic:!!c.audio,camera:!!c.video,...extra}
     if (action==='sync') {
       body.screen=!!c.screen
+      body.screenAudio=!!c.screenAudio?.enabled
       body.signals=c.out.splice(0,64)
       body.fallback=c.fallback
       c.fallback=null
@@ -504,6 +584,7 @@ const calls = (() => {
         else if (!c.sharing) {
           c.sharing=true
           replace(c,'screen')
+          if (c.screenAudio) replace(c,'screenAudio')
         }
       }
       c.media=data.media
@@ -553,11 +634,19 @@ const calls = (() => {
       c.views.get(c.focus)?.tab.scrollIntoView({block:'nearest',inline:'nearest'})
     }
     if (action==='screen') shareScreen(c)
+    if (action==='screenAudio') {
+      if (c.screenAudio) {
+        c.screenAudio.enabled=!c.screenAudio.enabled
+        replace(c,'screenAudio')
+      } else if (!c.screen) c.includeAudio=!c.includeAudio
+      controls(c)
+    }
     if (action==='audio'||action==='video') toggle(c,action)
     if (action==='join') join(c)
     if (action==='sound') {
       $('[data-call=sound]',stage).hidden=true
-      for (const p of c.peers.values()) play(p)
+      for (const p of c.peers.values()) play(p.video)
+      for (const {audio} of c.views.values()) if (audio.srcObject) play(audio)
     }
   })
   window.addEventListener('pagehide',leave)

@@ -25,6 +25,7 @@ struct Peer {
     mic: bool,
     camera: bool,
     presenting: bool,
+    screen_audio: bool,
     inbox: Vec<Value>,
     queued: usize,
     leg: Option<media::Leg>,
@@ -53,6 +54,8 @@ struct Request {
     camera: bool,
     #[serde(default)]
     screen: bool,
+    #[serde(default)]
+    screen_audio: bool,
     #[serde(default)]
     signals: Vec<Signal>,
     #[serde(default)]
@@ -135,6 +138,7 @@ impl App {
                     seen: at,
                     camera: req.camera,
                     presenting: false,
+                    screen_audio: false,
                     mic: req.mic,
                     inbox: Vec::new(),
                     queued: 0,
@@ -213,6 +217,7 @@ impl App {
         let caller = peers.get_mut(&user.id).unwrap();
         caller.seen = at;
         caller.presenting = presenting;
+        caller.screen_audio = presenting && req.screen_audio;
         caller.mic = req.mic;
         caller.camera = req.camera;
         caller.queued = 0;
@@ -234,7 +239,7 @@ impl App {
             .filter(|(id, _)| **id != user.id)
             .map(|(id, p)| {
                 json!({"id":id,"session":p.id,"mic":p.mic,"camera":p.camera,
-                "screen":p.presenting})
+                "screen":p.presenting,"screenAudio":p.screen_audio})
             })
             .collect();
         Ok(json!({"peers":roster,"signals":inbox,"sfu":sfu,"media":public.is_some(),
@@ -258,6 +263,7 @@ mod tests {
                     mic: false,
                     camera: false,
                     presenting: false,
+                    screen_audio: false,
                     inbox: vec![],
                     queued: 0,
                     leg: None,

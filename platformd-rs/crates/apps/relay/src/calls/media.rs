@@ -1,10 +1,10 @@
 //! Relay terminates ICE/DTLS/SRTP here. The platform only sees datagrams.
-//! Each session has microphone, camera and display tracks in that order.
+//! Wire order is microphone, camera, display video, display audio.
 //! A membership change renegotiates the whole bundle.
 use super::{Calls, Peer};
 use crate::App;
 use anyhow::{ensure, Context};
-use darude_runtime::UdpSocket;
+use darude_runtime::udp::{UdpReceiver, UdpSocket, MAX_PAYLOAD};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -17,10 +17,12 @@ use str0m::{
     net::{Protocol, Receive},
     Candidate, Event, Input, Output, Rtc,
 };
+use tokio::sync::mpsc;
 
 const CAMERA: usize = 1;
 const SCREEN: usize = 2;
-const TRACKS: usize = 3;
+const SCREEN_AUDIO: usize = 3;
+const TRACKS: usize = 4;
 
 pub(super) struct Leg {
     rtc: Rtc,
@@ -56,10 +58,13 @@ impl Leg {
         let answer = rtc.sdp_api().accept_offer(SdpOffer::from_sdp_string(offer)?)?;
         for (i, mid) in mids.iter().enumerate() {
             let media = rtc.media(*mid).context("missing track")?;
-            let expected = if i % TRACKS == 0 { MediaKind::Audio } else { MediaKind::Video };
+            let expected = match i % TRACKS {
+                CAMERA | SCREEN => MediaKind::Video,
+                _ => MediaKind::Audio,
+            };
             ensure!(media.kind() == expected && !mids[..i].contains(mid), "invalid track");
         }
-        let mut tracks = mids.chunks_exact(TRACKS).map(|m| [m[0], m[1], m[2]]);
+        let mut tracks = mids.chunks_exact(TRACKS).map(|m| <[Mid; TRACKS]>::try_from(m).unwrap());
         let publish = tracks.next().context("missing sender tracks")?;
         let subscriptions = others.into_iter().zip(tracks).collect();
         Ok((
@@ -88,7 +93,9 @@ impl Leg {
     }
 }
 
-type Packets = Vec<(Vec<u8>, SocketAddr)>;
+type Packet = (Vec<u8>, SocketAddr);
+type Packets = Vec<Packet>;
+const BATCH: usize = 32;
 
 // Drain str0m after each input. A frame can make another connection writable,
 // so drive affected receivers again before sleeping. Only this room is visible.
@@ -127,10 +134,12 @@ fn drive(peers: &mut HashMap<i64, Peer>, now: Instant, packets: &mut Packets) ->
                     Ok(Output::Event(e)) => match e {
                         Event::MediaData(data) => {
                             if let Some(kind) = leg.publish.iter().position(|m| *m == data.mid) {
-                                if kind == SCREEN && !source.presenting {
+                                if (kind == SCREEN && !source.presenting)
+                                    || (kind == SCREEN_AUDIO && !source.screen_audio)
+                                {
                                     continue;
                                 }
-                                if kind != 0 && !data.contiguous {
+                                if matches!(kind, CAMERA | SCREEN) && !data.contiguous {
                                     leg.keyframe(kind);
                                 }
                                 events.push((source.id.clone(), kind, Some(data)));
@@ -229,9 +238,34 @@ fn input(calls: &mut Calls, public: SocketAddr, source: SocketAddr, bytes: &[u8]
 }
 
 async fn run(app: &App, mut socket: UdpSocket) -> std::io::Result<()> {
-    let mut buf = vec![0; darude_runtime::udp::MAX_PAYLOAD];
     let public = socket.public_addr();
+    let (incoming, mut outgoing) = socket.split();
+    // Several simultaneous streams can fill the proxy in both directions.
+    // Keep processing inbound media and ICE while a batch is being written.
+    let (tx, mut rx) = mpsc::channel::<Packet>(8 * BATCH);
+    let send = async {
+        let mut batch = Packets::with_capacity(BATCH);
+        while rx.recv_many(&mut batch, BATCH).await > 0 {
+            outgoing.send_batch(batch.iter().map(|(data, peer)| (data.as_slice(), *peer))).await?;
+            batch.clear();
+        }
+        Ok(())
+    };
+    tokio::select! {
+        result = send => result,
+        result = receive(app, public, incoming, tx) => result,
+    }
+}
+
+async fn receive(
+    app: &App,
+    public: SocketAddr,
+    mut incoming: UdpReceiver<'_>,
+    tx: mpsc::Sender<Packet>,
+) -> std::io::Result<()> {
+    let mut buf = vec![0; MAX_PAYLOAD];
     let mut packets = Packets::new();
+    let mut since_yield = 0;
     let mut sweep = Instant::now();
     loop {
         let now = Instant::now();
@@ -243,12 +277,19 @@ async fn run(app: &App, mut socket: UdpSocket) -> std::io::Result<()> {
         for peers in app.calls.borrow_mut().rooms.values_mut() {
             deadline = deadline.min(drive(peers, now, &mut packets));
         }
-        for chunk in packets.chunks(32) {
-            socket.send_batch(chunk.iter().map(|(data, peer)| (data.as_slice(), *peer))).await?;
+        // Bound latency under overload by shedding packets as UDP would.
+        for packet in packets.drain(..) {
+            let _ = tx.try_send(packet);
+            // Buffered reads can otherwise fill the entire queue before
+            // the writer gets polled, even when the socket is writable.
+            since_yield += 1;
+            if since_yield == BATCH {
+                tokio::task::yield_now().await;
+                since_yield = 0;
+            }
         }
-        packets.clear();
         tokio::select! {
-            result = socket.recv_from(&mut buf) => {
+            result = incoming.recv_from(&mut buf) => {
                 let (n, source) = result?;
                 if let Some(reply) = binding(&buf[..n], source) {
                     packets.push((reply, source));
