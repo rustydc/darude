@@ -101,11 +101,8 @@ Message text and attachment names stay out of push payloads.
 
 Open the robot button in a channel. The grain owner or first standalone
 profile manages agents. Set up that first profile before sharing a
-standalone server. The built-in **Scout** helper can answer
-`@scout questions`, `@scout links`, `@scout pins` or `@scout recap` using
-the last six matching posts in this channel. It runs locally.
-
-For a model-backed agent, choose one of the following setups.
+standalone server. Channels start without agents. Connect an agent before
+adding it to a channel.
 
 - In Darude, connect a configured Agent Chat grain to Relay's **agents**
   slot through the powerbox. The slot accepts multiple `subagent.v1`

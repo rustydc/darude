@@ -4,6 +4,7 @@ import tempfile
 from playwright.sync_api import sync_playwright, expect
 from server import serve, Client
 from browser import send, snapshot
+from agents import model_server
 
 
 def exercise(browser, port):
@@ -38,16 +39,17 @@ def exercise(browser, port):
     p.wait_for_selector(".welcome")
     send(p, "Where should we meet?")
     p.click("#bar [data-act=agents]")
+    expect(p.locator("[data-act=add-agent]")).to_have_count(1)
     p.click("[data-act=add-agent]")
     p.click("form .primary")
     wait_for("state.agents.length===1")
     p.click("#bar [data-act=agents]")
     snapshot(p,"agents")
     p.click("[data-act=ask]")
-    expect(p.locator("#composer textarea")).to_have_value("@scout ")
-    send(p, "@scout questions")
+    expect(p.locator("#composer textarea")).to_have_value("@assistant ")
+    send(p, "@assistant Confirm the meeting")
     p.click(".replies")
-    expect(p.locator("#detail")).to_contain_text("Recent questions")
+    expect(p.locator("#detail")).to_contain_text("@helper Done")
     expect(p.locator("#detail .agent-badge")).to_be_visible()
     snapshot(p,"agent-thread")
     p.click("[data-act=close-panel]")
@@ -79,13 +81,13 @@ def exercise(browser, port):
     snapshot(p,"settings")
     p.click("dialog [data-act=close]")
     p.click(".replies")
-    expect(p.locator("#detail")).to_contain_text("Recent questions")
+    expect(p.locator("#detail")).to_contain_text("@helper Done")
     wait_for("navigator.serviceWorker.controller!==null")
     wait_for("async()=>!!(await record(t=>t.get('room:1:2')))")
     context.set_offline(True)
     expect(p.locator("#connection")).to_contain_text("Offline")
     p.reload(wait_until="domcontentloaded")
-    expect(p.locator("#detail")).to_contain_text("Recent questions")
+    expect(p.locator("#detail")).to_contain_text("@helper Done")
     send(p,"Queued thread reply","#reply")
     p.click("[data-act=close-panel]")
     send(p,"Queued top-level post")
@@ -119,6 +121,7 @@ def exercise(browser, port):
     send(p,"Exactly once")
     expect(p.locator("#feed")).to_contain_text("Exactly once")
     p.reload()
+    wait_for("connected && deviceOptIn && !outbox.length && !draining")
     expect(p.locator("#connection")).not_to_be_visible()
     expect(p.get_by_text("Exactly once",exact=True)).to_have_count(1)
     other=Client(port, "other")
@@ -140,7 +143,8 @@ def exercise(browser, port):
 
 
 if __name__=="__main__":
-    with tempfile.TemporaryDirectory() as folder, serve(folder,False) as port, sync_playwright() as pw:
+    with model_server() as env, tempfile.TemporaryDirectory() as folder, \
+            serve(folder, False, agent_env=env) as port, sync_playwright() as pw:
         browser=pw.chromium.launch(executable_path=os.environ.get("CHROMIUM","/usr/bin/chromium"),args=["--no-sandbox"])
         exercise(browser,port)
         browser.close()

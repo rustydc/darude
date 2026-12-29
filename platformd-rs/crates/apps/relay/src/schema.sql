@@ -83,6 +83,9 @@ CREATE TABLE IF NOT EXISTS agent_requests(
     bot INTEGER NOT NULL REFERENCES people,
     status TEXT NOT NULL
 );
+-- Retire the 0.2.0 built-in by identity, including renamed handles.
+-- Keep its author row and messages for historical threads.
+DELETE FROM channel_agents WHERE bot=(SELECT id FROM people WHERE identity='bot:scout');
 -- Never replay a tool call whose result is unknown after a restart.
 UPDATE agent_requests SET status='interrupted' WHERE status='working';
 COMMIT;

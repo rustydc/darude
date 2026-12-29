@@ -46,7 +46,6 @@ pub fn register(app: Rc<App>) {
 }
 
 enum Provider {
-    Scout,
     Model,
     Grain(subagent_v1::Client),
 }
@@ -57,8 +56,7 @@ struct Agent {
 }
 
 async fn available(app: &App) -> Vec<Agent> {
-    let mut items =
-        vec![Agent { key: "scout".into(), name: "Scout".into(), provider: Provider::Scout }];
+    let mut items = Vec::new();
     if matches!(app.mode, Mode::Standalone { .. }) {
         if env::var("RELAY_AGENT_URL").is_ok() && env::var("RELAY_AGENT_MODEL").is_ok() {
             items.push(Agent {
@@ -141,7 +139,7 @@ pub async fn manage(app: &App, room: i64, owner: bool, body: &Value) -> Result<V
     let mut db = app.db.borrow_mut();
     let tx = db.transaction()?;
     let bot = store::person(&tx, &format!("bot:{key}"), Some(&item.name))?.ok_or_else(denied)?;
-    let shared = key == "scout" || body["shared"] == true;
+    let shared = body["shared"] == true;
     if tx.execute(
         "INSERT OR IGNORE INTO channel_agents(room,bot,handle,shared) VALUES(?,?,?,?)",
         params![room, bot, handle, shared],
@@ -209,36 +207,6 @@ fn prepare(db: &Connection, id: i64, owner: bool, target: Option<i64>) -> Result
     }))
 }
 
-fn scout(db: &Connection, job: &Job) -> Result<String> {
-    let (title, filter) = match job.prompt.to_lowercase().split_whitespace().next() {
-        Some("pins" | "pinned") => ("Pinned messages", "m.pinned"),
-        Some("questions" | "questions?") => ("Recent questions", "instr(m.body,'?')>0"),
-        Some("links") => ("Recent links", "instr(m.body,'http')>0"),
-        _ => ("Recent channel activity", "1"),
-    };
-    let entries = store::list(
-        db,
-        &format!(
-      "SELECT p.name,substr(m.body,1,220) AS text FROM messages m JOIN people p ON p.id=m.author
-       WHERE m.room=? AND m.id<? AND m.body!='' AND NOT m.deleted AND p.identity NOT LIKE 'bot:%'
-       AND {filter} ORDER BY m.id DESC LIMIT 6"),
-        [job.room, job.id],
-    )?;
-    let mut lines = vec![format!("**{title}**")];
-    if entries.is_empty() {
-        lines.push("Nothing to show here yet.".into());
-    }
-    for entry in entries.iter().rev() {
-        lines.push(format!(
-            "• {} — {}",
-            entry["name"].as_str().unwrap_or(""),
-            entry["text"].as_str().unwrap_or("")
-        ));
-    }
-    lines.push("\nAsk me for pins, questions, links or a recap.".into());
-    Ok(lines.join("\n"))
-}
-
 async fn answer(app: &App, job: &Job) -> anyhow::Result<String> {
     let agent = available(app)
         .await
@@ -249,9 +217,6 @@ async fn answer(app: &App, job: &Job) -> anyhow::Result<String> {
         anyhow::bail!("cancelled")
     }
     match agent.provider {
-        Provider::Scout => {
-            scout(&app.db.borrow(), job).map_err(|_| anyhow::anyhow!("channel unavailable"))
-        }
         Provider::Grain(client) => {
             let mut req = client.run_request();
             req.get().set_task(&job.prompt);

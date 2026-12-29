@@ -53,7 +53,10 @@ function snapshotKey(r,parent) {return `room:${r}:${parent||0}`}
 async function remember(next,r,parent) {
   if (!deviceOptIn || next.syncKey!==syncKey) return
   try {
-    const snapshot={...next,online:[],typing:[]}
+    // Older snapshots can include retired agents. Keep their messages
+    // but only suggest agents from a refreshed channel roster.
+    const {agents,...data}=next
+    const snapshot={...data,connectedAgents:agents,online:[],typing:[]}
     await record(t=>{
       if (parent) t.put(snapshot,snapshotKey(r,parent))
       t.put({...snapshot,thread:[]},snapshotKey(r,null))
@@ -68,7 +71,7 @@ async function cached(r,parent) {
   const view=await record(t=>t.get(snapshotKey(r,parent)))
   const channel=view || await record(t=>t.get(snapshotKey(r,null)))
   if (!info.rooms.some(c=>c.id===r)) return null
-  return {...info,...channel,rooms:info.rooms,people:info.people,edit:info.edit,
+  return {...info,...channel,agents:channel?.connectedAgents||[],rooms:info.rooms,people:info.people,edit:info.edit,
     offlineMiss:!channel, threadMiss:!!parent&&!view, more:false}
 }
 async function worker() {
@@ -218,25 +221,28 @@ async function agentSettings() {
       ${state.edit&&(state.owner||a.shared)?btn('ask','chat','Ask agent',a.bot):''}
       ${state.owner?btn('kick','x','Remove agent',a.bot):''}</div>`).join('')}
     <p>${list.length?'Start a message with an agent’s @handle to ask it a question. It answers in the thread.':'No agents in this channel yet.'}</p>
-    ${state.owner?`<hr><h3>Add to channel</h3><div id="agent-list"></div>
-      ${state.local?'<p>Set a model endpoint on this server to add a connected assistant.</p>':'<p>Connect Agent Chat to Relay’s agents slot in Darude to make it available here.</p>'}`:''}
+    <div id="agent-list"></div>
     <div id="error" role="alert"></div>
   </div>`)
   if (!state.owner) return
   const container=$('#agent-list')
   agentChoices=(await api('agents',{room})).filter(item=>!list.some(a=>a.name===item.name))
-  container.innerHTML=agentChoices.map((item,i)=>`<button class="row member" data-act="add-agent" data-id="${i}">
-    ${icon('bot',24)}<span>${esc(item.name)}<small>${item.key==='scout'?'Local recap, links, questions & pins':item.key==='model'?'Connected model':'Darude Agent Chat'}</small></span>${icon('plus')}</button>`).join('')
+  if (!agentChoices.length) {
+    if (!list.length) container.innerHTML=state.local
+      ? '<p>Configure a model endpoint on this server to connect an assistant.</p>'
+      : '<p>Connect Agent Chat to Relay’s agents slot in Darude to make it available here.</p>'
+    return
+  }
+  container.innerHTML='<hr><h3>Add to channel</h3>'+agentChoices.map((item,i)=>`<button class="row member" data-act="add-agent" data-id="${i}">
+    ${icon('bot',24)}<span>${esc(item.name)}<small>${item.key==='model'?'Connected model':'Darude Agent Chat'}</small></span>${icon('plus')}</button>`).join('')
 }
 function addAgent(i) {
   const choice=agentChoices[i]
   const suggested=choice.name.toLowerCase().replace(/[^a-z0-9_-]+/g,'-').slice(0,32)
-  const local=choice.key==='scout'
   form(`Add ${choice.name}`,'agent',`<input type="hidden" name="add" value="${esc(choice.key)}">
    <label>Mention handle<input name="handle" value="${esc(suggested)}" required maxlength="32"></label>
-   ${local?'<p>Scout reads recent posts in this channel to find questions, links and pinned messages. All editors can ask it for a recap. It runs on this server.</p>':
-     `<p>Only the text after a leading @mention goes to this agent. Its answer is visible to everyone in the channel. ${choice.key==='model'?'The configured model provider receives the request.':'The agent can use its connected tools. Its own chat stores the request and reply.'}</p>
-       <label class="allow"><input type="checkbox" name="shared"> Allow all editors, including guests with edit access, to ask this agent</label>`}`,'Add to channel')
+   <p>Only the text after a leading @mention goes to this agent. Its answer is visible to everyone in the channel. ${choice.key==='model'?'The configured model provider receives the request.':'The agent can use its connected tools. Its own chat stores the request and reply.'}</p>
+   <label class="allow"><input type="checkbox" name="shared"> Allow all editors, including guests with edit access, to ask this agent</label>`,'Add to channel')
 }
 async function deviceAction(action,el,id) {
   const nonce=el.dataset.nonce

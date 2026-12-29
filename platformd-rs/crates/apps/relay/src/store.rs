@@ -423,6 +423,26 @@ mod tests {
     }
 
     #[test]
+    fn retiring_the_builtin_preserves_history_and_connected_agents() -> Result<()> {
+        let db = open(Path::new(":memory:"))?;
+        let reader = user(&db, "Alice");
+        db.execute_batch(
+            "INSERT INTO people VALUES (2,'bot:scout','Scout',0),(3,'bot:grain:scout','Scout',1);
+             INSERT INTO channel_agents VALUES (1,2,'recaps',1),(2,2,'updates',1),(1,3,'scout',0);
+             INSERT INTO messages(id,room,author,parent,body,created,nonce) VALUES
+               (1,1,1,NULL,'@recaps pins',1,'a'),(2,1,2,1,'Pinned messages',2,'b');",
+        )?;
+        db.execute_batch(include_str!("schema.sql"))?;
+        let channel = state(&db, reader, 1, Some(1), None)?;
+        assert_eq!(channel["agents"].as_array().unwrap().len(), 1);
+        assert_eq!(channel["agents"][0]["bot"], 3);
+        assert_eq!(state(&db, reader, 2, None, None)?["agents"], json!([]));
+        assert_eq!(channel["thread"][1]["body"], "Pinned messages");
+        assert_eq!(channel["thread"][1]["author"], 2);
+        Ok(())
+    }
+
+    #[test]
     fn direct_messages_are_visible_only_to_the_pair() -> Result<()> {
         let mut db = open(Path::new(":memory:"))?;
         let a = user(&db, "Alice");

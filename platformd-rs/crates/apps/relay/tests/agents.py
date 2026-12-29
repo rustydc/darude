@@ -3,6 +3,7 @@ import json
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from server import Client, serve
 
@@ -25,7 +26,7 @@ def check(port):
     editor = Client(port, "editor")
     assert owner("state")["owner"] and not editor("state")["owner"]
     editor("agents", add="model", handle="helper", status=403)
-    assert [a["key"] for a in owner("agents")] == ["scout", "model"]
+    assert [a["key"] for a in owner("agents")] == ["model"]
     bot = owner("agents", add="model", handle="helper")["bot"]
     editor("direct", person=bot, status=400)
     dm = editor("direct", person=owner.me)["room"]
@@ -54,11 +55,20 @@ def check(port):
     print("Standalone agent scopes, delivery, payload and deduplication passed")
 
 
-if __name__ == "__main__":
+@contextmanager
+def model_server():
+    Model.calls.clear()
     with ThreadingHTTPServer(("127.0.0.1", 0), Model) as server:
         threading.Thread(target=server.serve_forever, daemon=True).start()
         env = dict(RELAY_AGENT_URL=f"http://127.0.0.1:{server.server_port}/v1/chat/completions",
                    RELAY_AGENT_MODEL="local", RELAY_AGENT_KEY="test-key")
-        with tempfile.TemporaryDirectory() as tmp, serve(tmp, False, agent_env=env) as port:
+        try:
+            yield env
+        finally:
+            server.shutdown()
+
+
+if __name__ == "__main__":
+    with model_server() as env, tempfile.TemporaryDirectory() as tmp:
+        with serve(tmp, False, agent_env=env) as port:
             check(port)
-        server.shutdown()
