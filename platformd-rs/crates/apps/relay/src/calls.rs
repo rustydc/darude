@@ -24,6 +24,8 @@ struct Peer {
     seen: i64,
     mic: bool,
     camera: bool,
+    presenting: bool,
+    screen_audio: bool,
     inbox: Vec<Value>,
     queued: usize,
     leg: Option<media::Leg>,
@@ -50,6 +52,10 @@ struct Request {
     mic: bool,
     #[serde(default)]
     camera: bool,
+    #[serde(default)]
+    screen: bool,
+    #[serde(default)]
+    screen_audio: bool,
     #[serde(default)]
     signals: Vec<Signal>,
     #[serde(default)]
@@ -131,6 +137,8 @@ impl App {
                     id: id.clone(),
                     seen: at,
                     camera: req.camera,
+                    presenting: false,
+                    screen_audio: false,
                     mic: req.mic,
                     inbox: Vec::new(),
                     queued: 0,
@@ -203,8 +211,13 @@ impl App {
                 peer.leg = None;
             }
         }
+        // Each session publishes its own display independently. Stop
+        // capture when the presenter is the last person in the call.
+        let presenting = req.screen && peers.len() > 1;
         let caller = peers.get_mut(&user.id).unwrap();
         caller.seen = at;
+        caller.presenting = presenting;
+        caller.screen_audio = presenting && req.screen_audio;
         caller.mic = req.mic;
         caller.camera = req.camera;
         caller.queued = 0;
@@ -224,9 +237,13 @@ impl App {
         let roster: Vec<_> = peers
             .iter()
             .filter(|(id, _)| **id != user.id)
-            .map(|(id, p)| json!({"id":id,"session":p.id,"mic":p.mic,"camera":p.camera}))
+            .map(|(id, p)| {
+                json!({"id":id,"session":p.id,"mic":p.mic,"camera":p.camera,
+                "screen":p.presenting,"screenAudio":p.screen_audio})
+            })
             .collect();
-        Ok(json!({"peers":roster,"signals":inbox,"sfu":sfu,"media":public.is_some()}))
+        Ok(json!({"peers":roster,"signals":inbox,"sfu":sfu,"media":public.is_some(),
+            "screen":presenting}))
     }
 }
 
@@ -245,6 +262,8 @@ mod tests {
                     seen: id,
                     mic: false,
                     camera: false,
+                    presenting: false,
+                    screen_audio: false,
                     inbox: vec![],
                     queued: 0,
                     leg: None,

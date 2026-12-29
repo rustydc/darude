@@ -107,20 +107,53 @@ Open a channel or a DM with another person and choose the video camera in
 the header. Preview yourself, choose your mic and camera, then select
 **Start call** or **Join call**. Both devices start off. You can join just
 to listen. Expand the grid or keep the conversation visible underneath.
-Leaving, switching rooms or closing the page ends your participation.
+Browse other channels, DMs and threads while the call continues in its
+original conversation. Messages go to the conversation you are reading.
+Use the sidebar controls (below the header on phones) to mute, toggle
+your camera, stop sharing or leave. Select the call's name to return.
+If you are sharing your entire display, viewers can see what you open.
+
+Starting another call in this tab prompts you to leave the current call
+first. The new call opens in preview with your mic and camera off.
+Changing conversations during a preview cancels it. Leaving a call or
+closing the page ends your participation.
 
 Channels support up to six people per call. DMs are limited to the pair.
 Participants need edit access. One tab or device can represent a member in
 each call. Joining from a second tab replaces the first. The room list
 shows active call counts to eligible members. Calls do not ring devices.
 
+After another person joins, choose **Share screen** and pick a tab, window
+or display in the browser. Each participant can share a screen at the
+same time. Late joiners see all active screens.
+
+Screen audio starts off. To share sound, turn on **Include audio** (the
+speaker beside **Share screen**) before sharing, then enable audio in
+the browser picker. Prefer tab or window audio when available. System
+audio may include other apps and play the call back to participants.
+The browser and operating system determine which sources offer audio.
+If the browser returns video alone, Relay continues with just the picture.
+You can mute shared audio and your microphone independently. To add
+audio to a silent capture, stop sharing and start again.
+
+Select any screen to focus on it. Use the presenter names to switch
+between screens or choose **All screens** to compare them. Focusing
+silences the other screens for you. Each remote screen with audio has a
+mute button and volume control, independent of voice chat. On smaller
+tiles, focus the screen to access the slider. Press Escape to return to chat.
+
+Use **Stop sharing** or the browser's stop control to end your own presentation.
+Leaving the call or losing the last viewer also stops capture. Browsers
+without screen capture support can still view presentations.
+
 Use HTTPS (or localhost). Two callers try a direct WebRTC connection first.
 Other participants may see your IP address. With the optional Darude media
 listener, Relay also provides STUN address discovery and a selective forwarding
 unit (SFU). The pair switches to the SFU if a direct connection fails or
 hasn't connected within eight seconds. Groups of three or more use the SFU
-from the start. Each browser uploads one audio and video stream. Relay
-terminates WebRTC encryption and forwards Opus audio and VP8 video to the
+from the start. Each browser uploads its active tracks once, including
+separate screen video and optional screen audio. Relay terminates
+WebRTC encryption and forwards Opus audio and VP8 video to the
 other members of the room over separately encrypted connections. Membership
 changes can briefly interrupt media as the connections are rebuilt.
 
@@ -232,7 +265,9 @@ python3 tests/calls.py
 The server checks require only Python's standard library. The browser suite
 uses Python Playwright and Chromium at `/usr/bin/chromium` or `$CHROMIUM`.
 All five scripts accept a binary path as the first argument.
-The call test uses three isolated Chromium sessions with synthetic devices.
+The call test uses three isolated Chromium sessions with synthetic devices,
+canvases and distinct audio tones. It checks decoded video and audio from
+two presenters without capturing your desktop.
 If direct WebRTC is disabled, set `RELAY_TEST_ICE_SERVERS` to an ICE server
 array containing a reachable TURN service.
 

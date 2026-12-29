@@ -1,10 +1,10 @@
 //! Relay terminates ICE/DTLS/SRTP here. The platform only sees datagrams.
-//! A participant publishes one audio/video pair and subscribes to one pair
-//! per other live session. A membership change renegotiates the whole bundle.
+//! Wire order is microphone, camera, display video, display audio.
+//! A membership change renegotiates the whole bundle.
 use super::{Calls, Peer};
 use crate::App;
 use anyhow::{ensure, Context};
-use darude_runtime::UdpSocket;
+use darude_runtime::udp::{UdpReceiver, UdpSocket, MAX_PAYLOAD};
 use std::{
     collections::HashMap,
     net::SocketAddr,
@@ -17,14 +17,20 @@ use str0m::{
     net::{Protocol, Receive},
     Candidate, Event, Input, Output, Rtc,
 };
+use tokio::sync::mpsc;
+
+const CAMERA: usize = 1;
+const SCREEN: usize = 2;
+const SCREEN_AUDIO: usize = 3;
+const TRACKS: usize = 4;
 
 pub(super) struct Leg {
     rtc: Rtc,
-    publish: [Mid; 2],
-    subscriptions: Vec<(String, [Mid; 2])>,
+    publish: [Mid; TRACKS],
+    subscriptions: Vec<(String, [Mid; TRACKS])>,
     deadline: Instant,
     pending: bool,
-    last_pli: Option<Instant>,
+    last_pli: [Option<Instant>; TRACKS],
 }
 
 impl Leg {
@@ -45,45 +51,51 @@ impl Leg {
         let mids: Vec<Mid> =
             offer.lines().filter_map(|s| s.strip_prefix("a=mid:")).map(Mid::from).collect();
         ensure!(
-            mids.len() == 2 * (1 + others.len())
+            mids.len() == TRACKS * (1 + others.len())
                 && offer.lines().filter(|s| s.starts_with("m=")).count() == mids.len(),
             "unexpected track count"
         );
         let answer = rtc.sdp_api().accept_offer(SdpOffer::from_sdp_string(offer)?)?;
         for (i, mid) in mids.iter().enumerate() {
             let media = rtc.media(*mid).context("missing track")?;
-            let expected = if i % 2 == 0 { MediaKind::Audio } else { MediaKind::Video };
+            let expected = match i % TRACKS {
+                CAMERA | SCREEN => MediaKind::Video,
+                _ => MediaKind::Audio,
+            };
             ensure!(media.kind() == expected && !mids[..i].contains(mid), "invalid track");
         }
-        let subscriptions =
-            others.into_iter().zip(mids[2..].chunks_exact(2).map(|m| [m[0], m[1]])).collect();
+        let mut tracks = mids.chunks_exact(TRACKS).map(|m| <[Mid; TRACKS]>::try_from(m).unwrap());
+        let publish = tracks.next().context("missing sender tracks")?;
+        let subscriptions = others.into_iter().zip(tracks).collect();
         Ok((
             Self {
                 rtc,
-                publish: [mids[0], mids[1]],
+                publish,
                 subscriptions,
                 deadline: now,
                 pending: true,
-                last_pli: None,
+                last_pli: [None; TRACKS],
             },
             answer.to_sdp_string(),
         ))
     }
 
-    fn keyframe(&mut self) {
-        if self.last_pli.is_some_and(|last| last.elapsed() < Duration::from_millis(500)) {
+    fn keyframe(&mut self, kind: usize) {
+        if self.last_pli[kind].is_some_and(|last| last.elapsed() < Duration::from_millis(500)) {
             return;
         }
-        if let Some(mut w) = self.rtc.writer(self.publish[1]) {
+        if let Some(mut w) = self.rtc.writer(self.publish[kind]) {
             if w.request_keyframe(None, KeyframeRequestKind::Pli).is_ok() {
-                self.last_pli = Some(Instant::now());
+                self.last_pli[kind] = Some(Instant::now());
                 self.pending = true;
             }
         }
     }
 }
 
-type Packets = Vec<(Vec<u8>, SocketAddr)>;
+type Packet = (Vec<u8>, SocketAddr);
+type Packets = Vec<Packet>;
+const BATCH: usize = 32;
 
 // Drain str0m after each input. A frame can make another connection writable,
 // so drive affected receivers again before sleeping. Only this room is visible.
@@ -122,22 +134,30 @@ fn drive(peers: &mut HashMap<i64, Peer>, now: Instant, packets: &mut Packets) ->
                     Ok(Output::Event(e)) => match e {
                         Event::MediaData(data) => {
                             if let Some(kind) = leg.publish.iter().position(|m| *m == data.mid) {
-                                if kind == 1 && !data.contiguous {
-                                    leg.keyframe();
+                                if (kind == SCREEN && !source.presenting)
+                                    || (kind == SCREEN_AUDIO && !source.screen_audio)
+                                {
+                                    continue;
+                                }
+                                if matches!(kind, CAMERA | SCREEN) && !data.contiguous {
+                                    leg.keyframe(kind);
                                 }
                                 events.push((source.id.clone(), kind, Some(data)));
                             }
                         }
                         Event::KeyframeRequest(req) => {
-                            if let Some((id, _)) =
-                                leg.subscriptions.iter().find(|(_, pair)| pair[1] == req.mid)
-                            {
-                                events.push((id.clone(), 1, None));
+                            for (id, tracks) in &leg.subscriptions {
+                                for kind in [CAMERA, SCREEN] {
+                                    if tracks[kind] == req.mid {
+                                        events.push((id.clone(), kind, None));
+                                    }
+                                }
                             }
                         }
                         Event::Connected => {
                             for (id, _) in &leg.subscriptions {
-                                events.push((id.clone(), 1, None));
+                                events.push((id.clone(), CAMERA, None));
+                                events.push((id.clone(), SCREEN, None));
                             }
                         }
                         _ => {}
@@ -156,18 +176,18 @@ fn drive(peers: &mut HashMap<i64, Peer>, now: Instant, packets: &mut Packets) ->
             for target in peers.values_mut() {
                 let Some(leg) = target.leg.as_mut() else { continue };
                 let Some(ref data) = frame else {
-                    if target.id == id {
-                        leg.keyframe();
+                    if target.id == id && (kind != SCREEN || target.presenting) {
+                        leg.keyframe(kind);
                     }
                     continue;
                 };
                 if !leg.rtc.is_connected() {
                     continue;
                 }
-                let Some((_, pair)) = leg.subscriptions.iter().find(|(src, _)| src == &id) else {
+                let Some((_, tracks)) = leg.subscriptions.iter().find(|(src, _)| src == &id) else {
                     continue;
                 };
-                if let Some(w) = leg.rtc.writer(pair[kind]) {
+                if let Some(w) = leg.rtc.writer(tracks[kind]) {
                     if let Some(pt) = w.match_params(data.params) {
                         let _ = w.write(pt, data.network_time, data.time, data.data.clone());
                         leg.pending = true;
@@ -218,9 +238,34 @@ fn input(calls: &mut Calls, public: SocketAddr, source: SocketAddr, bytes: &[u8]
 }
 
 async fn run(app: &App, mut socket: UdpSocket) -> std::io::Result<()> {
-    let mut buf = vec![0; darude_runtime::udp::MAX_PAYLOAD];
     let public = socket.public_addr();
+    let (incoming, mut outgoing) = socket.split();
+    // Several simultaneous streams can fill the proxy in both directions.
+    // Keep processing inbound media and ICE while a batch is being written.
+    let (tx, mut rx) = mpsc::channel::<Packet>(8 * BATCH);
+    let send = async {
+        let mut batch = Packets::with_capacity(BATCH);
+        while rx.recv_many(&mut batch, BATCH).await > 0 {
+            outgoing.send_batch(batch.iter().map(|(data, peer)| (data.as_slice(), *peer))).await?;
+            batch.clear();
+        }
+        Ok(())
+    };
+    tokio::select! {
+        result = send => result,
+        result = receive(app, public, incoming, tx) => result,
+    }
+}
+
+async fn receive(
+    app: &App,
+    public: SocketAddr,
+    mut incoming: UdpReceiver<'_>,
+    tx: mpsc::Sender<Packet>,
+) -> std::io::Result<()> {
+    let mut buf = vec![0; MAX_PAYLOAD];
     let mut packets = Packets::new();
+    let mut since_yield = 0;
     let mut sweep = Instant::now();
     loop {
         let now = Instant::now();
@@ -232,12 +277,19 @@ async fn run(app: &App, mut socket: UdpSocket) -> std::io::Result<()> {
         for peers in app.calls.borrow_mut().rooms.values_mut() {
             deadline = deadline.min(drive(peers, now, &mut packets));
         }
-        for chunk in packets.chunks(32) {
-            socket.send_batch(chunk.iter().map(|(data, peer)| (data.as_slice(), *peer))).await?;
+        // Bound latency under overload by shedding packets as UDP would.
+        for packet in packets.drain(..) {
+            let _ = tx.try_send(packet);
+            // Buffered reads can otherwise fill the entire queue before
+            // the writer gets polled, even when the socket is writable.
+            since_yield += 1;
+            if since_yield == BATCH {
+                tokio::task::yield_now().await;
+                since_yield = 0;
+            }
         }
-        packets.clear();
         tokio::select! {
-            result = socket.recv_from(&mut buf) => {
+            result = incoming.recv_from(&mut buf) => {
                 let (n, source) = result?;
                 if let Some(reply) = binding(&buf[..n], source) {
                     packets.push((reply, source));

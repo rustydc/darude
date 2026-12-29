@@ -173,7 +173,6 @@ function go(next,parent=null,jump=null,push=true) {
   modal.close()
   closePopup()
   if (changed) {
-    calls.leave()
     paint(feed,'')
     paint($('#composer'),'')
     paint($('#bar'),'')
@@ -195,6 +194,7 @@ function setPanel(name, parent=null) {
   thread=parent
   endThread=!!parent
   panel.hidden=!name
+  calls.layout()
   paint(detail,'')
   paint($('#reply'),'')
   if (!name) return
@@ -682,6 +682,12 @@ async function submit(form) {
   const kind=form.dataset.kind
   if (kind==='reload') {location.reload();return}
   if (kind==='join') return begin(data.invite)
+  if (kind==='switch-call') {
+    modal.close()
+    calls.leave()
+    calls.open()
+    return
+  }
   if (data.id) data.id=Number(data.id)
   if (data.avatar) data.avatar=Number(data.avatar)
   const result=kind==='agent' ? await api('agents',{room,...data,shared:data.shared==='on'}) : await api(kind,{room,...data})
