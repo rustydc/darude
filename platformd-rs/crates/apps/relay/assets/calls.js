@@ -1,6 +1,6 @@
 'use strict'
-// One short-lived call per tab. Only room membership and signaling go to
-// Relay. Keep all media here, outside the chat renderer and offline outbox.
+// One short-lived call per tab. Keep both direct and forwarded media
+// outside the chat renderer and offline outbox.
 const calls = (() => {
   const stage = $('#call')
   let active = null
@@ -54,7 +54,8 @@ const calls = (() => {
     show(c.local, !!c.audio, !!c.video)
     const count=c.peers.size+1
     $('.call-grid',stage).dataset.count=count
-    $('.call-status',stage).textContent=!c.session?'Preview':count===1?'Waiting for others':count+' in call'
+    $('.call-status',stage).textContent=!c.session?'Preview':count===1?'Waiting for others':
+      count+' in call'+(c.sfu?' · via Relay':'')
   }
 
   function open() {
@@ -73,7 +74,7 @@ const calls = (() => {
       <button data-call="size" class="icon" title="Expand call" aria-label="Expand call">${icon('expand')}</button>
       <button data-call="cancel" class="icon" title="Cancel" aria-label="Cancel">${icon('x')}</button>
       </div><div class="call-grid"></div>
-      <p class="call-hint">Only you can see this preview. Joining connects directly to other participants and may reveal your IP address to them.</p>
+      <p class="call-hint">Only you can see this preview. Calls may route through Relay or connect directly and reveal your IP address to other participants.</p>
       <div class="call-controls"><button data-call="audio"></button><button data-call="video"></button>
       <button data-call="join">${state.calls?.[room]?'Join call':'Start call'}</button>
       <button data-call="leave" title="Leave call" aria-label="Leave call" hidden>${icon('hangup',21)} Leave</button></div>`
@@ -93,7 +94,7 @@ const calls = (() => {
 
   function stopPeer(p) {
     clearTimeout(p.deadline)
-    p.pc.close()
+    p.pc?.close()
     p.video.srcObject=null
     p.el.remove()
   }
@@ -105,7 +106,7 @@ const calls = (() => {
     clearTimeout(c.timer)
     c.controller?.abort()
     for (const track of c.localStream.getTracks()) track.stop()
-    for (const p of c.peers.values()) stopPeer(p)
+    resetMedia(c)
     stage.hidden=true
     stage.className=''
     stage.replaceChildren()
@@ -140,9 +141,9 @@ const calls = (() => {
         c.localStream.addTrack(track)
         if (kind==='video') c.local.video.play().catch(()=>{})
       }
-      for (const p of c.peers.values()) {
+      for (const p of c.sfu?[c.sfu]:c.peers.values()) {
         const sender=p.senders[kind]
-        if (sender) sender.replaceTrack(c[kind]).catch(()=>problem(p))
+        if (sender) sender.replaceTrack(c[kind]).catch(()=>p.el?problem(p):toast('Could not change media device'))
       }
     } catch {
       if (active===c) toast(`Check ${kind==='audio'?'microphone':'camera'} permissions and device availability.`)
@@ -175,13 +176,18 @@ const calls = (() => {
     const pc=new RTCPeerConnection({iceServers:c.iceServers})
     const p={...tile(member.id), pc, senders:{}, stream:new MediaStream(), waiting:[]}
     c.peers.set(member.session,p)
-    p.send=(kind,data)=>c.out.push({to:member.session,kind,data})
+    p.send=(kind,data)=>{if (c.peers.get(member.session)===p) c.out.push({to:member.session,kind,data})}
     p.video.srcObject=p.stream
     const status=$('.call-link',p.el)
     status.textContent='Connecting…'
-    p.deadline=setTimeout(()=>{if (pc.connectionState!=='connected') problem(p)},18000)
+    const failed=()=>{
+      if (active!==c || c.peers.get(member.session)!==p) return
+      if (c.media) {c.fallback=member.session;status.textContent='Trying Relay…'}
+      else problem(p)
+    }
+    p.deadline=setTimeout(()=>{if (pc.connectionState!=='connected') failed()},c.media?8000:18000)
     pc.onconnectionstatechange=()=>{
-      if (pc.connectionState==='failed') problem(p)
+      if (pc.connectionState==='failed') failed()
       else if (pc.connectionState==='disconnected') status.textContent='Reconnecting…'
       else if (pc.connectionState==='connected') {
         clearTimeout(p.deadline)
@@ -230,32 +236,124 @@ const calls = (() => {
     for (const candidate of p.waiting.splice(0)) await pc.addIceCandidate(candidate)
   }
 
-  function exchange(c,action) {
-    c.controller=new AbortController()
-    const timeout=setTimeout(()=>c.controller.abort(),6000)
-    return api('call',{action,room:c.room,session:c.session||'',signals:c.out.splice(0,64),
-      mic:!!c.audio,camera:!!c.video},c.controller.signal).finally(()=>clearTimeout(timeout))
+  // One bundled WebRTC connection publishes a single audio/video pair.
+  // Both sides agree on receive order by session ID. A stale offer is
+  // rejected by Relay if membership changed while the browser built it.
+  async function connectSfu(c,peers,key) {
+    const pc=new RTCPeerConnection({iceServers:c.iceServers,bundlePolicy:'max-bundle'})
+    const link=c.sfu={pc,key,senders:{}}
+    const targets=new Map()
+    const status=text=>{
+      if (c.sfu!==link) return
+      for (const p of c.peers.values()) $('.call-link',p.el).textContent=text
+    }
+    pc.onconnectionstatechange=()=>{
+      if (pc.connectionState==='connected') {
+        clearTimeout(link.deadline)
+        status('')
+      } else if (pc.connectionState==='failed') {
+        status('Media server unreachable. Check your network or TURN service.')
+      } else if (pc.connectionState==='disconnected') status('Reconnecting…')
+    }
+    link.deadline=setTimeout(()=>{
+      if (pc.connectionState!=='connected') status('Media server unreachable. Check your network or TURN service.')
+    },18000)
+    pc.ontrack=({track,transceiver})=>{
+      const p=targets.get(transceiver)
+      if (!p || c.sfu!==link) return
+      p.stream.addTrack(track)
+      track.onunmute=()=>play(p)
+      play(p)
+    }
+    for (const kind of ['audio','video']) {
+      const {sender}=pc.addTransceiver(kind,{direction:'sendonly'})
+      link.senders[kind]=sender
+      await sender.replaceTrack(c[kind])
+      if (active!==c) return
+    }
+    for (const m of peers) {
+      const p={...tile(m.id),stream:new MediaStream()}
+      c.peers.set(m.session,p)
+      p.video.srcObject=p.stream
+      for (const kind of ['audio','video']) {
+        targets.set(pc.addTransceiver(kind,{direction:'recvonly'}),p)
+      }
+    }
+    status('Connecting…')
+    await pc.setLocalDescription(await pc.createOffer())
+    if (active!==c) return
+    const data=await exchange(c,'sfu',{receivers:peers.map(m=>m.session),offer:pc.localDescription.sdp})
+    if (active===c) await pc.setRemoteDescription({type:'answer',sdp:data.answer})
+  }
+
+  function resetMedia(c) {
+    if (c.sfu) {
+      const link=c.sfu
+      c.sfu=null
+      clearTimeout(link.deadline)
+      link.pc.close()
+    }
+    for (const p of c.peers.values()) stopPeer(p)
+    c.peers.clear()
+    c.out=[]
+  }
+
+  async function media(c,peers,signals,sfu) {
+    if (sfu) {
+      peers.sort((a,b)=>a.session<b.session?-1:1)
+      const key=peers.map(p=>p.session).join(',')
+      if (c.sfu?.key!==key) {
+        resetMedia(c)
+        try {
+          await connectSfu(c,peers,key)
+        } catch(e) {
+          resetMedia(c)
+          if (e.status===409) return
+          throw e
+        }
+      }
+      for (const m of peers) {
+        const p=c.peers.get(m.session)
+        if (p) show(p,m.mic,m.camera)
+      }
+      return
+    }
+    if (c.sfu) resetMedia(c)
+    for (const [session,p] of c.peers) {
+      if (!peers.some(m=>m.session===session)) {stopPeer(p);c.peers.delete(session)}
+    }
+    for (const m of peers) {
+      if (active!==c) return
+      const p=c.peers.get(m.session)||await connect(c,m)
+      show(p,m.mic,m.camera)
+    }
+    for (const signal of signals) {
+      const p=c.peers.get(signal.from)
+      if (p && active===c) await receive(c,p,signal).catch(()=>problem(p))
+    }
+  }
+
+  function exchange(c,action,extra={}) {
+    const controller=c.controller=new AbortController()
+    const timeout=setTimeout(()=>controller.abort(),6000)
+    const body={action,room:c.room,session:c.session||'',mic:!!c.audio,camera:!!c.video,...extra}
+    if (action==='sync') {
+      body.signals=c.out.splice(0,64)
+      body.fallback=c.fallback
+      c.fallback=null
+    }
+    return api('call',body,controller.signal).finally(()=>clearTimeout(timeout))
   }
 
   async function sync(c) {
     try {
-      const {peers,signals}=await exchange(c,'sync')
+      const data=await exchange(c,'sync')
       if (active!==c) return
-      for (const [session,p] of c.peers) {
-        if (!peers.some(m=>m.session===session)) {stopPeer(p);c.peers.delete(session)}
-      }
-      for (const m of peers) {
-        if (active!==c) return
-        const p=c.peers.get(m.session)||await connect(c,m)
-        show(p,m.mic,m.camera)
-      }
-      for (const signal of signals) {
-        const p=c.peers.get(signal.from)
-        if (p && active===c) await receive(c,p,signal).catch(()=>problem(p))
-      }
+      c.media=data.media
+      await media(c,data.peers,data.signals,data.sfu)
       if (active!==c) return
       controls(c)
-      const connecting=[...c.peers.values()].some(p=>p.pc.connectionState==='connecting')
+      const connecting=c.sfu?c.sfu.pc.connectionState!=='connected':[...c.peers.values()].some(p=>p.pc.connectionState==='connecting')
       c.timer=setTimeout(()=>sync(c),c.out.length?30:connecting?300:1000)
     } catch(e) {
       if (active!==c) return

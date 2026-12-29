@@ -1,7 +1,7 @@
 'use strict'
 // Only the public UI lives in Cache Storage. IndexedDB stores the opt-in
 // account-scoped snapshots and outbox. API requests always go to the server.
-const shell = 'relay-shell-v4.0'
+const shell = 'relay-shell-v4.1'
 const files = ['./','./relay.css','./art.js','./device.js','./relay.js','./calls.js','./welcome.svg',
   './icon.svg','./inter.woff2','./manifest.webmanifest','./icon-192.png','./icon-512.png']
 self.addEventListener('install',event=>event.waitUntil((async()=>{

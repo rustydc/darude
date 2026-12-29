@@ -1,0 +1,295 @@
+//! Relay terminates ICE/DTLS/SRTP here. The platform only sees datagrams.
+//! A participant publishes one audio/video pair and subscribes to one pair
+//! per other live session. A membership change renegotiates the whole bundle.
+use super::{Calls, Peer};
+use crate::App;
+use anyhow::{ensure, Context};
+use darude_runtime::UdpSocket;
+use std::{
+    collections::HashMap,
+    net::SocketAddr,
+    rc::Rc,
+    time::{Duration, Instant},
+};
+use str0m::{
+    change::SdpOffer,
+    media::{KeyframeRequestKind, MediaKind, Mid},
+    net::{Protocol, Receive},
+    Candidate, Event, Input, Output, Rtc,
+};
+
+pub(super) struct Leg {
+    rtc: Rtc,
+    publish: [Mid; 2],
+    subscriptions: Vec<(String, [Mid; 2])>,
+    deadline: Instant,
+    pending: bool,
+    last_pli: Option<Instant>,
+}
+
+impl Leg {
+    pub(super) fn answer(
+        public: SocketAddr,
+        offer: &str,
+        others: Vec<String>,
+    ) -> anyhow::Result<(Self, String)> {
+        let now = Instant::now();
+        let mut rtc = Rtc::builder()
+            .set_ice_lite(true)
+            .clear_codecs()
+            .enable_opus(true, false)
+            .enable_vp8(true)
+            .build(now);
+        rtc.add_local_candidate(Candidate::host(public, "udp")?).context("invalid candidate")?;
+        // Only accept the bounded transceiver layout used by this client.
+        let mids: Vec<Mid> =
+            offer.lines().filter_map(|s| s.strip_prefix("a=mid:")).map(Mid::from).collect();
+        ensure!(
+            mids.len() == 2 * (1 + others.len())
+                && offer.lines().filter(|s| s.starts_with("m=")).count() == mids.len(),
+            "unexpected track count"
+        );
+        let answer = rtc.sdp_api().accept_offer(SdpOffer::from_sdp_string(offer)?)?;
+        for (i, mid) in mids.iter().enumerate() {
+            let media = rtc.media(*mid).context("missing track")?;
+            let expected = if i % 2 == 0 { MediaKind::Audio } else { MediaKind::Video };
+            ensure!(media.kind() == expected && !mids[..i].contains(mid), "invalid track");
+        }
+        let subscriptions =
+            others.into_iter().zip(mids[2..].chunks_exact(2).map(|m| [m[0], m[1]])).collect();
+        Ok((
+            Self {
+                rtc,
+                publish: [mids[0], mids[1]],
+                subscriptions,
+                deadline: now,
+                pending: true,
+                last_pli: None,
+            },
+            answer.to_sdp_string(),
+        ))
+    }
+
+    fn keyframe(&mut self) {
+        if self.last_pli.is_some_and(|last| last.elapsed() < Duration::from_millis(500)) {
+            return;
+        }
+        if let Some(mut w) = self.rtc.writer(self.publish[1]) {
+            if w.request_keyframe(None, KeyframeRequestKind::Pli).is_ok() {
+                self.last_pli = Some(Instant::now());
+                self.pending = true;
+            }
+        }
+    }
+}
+
+type Packets = Vec<(Vec<u8>, SocketAddr)>;
+
+// Drain str0m after each input. A frame can make another connection writable,
+// so drive affected receivers again before sleeping. Only this room is visible.
+fn drive(peers: &mut HashMap<i64, Peer>, now: Instant, packets: &mut Packets) -> Instant {
+    let mut wake = now + Duration::from_secs(1);
+    let mut events = Vec::new();
+    for pass in 0..2 {
+        for source in peers.values_mut() {
+            let Some(leg) = source.leg.as_mut() else { continue };
+            if !leg.rtc.is_alive() {
+                continue;
+            }
+            if !leg.pending {
+                if leg.deadline > now {
+                    wake = wake.min(leg.deadline);
+                    continue;
+                }
+                if leg.rtc.handle_input(Input::Timeout(now)).is_err() {
+                    leg.rtc.disconnect();
+                    continue;
+                }
+            }
+            leg.pending = false;
+            loop {
+                match leg.rtc.poll_output() {
+                    Ok(Output::Timeout(t)) => {
+                        leg.deadline = t;
+                        wake = wake.min(t);
+                        break;
+                    }
+                    Ok(Output::Transmit(d)) => {
+                        if packets.len() < 512 {
+                            packets.push((d.contents.into(), d.destination));
+                        }
+                    }
+                    Ok(Output::Event(e)) => match e {
+                        Event::MediaData(data) => {
+                            if let Some(kind) = leg.publish.iter().position(|m| *m == data.mid) {
+                                if kind == 1 && !data.contiguous {
+                                    leg.keyframe();
+                                }
+                                events.push((source.id.clone(), kind, Some(data)));
+                            }
+                        }
+                        Event::KeyframeRequest(req) => {
+                            if let Some((id, _)) =
+                                leg.subscriptions.iter().find(|(_, pair)| pair[1] == req.mid)
+                            {
+                                events.push((id.clone(), 1, None));
+                            }
+                        }
+                        Event::Connected => {
+                            for (id, _) in &leg.subscriptions {
+                                events.push((id.clone(), 1, None));
+                            }
+                        }
+                        _ => {}
+                    },
+                    Err(_) => {
+                        leg.rtc.disconnect();
+                        break;
+                    }
+                }
+            }
+        }
+        if events.is_empty() {
+            break;
+        }
+        for (id, kind, frame) in events.drain(..) {
+            for target in peers.values_mut() {
+                let Some(leg) = target.leg.as_mut() else { continue };
+                let Some(ref data) = frame else {
+                    if target.id == id {
+                        leg.keyframe();
+                    }
+                    continue;
+                };
+                if !leg.rtc.is_connected() {
+                    continue;
+                }
+                let Some((_, pair)) = leg.subscriptions.iter().find(|(src, _)| src == &id) else {
+                    continue;
+                };
+                if let Some(w) = leg.rtc.writer(pair[kind]) {
+                    if let Some(pt) = w.match_params(data.params) {
+                        let _ = w.write(pt, data.network_time, data.time, data.data.clone());
+                        leg.pending = true;
+                    }
+                }
+            }
+        }
+        if pass == 1 {
+            wake = now;
+        }
+    }
+    wake
+}
+
+// RFC 8489 Binding discovery. ICE checks carry USERNAME and integrity
+// attributes and must go through str0m's authenticated ICE processing.
+fn binding(data: &[u8], source: SocketAddr) -> Option<Vec<u8>> {
+    if data.len() != 20 || data[..8] != [0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42] {
+        return None;
+    }
+    let (family, bytes) = match source.ip() {
+        std::net::IpAddr::V4(ip) => (1, ip.octets().to_vec()),
+        std::net::IpAddr::V6(ip) => (2, ip.octets().to_vec()),
+    };
+    let n = bytes.len() as u8;
+    let mut out = vec![1, 1, 0, n + 8];
+    out.extend_from_slice(&data[4..20]);
+    out.extend_from_slice(&[0, 32, 0, n + 4, 0, family]);
+    out.extend_from_slice(&(source.port() ^ 0x2112).to_be_bytes());
+    out.extend(bytes.iter().zip(&data[4..]).map(|(a, b)| a ^ b));
+    Some(out)
+}
+
+fn input(calls: &mut Calls, public: SocketAddr, source: SocketAddr, bytes: &[u8]) {
+    let Ok(contents) = bytes.try_into() else { return };
+    let packet = Input::Receive(
+        Instant::now(),
+        Receive { proto: Protocol::Udp, source, destination: public, contents },
+    );
+    for leg in calls.rooms.values_mut().flat_map(|r| r.values_mut()).filter_map(|p| p.leg.as_mut())
+    {
+        if leg.rtc.is_alive() && leg.rtc.accepts(&packet) {
+            let _ = leg.rtc.handle_input(packet);
+            leg.pending = true;
+            return;
+        }
+    }
+}
+
+async fn run(app: &App, mut socket: UdpSocket) -> std::io::Result<()> {
+    let mut buf = vec![0; darude_runtime::udp::MAX_PAYLOAD];
+    let public = socket.public_addr();
+    let mut packets = Packets::new();
+    let mut sweep = Instant::now();
+    loop {
+        let now = Instant::now();
+        if now >= sweep {
+            app.expire_calls();
+            sweep = now + Duration::from_secs(1);
+        }
+        let mut deadline = sweep;
+        for peers in app.calls.borrow_mut().rooms.values_mut() {
+            deadline = deadline.min(drive(peers, now, &mut packets));
+        }
+        for chunk in packets.chunks(32) {
+            socket.send_batch(chunk.iter().map(|(data, peer)| (data.as_slice(), *peer))).await?;
+        }
+        packets.clear();
+        tokio::select! {
+            result = socket.recv_from(&mut buf) => {
+                let (n, source) = result?;
+                if let Some(reply) = binding(&buf[..n], source) {
+                    packets.push((reply, source));
+                } else {
+                    input(&mut app.calls.borrow_mut(), public, source, &buf[..n]);
+                }
+            }
+            _ = tokio::time::sleep_until(deadline.into()) => {}
+        }
+    }
+}
+
+pub async fn start(app: Rc<App>) {
+    if std::env::var_os("DARUDE_UDP_MEDIA_SOCKET").is_none() {
+        return;
+    }
+    let socket = match UdpSocket::open("media").await {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("media unavailable: {e}");
+            return;
+        }
+    };
+    str0m::crypto::from_feature_flags().install_process_default();
+    app.calls.borrow_mut().public = Some(socket.public_addr());
+    tokio::task::spawn_local(async move {
+        if let Err(e) = run(&app, socket).await {
+            eprintln!("media listener closed: {e}")
+        }
+        let mut calls = app.calls.borrow_mut();
+        calls.public = None;
+        for p in calls.rooms.values_mut().flat_map(|room| room.values_mut()) {
+            p.leg = None;
+        }
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn stun_discovery_uses_observed_port_and_ip_only() {
+        let mut packet =
+            [0, 1, 0, 0, 0x21, 0x12, 0xa4, 0x42, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+        let a = binding(&packet, "192.0.2.1:50000".parse().unwrap()).unwrap();
+        assert_eq!(&a[4..20], &packet[4..]);
+        assert_eq!(&a[26..], &[0xe2, 0x42, 0xe1, 0x12, 0xa6, 0x43]);
+        let b = binding(&packet, "[2001:db8::3]:8".parse().unwrap()).unwrap();
+        assert_eq!(b.len(), 44);
+        assert_eq!(&b[20..28], &[0, 32, 0, 20, 0, 2, 0x21, 0x1a]);
+        assert_eq!(b[43], 15);
+        packet[3] = 4;
+        assert!(binding(&packet, "127.0.0.1:20".parse().unwrap()).is_none());
+    }
+}

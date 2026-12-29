@@ -115,7 +115,7 @@ one instance's private material into every clone. The platform closes
 the *identity* half structurally: grains are owner-agnostic (no platform
 identity in a grain's environment, ever), and the template build runs
 **capless and egressless** — **no** caps delivered (no grant rows exist
-for the synthetic build instance) and **no** egress proxy socket,
+for the synthetic build instance) and **no** egress proxy or UDP listener sockets,
 regardless of the manifest. Per-instance authority is then not "supposed to be" absent
 from templates — it is *unavailable* to the build by construction, the
 same way a no-egress grain doesn't "promise" not to use the network.
@@ -287,14 +287,14 @@ reach `Ready`.)
 
 ## `http.sock` is a data plane; HTTP is proxied only while `Ready`
 
-The three per-grain sockets in `<instance>/run/` are three planes, not
-three of a kind:
+Each socket in `<instance>/run/` has a specific role.
 
 | socket | binds | dials | role |
 |---|---|---|---|
 | `platform.sock` | platformd, pre-spawn | grain / in-grain bridge, once, at init-done | **control plane** — `registerGrain` (= readiness + seal trigger), sessions, caps, RPC |
 | `http.sock` | grain, or the static ingress bridge | platformd reverse-proxy | **data plane** — browser bytes |
-| `egress.sock` | platformd (forward proxy) | grain's egress bridge | **outbound plane** — the grain's only network path |
+| `egress.sock` | platformd (forward proxy) | grain's egress bridge | Outbound network connections |
+| `udp-<slot>.sock` | platformd, for each approved slot | grain | [UDP ingress](udp-ingress.md) and replies to recent peers |
 
 `http.sock` carries no readiness meaning: the ingress bridge may bind it
 as soon as the app's TCP port is up, before provisioning finishes. The

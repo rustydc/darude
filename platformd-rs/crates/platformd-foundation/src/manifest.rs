@@ -305,6 +305,8 @@ pub enum Requirement {
         mount: Option<String>,
     },
     Egress {
+        /// Named inbound UDP sockets, independent of outbound access.
+        udp: Vec<String>,
         enabled: bool,
         /// Host allowlist for outbound connections. Empty means "any
         /// host" (the legacy `egress: true` shape) — still funneled
@@ -585,7 +587,23 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
                 Some(v) => (v.as_bool().unwrap_or(false), Vec::new()),
                 None => (false, Vec::new()),
             };
-            out.insert(logical, Requirement::Egress { enabled, allow });
+            let mut udp = Vec::new();
+            if let Some(slots) = entry.get("udp") {
+                let list = slots
+                    .as_sequence()
+                    .ok_or_else(|| anyhow!("requires.net.udp must be a list"))?;
+                if logical != "net" || list.len() > 4 {
+                    return Err(anyhow!("declare up to four UDP slots under requires.net"));
+                }
+                for v in list {
+                    let slot = v.as_str().unwrap_or_default();
+                    if !valid_udp_slot(slot) || udp.iter().any(|s| s == slot) {
+                        return Err(anyhow!("invalid or duplicate UDP slot {slot:?}"));
+                    }
+                    udp.push(slot.to_owned());
+                }
+            }
+            out.insert(logical, Requirement::Egress { enabled, allow, udp });
         } else if let Some(Yaml::String(iface)) = entry.get(Yaml::String("interface".into())) {
             let rights = entry
                 .get(Yaml::String("rights".into()))
@@ -648,6 +666,19 @@ fn decode_requires(requires_yaml: Option<&Yaml>) -> Result<BTreeMap<String, Requ
 // These used to take &Manifest (one grain implicit). Now they take
 // &GrainConfig; callers resolve the grain first (by instance grain_id
 // in the supervisor, or via manifest.grain elsewhere).
+
+pub fn valid_udp_slot(slot: &str) -> bool {
+    slot.len() <= 24
+        && slot.as_bytes().first().is_some_and(u8::is_ascii_lowercase)
+        && slot.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+}
+
+pub fn grain_udp(g: &GrainConfig) -> &[String] {
+    match g.requires.get("net") {
+        Some(Requirement::Egress { udp, .. }) => udp,
+        _ => &[],
+    }
+}
 
 pub fn grain_egress(g: &GrainConfig) -> bool {
     match g.requires.get("net") {
@@ -919,6 +950,24 @@ requires:
         let g = &m.grain;
         assert!(grain_declared_roles(g).is_empty());
         assert_eq!(grain_owner_roles(g), vec!["owner"]);
+    }
+
+    #[test]
+    fn udp_is_independent_of_egress() {
+        let decode = |net: &str| {
+            decode_requires(Some(&serde_yaml::from_str::<Yaml>(&format!("net: {net}")).unwrap()))
+        };
+        let slots = decode("{udp: [media, feed_2]}").unwrap();
+        assert!(
+            matches!(&slots["net"], Requirement::Egress {udp, enabled: false, ..} if udp == &["media","feed_2"])
+        );
+        assert!(matches!(
+            &decode("{udp: [media], egress: [example.com]}").unwrap()["net"],
+            Requirement::Egress { enabled: true, .. }
+        ));
+        for invalid in ["media", "[a, a]", "[a, A]", "[../bad]", "[a, b, c, d, e]", "[null]"] {
+            assert!(decode(&format!("{{udp: {invalid}}}")).is_err());
+        }
     }
 
     #[test]

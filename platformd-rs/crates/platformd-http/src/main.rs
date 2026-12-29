@@ -332,6 +332,11 @@ async fn run() -> Result<()> {
                             }
                         });
                     }
+                    state::SupervisorCmd::SetUdp { instance_id, slot, grant, respond } => {
+                        let _ = respond.send(
+                            sup.set_udp(&instance_id, &slot, grant).map_err(|e| e.to_string()),
+                        );
+                    }
                     state::SupervisorCmd::StopInstance(instance_id) => {
                         sup.stop_instance(&instance_id).await;
                     }

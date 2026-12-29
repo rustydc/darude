@@ -287,3 +287,10 @@ anyone who clicks gets a chat grain that calls your key. Either:
   restart/hibernation — unfinished design); it remains in the
   catalog as a standalone package you can powerbox between a chat
   and the router for a best-effort soft cap.
+
+### Optional UDP ingress for Relay calls
+
+Use the [UDP ingress guide](../docs/udp-ingress.md) to choose a public IP,
+reserve a UDP range and approve the Relay media slot. Include
+`-f docker-compose.yml -f docker-compose.udp.yml` in the Compose command
+when enabling UDP. The base deployment publishes no grain UDP ports.

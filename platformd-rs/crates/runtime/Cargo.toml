@@ -16,6 +16,7 @@ darude-wire = { path = "../wire" }
 capnp.workspace = true
 capnp-rpc.workspace = true
 tokio.workspace = true
+bytes.workspace = true
 tokio-util.workspace = true
 futures.workspace = true
 anyhow.workspace = true

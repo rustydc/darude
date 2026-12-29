@@ -438,6 +438,11 @@ pub fn set_origin(db: &Db, package_id: &str, in_workspace: bool) -> Result<()> {
 pub fn added_access(old: &GrainConfig, new: &GrainConfig) -> Vec<String> {
     use crate::manifest::{grain_egress, grain_egress_allow};
     let mut out = Vec::new();
+    for slot in crate::manifest::grain_udp(new) {
+        if !crate::manifest::grain_udp(old).contains(slot) {
+            out.push(format!("Public UDP listener ({slot}, requires operator approval)"));
+        }
+    }
     if grain_egress(new) {
         let (was, now) = (grain_egress_allow(old), grain_egress_allow(new));
         if !grain_egress(old) {

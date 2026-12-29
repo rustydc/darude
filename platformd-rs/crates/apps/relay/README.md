@@ -114,20 +114,32 @@ Participants need edit access. One tab or device can represent a member in
 each call. Joining from a second tab replaces the first. The room list
 shows active call counts to eligible members. Calls do not ring devices.
 
-Use HTTPS (or localhost). Each browser connects to each other participant
-over WebRTC, so upload bandwidth grows with the number of peers. Peers may
-see one another's IP addresses. Relay forwards signaling in memory and
-doesn't record media. Signaling requests recheck access. Clients close
+Use HTTPS (or localhost). Two callers try a direct WebRTC connection first.
+Other participants may see your IP address. With the optional Darude media
+listener, Relay also provides STUN address discovery and a selective forwarding
+unit (SFU). The pair switches to the SFU if a direct connection fails or
+hasn't connected within eight seconds. Groups of three or more use the SFU
+from the start. Each browser uploads one audio and video stream. Relay
+terminates WebRTC encryption and forwards Opus audio and VP8 video to the
+other members of the room over separately encrypted connections. Membership
+changes can briefly interrupt media as the connections are rebuilt.
+
+Without a media listener, including a normal standalone install, each
+browser connects to every other participant and upload bandwidth grows
+with the group. Relay keeps signaling in memory and doesn't record media.
+Signaling requests recheck access. Clients close
 connections on a failed check and remove unresponsive peers after a
 15-second heartbeat timeout. Direct media cannot be forcibly cut off by
 the server if both endpoints choose to keep exchanging it.
 
 ### Network setup
 
-The default uses direct connections with no third-party servers. For calls
-across networks, configure STUN for address discovery and TURN for relaying
-media when direct connections fail. Include TURN over TCP or TLS for
-networks that block UDP.
+To enable the SFU, follow the [Darude UDP ingress guide](../../../../docs/udp-ingress.md)
+and grant the `media` slot. Each Relay grain needs one reachable UDP port.
+The default configuration uses no third-party servers. If the listener
+is unavailable, you can supply external STUN servers for address discovery.
+Include TURN over TCP or TLS for networks that block UDP, even with the SFU
+enabled. Relay doesn't provide a TURN server.
 
 Set `RELAY_ICE_SERVERS` or put an `ice-servers.json` file in the workspace
 data directory (the grain state directory in Darude). Restart Relay after

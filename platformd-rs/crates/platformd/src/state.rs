@@ -23,6 +23,12 @@ pub enum SupervisorCmd {
     /// the grain stays installed and can be restarted). Fire-and-
     /// forget like StartInstance; the UI polls status afterward.
     StopInstance(String),
+    SetUdp {
+        instance_id: String,
+        slot: String,
+        grant: bool,
+        respond: oneshot::Sender<Result<Option<u16>, String>>,
+    },
     /// Permanently delete a grain: kill the process, drop it from the
     /// supervisor + snapshot, sever its capabilities, delete its
     /// control rows, and remove its on-disk state. Awaits a result so

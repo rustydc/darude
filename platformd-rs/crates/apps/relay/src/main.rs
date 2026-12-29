@@ -436,6 +436,7 @@ async fn run() -> anyhow::Result<()> {
         here: RefCell::new(HashMap::new()),
         changed: watch::channel(Uuid::new_v4().to_string()).0,
     });
+    calls::media::start(app.clone()).await;
     if let Some(socket) = socket {
         let _ = std::fs::remove_file(&socket);
         let listener = tokio::net::UnixListener::bind(socket)?;

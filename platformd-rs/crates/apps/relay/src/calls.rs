@@ -1,5 +1,6 @@
 //! Room-scoped WebRTC signaling. No session descriptions or network
 //! candidates enter the message store, chat API, notifications or outbox.
+pub mod media;
 use crate::{bad, denied, now, store, App, Error, Result, User};
 use hyper::StatusCode;
 use serde::Deserialize;
@@ -15,6 +16,7 @@ const MAX_DATA: usize = 32 * 1024;
 pub struct Calls {
     rooms: HashMap<i64, HashMap<i64, Peer>>,
     ice: Vec<Value>,
+    public: Option<std::net::SocketAddr>,
 }
 
 struct Peer {
@@ -24,6 +26,10 @@ struct Peer {
     camera: bool,
     inbox: Vec<Value>,
     queued: usize,
+    leg: Option<media::Leg>,
+    // A failed direct connection belongs to a specific pair of sessions.
+    fallback: Option<String>,
+    last_offer: i64,
 }
 
 #[derive(Deserialize)]
@@ -46,6 +52,12 @@ struct Request {
     camera: bool,
     #[serde(default)]
     signals: Vec<Signal>,
+    #[serde(default)]
+    fallback: Option<String>,
+    #[serde(default)]
+    offer: String,
+    #[serde(default)]
+    receivers: Vec<String>,
 }
 
 impl Calls {
@@ -104,6 +116,7 @@ impl App {
         self.expire_calls();
         let mut calls = self.calls.borrow_mut();
         let at = now();
+        let public = calls.public;
         if req.action == "join" {
             let peers = calls.rooms.entry(req.room).or_default();
             if peers.len() >= MAX_PEERS && !peers.contains_key(&user.id) {
@@ -121,10 +134,17 @@ impl App {
                     mic: req.mic,
                     inbox: Vec::new(),
                     queued: 0,
+                    leg: None,
+                    fallback: None,
+                    last_offer: 0,
                 },
             );
             self.update();
-            return Ok(json!({"session":id, "iceServers":calls.ice}));
+            let mut ice = calls.ice.clone();
+            if let Some(addr) = public {
+                ice.push(json!({"urls":format!("stun:{addr}")}));
+            }
+            return Ok(json!({"session":id, "iceServers":ice, "media":public.is_some()}));
         }
         let expired = || Error(StatusCode::CONFLICT, "Call ended or opened on another device");
         let peers = calls.rooms.get_mut(&req.room).ok_or_else(expired)?;
@@ -137,6 +157,39 @@ impl App {
             self.update();
             return Ok(json!({}));
         }
+        if req.action == "sync" && public.is_some() {
+            if let Some(id) = req.fallback.filter(|id| id.len() == 36 && *id != req.session) {
+                caller.fallback = Some(id);
+            }
+        }
+        let sfu = public.is_some()
+            && (peers.len() >= 3
+                || (peers.len() == 2
+                    && peers.values().any(|p| {
+                        peers.values().any(|other| p.fallback.as_ref() == Some(&other.id))
+                    })));
+        if req.action == "sfu" {
+            let mut receivers: Vec<_> =
+                peers.values().filter(|p| p.id != req.session).map(|p| p.id.clone()).collect();
+            receivers.sort();
+            if !sfu || receivers != req.receivers {
+                return Err(Error(StatusCode::CONFLICT, "Call participants changed"));
+            }
+            let caller = peers.get_mut(&user.id).unwrap();
+            if req.offer.len() > 128 * 1024 {
+                return Err(bad("Invalid media offer"));
+            }
+            if at - caller.last_offer < 300 {
+                return Err(Error(StatusCode::CONFLICT, "Retry media negotiation"));
+            }
+            caller.last_offer = at;
+            let (leg, answer) =
+                media::Leg::answer(public.ok_or_else(expired)?, &req.offer, receivers)
+                    .map_err(|_| bad("Invalid media offer"))?;
+            caller.leg = Some(leg);
+            caller.seen = at;
+            return Ok(json!({"answer":answer}));
+        }
         if req.action != "sync"
             || req.signals.len() > 64
             || req.signals.iter().any(|s| {
@@ -145,12 +198,18 @@ impl App {
         {
             return Err(bad("Invalid call signal"));
         }
+        if !sfu {
+            for peer in peers.values_mut() {
+                peer.leg = None;
+            }
+        }
+        let caller = peers.get_mut(&user.id).unwrap();
         caller.seen = at;
         caller.mic = req.mic;
         caller.camera = req.camera;
         caller.queued = 0;
         let inbox = std::mem::take(&mut caller.inbox);
-        for signal in req.signals {
+        for signal in req.signals.into_iter().filter(|_| !sfu) {
             // Ignore a late packet to an endpoint that has left or rejoined.
             let Some(peer) = peers.values_mut().find(|p| p.id == signal.to && p.id != req.session)
             else {
@@ -167,7 +226,7 @@ impl App {
             .filter(|(id, _)| **id != user.id)
             .map(|(id, p)| json!({"id":id,"session":p.id,"mic":p.mic,"camera":p.camera}))
             .collect();
-        Ok(json!({"peers":roster,"signals":inbox}))
+        Ok(json!({"peers":roster,"signals":inbox,"sfu":sfu,"media":public.is_some()}))
     }
 }
 
@@ -188,6 +247,9 @@ mod tests {
                     camera: false,
                     inbox: vec![],
                     queued: 0,
+                    leg: None,
+                    fallback: None,
+                    last_offer: 0,
                 },
             );
         }

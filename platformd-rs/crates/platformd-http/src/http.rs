@@ -2881,8 +2881,8 @@ async fn route_api_apps_list(State(state): State<AppState>, headers: HeaderMap) 
                             "many": many,
                         })
                     }
-                    darude_platformd_lib::manifest::Requirement::Egress { enabled, allow } => {
-                        serde_json::json!({ "egress": enabled, "allow": allow })
+                    darude_platformd_lib::manifest::Requirement::Egress { enabled, allow, udp } => {
+                        serde_json::json!({ "egress": enabled, "allow": allow, "udp":udp })
                     }
                 };
                 (logical.clone(), v)
@@ -3813,6 +3813,45 @@ async fn route_api_users_post(
         Err(e) => return err(StatusCode::BAD_REQUEST, e.to_string()),
     };
     json(StatusCode::OK, sanitize_user(&new_user, None))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UdpChange {
+    instance_id: String,
+    slot: String,
+    grant: bool,
+}
+
+async fn route_admin_udp(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<UdpChange>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    if !user.is_admin {
+        return err(StatusCode::FORBIDDEN, "admin only");
+    }
+    let Some(tx) = &state.supervisor_tx else {
+        return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor offline");
+    };
+    let (respond, rx) = tokio::sync::oneshot::channel();
+    let _ = tx.send(darude_platformd_lib::state::SupervisorCmd::SetUdp {
+        instance_id: body.instance_id.clone(),
+        slot: body.slot.clone(),
+        grant: body.grant,
+        respond,
+    });
+    match rx.await {
+        Ok(Ok(port)) => {
+            tracing::info!(actor=%user.id,instance=%body.instance_id,slot=%body.slot,grant=body.grant,"UDP permission changed");
+            json(StatusCode::OK, serde_json::json!({"port":port,"restartRequired":body.grant}))
+        }
+        Ok(Err(e)) => err(StatusCode::BAD_REQUEST, e),
+        Err(_) => err(StatusCode::SERVICE_UNAVAILABLE, "supervisor offline"),
+    }
 }
 
 // --- admin: isolation tiers (the host-kernel sandbox whitelist) --------
@@ -7117,6 +7156,7 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::put(route_api_service_account_avatar_put)
                 .delete(route_api_service_account_avatar_delete),
         )
+        .route("/api/admin/udp", post(route_admin_udp))
         .route("/api/admin/isolation", get(route_api_admin_isolation_get))
         .route("/api/admin/isolation/grant", post(route_api_admin_isolation_grant))
         .route("/api/admin/isolation/revoke", post(route_api_admin_isolation_revoke))
