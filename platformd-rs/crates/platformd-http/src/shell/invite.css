@@ -36,6 +36,7 @@ input, button, .action {
   font: inherit; font-weight: 600; margin-top: 10px;
 }
 input { font-weight: 400; font-size: 16px; margin-top: 6px; }
+input[readonly] { background: var(--bg); color: var(--muted); font-weight: 600; }
 a { display: block; text-align: center; text-decoration: none; color: var(--accent); margin-top: 16px; font-size: 14px; }
 button { background: #2758dc; border-color: transparent; color: white; cursor: pointer; }
 button:hover { background: #214cc3; }

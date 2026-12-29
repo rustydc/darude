@@ -7,6 +7,19 @@ via tagged template literals (no transpile). Everything here is embedded
 into the platformd binary with `include_str!` (see `http.rs`,
 `shell_asset`) and served as static assets under `/shell/`.
 
+## Inviting someone to Darude
+
+As an admin, open **Administration → Users → Invite user**. Enter the
+username, create the link and copy it before closing the dialog. Send it
+privately. Anyone with the complete link can claim that username once
+within seven days. To replace a lost link, revoke it under **Pending
+invitations** and create a new one.
+
+The recipient chooses a display name and password, then lands in their
+own Darude account. The link reserves the username and grants no admin
+rights or grains. Share a grain with the new account separately. Opening
+the link alone leaves the invitation pending.
+
 ## Sharing a grain
 
 Open **Share & access → Create link**. Links require an existing account
