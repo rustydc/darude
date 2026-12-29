@@ -181,8 +181,31 @@ aside header,dialog header{justify-content:space-between;font-size:17px;letter-s
 .empty{padding:32px 18px;text-align:center;color:var(--muted);text-wrap:balance}
 #popup,dialog{color:var(--text);background:var(--paper);border:1px solid var(--edge);border-radius:16px;box-shadow:var(--shadow);max-height:85dvh;overflow:auto}
 #popup{position:fixed;max-width:calc(100vw - 16px);z-index:9;padding:6px;min-width:190px;max-height:min(420px,72dvh)}
-.emojis{display:grid;grid-template-columns:repeat(6,37px);padding:4px}
-.emojis button{height:37px;font-size:21px}
+.custom-emoji{display:inline-block;vertical-align:-.28em;width:1.4em;height:1.4em;object-fit:contain}
+.jumbo .custom-emoji{width:42px;height:42px;vertical-align:middle;margin:3px 2px}
+.react .custom-emoji{width:19px;height:19px}
+.emoji-picker{width:min(260px,calc(100vw - 34px));padding:4px}
+.emoji-title{display:flex;align-items:center;justify-content:space-between;padding:0 5px;min-height:34px;font-size:13px}
+.emoji-title .link{padding:5px;gap:3px;font-weight:560}
+.emoji-picker input{padding:7px 10px;margin:4px 0}
+.emojis{display:grid;grid-template-columns:repeat(6,minmax(0,1fr))}
+.emojis button{height:40px;font-size:22px}
+.emojis button:hover,.emoji-suggest [aria-selected=true]{background:var(--tint)}
+.emojis img{width:27px;height:27px}
+.custom-grid{overflow:auto;max-height:120px;overscroll-behavior:contain;border-bottom:1px solid var(--edge);margin-bottom:4px}
+.emoji-suggest{width:min(286px,80vw)}
+.emoji-suggest .row{min-height:40px}
+.emoji-suggest img,.emoji-list img{width:26px;height:26px}
+.emoji-list .member-line{gap:13px;min-height:54px}
+.emoji-list .member-line>div{flex:1;overflow-wrap:anywhere}
+.emoji-list small,.emoji-upload small{display:block;margin-top:2px}
+.emoji-upload{display:flex;align-items:center;gap:14px;margin-bottom:20px;border:1px dashed var(--line);border-radius:13px;padding:14px}
+.emoji-upload .link{font-weight:620;min-height:30px}
+.emoji-sample{display:grid;place-items:center;width:64px;height:64px;flex:none;border-radius:14px;color:var(--accent);background:var(--tint)}
+.emoji-sample img{width:50px;height:50px;object-fit:contain}
+.shortcode{margin-top:7px;display:flex;align-items:center;border:1px solid var(--line);border-radius:9px;padding:0 13px;font-size:16px;color:var(--muted)}
+.shortcode:focus-within{outline:2px solid var(--accent)}
+.shortcode input,.shortcode input:focus{margin:0;border:none;padding:10px 6px;outline:none;color:var(--text)}
 dialog{padding:0;width:min(440px,94vw);--gutter:20px}
 dialog::backdrop{background:#18142655;backdrop-filter:blur(3px)}
 dialog header{min-height:62px;overflow-wrap:anywhere}

@@ -1,6 +1,7 @@
 mod alerts;
 mod api;
 mod calls;
+mod emoji;
 mod files;
 mod standalone;
 mod store;
@@ -192,7 +193,11 @@ impl App {
         if op != "join" && body["me"].as_i64() != Some(me) {
             return Err(Error(StatusCode::CONFLICT, "Your identity changed. Reload to continue."));
         }
-        let owner = user.local && me == 1;
+        let owner = if user.local {
+            me == 1
+        } else {
+            header(headers, "x-darude-permissions").split(',').any(|p| p.trim() == "owner")
+        };
         let sync_key = format!("{}-{me}", self.workspace);
         if body.get("syncKey").is_some_and(|key| key != &sync_key) {
             return Err(Error(
@@ -209,6 +214,20 @@ impl App {
             "agents" if user.local => standalone::manage(self, room, owner, &body)?,
             "call" => self.call(user, body)?,
             "alerts" => alerts::settings(self, me, room, &body)?,
+            "addEmoji" | "removeEmoji" => {
+                if !user.edit {
+                    return Err(denied());
+                }
+                let result = if op == "addEmoji" {
+                    emoji::add(self, me, &body).await?
+                } else {
+                    let id = body["id"].as_i64().ok_or_else(|| bad("Choose an emoji"))?;
+                    emoji::remove(&mut self.db.borrow_mut(), me, owner, id)?;
+                    json!({})
+                };
+                self.update();
+                result
+            }
             "state" => {
                 self.pulse(me, None);
                 let mut value = store::state(
@@ -232,6 +251,7 @@ impl App {
                     value["calls"] = self.calls.borrow().counts(&value["rooms"]);
                 }
                 value["owner"] = owner.into();
+                value["emoji"] = emoji::catalog(&self.db.borrow())?;
                 value["syncKey"] = sync_key.into();
                 value["version"] = json!(*self.changed.borrow());
                 value
@@ -340,6 +360,13 @@ impl App {
         }
         let path = req.uri().path();
         if req.method() == Method::GET {
+            if let Some(id) = path.strip_prefix("/emoji/") {
+                self.identify(req.headers(), None)?;
+                return emoji::image(
+                    &self.db.borrow(),
+                    id.parse().map_err(|_| bad("Invalid emoji"))?,
+                );
+            }
             if let Some(id) = path.strip_prefix("/files/") {
                 let (user, _) = self.identify(req.headers(), None)?;
                 return files::download(self.clone(), user.id, id.parse().map_err(|_| denied())?);
@@ -352,6 +379,7 @@ impl App {
                 "/worker.js" => ("text/javascript", include_bytes!("../assets/worker.js")),
                 "/device.js" => ("text/javascript", include_bytes!("../assets/device.js")),
                 "/relay.js" => ("text/javascript", include_bytes!("../assets/relay.js")),
+                "/emoji.js" => ("text/javascript", include_bytes!("../assets/emoji.js")),
                 "/calls.js" => ("text/javascript", include_bytes!("../assets/calls.js")),
                 "/art.js" => ("text/javascript", include_bytes!("../assets/art.js")),
                 "/welcome.svg" => ("image/svg+xml", include_bytes!("../assets/welcome.svg")),

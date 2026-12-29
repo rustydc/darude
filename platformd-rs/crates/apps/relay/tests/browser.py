@@ -171,6 +171,69 @@ def checks(browser, port):
     assert not errors, errors
     print("Browser checks passed")
 
+def custom_emoji(browser, port):
+    url = f"http://127.0.0.1:{port}/"
+    errors = []
+    desktop = browser.new_page(viewport={"width": 1150, "height": 780})
+    phone = browser.new_page(viewport={"width": 390, "height": 844}, has_touch=True, is_mobile=True)
+    for page in (desktop, phone):
+        page.on("pageerror", lambda error: errors.append(str(error)))
+        page.set_default_timeout(5000)
+        page.goto(url)
+        page.wait_for_selector("#composer textarea")
+    icon = Path(__file__).resolve().parents[1] / "assets" / "icon-192.png"
+    desktop.fill("#composer textarea", "Shipped! ")
+    desktop.click("#composer [data-act=emoji]")
+    desktop.click("[data-act=add-emoji]")
+    desktop.set_input_files("dialog input[type=file]", str(icon))
+    expect(desktop.locator("dialog [name=name]")).to_have_value("icon-192")
+    desktop.fill("dialog [name=name]", "big_win")
+    expect(desktop.locator(".emoji-sample img")).to_have_js_property("naturalWidth", 192)
+    snapshot(desktop, "emoji-upload")
+    desktop.click("dialog .primary")
+    expect(desktop.locator("#composer textarea")).to_have_value("Shipped! :big_win: ")
+    desktop.click("#composer .send")
+    item = phone.locator("#feed article").last
+    expect(item.locator("img.custom-emoji")).to_have_js_property("naturalWidth", 128)
+    item.tap()
+    item.locator(".actions [data-act=react-menu]").tap()
+    snapshot(phone, "emoji-picker")
+    phone.locator(".custom-grid button").first.tap()
+    expect(desktop.locator(".react img.custom-emoji")).to_have_attribute("alt", ":big_win:")
+    item.tap()
+    item.locator(".actions [data-act=thread]").tap()
+    phone.fill("#reply textarea", "Yes :big")
+    phone.locator(".emoji-suggest button").tap()
+    expect(phone.locator("#reply textarea")).to_have_value("Yes :big_win: ")
+    phone.click("#reply .send")
+    expect(phone.locator("#detail article")).to_have_count(2)
+    expect(phone.locator("#detail article").last.locator(".body img.custom-emoji")).to_be_visible()
+    desktop.fill("#composer textarea", "Another :win")
+    desktop.press("#composer textarea", "Tab")
+    expect(desktop.locator("#composer textarea")).to_have_value("Another :big_win: ")
+    send(desktop, ":big_win: `:big_win:` https://example.org/:big_win: :unknown:")
+    last = desktop.locator("#feed article").last
+    expect(last.locator(".body img.custom-emoji")).to_have_count(1)
+    expect(last.locator("code")).to_have_text(":big_win:")
+    expect(last.locator("a")).to_have_attribute("href", "https://example.org/:big_win:")
+    expect(last.locator(".body")).to_contain_text(":unknown:")
+    desktop.click("#composer [data-act=emoji]")
+    desktop.click(".custom-grid button")
+    desktop.click("#composer .send")
+    expect(desktop.locator("#feed .jumbo img")).to_have_css("width", "42px")
+    desktop.click("#composer [data-act=emoji]")
+    desktop.click("[data-act=manage-emoji]")
+    desktop.click("[data-act=remove-emoji]")
+    desktop.click("dialog .primary")
+    expect(item.locator(".body")).to_contain_text(":big_win:")
+    expect(phone.locator("#detail img.custom-emoji")).to_have_count(0)
+    expect(desktop.locator(".react")).to_have_count(0)
+    assert not errors, errors
+    desktop.close()
+    phone.close()
+    print("Desktop and mobile custom emoji passed")
+
+
 def grain_avatars(browser, port):
     # Simulate Darude's state fields and its same-origin avatar endpoint.
     peer = Client(port, "Peer")
@@ -236,4 +299,6 @@ if __name__=="__main__":
         browser=p.chromium.launch(executable_path=os.environ.get("CHROMIUM","/usr/bin/chromium"),args=["--no-sandbox"])
         checks(browser,port)
         grain_avatars(browser,port)
+        with tempfile.TemporaryDirectory() as tmp, serve(tmp, False) as fresh:
+            custom_emoji(browser, fresh)
         browser.close()

@@ -88,10 +88,12 @@ def check(request, launched):
     revoke(view)
 
     edit = grant("edit")
+    icon = Path(__file__).resolve().parents[1] / "assets" / "icon-192.png"
+    emoji = relay("addEmoji", name="roger", data=base64.b64encode(icon.read_bytes()).decode())
     for _ in range(2):
-        call("post", roomId=room, text="Got it", nonce="reply", parentId=first)
+        call("post", roomId=room, text="Got it :roger:", nonce="reply", parentId=first)
     thread = relay("state", room=room, parent=first)["thread"]
-    assert len(thread) == 2 and thread[-1]["author"] == tars["id"] and thread[-1]["body"] == "Got it"
+    assert len(thread) == 2 and thread[-1]["author"] == tars["id"] and thread[-1]["body"] == "Got it :roger:"
 
     # Exercise the callback crossing through the model, with real revocation.
     conversation = f"/app/{chat}/api/conversations/c1"
@@ -132,6 +134,8 @@ def check(request, launched):
     for grain in (source, chat):
         request(f"/api/instances/{grain}/wake", {})
         wait_for_status(grain, "ready")
+    assert relay("state")["emoji"] == [emoji]
+    assert request(f"/app/{source}/emoji/{emoji['id']}", raw=True).startswith(b"\x89PNG")
     assert "internal plans" in call("history", roomId=private)
     assert "edit" in call("post", roomId=private, text="still blocked").lower()
     assert len(relay("state")["people"]) == 2

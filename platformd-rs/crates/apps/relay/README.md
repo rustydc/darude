@@ -65,6 +65,25 @@ and files. Other members with edit access can leave. Workspace rights
 still apply, so a viewer invited to the channel remains a viewer.
 Existing public channels stay public.
 
+### Custom emoji
+
+Open **Emoji → Add emoji** in a message or reaction picker. Choose a PNG,
+JPEG, WebP or animated GIF and give it a name like `big_win`. Type
+`:big` in a draft or reply to find it. Use the arrow keys and Tab or
+Enter to complete `:big_win:`, or tap a suggestion. Shortcodes are
+searchable and stay readable offline and through the API.
+
+Editors can add emoji. Everyone in the workspace can see them, including
+emoji uploaded from a private channel or DM. The uploader or workspace
+owner can remove an emoji under **Emoji → Manage**. Removing it clears
+its reactions and leaves the shortcodes in messages.
+
+Each workspace holds up to 256 emoji. Uploads can be up to 2 MB and
+2048 × 2048 pixels. GIFs can have up to 100 frames at 256 × 256 pixels
+and must fit in 512 KiB after encoding. Relay re-encodes images at up to
+128 × 128 pixels and stores them in the workspace. No external host is
+contacted.
+
 ## Offline access
 
 Open Relay on its own HTTPS origin (localhost works for development) and

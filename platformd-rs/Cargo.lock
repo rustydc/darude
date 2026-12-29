@@ -1781,7 +1781,7 @@ dependencies = [
 
 [[package]]
 name = "darude-relay"
-version = "0.5.1"
+version = "0.6.0"
 dependencies = [
  "anyhow",
  "base64",
@@ -1797,6 +1797,7 @@ dependencies = [
  "http-body-util",
  "hyper",
  "hyper-util",
+ "image",
  "reqwest",
  "rusqlite",
  "serde",

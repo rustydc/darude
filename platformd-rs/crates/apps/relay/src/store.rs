@@ -502,6 +502,7 @@ pub fn change(db: &mut Connection, user: User, action: Action) -> Result<Value> 
                     if emoji.is_empty()
                         || emoji.len() > 32
                         || emoji.chars().any(char::is_whitespace)
+                        || (emoji.starts_with(':') && !crate::emoji::exists(&tx, &emoji)?)
                     {
                         return Err(bad("Invalid reaction"));
                     }
