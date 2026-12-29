@@ -42,12 +42,7 @@ scrypt = { version = "0.11", default-features = false, features = ["std"] }
 hmac = "0.12"
 base64 = "0.22"
 
-# Web Push (push.rs): RFC 8291 payload encryption + RFC 8292 VAPID.
-# RustCrypto rather than ring so the RFC test vectors run verbatim —
-# ring can't import a fixed ECDH private key, RustCrypto can.
-p256 = { version = "0.14", features = ["ecdh", "ecdsa", "getrandom"] }
-hkdf = "0.12"
-aes-gcm = "0.10"
+darude-web-push = { path = "../web-push" }
 # Delivery to the browser's push service (an outbound HTTPS POST).
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 url = "2"

@@ -705,6 +705,7 @@ fn maybe_seed_defaults(
         "platformd-rs/crates/apps/llm-fake",
         "platformd-rs/crates/apps/basic-chat",
         "platformd-rs/crates/apps/whiteboard",
+        "platformd-rs/crates/apps/relay",
         // cap-echo — hidden test grain exercising the console's
         // cap-param delegation (echo(llm, prompt) calls chat()
         // through the passed cap).

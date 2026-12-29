@@ -1,0 +1,241 @@
+//! Relay computes the audience from a committed message and personal settings.
+//! In grain mode Darude applies its independent subscription and access checks.
+//! Standalone servers hold browser endpoints and send encrypted Web Push directly.
+use crate::{bad, store, App, Mode, Result};
+use futures::{stream, StreamExt};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde_json::{json, Value};
+use std::{rc::Rc, time::Duration};
+
+pub fn settings(app: &App, me: i64, room: i64, body: &Value) -> Result<Value> {
+    let db = app.db.borrow();
+    store::room_access(&db, me, room)?;
+    if let Some(level) = body["level"].as_str() {
+        if !matches!(level, "all" | "off" | "mentions") {
+            return Err(bad("Choose an alert level"));
+        }
+        db.execute(
+            "INSERT INTO alerts(person,room,level) VALUES(?,?,?)
+            ON CONFLICT(person,room) DO UPDATE SET level=excluded.level",
+            params![me, room, level],
+        )?;
+        app.update();
+    }
+    let Some(vapid) = &app.vapid else { return Ok(json!({})) };
+    let sub = &body["subscription"];
+    let endpoint = sub["endpoint"].as_str().unwrap_or_default();
+    if body["enable"] == true {
+        let p256dh = sub["keys"]["p256dh"].as_str().unwrap_or_default();
+        let auth = sub["keys"]["auth"].as_str().unwrap_or_default();
+        if !provider(endpoint)
+            || p256dh.len() > 100
+            || auth.len() > 32
+            || darude_web_push::validate_keys(p256dh, auth).is_err()
+        {
+            return Err(bad("Unsupported Web Push subscription"));
+        }
+        // Refresh the same browser subscription if its keys rotate.
+        db.execute("INSERT INTO devices(endpoint,person,p256dh,auth) VALUES(?,?,?,?)
+          ON CONFLICT(endpoint) DO UPDATE SET person=excluded.person,p256dh=excluded.p256dh,auth=excluded.auth",
+          params![endpoint,me,p256dh,auth])?;
+    } else if body["enable"] == false {
+        db.execute("DELETE FROM devices WHERE endpoint=? AND person=?", params![endpoint, me])?;
+    }
+    let enabled = db.query_row(
+        "SELECT EXISTS(SELECT 1 FROM devices WHERE endpoint=? AND person=?)",
+        params![endpoint, me],
+        |r| r.get::<_, bool>(0),
+    )?;
+    Ok(json!({"key":vapid.public_key_b64(),"enabled":enabled}))
+}
+
+// Browser endpoints are user input. Only connect to actual push services,
+// over standard HTTPS, without following redirects.
+fn provider(endpoint: &str) -> bool {
+    if endpoint.len() > 4096 {
+        return false;
+    }
+    let Ok(url) = url::Url::parse(endpoint) else { return false };
+    if url.scheme() != "https"
+        || url.port().is_some()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || url.fragment().is_some()
+        || url.path().len() <= 1
+    {
+        return false;
+    }
+    let host = url.host_str().unwrap_or("");
+    matches!(
+        host,
+        "fcm.googleapis.com" | "updates.push.services.mozilla.com" | "web.push.apple.com"
+    ) || host.ends_with(".push.apple.com")
+        || host.ends_with(".notify.windows.com")
+}
+
+struct Notice {
+    room: i64,
+    parent: Option<i64>,
+    title: String,
+    body: String,
+    users: Vec<(i64, String)>,
+}
+
+fn audience(db: &Connection, id: i64) -> Result<Option<Notice>> {
+    let Some((room,parent,text,name))=db.query_row(
+        "SELECT m.room,m.parent,m.body,r.name FROM messages m JOIN rooms r ON m.room=r.id WHERE m.id=? AND NOT m.deleted",
+        [id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?))).optional()? else{return Ok(None)};
+    let mut stmt = db.prepare(
+        "SELECT p.id,p.identity,p.name,coalesce(a.level,'mentions'),
+        EXISTS(SELECT 1 FROM messages prev WHERE (prev.id=m.parent OR prev.parent=m.parent)
+                    AND prev.author=p.id AND NOT prev.deleted AND prev.id<m.id) AS participant
+        FROM messages m JOIN rooms r ON m.room=r.id JOIN people p
+        LEFT JOIN alerts a ON a.person=p.id AND a.room=m.room
+        LEFT JOIN cursors c ON c.person=p.id AND c.room=m.room
+        WHERE m.id=? AND p.id!=m.author AND (r.a IS NULL OR r.a=p.id OR r.b=p.id)
+        AND p.identity NOT LIKE 'bot:%' AND coalesce(c.through,0)<m.id",
+    )?;
+    let mut rows = stmt.query([id])?;
+    let mut users = vec![];
+    let mentions: Vec<_> = text
+        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '@' | '_' | '-'))
+        .filter_map(|s| s.strip_prefix('@'))
+        .map(str::to_lowercase)
+        .collect();
+    while let Some(r) = rows.next()? {
+        let mode: String = r.get(3)?;
+        let handle =
+            r.get::<_, String>(2)?.split_whitespace().collect::<Vec<_>>().join("_").to_lowercase();
+        if mode != "off"
+            && (mode == "all"
+                || name.is_none()
+                || r.get::<_, bool>(4)?
+                || mentions.contains(&handle))
+        {
+            users.push((r.get(0)?, r.get(1)?));
+        }
+    }
+    let title =
+        name.map(|s| format!("Relay · #{s}")).unwrap_or_else(|| "Relay · Direct message".into());
+    let body =
+        if parent.is_some() { "New reply in a thread" } else { "You have a new message" }.into();
+    Ok(Some(Notice { room, parent, title, body, users }))
+}
+
+pub fn dispatch(app: &Rc<App>, id: i64) {
+    let app = app.clone();
+    tokio::task::spawn_local(async move {
+        // Acknowledge messages already seen in an active tab before buzzing a phone.
+        tokio::time::sleep(Duration::from_millis(1200)).await;
+        let Ok(Some(n)) = audience(&app.db.borrow(), id) else { return };
+        if n.users.is_empty() {
+            return;
+        }
+        let tag = format!("relay-{}", n.room);
+        if matches!(app.mode, Mode::Grain) {
+            let Some(cap) = app.wiring.notify.borrow().clone() else { return };
+            let ids: Vec<_> = n
+                .users
+                .iter()
+                .filter_map(|(_, identity)| identity.strip_prefix("darude:"))
+                .collect();
+            // The dedicated method is unavailable on owner-only hosts. Never
+            // fall back to notify(), which would ignore recipient fields there.
+            for group in ids.chunks(1024) {
+                let mut req = cap.notify_users_request();
+                let mut p = req.get();
+                p.set_title(&n.title);
+                p.set_body(&n.body);
+                p.set_tag(&tag);
+                let mut users = p.init_recipients(group.len() as u32);
+                for (i, user) in group.iter().enumerate() {
+                    users.set(i as u32, *user);
+                }
+                if req.send().promise.await.is_err() {
+                    eprintln!("Relay notification declined or unavailable");
+                }
+            }
+            return;
+        }
+        let Some(vapid) = &app.vapid else { return };
+        let payload =
+            json!({"title":n.title,"body":n.body,"tag":tag,"room":n.room,"parent":n.parent})
+                .to_string();
+        let Ok(devices) =
+            store::list(&app.db.borrow(), "SELECT endpoint,person,p256dh,auth FROM devices", [])
+        else {
+            return;
+        };
+        let deliveries =
+            devices.iter().filter(|d| n.users.iter().any(|(uid, _)| d["person"] == *uid));
+        let contact =
+            std::env::var("RELAY_PUSH_CONTACT").unwrap_or_else(|_| "https://localhost".into());
+        stream::iter(deliveries)
+            .for_each_concurrent(8, |d| async {
+                let endpoint = d["endpoint"].as_str().unwrap_or_default();
+                if !provider(endpoint) {
+                    return;
+                }
+                match vapid
+                    .deliver(
+                        &app.client,
+                        &contact,
+                        endpoint,
+                        d["p256dh"].as_str().unwrap_or_default(),
+                        d["auth"].as_str().unwrap_or_default(),
+                        payload.as_bytes(),
+                    )
+                    .await
+                {
+                    Ok(false) => {
+                        let _ = app.db.borrow().execute(
+                            "DELETE FROM devices WHERE endpoint=? AND auth=?",
+                            params![endpoint, d["auth"].as_str()],
+                        );
+                    }
+                    Err(_) => eprintln!("Relay Web Push delivery failed"),
+                    _ => {}
+                }
+            })
+            .await;
+    });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn push_hosts_are_restricted() {
+        assert!(provider("https://fcm.googleapis.com/fcm/send/example"));
+        assert!(provider("https://web.push.apple.com/example"));
+        for url in [
+            "http://fcm.googleapis.com/x",
+            "https://127.0.0.1/x",
+            "https://web.push.apple.com.example/x",
+            "https://user@web.push.apple.com/x",
+            "https://web.push.apple.com:444/x",
+        ] {
+            assert!(!provider(url));
+        }
+    }
+    #[test]
+    fn private_alerts_and_mutes() -> Result<()> {
+        let db = store::open(std::path::Path::new(":memory:"))?;
+        db.execute_batch("INSERT INTO people VALUES(1,'darude:a','Alice',0),(2,'darude:b','Bob',1),(3,'darude:c','Cathy',2);
+            INSERT INTO rooms(id,a,b) VALUES(4,1,2);
+            INSERT INTO messages(id,author,room,body,created,nonce) VALUES
+            (1,1,4,'Secret @Cathy',1,'a'),(2,1,1,'Hello @Bob',2,'b');
+            INSERT INTO messages(id,author,room,body,created,nonce,parent) VALUES(3,2,1,'Reply',3,'c',2);
+            INSERT INTO alerts VALUES(3,4,'all');")?;
+        assert_eq!(audience(&db, 1)?.unwrap().users, vec![(2, "darude:b".into())]);
+        assert!(!audience(&db, 1)?.unwrap().body.contains("Secret"));
+        assert_eq!(audience(&db, 2)?.unwrap().users, vec![(2, "darude:b".into())]);
+        assert_eq!(audience(&db, 3)?.unwrap().users, vec![(1, "darude:a".into())]);
+        db.execute_batch(
+            "INSERT INTO alerts VALUES(2,4,'off');INSERT INTO cursors VALUES(2,1,2);",
+        )?;
+        assert!(audience(&db, 1)?.unwrap().users.is_empty());
+        assert!(audience(&db, 2)?.unwrap().users.is_empty());
+        Ok(())
+    }
+}
