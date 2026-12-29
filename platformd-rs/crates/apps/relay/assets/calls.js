@@ -2,7 +2,8 @@
 // One short-lived call per tab. Keep both direct and forwarded media
 // outside the chat renderer and offline outbox.
 const calls = (() => {
-  const stage = $('#call')
+  const stage=$('#call'), dock=$('#call-dock'), back=$('[data-act=room]',dock)
+  back.insertAdjacentHTML('beforeend',icon('right',16))
   // Wire order shared with calls/media.rs. Display tracks stay idle
   // until the browser grants consent and Relay confirms there are viewers.
   const slots=['audio','video','screen','screenAudio']
@@ -46,30 +47,71 @@ const calls = (() => {
     tile.el.classList.toggle('show-video',camera)
   }
 
+  // Move only the controls. The media elements and peer connections stay
+  // mounted in the original call even when browsing another conversation.
+  function layout() {
+    const c=active
+    if (!c) return
+    if (!c.session && room!==c.room) return leave()
+    const compact=!!c.session && (room!==c.room || (mobile.matches && !panel.hidden))
+    if (compact) {
+      const anchor=mobile.matches?(panel.hidden?$('#bar'):$('header',panel)):$('.settings-link')
+      if (anchor.nextElementSibling!==dock) anchor.after(dock)
+    }
+    if (compact===stage.hidden) return
+    stage.hidden=compact
+    dock.hidden=!compact
+    if (compact) {
+      back.dataset.id=c.room
+      $('.dock-head',dock).append(c.sound)
+      dock.append(c.buttons)
+    } else {
+      $('[data-call=size]',stage).before(c.sound)
+      stage.append(c.buttons)
+    }
+    controls(c)
+  }
+  mobile.addEventListener('change',layout)
+
   function controls(c) {
     if (active!==c) return
+    if (!state.edit || !channel(c.room)) return leave()
     for (const [kind,name,svg] of [['audio','microphone','mic'],['video','camera','camera']]) {
       const on=!!c[kind]
       const title=`Turn ${on?'off':'on'} ${name}`
-      const button=$(`[data-call=${kind}]`,stage)
+      const button=$(`[data-call=${kind}]`,c.buttons)
       button.title=title
       button.setAttribute('aria-label',title)
       button.setAttribute('aria-pressed',String(on))
       button.innerHTML=icon(svg+(on?'':'Off'),20)
       button.disabled=c.pending.has(kind)
     }
-    $('[data-call=join]',stage).disabled=c.pending.size>0 || c.joining
+    $('[data-call=join]',c.buttons).disabled=c.pending.size>0 || c.joining
     presentation(c)
     show(c.local, !!c.audio, !!c.video)
     const count=c.peers.size+1
     $('.call-grid',stage).dataset.count=count
-    $('.call-status',stage).textContent=!c.session?'Preview':count===1?'Waiting for others':
-      count+' in call'+(c.sfu?' · via Relay':'')
+    const status=count===1?'Waiting for others':count+' in call'
+    $('.call-status',stage).textContent=!c.session?'Preview':status+(c.sfu?' · via Relay':'')
+    if (!dock.hidden) {
+      const name=label(channel(c.room))
+      back.title='Return to call in '+name
+      back.setAttribute('aria-label',back.title)
+      if ($('b',back).textContent!==name) $('b',back).textContent=name
+      const info=c.screen?'Sharing screen':status
+      if ($('small',back).textContent!==info) $('small',back).textContent=info
+      dock.classList.toggle('sharing',!!c.screen)
+    }
   }
 
   function open() {
-    if (active) return resize()
     if (!connected || !state.edit) return
+    if (active) {
+      if (active.room===room) return resize()
+      return form('Switch calls?', 'switch-call',
+        `<p>Leave the call in ${esc(label(channel(active.room)))} to preview a call in ${esc(label(current()))}? Your mic, camera and screen sharing will stop.</p>`,
+        'Leave and preview')
+    }
     if (!window.isSecureContext || !window.RTCPeerConnection) {
       return toast('Video calls require HTTPS or localhost and a browser with WebRTC.')
     }
@@ -96,7 +138,9 @@ const calls = (() => {
       <div class="call-controls"><button data-call="audio"></button><button data-call="video"></button>
       <div class="share-controls" hidden><button data-call="screen"></button><button data-call="screenAudio"></button></div>
       <button data-call="join">${state.calls?.[room]?'Join call':'Start call'}</button>
-      <button data-call="leave" title="Leave call" aria-label="Leave call" hidden>${icon('hangup',21)} Leave</button></div>`
+      <button data-call="leave" title="Leave call" aria-label="Leave call" hidden>${icon('hangup',21)}<span>Leave</span></button></div>`
+    c.buttons=$('.call-controls',stage)
+    c.sound=$('[data-call=sound]',stage)
     c.local=tile(me,true)
     c.local.video.srcObject=c.localStream
     controls(c)
@@ -151,15 +195,15 @@ const calls = (() => {
   }
 
   function presentation(c) {
-    const share=$('[data-call=screen]',stage)
-    $('.share-controls',stage).hidden=!c.session || !navigator.mediaDevices?.getDisplayMedia
+    const share=$('[data-call=screen]',c.buttons)
+    $('.share-controls',c.buttons).hidden=!c.session || !navigator.mediaDevices?.getDisplayMedia || (stage.hidden && !c.screen)
     share.disabled=c.pending.has('screen') || (!c.screen && !c.peers.size)
     const title=c.screen?'Stop sharing':'Share screen'
     share.title=!c.screen && !c.peers.size?'Waiting for others':title
     share.setAttribute('aria-label',title)
     share.setAttribute('aria-pressed',String(!!c.screen))
     paint(share,icon(c.screen?'stopScreen':'screen',20)+'<span>'+title+'</span>')
-    const toggleAudio=$('[data-call=screenAudio]',stage)
+    const toggleAudio=$('[data-call=screenAudio]',c.buttons)
     const on=c.screen?!!c.screenAudio?.enabled:c.includeAudio
     toggleAudio.hidden=!!c.screen && !c.screenAudio
     toggleAudio.disabled=share.disabled
@@ -216,7 +260,7 @@ const calls = (() => {
     }
     const heading=$('.call-head strong',stage)
     const text=c.screen?(c.sharing?'You’re sharing':'Starting screen share…'):
-      count>1?count+' shared screens':count?screens.values().next().value.name:label(current())
+      count>1?count+' shared screens':count?screens.values().next().value.name:label(channel(c.room))
     if (heading.textContent!==text) heading.textContent=text
   }
 
@@ -238,6 +282,9 @@ const calls = (() => {
     for (const view of c.views.values()) view.audio.srcObject=null
     for (const track of c.localStream.getTracks()) track.stop()
     resetMedia(c)
+    dock.hidden=true
+    c.buttons.remove()
+    c.sound.remove()
     stage.hidden=true
     stage.className=''
     stage.replaceChildren()
@@ -310,7 +357,7 @@ const calls = (() => {
         systemAudio:c.includeAudio?'include':'exclude',windowAudio:c.includeAudio?'window':'exclude'
       })
       const [track]=stream.getVideoTracks()
-      if (active!==c || !c.peers.size || !track || track.readyState==='ended') {
+      if (active!==c || stage.hidden || !c.peers.size || !track || track.readyState==='ended') {
         for (const t of stream.getTracks()) t.stop()
         return
       }
@@ -375,7 +422,7 @@ const calls = (() => {
 
   function play(element) {
     element.play().catch(e=>{
-      if (e.name==='NotAllowedError' && element.isConnected) $('[data-call=sound]',stage).hidden=false
+      if (e.name==='NotAllowedError' && element.isConnected && active) active.sound.hidden=false
     })
   }
 
@@ -622,7 +669,7 @@ const calls = (() => {
     }
   }
 
-  stage.addEventListener('click',e=>{
+  function click(e) {
     const c=active, {call:action,session}=e.target.closest('[data-call]')?.dataset || {}
     if (!c || !action) return
     if (action==='leave'||action==='cancel') leave()
@@ -644,19 +691,21 @@ const calls = (() => {
     if (action==='audio'||action==='video') toggle(c,action)
     if (action==='join') join(c)
     if (action==='sound') {
-      $('[data-call=sound]',stage).hidden=true
+      c.sound.hidden=true
       for (const p of c.peers.values()) play(p.video)
       for (const {audio} of c.views.values()) if (audio.srcObject) play(audio)
     }
-  })
+  }
+  stage.addEventListener('click',click)
+  dock.addEventListener('click',click)
   window.addEventListener('pagehide',leave)
   window.addEventListener('offline',leave)
   function onKey(e) {
-    if (!active || modal.open || e.key!=='Escape') return false
+    if (!active || stage.hidden || modal.open || e.key!=='Escape') return false
     if (stage.classList.contains('expanded')) resize()
     else if (!active.session) leave()
     else return false
     return true
   }
-  return {button,open,leave,onKey}
+  return {button,open,leave,layout,onKey}
 })()

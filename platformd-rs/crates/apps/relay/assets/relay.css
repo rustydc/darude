@@ -326,6 +326,34 @@ main:has(#call:not([hidden])) .welcome{padding-block:12px}
 #call .share-controls button{color:white;white-space:nowrap}
 #call .share-controls button[aria-pressed=true]{color:#113b30;background:#93ebc7}
 #call .share-controls button[aria-pressed=true]:hover{background:#b3f6dc}
+/* The compact call stays separate from the conversation being read. */
+#call-dock{flex:none;color:white;background:#1b1928;--soft:#ffffff18;border-radius:14px;
+  margin:0 -3px 10px;padding:7px 9px 10px;box-shadow:inset 0 0 0 1px #ffffff14}
+.dock-head,.dock-head [data-act=room]{display:flex;align-items:center;min-width:0}
+.dock-head [data-act=room]{flex:1;padding:3px 5px;text-align:left;gap:6px;color:#eeeafa}
+.dock-head span{min-width:0;flex:1}
+.dock-head b,.dock-head small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.dock-head b{font-size:14px}
+.dock-head small,.dock-head svg{color:#93ebc7}
+.dock-head small:before{content:'';display:inline-block;width:7px;height:7px;border-radius:50%;background:currentColor;margin-right:6px}
+#call-dock.sharing small{color:#ffcf91;font-weight:600}
+#call-dock .call-controls{margin-top:6px;gap:5px}
+#call-dock .call-controls button{padding:0;min-width:35px;height:35px;flex:1}
+#call-dock .call-controls span{display:none}
+#call-dock .share-controls{flex:2}
+#call-dock .share-controls button[aria-pressed=true]{color:#113b30;background:#93ebc7}
+#call-dock [data-call=leave]:hover{background:#bb2c39}
+#call-dock [data-call=sound]{font-size:11px;max-width:64px}
+@media(max-width:740px){
+  #call-dock{display:flex;align-items:center;gap:6px;flex-wrap:wrap;margin:0;border-radius:0;
+    padding:5px 10px;box-shadow:none}
+  .dock-head{flex:1;min-width:95px}
+  .dock-head [data-act=room]{padding:1px 0}
+  .dock-head svg{margin-right:4px}
+  #call-dock .call-controls{margin:0 0 0 auto;gap:4px}
+  #call-dock .call-controls button{min-width:clamp(35px,10vw,42px);height:clamp(35px,10vw,42px)}
+  #call-dock [data-call=sound]:not([hidden]){min-width:51px}
+}
 .audio-hint{color:#adf0d7}
 .call-screens{display:grid;flex:1;min-width:0;min-height:0;gap:7px;grid-auto-rows:minmax(0,1fr);
   grid-template-columns:repeat(2,minmax(0,1fr))}

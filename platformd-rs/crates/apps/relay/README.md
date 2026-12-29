@@ -107,7 +107,16 @@ Open a channel or a DM with another person and choose the video camera in
 the header. Preview yourself, choose your mic and camera, then select
 **Start call** or **Join call**. Both devices start off. You can join just
 to listen. Expand the grid or keep the conversation visible underneath.
-Leaving, switching rooms or closing the page ends your participation.
+Browse other channels, DMs and threads while the call continues in its
+original conversation. Messages go to the conversation you are reading.
+Use the sidebar controls (below the header on phones) to mute, toggle
+your camera, stop sharing or leave. Select the call's name to return.
+If you are sharing your entire display, viewers can see what you open.
+
+Starting another call in this tab prompts you to leave the current call
+first. The new call opens in preview with your mic and camera off.
+Changing conversations during a preview cancels it. Leaving a call or
+closing the page ends your participation.
 
 Channels support up to six people per call. DMs are limited to the pair.
 Participants need edit access. One tab or device can represent a member in
