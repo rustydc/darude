@@ -5,7 +5,7 @@ using Blob = import "/blob.capnp".Blob;
 interface RelayV1 {
   # List visible conversations. A nonzero peerId means a one-to-one DM.
   # Group DMs and private channels list memberIds. A nonzero
-  # privateChannelCreatorId identifies a private channel.
+  # privateChannelCreatorId identifies a private channel. Archived channels are read-only.
   conversations @0 () -> (me :Int64, rooms :List(Room));
 
   # Find a teammate's memberId. An account has the same inbox on the web
@@ -62,6 +62,7 @@ interface RelayV1 {
     groupDm @5 :Bool;
     privateChannelCreatorId @6 :Int64;
     memberIds @7 :List(Int64);
+    archived @8 :Bool;
   }
 
   struct Member {

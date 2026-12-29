@@ -264,7 +264,7 @@ pub async fn manage(
     }
     let body: String = {
         let db = app.db.borrow();
-        store::message_room(&db, user.id, id)?;
+        crate::channels::active(&db, store::message_room(&db, user.id, id)?)?;
         db.query_row(
             "SELECT body FROM messages WHERE id=? AND author=? AND NOT deleted",
             [id, user.id],

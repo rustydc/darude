@@ -117,6 +117,7 @@ impl relay::Server for Api {
             room.set_topic(r["topic"].as_str().unwrap_or_default());
             room.set_peer_id(r["peer"].as_i64().unwrap_or_default());
             room.set_last_message_id(r["last"].as_i64().unwrap());
+            room.set_archived(r["archived"] == 1);
             room.set_group_dm(r["groupDM"] == 1);
             room.set_private_channel_creator_id(r["creator"].as_i64().unwrap_or_default());
             if let Some(ids) = r["members"].as_array() {

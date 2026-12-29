@@ -46,6 +46,17 @@ CREATE VIEW IF NOT EXISTS conversations AS
     SELECT r.id,CASE WHEN x.group_key IS NULL THEN r.name END AS name,r.topic,r.a,r.b,
            r.a IS NULL AND x.room IS NULL AS public,x.creator,x.group_key IS NOT NULL AS groupDM
     FROM rooms r LEFT JOIN restricted_rooms x ON x.room=r.id;
+-- Existing public channels without a known creator are owner-managed.
+CREATE TABLE IF NOT EXISTS channel_info(
+    room INTEGER PRIMARY KEY REFERENCES rooms,
+    created_by INTEGER REFERENCES people,
+    archived INTEGER NOT NULL DEFAULT 0
+);
+CREATE TABLE IF NOT EXISTS sidebars(
+    person INTEGER PRIMARY KEY REFERENCES people,
+    revision INTEGER NOT NULL,
+    sections TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS messages(
     id INTEGER PRIMARY KEY,
     room INTEGER NOT NULL REFERENCES rooms,

@@ -24,6 +24,7 @@ pub fn manage(app: &App, room: i64, owner: bool, body: &Value) -> Result<Value> 
     )? {
         return Err(denied());
     }
+    crate::channels::active(&app.db.borrow(), room)?;
     if let Some(bot) = body["remove"].as_i64() {
         let db = app.db.borrow();
         db.execute("DELETE FROM channel_agents WHERE room=? AND bot=?", [room, bot])?;

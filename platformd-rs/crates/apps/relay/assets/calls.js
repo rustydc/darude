@@ -23,7 +23,7 @@ const calls = (() => {
   for (const key of ['mic','camera']) strokes[key+'Off']=strokes[key]+' M3 3l18 18'
 
   function button(r) {
-    if (!state.edit || !connected || (r.peer && person(r.peer).apiHandle)) return ''
+    if (!state.edit || r.archived || !connected || (r.peer && person(r.peer).apiHandle)) return ''
     const count=state.calls?.[room]
     const title=count?`Join call · ${count} in call`:'Start video call'
     return `<button data-act="call" title="${title}" aria-label="${title}" class="call-launch ${count?'live':''}">
@@ -52,6 +52,7 @@ const calls = (() => {
   function layout() {
     const c=active
     if (!c) return
+    if (state && (!channel(c.room) || channel(c.room).archived)) return leave()
     if (!c.session && room!==c.room) return leave()
     const compact=!!c.session && (room!==c.room || (mobile.matches && !panel.hidden))
     if (compact) {

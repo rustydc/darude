@@ -203,6 +203,20 @@ async fn delegated_access() {
             assert!(row.get_group_dm());
             assert_eq!(row.get_member_ids().unwrap().len(), 3);
             assert!(view.group_request().send().promise.await.is_err());
+            let owner = User { id: human, edit: true, local: false };
+            let first = post(&edit, 2, 0, "before archive").await.unwrap();
+            crate::channels::archive(&mut app.db.borrow_mut(), owner, true, 2, true).unwrap();
+            let response = edit.conversations_request().send().promise.await.unwrap();
+            let rooms = response.get().unwrap().get_rooms().unwrap();
+            assert!(rooms.iter().any(|r| r.get_room_id() == 2 && r.get_archived()));
+            assert!(post(&edit, 2, first, "after archive").await.is_err());
+            let mut history = edit.history_request();
+            history.get().set_room_id(2);
+            let response = history.send().promise.await.unwrap();
+            assert_eq!(
+                response.get().unwrap().get_messages().unwrap().get(0).get_message_id(),
+                first
+            );
             let mut range = view.attachment_request();
             range.get().set_message_id(message);
             range.get().set_offset(1);

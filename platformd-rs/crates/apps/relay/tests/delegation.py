@@ -88,6 +88,11 @@ def check(request, launched):
     revoke(view)
 
     edit = grant("edit")
+    relay("sidebar", layout=dict(revision=0, sections=[
+        dict(name="Favorites", rooms=[private, 2]), dict(name="", rooms=[3, 1])]))
+    relay("archive", room=2, archived=True)
+    assert "archived" in call("post", roomId=2, text="blocked", nonce="archived-test").lower()
+    assert not relay("state", room=2)["feed"]
     icon = Path(__file__).resolve().parents[1] / "assets" / "icon-192.png"
     emoji = relay("addEmoji", name="roger", data=base64.b64encode(icon.read_bytes()).decode())
     for _ in range(2):
@@ -144,7 +149,14 @@ def check(request, launched):
     def direct(method, **args):
         return request(invoke, dict(interface="relay.v1", method=method, params=args))["result"]
 
-    assert int(direct("conversations")["me"]) == me
+    listing = direct("conversations")
+    assert int(listing["me"]) == me
+    assert next(r for r in listing["rooms"] if int(r["roomId"]) == 2)["archived"]
+    assert relay("state")["sidebar"]["sections"][0]["rooms"] == [private, 2]
+    relay("archive", room=2, archived=False)
+    direct("post", roomId=2, text="Open again", nonce="restored")
+    assert relay("state", room=2)["feed"][0]["body"] == "Open again"
+    print("Personal sections and archive enforcement survived a grain restart")
     assert int(direct("direct", memberId=tars["id"])["roomId"]) == room
     direct("post", roomId=private, text="Via API", nonce="mine")
     last = relay("state", room=private)["feed"][-1]

@@ -69,6 +69,37 @@ and files. Other members with edit access can leave. Workspace rights
 still apply, so a viewer invited to the channel remains a viewer.
 Existing public channels stay public.
 
+### Organize your sidebar
+
+On a phone, swipe right from the left edge of the conversation or tap the
+menu button. Swipe left on the drawer, tap outside it or choose a channel
+to close it.
+
+Choose **Organize channels** (the sliders beside **Channels**). Drag the
+handles or use the arrows to reorder channels and move them between
+sections. Add a section, edit its name, or remove it to return its channels
+to **Channels**. Choose **Save layout**. Each member, including a viewer,
+has a personal layout that syncs across sessions for the same account.
+Direct messages stay sorted by recent activity.
+
+Tap a section name to collapse it. The current channel stays visible and
+the section heading shows unread messages in hidden channels. New channels
+appear under **Channels**.
+
+### Archive and restore
+
+Select a channel's name above the conversation and choose **Archive
+channel**. This ends calls and makes the channel read-only for all members.
+Find it again under **Archived** or in search. Members can still read
+messages and threads, download files and save messages. **Restore** returns
+the channel to its previous section. Private members can leave or be
+removed while a channel is archived. Restore it before adding new members.
+
+With edit access, the creator can archive and restore a channel. Workspace
+owners can also manage public channels, including older channels with no
+recorded creator. Only the creator manages private channels. **#general**
+and direct messages always stay active.
+
 ### Link previews and video
 
 In public channels, Relay looks up the first eligible HTTPS link when
@@ -272,7 +303,9 @@ in [`relay.v1`](relay-v1.capnp) into tools for compatible callers.
 Ask TARS to list the channels. Its first authorized call adds it to the
 member list with an **Agent** badge. You can now DM it or mention `@tars`.
 It can see public channels and the private channels and DMs it belongs to.
-Mentioning an agent does not grant it membership. A caller
+Mentioning an agent does not grant it membership. The conversation list
+marks archived channels with `archived`. Posting there is disabled even
+with an edit grant. A caller
 can retry a send with the same `nonce` to avoid posting twice.
 
 The `attachment` tool returns a whole file up to 8 MiB by default.

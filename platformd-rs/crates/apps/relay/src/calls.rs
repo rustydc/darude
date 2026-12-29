@@ -1,7 +1,7 @@
 //! Room-scoped WebRTC signaling. No session descriptions or network
 //! candidates enter the message store, chat API, notifications or outbox.
 pub mod media;
-use crate::{bad, denied, now, store, App, Error, Result, User};
+use crate::{bad, denied, now, App, Error, Result, User};
 use hyper::StatusCode;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -92,6 +92,10 @@ impl Calls {
         changed
     }
 
+    pub fn close_room(&mut self, room: i64) {
+        self.rooms.remove(&room);
+    }
+
     pub fn remove(&mut self, room: i64, person: i64) {
         let Some(peers) = self.rooms.get_mut(&room) else { return };
         let Some(removed) = peers.remove(&person) else { return };
@@ -129,7 +133,7 @@ impl App {
             return Err(denied());
         }
         let req: Request = serde_json::from_value(body).map_err(|_| bad("Invalid call request"))?;
-        store::room_access(&self.db.borrow(), user.id, req.room)?;
+        crate::channels::writable(&self.db.borrow(), user.id, req.room)?;
         self.expire_calls();
         let mut calls = self.calls.borrow_mut();
         let at = now();
