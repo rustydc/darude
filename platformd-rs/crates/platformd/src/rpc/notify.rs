@@ -100,11 +100,20 @@ impl NotifyImpl {
         tag: &str,
         message: Option<(&str, &str)>,
     ) -> anyhow::Result<u32> {
-        use futures::{stream, StreamExt, TryStreamExt};
         let users = notifications::candidates(&self.broker, &self.instance_id, recipient)?;
         if recipient.is_empty() && users.is_empty() {
             anyhow::bail!("this grain has no owner to notify");
         }
+        self.deliver_users(users, tag, message).await
+    }
+
+    async fn deliver_users(
+        &self,
+        users: Vec<String>,
+        tag: &str,
+        message: Option<(&str, &str)>,
+    ) -> anyhow::Result<u32> {
+        use futures::{stream, StreamExt, TryStreamExt};
         // Scope replacements and retractions to this grain. A caller-supplied
         // tag must never match a system alert or another grain's notification.
         let tag = if tag.is_empty() {
@@ -162,6 +171,43 @@ impl user_notify_v1::Server for NotifyImpl {
         Promise::from_future(async move {
             let delivered = sender
                 .deliver(&recipient, &tag, Some((&title, &body)))
+                .await
+                .map_err(delivery_error)?;
+            results.get().set_delivered(delivered);
+            Ok(())
+        })
+    }
+
+    fn notify_users(
+        &mut self,
+        params: user_notify_v1::NotifyUsersParams,
+        mut results: user_notify_v1::NotifyUsersResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let title = clip(pry!(pry!(p.get_title()).to_str()).trim(), TITLE_CLIP);
+        let body = clip(pry!(pry!(p.get_body()).to_str()).trim(), BODY_CLIP);
+        let tag = pry!(pry!(p.get_tag()).to_str()).trim().to_owned();
+        let ids = pry!(p.get_recipients());
+        if (title.is_empty() && body.is_empty()) || ids.len() > 1024 {
+            return Promise::err(capnp::Error::failed(
+                "invalid notification or recipient count".into(),
+            ));
+        }
+        let mut users = std::collections::BTreeSet::new();
+        for id in ids {
+            let id = pry!(pry!(id).to_str()).trim();
+            if id.is_empty() || id == "*" || id.len() > 256 {
+                return Promise::err(capnp::Error::failed(
+                    "expected explicit recipient IDs".into(),
+                ));
+            }
+            users.insert(id.to_owned());
+        }
+        pry!(self.reserve());
+        let sender = self.clone();
+        Promise::from_future(async move {
+            let delivered = sender
+                .deliver_users(users.into_iter().collect(), &tag, Some((&title, &body)))
                 .await
                 .map_err(delivery_error)?;
             results.get().set_delivered(delivered);
@@ -387,8 +433,20 @@ mod tests {
                 let dreq = cap2.dismiss_request();
                 dreq.send().promise.await.unwrap();
 
+                let multi = |id: &str| {
+                    let mut req = cap2.notify_users_request();
+                    req.get().set_title("Team update");
+                    req.get().init_recipients(1).set(0, id);
+                    req.send().promise
+                };
+                assert!(multi("").await.is_err());
+                assert!(multi("*").await.is_err());
+                let r = multi("missing-user").await.unwrap();
+                assert_eq!(r.get().unwrap().get_delivered(), 0);
+
                 // ...and severing beats everything, dismiss included.
                 broker.sever(&cap_id, "test mute").unwrap();
+                assert!(multi("missing-user").await.is_err());
                 let e = notify(&cap, "after sever").await.map(|_| ()).unwrap_err();
                 assert!(e.to_string().contains("revoked"), "{e}");
                 let dreq = cap2.dismiss_request();

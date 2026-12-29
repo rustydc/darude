@@ -1,0 +1,17 @@
+id: relay
+name: Relay Chat
+version: 0.2.1
+icon: icon.svg
+rights: [edit, view]
+runtime:
+  type: image
+  image: "darude.local/relay"
+  archive: "img.tar"
+  command: ["/relay"]
+routes:
+  - path: /
+    type: http
+service_worker: /worker.js
+requires:
+  self: { interface: self.v1, rights: [read] }
+  notify: { interface: user-notify.v1, rights: [notify] }
