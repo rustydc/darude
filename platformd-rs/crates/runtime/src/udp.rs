@@ -8,7 +8,10 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::UnixStream,
+    net::{
+        unix::{ReadHalf, WriteHalf},
+        UnixStream,
+    },
 };
 
 pub const MAX_PAYLOAD: usize = 65_507;
@@ -19,6 +22,18 @@ pub struct UdpSocket {
     public: SocketAddr,
     incoming: BytesMut,
     outgoing: Vec<u8>,
+}
+
+pub struct UdpReceiver<'a> {
+    stream: ReadHalf<'a>,
+    public: SocketAddr,
+    incoming: &'a mut BytesMut,
+}
+
+pub struct UdpSender<'a> {
+    stream: WriteHalf<'a>,
+    public: SocketAddr,
+    outgoing: &'a mut Vec<u8>,
 }
 
 fn invalid(reason: &'static str) -> io::Error {
@@ -52,10 +67,39 @@ impl UdpSocket {
         Self { stream, public, incoming: BytesMut::with_capacity(65536), outgoing: Vec::new() }
     }
 
+    /// Poll each direction independently, retaining any buffered frames.
+    pub fn split(&mut self) -> (UdpReceiver<'_>, UdpSender<'_>) {
+        let (read, write) = self.stream.split();
+        (
+            UdpReceiver { stream: read, public: self.public, incoming: &mut self.incoming },
+            UdpSender { stream: write, public: self.public, outgoing: &mut self.outgoing },
+        )
+    }
+
     /// Cancellation-safe. As with UDP, a short receive buffer truncates a packet.
     pub async fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
+        self.split().0.recv_from(buf).await
+    }
+
+    pub async fn send_to(&mut self, data: &[u8], peer: SocketAddr) -> io::Result<usize> {
+        self.send_batch([(data, peer)]).await?;
+        Ok(data.len())
+    }
+
+    /// Amortize sandbox crossings. A send cancelled midway through a stream
+    /// write invalidates the connection, so drop the socket on cancellation.
+    pub async fn send_batch<'a>(
+        &mut self,
+        packets: impl IntoIterator<Item = (&'a [u8], SocketAddr)>,
+    ) -> io::Result<()> {
+        self.split().1.send_batch(packets).await
+    }
+}
+
+impl UdpReceiver<'_> {
+    pub async fn recv_from(&mut self, buf: &mut [u8]) -> io::Result<(usize, SocketAddr)> {
         let header = if self.public.is_ipv4() { 8 } else { 20 };
-        let b = &mut self.incoming;
+        let b = &mut *self.incoming;
         loop {
             if b.len() >= header {
                 let n = u16::from_be_bytes([b[0], b[1]]) as usize;
@@ -81,19 +125,15 @@ impl UdpSocket {
             }
         }
     }
+}
 
-    pub async fn send_to(&mut self, data: &[u8], peer: SocketAddr) -> io::Result<usize> {
-        self.send_batch([(data, peer)]).await?;
-        Ok(data.len())
-    }
-
-    /// Amortize sandbox crossings. A send cancelled midway through a stream
-    /// write invalidates the connection, so drop the socket on cancellation.
+impl UdpSender<'_> {
+    /// Drop the socket if a write is cancelled midway through a frame.
     pub async fn send_batch<'a>(
         &mut self,
         packets: impl IntoIterator<Item = (&'a [u8], SocketAddr)>,
     ) -> io::Result<()> {
-        let out = &mut self.outgoing;
+        let out = &mut *self.outgoing;
         out.clear();
         for (data, peer) in packets {
             if data.len() > MAX_PAYLOAD

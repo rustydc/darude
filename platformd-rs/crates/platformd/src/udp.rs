@@ -332,49 +332,65 @@ async fn forward(socket: UdpSocket, mut stream: Stream) -> io::Result<()> {
     let mut policy = Policy::new(Instant::now());
     let mut rx = vec![0u8; 128 * 1024];
     let mut tx = vec![0u8; MAX_PAYLOAD];
-    let mut batch = Vec::with_capacity(32);
+    let mut batch: Vec<(std::ops::Range<usize>, SocketAddr)> = Vec::with_capacity(32);
+    let (mut from_grain, mut to_grain) = stream.split();
     loop {
-        tokio::select! {
-            r = stream.recv_from(&mut tx) => {
-                let (n, peer) = r?;
-                if policy.reply(peer, n, Instant::now()) {
-                    // No unbounded write queue for real-time packets.
-                    if let Err(e) = socket.try_send_to(&tx[..n], peer) {
-                        if e.kind() == io::ErrorKind::WouldBlock {
-                            socket.writable().await?;
-                            let _ = socket.try_send_to(&tx[..n], peer);
+        // Keep draining replies even while writing to the grain. Otherwise a
+        // busy grain and the host can both block on full stream buffers.
+        {
+            let next_batch = async {
+                if !batch.is_empty() {
+                    let packets = batch.iter().map(|(range, addr)| (&rx[range.clone()], *addr));
+                    tokio::time::timeout(Duration::from_secs(2), to_grain.send_batch(packets))
+                        .await??;
+                }
+                socket.readable().await
+            };
+            // Never cancel a partially written batch to process a reply.
+            tokio::pin!(next_batch);
+            loop {
+                tokio::select! {
+                    ready = &mut next_batch => {
+                        ready?;
+                        break;
+                    }
+                    r = from_grain.recv_from(&mut tx) => {
+                        let (n, peer) = r?;
+                        if policy.reply(peer, n, Instant::now()) {
+                            // No unbounded write queue for real-time packets.
+                            if let Err(e) = socket.try_send_to(&tx[..n], peer) {
+                                if e.kind() == io::ErrorKind::WouldBlock {
+                                    socket.writable().await?;
+                                    let _ = socket.try_send_to(&tx[..n], peer);
+                                }
+                            }
                         }
                     }
                 }
+                tokio::task::consume_budget().await;
             }
-            r = socket.readable() => {
-                r?;
-                let mut used = 0;
-                batch.clear();
-                for _ in 0..32 {
-                    if rx.len() - used < 65536 {
-                        break;
-                    }
-                    let (n, peer) = match socket.try_recv_from(&mut rx[used..]) {
-                        Ok(packet) => packet,
-                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
-                        Err(e) => return Err(e),
-                    };
-                    if n > MAX_PAYLOAD || peer.port() == 0
-                        || peer.ip().is_loopback() != public.ip().is_loopback()
-                        || (!public.ip().is_loopback() && crate::egress::ip_is_blocked(peer.ip(), false))
-                    {
-                        continue;
-                    }
-                    if policy.inbound(peer, n, Instant::now()) {
-                        batch.push((used..used + n, peer));
-                        used += n;
-                    }
-                }
-                if !batch.is_empty() {
-                    let packets = batch.iter().map(|(range, addr)| (&rx[range.clone()], *addr));
-                    tokio::time::timeout(Duration::from_secs(2), stream.send_batch(packets)).await??;
-                }
+        }
+        let mut used = 0;
+        batch.clear();
+        for _ in 0..32 {
+            if rx.len() - used < 65536 {
+                break;
+            }
+            let (n, peer) = match socket.try_recv_from(&mut rx[used..]) {
+                Ok(packet) => packet,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => return Err(e),
+            };
+            if n > MAX_PAYLOAD
+                || peer.port() == 0
+                || peer.ip().is_loopback() != public.ip().is_loopback()
+                || (!public.ip().is_loopback() && crate::egress::ip_is_blocked(peer.ip(), false))
+            {
+                continue;
+            }
+            if policy.inbound(peer, n, Instant::now()) {
+                batch.push((used..used + n, peer));
+                used += n;
             }
         }
         // A buffered Unix stream need not hit a Tokio readiness point.
@@ -473,6 +489,36 @@ mod tests {
         assert!(!policy.reply(peer, 8192, now + PEER_TTL));
         assert!(policy.inbound(peer, 1024, now + PEER_TTL));
         assert!(policy.reply(peer, 8192, now + PEER_TTL));
+    }
+
+    #[tokio::test]
+    async fn forwards_replies_even_when_the_grain_is_not_reading() {
+        let socket = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = socket.local_addr().unwrap();
+        let peer = client.local_addr().unwrap();
+        let (host, grain) = UnixStream::pair().unwrap();
+        // Saturate just the host-to-grain direction before forwarding starts.
+        host.writable().await.unwrap();
+        loop {
+            match host.try_write(&[0; 8192]) {
+                Ok(_) => continue,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => break,
+                Err(e) => panic!("{e}"),
+            }
+        }
+        let mut stream = Stream::from_stream(grain, addr);
+        client.send_to(b"ping", addr).await.unwrap();
+        socket.readable().await.unwrap();
+        let task = tokio::spawn(forward(socket, Stream::from_stream(host, addr)));
+        // Let the forwarder observe the peer and block on the full stream.
+        tokio::task::yield_now().await;
+        stream.send_to(b"pong", peer).await.unwrap();
+        let mut buf = [0; 4];
+        let reply = tokio::time::timeout(Duration::from_secs(1), client.recv_from(&mut buf)).await;
+        task.abort();
+        assert_eq!(reply.unwrap().unwrap(), (4, addr));
+        assert_eq!(&buf, b"pong");
     }
 
     #[tokio::test]
