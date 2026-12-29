@@ -142,7 +142,6 @@ async function follow(id,signal) {
         paint(detail,'')
       }
       state=next
-      linkCards.sync()
       lookup=Object.fromEntries(state.people.map(p=>[p.id,p]))
       setConnection(true)
       render()
@@ -158,6 +157,8 @@ async function follow(id,signal) {
         calls.leave()
         if (deviceOptIn) await clearLocal()
         modal.close()
+        paint(feed,'')
+        paint(detail,'')
         document.body.classList.add('locked')
         form('Reconnect to Relay','reload',`<p>${esc(e.message)}</p>`,'Reload',false)
         return
@@ -400,6 +401,7 @@ function composerState(box) {
   const d=draft(Number(box.dataset.parent))
   const text=$('textarea',box)
   text.disabled=!!d.sending
+  $('.attach',box).disabled=d.sending
   $('.send',box).disabled=d.sending||(!d.body.trim()&&!d.file)
   paint($('.attachment',box),d.file?`<span>${icon('clip',16)} ${esc(d.file.name)} · ${fileSize(d.file.blob.size)} ${d.sending?'Sending…':btn('remove-file','x','Remove attachment')}</span>`:'')
 }
@@ -457,6 +459,35 @@ async function send(box) {
     if (box.isConnected) {composerState(box); if (!mobile.matches) text.focus()}
   }
 }
+function pickAttachment(box) {
+  // A generic Android chooser often omits the photo library. Give each
+  // source its own native control, and keep direct file access on desktop.
+  if (!matchMedia('(pointer: coarse)').matches && !(mobile.matches && navigator.maxTouchPoints)) {
+    $('input[type=file]',box).click()
+    return
+  }
+  const sources = [
+    ['Photos & videos','gallery','image/*,video/*'],
+    ['Files','folder'],
+    ['Take photo','still','image/*',true],
+    ['Record video','camera','video/*',true],
+  ]
+  show('Add attachment',`<div class="attachment-sources">
+    ${sources.map(([label,symbol,accept,capture])=>`<label>
+      ${icon(symbol,24)}${label}
+      <input type="file" aria-label="${label}" ${accept?`accept="${accept}"`:''} ${capture?'capture="environment"':''}>
+    </label>`).join('')}
+    <small>One file up to 100 MB</small>
+  </div>`)
+  $('.attachment-sources',modal).onchange = event=>{
+    const input = event.target
+    const file = input.files?.[0]
+    if (!file) return
+    input.value = ''
+    modal.close()
+    attach(box,file)
+  }
+}
 function attach(box,file) {
   if (!file || !box) return
   if (!file.size || file.size>100*1024*1024) return toast('Choose a nonempty file up to 100 MB')
@@ -483,7 +514,7 @@ function render() {
   const forward=before?'<button class="page" data-act="later">Newer messages ↓</button>':''
   const pending=pendingMessages(null)
   const timeline=state.offlineMiss?'<p class="empty">No saved messages here yet. Open this conversation online to keep a copy.</p>':state.feed.length?back+messages(state.feed)+forward:before?forward:pending?'':intro()
-  paint(feed,timeline+pending)
+  linkCards.paintMessages(feed,timeline+pending)
   if (target) {
     const el=$(`[data-msg="${target}"]`,feed)
     if (el) {el.scrollIntoView({block:'center'});el.classList.add('flash')}
@@ -492,7 +523,7 @@ function render() {
   endFeed=false
   if (panelName==='thread') {
     if (state.thread.length) {
-      paint(detail,messages(state.thread,true)+pendingMessages(thread))
+      linkCards.paintMessages(detail,messages(state.thread,true)+pendingMessages(thread))
       compose($('#reply'),thread)
       const highlight=highlightReply && $(`[data-msg="${highlightReply}"]`,detail)
       if (highlight) {
@@ -574,7 +605,7 @@ function show(title,body,canClose=true) {
   modal.innerHTML=`<header><b>${esc(title)}</b>${canClose?btn('close','x','Close'):''}</header>${body}`
   modal.dataset.fixed=canClose?'':'yes'
   if (!modal.open) modal.showModal()
-  $('input:not([type=hidden],[hidden]),textarea',modal)?.focus()
+  $('input:not([type=hidden],[type=file],[hidden]),textarea',modal)?.focus()
 }
 function form(title,kind,fields,submit,canClose=true) {
   show(title,`<form data-kind="${kind}">${fields}<div id="error" role="alert"></div>
@@ -641,7 +672,7 @@ async function act(el) {
   const box=el.closest('.compose')
   if (!el.closest('#popup') || !['emoji','mention'].includes(action)) closePopup()
   if (!state && !['close','reload'].includes(action)) return
-  if (!connected && ['agents','save','pin','edit','delete','preview','removePreview','play-link','react','channel','direct','group','add-member','remove-member','search','new','older','later','topic'].includes(action)) return toast('Reconnect to use this action.')
+  if (!connected && ['agents','save','pin','edit','delete','preview','removePreview','react','channel','direct','group','add-member','remove-member','search','new','older','later','topic'].includes(action)) return toast('Reconnect to use this action.')
   switch(action) {
     case 'close': modal.close();break
     case 'call': calls.open();break
@@ -717,7 +748,6 @@ async function act(el) {
       if (navigator.clipboard) {await navigator.clipboard.writeText(byId(id).body);toast('Copied')}
       else {show('Copy message',`<div class="pad"><textarea readonly>${esc(byId(id).body)}</textarea></div>`);$('textarea',modal).select()}
       break
-    case 'play-link': linkCards.play(byId(id));break
     case 'preview': linkCards.confirm(byId(id));break
     case 'removePreview': await api(action,{id});refresh();break
     case 'picture':
@@ -730,7 +760,7 @@ async function act(el) {
       await api(action,{id,emoji:el.dataset.emoji})
       refresh()
       break
-    case 'attach': $('input',box).click();break
+    case 'attach': pickAttachment(box);break
     case 'remove-file': {
       const d=draft(Number(box.dataset.parent))
       d.file=null;d.nonce=null;composerState(box)
@@ -873,7 +903,9 @@ document.addEventListener('keydown',e=>{
 modal.addEventListener('cancel',e=>{if(modal.dataset.fixed)e.preventDefault()})
 modal.addEventListener('click',e=>{if(e.target===modal&&!modal.dataset.fixed)modal.close()})
 feed.addEventListener('scroll',()=>{read();closePopup()})
-feed.addEventListener('load',()=>{if(bottom(feed)||feed.scrollHeight-feed.scrollTop-feed.clientHeight<300) feed.scrollTop=feed.scrollHeight},true)
+feed.addEventListener('load',e=>{
+  if (e.target.tagName!=='IFRAME' && feed.scrollHeight-feed.scrollTop-feed.clientHeight<300) feed.scrollTop=feed.scrollHeight
+},true)
 detail.addEventListener('scroll',closePopup)
 window.addEventListener('resize',closePopup)
 window.addEventListener('popstate',openHash)
