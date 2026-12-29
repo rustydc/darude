@@ -1,0 +1,10 @@
+# Optional. Publish only the ports specifically reserved for UDP grains.
+# docker compose -f docker-compose.yml -f docker-compose.udp.yml up -d
+services:
+  darude:
+    environment:
+      DARUDE_UDP_ADDRESS: "${DARUDE_UDP_ADDRESS:?set the public IP reachable by callers}"
+      DARUDE_UDP_PORTS: "${DARUDE_UDP_PORTS:-40000-40031}"
+      DARUDE_UDP_AUTO_GRANT: "${DARUDE_UDP_AUTO_GRANT:-}"
+    ports:
+      - "${DARUDE_UDP_PORTS:-40000-40031}:${DARUDE_UDP_PORTS:-40000-40031}/udp"

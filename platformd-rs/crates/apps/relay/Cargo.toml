@@ -1,6 +1,6 @@
 [package]
 name = "darude-relay"
-version = "0.3.0"
+version = "0.4.1"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -13,6 +13,7 @@ name = "relay"
 path = "src/main.rs"
 
 [dependencies]
+str0m = { version = "0.26", default-features = false, features = ["rust-crypto"] }
 capnp.workspace = true
 capnp-rpc.workspace = true
 anyhow.workspace = true

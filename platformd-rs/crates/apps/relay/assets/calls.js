@@ -1,0 +1,409 @@
+'use strict'
+// One short-lived call per tab. Keep both direct and forwarded media
+// outside the chat renderer and offline outbox.
+const calls = (() => {
+  const stage = $('#call')
+  let active = null
+  Object.assign(strokes,{
+    camera:'M3 5h11q2 0 2 2v10q0 2-2 2H3q-1 0-1-2V7q0-2 1-2ZM16 10l6-4v12l-6-4',
+    mic:'M9 5a3 3 0 0 1 6 0v7a3 3 0 0 1-6 0ZM5 10v2a7 7 0 0 0 14 0v-2m-7 9v3m-3 0h6',
+    hangup:'M2 14q10-9 20 0v3l-5 1-1-4q-4-2-8 0l-1 4-5-1Z',
+    expand:'M9 4H4v5M15 4h5v5M4 15v5h5m11-5v5h-5',
+    shrink:'M4 9h5V4m6 0v5h5m0 6h-5v5m-6 0v-5H4'
+  })
+  for (const key of ['mic','camera']) strokes[key+'Off']=strokes[key]+' M3 3l18 18'
+
+  function button(r) {
+    if (!state.edit || !connected || (r.peer && person(r.peer).apiHandle)) return ''
+    const count=state.calls?.[room]
+    const title=count?`Join call · ${count} in call`:'Start video call'
+    return `<button data-act="call" title="${title}" aria-label="${title}" class="call-launch ${count?'live':''}">
+      ${icon('camera',18)}${count?`<b>${count}</b>`:''}</button>`
+  }
+
+  function tile(id, local=false) {
+    const el=document.createElement('div')
+    el.className='call-tile'+(local?' local':'')
+    el.innerHTML=`<video autoplay playsinline></video><div class="stand-in">${avatar(person(id),68)}</div>
+      <span class="call-name">${icon('micOff',14)}<b>${local?'You':esc(person(id).name)}</b></span>
+      <span class="call-link"></span>`
+    $('.call-grid',stage).append(el)
+    const video=$('video',el)
+    video.muted=local
+    return {el,video}
+  }
+
+  function show(tile, mic, camera) {
+    $('.call-name svg',tile.el).style.display=mic?'none':''
+    tile.el.classList.toggle('show-video',camera)
+  }
+
+  function controls(c) {
+    if (active!==c) return
+    for (const [kind,name,svg] of [['audio','microphone','mic'],['video','camera','camera']]) {
+      const on=!!c[kind]
+      const title=`Turn ${on?'off':'on'} ${name}`
+      const button=$(`[data-call=${kind}]`,stage)
+      button.title=title
+      button.setAttribute('aria-label',title)
+      button.setAttribute('aria-pressed',String(on))
+      button.innerHTML=icon(svg+(on?'':'Off'),20)
+      button.disabled=c.pending.has(kind)
+    }
+    $('[data-call=join]',stage).disabled=c.pending.size>0 || c.joining
+    show(c.local, !!c.audio, !!c.video)
+    const count=c.peers.size+1
+    $('.call-grid',stage).dataset.count=count
+    $('.call-status',stage).textContent=!c.session?'Preview':count===1?'Waiting for others':
+      count+' in call'+(c.sfu?' · via Relay':'')
+  }
+
+  function open() {
+    if (active) return resize()
+    if (!connected || !state.edit) return
+    if (!window.isSecureContext || !window.RTCPeerConnection) {
+      return toast('Video calls require HTTPS or localhost and a browser with WebRTC.')
+    }
+    const c=active={room, peers:new Map(), pending:new Set(), out:[], localStream:new MediaStream(),
+      audio:null,video:null,session:null,joining:false}
+    stage.hidden=false
+    stage.className='preview'
+    stage.innerHTML=`<div class="call-head">
+      <strong>${esc(label(current()))}</strong><span class="call-status" role="status"></span>
+      <div class="spacer"></div><button data-call="sound" hidden>Play audio</button>
+      <button data-call="size" class="icon" title="Expand call" aria-label="Expand call">${icon('expand')}</button>
+      <button data-call="cancel" class="icon" title="Cancel" aria-label="Cancel">${icon('x')}</button>
+      </div><div class="call-grid"></div>
+      <p class="call-hint">Only you can see this preview. Calls may route through Relay or connect directly and reveal your IP address to other participants.</p>
+      <div class="call-controls"><button data-call="audio"></button><button data-call="video"></button>
+      <button data-call="join">${state.calls?.[room]?'Join call':'Start call'}</button>
+      <button data-call="leave" title="Leave call" aria-label="Leave call" hidden>${icon('hangup',21)} Leave</button></div>`
+    c.local=tile(me,true)
+    c.local.video.srcObject=c.localStream
+    controls(c)
+    $('[data-call=join]',stage).focus({preventScroll:true})
+  }
+
+  function resize() {
+    const full=stage.classList.toggle('expanded')
+    const b=$('[data-call=size]',stage)
+    b.title=full?'Show chat':'Expand call'
+    b.setAttribute('aria-label',b.title)
+    b.innerHTML=icon(full?'shrink':'expand')
+  }
+
+  function stopPeer(p) {
+    clearTimeout(p.deadline)
+    p.pc?.close()
+    p.video.srcObject=null
+    p.el.remove()
+  }
+
+  function leave() {
+    const c=active
+    if (!c) return
+    active=null
+    clearTimeout(c.timer)
+    c.controller?.abort()
+    for (const track of c.localStream.getTracks()) track.stop()
+    resetMedia(c)
+    stage.hidden=true
+    stage.className=''
+    stage.replaceChildren()
+    if (c.session) depart(c)
+  }
+
+  function depart(c) {
+    // keepalive allows a navigation to hand off the final leave. A crashed
+    // client will instead disappear when its presence expires.
+    fetch('./api',{method:'POST',keepalive:true,headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({op:'call',action:'leave',room:c.room,me,syncKey,session:c.session})}).catch(()=>{})
+  }
+
+  async function toggle(c,kind) {
+    if (c.pending.has(kind)) return
+    c.pending.add(kind)
+    controls(c)
+    try {
+      if (c[kind]) {
+        c[kind].stop()
+        c.localStream.removeTrack(c[kind])
+        c[kind]=null
+      } else {
+        const constraints=kind==='video'
+          ? {video:{width:{ideal:640},height:{ideal:360},frameRate:{ideal:20,max:30},facingMode:'user'}}
+          : {audio:{echoCancellation:true,noiseSuppression:true}}
+        const stream=await navigator.mediaDevices.getUserMedia(constraints)
+        const [track]=stream.getTracks()
+        if (active!==c) {track.stop();return}
+        c[kind]=track
+        track.onended=()=>{if (active===c && c[kind]===track) toggle(c,kind)}
+        c.localStream.addTrack(track)
+        if (kind==='video') c.local.video.play().catch(()=>{})
+      }
+      for (const p of c.sfu?[c.sfu]:c.peers.values()) {
+        const sender=p.senders[kind]
+        if (sender) sender.replaceTrack(c[kind]).catch(()=>p.el?problem(p):toast('Could not change media device'))
+      }
+    } catch {
+      if (active===c) toast(`Check ${kind==='audio'?'microphone':'camera'} permissions and device availability.`)
+    } finally {
+      c.pending.delete(kind)
+      controls(c)
+    }
+  }
+
+  function problem(p) {
+    $('.call-link',p.el).textContent='Unable to connect. Try rejoining or ask about a TURN server.'
+  }
+
+  function play(p) {
+    p.video.play().catch(e=>{
+      if (e.name==='NotAllowedError' && p.el.isConnected) $('[data-call=sound]',stage).hidden=false
+    })
+  }
+
+  // Allocate audio and video in the initial offer, even for a listen-only
+  // participant. Later device changes use replaceTrack without renegotiating.
+  async function bind(c,p,t) {
+    t.direction='sendrecv'
+    const kind=t.receiver.track.kind
+    p.senders[kind]=t.sender
+    await t.sender.replaceTrack(c[kind])
+  }
+
+  async function connect(c,member) {
+    const pc=new RTCPeerConnection({iceServers:c.iceServers})
+    const p={...tile(member.id), pc, senders:{}, stream:new MediaStream(), waiting:[]}
+    c.peers.set(member.session,p)
+    p.send=(kind,data)=>{if (c.peers.get(member.session)===p) c.out.push({to:member.session,kind,data})}
+    p.video.srcObject=p.stream
+    const status=$('.call-link',p.el)
+    status.textContent='Connecting…'
+    const failed=()=>{
+      if (active!==c || c.peers.get(member.session)!==p) return
+      if (c.media) {c.fallback=member.session;status.textContent='Trying Relay…'}
+      else problem(p)
+    }
+    p.deadline=setTimeout(()=>{if (pc.connectionState!=='connected') failed()},c.media?8000:18000)
+    pc.onconnectionstatechange=()=>{
+      if (pc.connectionState==='failed') failed()
+      else if (pc.connectionState==='disconnected') status.textContent='Reconnecting…'
+      else if (pc.connectionState==='connected') {
+        clearTimeout(p.deadline)
+        status.textContent=''
+      }
+    }
+    pc.ontrack=({track})=>{
+      p.stream.addTrack(track)
+      track.onunmute=()=>play(p)
+      play(p)
+    }
+    let hasRoute=false
+    pc.onicecandidate=({candidate})=>{
+      if (candidate) {
+        hasRoute=true
+        p.send('ice',JSON.stringify(candidate))
+      } else if (!hasRoute) {
+        status.textContent='No media route. This network may require a TURN server.'
+      }
+    }
+    // Stable session order gives each pair exactly one offerer.
+    p.offerer=c.session<member.session
+    if (p.offerer) {
+      for (const kind of ['audio','video']) await bind(c,p,pc.addTransceiver(kind))
+      await pc.setLocalDescription(await pc.createOffer())
+      p.send('offer',pc.localDescription.sdp)
+    }
+    return p
+  }
+
+  async function receive(c,p,{kind,data}) {
+    const {pc}=p
+    if (kind==='ice') {
+      const candidate=JSON.parse(data)
+      if (pc.remoteDescription) await pc.addIceCandidate(candidate)
+      else if (p.waiting.length<64) p.waiting.push(candidate)
+      return
+    }
+    if (pc.remoteDescription || kind!==(p.offerer?'answer':'offer')) return
+    await pc.setRemoteDescription({type:kind,sdp:data})
+    if (kind==='offer') {
+      for (const t of pc.getTransceivers()) await bind(c,p,t)
+      await pc.setLocalDescription(await pc.createAnswer())
+      p.send('answer',pc.localDescription.sdp)
+    }
+    for (const candidate of p.waiting.splice(0)) await pc.addIceCandidate(candidate)
+  }
+
+  // One bundled WebRTC connection publishes a single audio/video pair.
+  // Both sides agree on receive order by session ID. A stale offer is
+  // rejected by Relay if membership changed while the browser built it.
+  async function connectSfu(c,peers,key) {
+    const pc=new RTCPeerConnection({iceServers:c.iceServers,bundlePolicy:'max-bundle'})
+    const link=c.sfu={pc,key,senders:{}}
+    const targets=new Map()
+    const status=text=>{
+      if (c.sfu!==link) return
+      for (const p of c.peers.values()) $('.call-link',p.el).textContent=text
+    }
+    pc.onconnectionstatechange=()=>{
+      if (pc.connectionState==='connected') {
+        clearTimeout(link.deadline)
+        status('')
+      } else if (pc.connectionState==='failed') {
+        status('Media server unreachable. Check your network or TURN service.')
+      } else if (pc.connectionState==='disconnected') status('Reconnecting…')
+    }
+    link.deadline=setTimeout(()=>{
+      if (pc.connectionState!=='connected') status('Media server unreachable. Check your network or TURN service.')
+    },18000)
+    pc.ontrack=({track,transceiver})=>{
+      const p=targets.get(transceiver)
+      if (!p || c.sfu!==link) return
+      p.stream.addTrack(track)
+      track.onunmute=()=>play(p)
+      play(p)
+    }
+    for (const kind of ['audio','video']) {
+      const {sender}=pc.addTransceiver(kind,{direction:'sendonly'})
+      link.senders[kind]=sender
+      await sender.replaceTrack(c[kind])
+      if (active!==c) return
+    }
+    for (const m of peers) {
+      const p={...tile(m.id),stream:new MediaStream()}
+      c.peers.set(m.session,p)
+      p.video.srcObject=p.stream
+      for (const kind of ['audio','video']) {
+        targets.set(pc.addTransceiver(kind,{direction:'recvonly'}),p)
+      }
+    }
+    status('Connecting…')
+    await pc.setLocalDescription(await pc.createOffer())
+    if (active!==c) return
+    const data=await exchange(c,'sfu',{receivers:peers.map(m=>m.session),offer:pc.localDescription.sdp})
+    if (active===c) await pc.setRemoteDescription({type:'answer',sdp:data.answer})
+  }
+
+  function resetMedia(c) {
+    if (c.sfu) {
+      const link=c.sfu
+      c.sfu=null
+      clearTimeout(link.deadline)
+      link.pc.close()
+    }
+    for (const p of c.peers.values()) stopPeer(p)
+    c.peers.clear()
+    c.out=[]
+  }
+
+  async function media(c,peers,signals,sfu) {
+    if (sfu) {
+      peers.sort((a,b)=>a.session<b.session?-1:1)
+      const key=peers.map(p=>p.session).join(',')
+      if (c.sfu?.key!==key) {
+        resetMedia(c)
+        try {
+          await connectSfu(c,peers,key)
+        } catch(e) {
+          resetMedia(c)
+          if (e.status===409) return
+          throw e
+        }
+      }
+      for (const m of peers) {
+        const p=c.peers.get(m.session)
+        if (p) show(p,m.mic,m.camera)
+      }
+      return
+    }
+    if (c.sfu) resetMedia(c)
+    for (const [session,p] of c.peers) {
+      if (!peers.some(m=>m.session===session)) {stopPeer(p);c.peers.delete(session)}
+    }
+    for (const m of peers) {
+      if (active!==c) return
+      const p=c.peers.get(m.session)||await connect(c,m)
+      show(p,m.mic,m.camera)
+    }
+    for (const signal of signals) {
+      const p=c.peers.get(signal.from)
+      if (p && active===c) await receive(c,p,signal).catch(()=>problem(p))
+    }
+  }
+
+  function exchange(c,action,extra={}) {
+    const controller=c.controller=new AbortController()
+    const timeout=setTimeout(()=>controller.abort(),6000)
+    const body={action,room:c.room,session:c.session||'',mic:!!c.audio,camera:!!c.video,...extra}
+    if (action==='sync') {
+      body.signals=c.out.splice(0,64)
+      body.fallback=c.fallback
+      c.fallback=null
+    }
+    return api('call',body,controller.signal).finally(()=>clearTimeout(timeout))
+  }
+
+  async function sync(c) {
+    try {
+      const data=await exchange(c,'sync')
+      if (active!==c) return
+      c.media=data.media
+      await media(c,data.peers,data.signals,data.sfu)
+      if (active!==c) return
+      controls(c)
+      const connecting=c.sfu?c.sfu.pc.connectionState!=='connected':[...c.peers.values()].some(p=>p.pc.connectionState==='connecting')
+      c.timer=setTimeout(()=>sync(c),c.out.length?30:connecting?300:1000)
+    } catch(e) {
+      if (active!==c) return
+      leave()
+      toast(e.status?e.message:'Lost the call connection. Rejoin to try again.')
+    }
+  }
+
+  async function join(c) {
+    if (c.joining || c.session) return
+    c.joining=true
+    controls(c)
+    try {
+      const data=await exchange(c,'join')
+      c.session=data.session
+      if (active!==c) return depart(c)
+      c.iceServers=data.iceServers
+      stage.classList.remove('preview')
+      for (const name of ['cancel','join']) $(`[data-call=${name}]`,stage).hidden=true
+      $('.call-hint',stage).hidden=true
+      $('[data-call=leave]',stage).hidden=false
+      controls(c)
+      sync(c)
+    } catch(e) {
+      if (active!==c) return
+      leave()
+      toast(e.status?e.message:'Unable to join the call. Please try again.')
+    }
+  }
+
+  stage.addEventListener('click',e=>{
+    const c=active, action=e.target.closest('[data-call]')?.dataset.call
+    if (!c || !action) return
+    if (action==='leave'||action==='cancel') leave()
+    if (action==='size') resize()
+    if (action==='audio'||action==='video') toggle(c,action)
+    if (action==='join') join(c)
+    if (action==='sound') {
+      $('[data-call=sound]',stage).hidden=true
+      for (const p of c.peers.values()) play(p)
+    }
+  })
+  window.addEventListener('pagehide',leave)
+  window.addEventListener('offline',leave)
+  function onKey(e) {
+    if (!active || modal.open || e.key!=='Escape') return false
+    if (stage.classList.contains('expanded')) resize()
+    else if (!active.session) leave()
+    else return false
+    return true
+  }
+  return {button,open,leave,onKey}
+})()

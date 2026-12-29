@@ -1,5 +1,6 @@
 mod alerts;
 mod api;
+mod calls;
 mod standalone;
 mod store;
 
@@ -66,6 +67,7 @@ struct App {
     mode: Mode,
     db: RefCell<Connection>,
     changed: watch::Sender<String>,
+    calls: RefCell<calls::Calls>,
     here: RefCell<HashMap<i64, Presence>>,
 }
 
@@ -199,6 +201,7 @@ impl App {
                 json!({"me":me,"syncKey":sync_key})
             }
             "agents" if user.local => standalone::manage(self, room, owner, &body)?,
+            "call" => self.call(user, body)?,
             "alerts" => alerts::settings(self, me, room, &body)?,
             "state" => {
                 self.pulse(me, None);
@@ -218,6 +221,10 @@ impl App {
                         (channel == room && *id != me && end > now()).then_some(id)
                     })
                     .collect::<Vec<_>>());
+                self.expire_calls();
+                if user.edit {
+                    value["calls"] = self.calls.borrow().counts(&value["rooms"]);
+                }
                 value["owner"] = owner.into();
                 value["syncKey"] = sync_key.into();
                 value["version"] = json!(*self.changed.borrow());
@@ -324,6 +331,7 @@ impl App {
                 "/worker.js" => ("text/javascript", include_bytes!("../assets/worker.js")),
                 "/device.js" => ("text/javascript", include_bytes!("../assets/device.js")),
                 "/relay.js" => ("text/javascript", include_bytes!("../assets/relay.js")),
+                "/calls.js" => ("text/javascript", include_bytes!("../assets/calls.js")),
                 "/art.js" => ("text/javascript", include_bytes!("../assets/art.js")),
                 "/welcome.svg" => ("image/svg+xml", include_bytes!("../assets/welcome.svg")),
                 "/icon.svg" => ("image/svg+xml", include_bytes!("../icon.svg")),
@@ -424,9 +432,11 @@ async fn run() -> anyhow::Result<()> {
             .build()?,
         mode,
         db: RefCell::new(db),
+        calls: RefCell::new(calls::Calls::load(&dir)?),
         here: RefCell::new(HashMap::new()),
         changed: watch::channel(Uuid::new_v4().to_string()).0,
     });
+    calls::media::start(app.clone()).await;
     if let Some(socket) = socket {
         let _ = std::fs::remove_file(&socket);
         let listener = tokio::net::UnixListener::bind(socket)?;

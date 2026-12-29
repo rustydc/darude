@@ -233,8 +233,11 @@ pub async fn create_instance(
                 now,
             ],
         )?;
+        crate::udp::reserve_new(&tx, &instance_id, &pkg.manifest)?;
         tx.commit()?;
         Ok(())
+    }).inspect_err(|_| {
+        let _ = std::fs::remove_dir_all(data_dir.join("instances").join(&instance_id));
     })?;
 
     Ok(InstalledInstance {

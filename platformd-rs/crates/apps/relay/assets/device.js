@@ -55,7 +55,7 @@ async function remember(next,r,parent) {
   try {
     // Older snapshots can include retired agents. Keep their messages
     // but only suggest agents from a refreshed channel roster.
-    const {agents,...data}=next
+    const {agents,calls,...data}=next
     const snapshot={...data,connectedAgents:agents,online:[],typing:[]}
     await record(t=>{
       if (parent) t.put(snapshot,snapshotKey(r,parent))

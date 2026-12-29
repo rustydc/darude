@@ -335,6 +335,7 @@ pub struct InstanceState {
     /// exits; without that every restart stranded one listening socket,
     /// until platformd ran out of fds.
     pub egress_proxy: RefCell<Option<AbortOnDrop>>,
+    pub udp_listeners: RefCell<HashMap<String, AbortOnDrop>>,
 }
 
 /// A spawned task that is aborted when this handle drops — so a task
@@ -582,7 +583,9 @@ impl Supervisor {
             listener.abort();
         }
         self.sessions.evict_grain(instance_id);
-        self.state.borrow_mut().remove(instance_id);
+        if let Some(state) = self.state.borrow_mut().remove(instance_id) {
+            state.udp_listeners.borrow_mut().clear();
+        }
         self.snapshot.remove(instance_id);
     }
 
@@ -754,6 +757,7 @@ impl Supervisor {
             s.log.marker(&format!("start failed: {msg}"));
             let pidless = s.pid.borrow().is_none();
             if pidless && matches!(*s.status.borrow(), InstanceStatus::Starting) {
+                s.udp_listeners.borrow_mut().clear();
                 *s.status.borrow_mut() = InstanceStatus::Stopped;
                 s.status_change.notify_waiters();
             }
@@ -761,10 +765,21 @@ impl Supervisor {
         self.push_snapshot(instance_id);
     }
 
+    pub fn set_udp(&self, id: &str, slot: &str, grant: bool) -> Result<Option<u16>> {
+        let port = crate::udp::change(&self.db, id, slot, grant)?;
+        if !grant {
+            if let Some(s) = self.state.borrow().get(id) {
+                s.udp_listeners.borrow_mut().remove(slot);
+            }
+        }
+        Ok(port)
+    }
+
     pub async fn stop_instance(&self, instance_id: &str) {
         let Some(s) = self.state.borrow().get(instance_id).cloned() else {
             return;
         };
+        s.udp_listeners.borrow_mut().clear();
         // Copy pid out before any await — don't hold the Ref across
         // sigterm_grain's subprocess wait (the reap task borrow_muts pid).
         let pid_opt = *s.pid.borrow();
@@ -865,7 +880,9 @@ impl Supervisor {
             }
         }
         self.sessions.evict_grain(instance_id);
-        self.state.borrow_mut().remove(instance_id);
+        if let Some(s) = self.state.borrow_mut().remove(instance_id) {
+            s.udp_listeners.borrow_mut().clear();
+        }
         self.snapshot.remove(instance_id);
 
         // 2. Sever every cap touching this instance — as object

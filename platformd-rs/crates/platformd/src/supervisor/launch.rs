@@ -239,6 +239,7 @@ impl Supervisor {
             started_at: std::time::Instant::now(),
             fuse_bridges: RefCell::new(Vec::new()),
             egress_proxy: RefCell::new(None),
+            udp_listeners: RefCell::default(),
         });
         self.state.borrow_mut().insert(row.id.clone(), state.clone());
         self.push_snapshot(&row.id);
@@ -290,6 +291,21 @@ impl Supervisor {
             ("DARUDE_RUN_DIR".into(), run_base.clone()),
             ("DARUDE_INSTANCE_ID".into(), row.id.clone()),
         ];
+        if !is_template_build {
+            let mut udp_env = Vec::new();
+            match crate::udp::prepare(&self.db, &row.id, &manifest, &run_dir, &mut udp_env) {
+                Ok(slots) => {
+                    env.extend(udp_env);
+                    for listener in slots {
+                        state.udp_listeners.borrow_mut().insert(
+                            listener.slot.clone(),
+                            super::AbortOnDrop(tokio::task::spawn_local(listener.run())),
+                        );
+                    }
+                }
+                Err(e) => tracing::warn!(instance=%row.id,"UDP ingress unavailable: {e:#}"),
+            }
+        }
         if http_socket_path.is_some() {
             env.push(("DARUDE_HTTP_SOCKET".into(), format!("{run_base}/http.sock")));
         }
@@ -846,6 +862,7 @@ impl Supervisor {
             // aborted its proxy then.
             if let Some(b) = boot.upgrade() {
                 b.egress_proxy.borrow_mut().take();
+                b.udp_listeners.borrow_mut().clear();
             }
         });
 

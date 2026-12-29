@@ -32,6 +32,7 @@ fn workspace() -> Rc<App> {
         notify: Default::default(),
         client: reqwest::Client::new(),
         changed: tokio::sync::watch::channel(String::new()).0,
+        calls: Default::default(),
         here: Default::default(),
     })
 }

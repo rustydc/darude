@@ -109,7 +109,7 @@ def check(request, launched):
     print("Relay tools, delegated DMs, callbacks and revocation passed")
 
 
-def run(directory):
+def run(directory, check=check):
     env = dict(os.environ, DARUDE_DATA_DIR=str(directory), DARUDE_BIND_HOST="127.0.0.1",
                DARUDE_PORT=str(PORT), DARUDE_PATH_PROXY="1")
     env.setdefault("DARUDE_WORKSPACE", str(ROOT))
@@ -144,6 +144,13 @@ def run(directory):
             for grain in launched:
                 try:
                     request(f"/api/instances/{grain}/stop", {})
+                    # Stop is asynchronous. Give the supervisor time to reap
+                    # the sandbox before its temporary run directory vanishes.
+                    for _ in range(100):
+                        if not any(i["id"] == grain and i["status"] != "stopped"
+                                   for i in request("/api/instances")):
+                            break
+                        time.sleep(.1)
                 except OSError:
                     pass
             server.terminate()

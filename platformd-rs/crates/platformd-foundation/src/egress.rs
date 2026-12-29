@@ -1685,7 +1685,7 @@ fn host_matches(host: &str, entry: &str) -> bool {
 /// CGNAT, ULA: real LAN destinations an admin can authorize) but never
 /// the hard block (loopback, link-local/metadata, multicast, reserved:
 /// platform sockets and cloud credentials, not devices).
-fn ip_is_blocked(ip: IpAddr, allow_private: bool) -> bool {
+pub fn ip_is_blocked(ip: IpAddr, allow_private: bool) -> bool {
     if ip_is_hard_blocked(ip) {
         return true;
     }
