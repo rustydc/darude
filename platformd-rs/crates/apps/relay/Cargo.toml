@@ -1,6 +1,6 @@
 [package]
 name = "darude-relay"
-version = "0.2.2"
+version = "0.3.0"
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
@@ -13,6 +13,8 @@ name = "relay"
 path = "src/main.rs"
 
 [dependencies]
+capnp.workspace = true
+capnp-rpc.workspace = true
 anyhow.workspace = true
 base64 = "0.22"
 darude-runtime = { path = "../../runtime" }
@@ -29,3 +31,10 @@ darude-web-push = { path = "../../web-push" }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 url = "2"
 futures.workspace = true
+
+[build-dependencies]
+darude-schema-docs = { path = "../../schema-docs" }
+capnpc.workspace = true
+
+[dev-dependencies]
+darude-agent-core = { path = "../../agent-core" }

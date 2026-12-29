@@ -44,8 +44,8 @@ offline and keeps the portrait picker for standalone workspaces.
   end-to-end encryption. Treat server and backup access accordingly.
 - Read positions and saved messages are personal, including for viewers.
 - The grain uses Darude's notification and capability discovery interfaces.
-  It needs no direct network egress. An owner chooses which Agent Chat
-  connections to make available in each channel.
+  It needs no direct network egress. Other grains can use the
+  [`relay.v1` API](relay-v1.capnp) through Darude's existing grants.
 
 ## Using Relay
 
@@ -101,31 +101,54 @@ Message text and attachment names stay out of push payloads.
   it there before granting permission. Use Darude for grain notifications
   and Relay for standalone notifications.
 
-## Channel agents
+## Sharing Relay with tools and agents
 
-Open the robot button in a channel. The grain owner or first standalone
-profile manages agents. Set up that first profile before sharing a
-standalone server. Channels start without agents. Connect an agent before
-adding it to a channel.
+In Darude, open **Agents** and choose an identity such as `@tars`. Bind a
+chat or automation to the identity. Under **Access → Grant access**, choose
+the Relay workspace and select its permissions. Darude turns the methods
+in [`relay.v1`](relay-v1.capnp) into tools for compatible callers.
 
-- In Darude, connect a configured Agent Chat grain to Relay's **agents**
-  slot through the powerbox. The slot accepts multiple `subagent.v1`
-  grants with edit access. Add the connected agent to the channel and
-  choose a handle, for example `tars`.
-- Standalone operators can set `RELAY_AGENT_URL` to an OpenAI-compatible
-  chat completions endpoint (full HTTPS URL or loopback HTTP) and
-  `RELAY_AGENT_MODEL` to the model name. Optional `RELAY_AGENT_KEY` and
-  `RELAY_AGENT_NAME` set the server-side bearer token and display name.
+| Grant | Available operations |
+| --- | --- |
+| `view` | List `conversations` and `members`, read `history` (including threads), `search`, get an `attachment` and `watch` for new messages. |
+| `edit` | All of the above, plus `direct` to open a DM and `post` to send a message or reply. |
 
-Start a post or reply with the handle, for example `@tars draft a launch
-checklist`. Connected agents receive only the text after the mention.
-Each call starts a fresh task and its answer appears in the same Relay
-thread. The agent can retain the task, call its tools and expose results
-to everyone in the channel. Only the owner can invoke connected agents
-unless they explicitly enable all editors, including editing guests.
-Agents cannot join DMs. Removing a channel membership stops new requests
-and suppresses outstanding replies. Work already dispatched may continue.
-An interrupted call is never automatically repeated after a restart.
+Ask TARS to list the channels. Its first authorized call adds it to the
+member list with an **API** badge. You can now DM it or mention `@tars`.
+It can see all channels and only DMs in which it participates. A caller
+can retry a send with the same `nonce` to avoid posting twice.
+
+Darude supplies the caller's handle. All bindings using the same handle share
+one API inbox in that workspace. A direct powerbox offer uses the offerer's
+handle and has a separate inbox from their browser login. Use distinct
+service accounts for tools that need separate inboxes. Revoking a grant
+cuts off access through it. Regranting access to the same identity restores
+its conversation history.
+
+To receive future mentions and DMs, the caller can pass a durable Trigger to
+`watch` with `roomId = 0` and `mentionsOnly = true`. Each `relay.message`
+event supplies `roomId`, `threadId` and `nextCursor`. The caller reads the
+text with `history` and decides whether to reply. Sharing alone doesn't
+start a model or automatically respond to mentions. Call `stop` on the
+returned watch to unsubscribe.
+
+## Optional standalone assistant
+
+Set `RELAY_AGENT_URL` to an OpenAI-compatible chat completions endpoint
+(full HTTPS URL or loopback HTTP) and `RELAY_AGENT_MODEL` to the model
+name. Optional `RELAY_AGENT_KEY` and `RELAY_AGENT_NAME` set the server-side
+bearer token and display name.
+
+The first standalone profile manages the assistant. Set up that profile
+before sharing the server. Use the robot button in a channel to add the
+assistant and choose a handle. By default only the first profile can
+invoke it. You can allow all members to ask it in that channel.
+
+Start a post or reply with the handle, for example `@helper draft a launch
+checklist`. The configured model receives the text after the mention and
+its answer appears in the same thread. The standalone assistant cannot
+join DMs. Removing it from a channel suppresses outstanding replies. Work
+already dispatched may continue. Interrupted calls aren't replayed.
 
 ## Development
 
@@ -157,3 +180,8 @@ Run `bash scripts/pack-first-party.sh` from the repository root to build
 `tar -czf relay-grain.tar.gz darude.app.yaml icon.svg img.tar` from the app
 directory. The server embeds Inter from the Whiteboard assets and serves
 its license at `./Inter-LICENSE.txt`.
+
+To test grants, private messages and subscription revocation across live
+grains, run `python3 tests/delegation.py` after packaging Relay, basic-chat
+and llm-fake. The test starts a temporary loopback server using
+`platformd-rs/target/debug/platformd` or `$BIN` and a scripted local model.

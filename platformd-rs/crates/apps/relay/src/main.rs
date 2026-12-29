@@ -1,6 +1,12 @@
-mod agents;
 mod alerts;
+mod api;
+mod standalone;
 mod store;
+
+#[allow(unused_parens, dead_code, clippy::all)]
+pub mod relay_v1_capnp {
+    include!(concat!(env!("OUT_DIR"), "/relay_v1_capnp.rs"));
+}
 
 use darude_runtime::rights::allows;
 use http_body_util::{BodyExt, Full, Limited};
@@ -54,7 +60,7 @@ struct Presence {
 
 struct App {
     workspace: String,
-    wiring: agents::Wiring,
+    notify: RefCell<Option<darude_wire::user_notify_v1_capnp::user_notify_v1::Client>>,
     vapid: Option<darude_web_push::Vapid>,
     client: reqwest::Client,
     mode: Mode,
@@ -178,16 +184,7 @@ impl App {
         if op != "join" && body["me"].as_i64() != Some(me) {
             return Err(Error(StatusCode::CONFLICT, "Your identity changed. Reload to continue."));
         }
-        let owner = if user.local {
-            me == 1
-        } else {
-            darude_runtime::rights::owner(
-                &header(headers, "x-darude-permissions")
-                    .split(',')
-                    .map(str::trim)
-                    .collect::<Vec<_>>(),
-            )
-        };
+        let owner = user.local && me == 1;
         let sync_key = format!("{}-{me}", self.workspace);
         if body.get("syncKey").is_some_and(|key| key != &sync_key) {
             return Err(Error(
@@ -201,7 +198,7 @@ impl App {
                 self.pulse(me, None);
                 json!({"me":me,"syncKey":sync_key})
             }
-            "agents" => agents::manage(self, room, owner && user.edit, &body).await?,
+            "agents" if user.local => standalone::manage(self, room, owner, &body)?,
             "alerts" => alerts::settings(self, me, room, &body)?,
             "state" => {
                 self.pulse(me, None);
@@ -257,20 +254,9 @@ impl App {
                 let action: store::Action =
                     serde_json::from_value(body).map_err(|_| bad("Invalid request"))?;
                 let send = matches!(action, store::Action::Send { .. });
-                let mut db = self.db.borrow_mut();
-                let previous = db.total_changes();
-                let result = store::change(&mut db, user, action)?;
-                let changed = db.total_changes() != previous;
-                drop(db);
-                if changed && send {
+                let result = self.apply(user, action, target)?;
+                if send {
                     self.pulse(me, Some(0));
-                    if let Some(id) = result["id"].as_i64() {
-                        alerts::dispatch(self, id);
-                        agents::trigger(self, id, owner, target);
-                    }
-                }
-                if changed {
-                    self.update();
                 }
                 result
             }
@@ -280,6 +266,33 @@ impl App {
             reply.headers_mut().insert("set-cookie", c.parse().unwrap());
         }
         Ok(reply)
+    }
+
+    // All submitted messages use the same access checks, nonce handling,
+    // live updates and notification audience, including API calls.
+    fn apply(
+        self: &Rc<Self>,
+        user: User,
+        action: store::Action,
+        target: Option<i64>,
+    ) -> Result<Value> {
+        let send = matches!(action, store::Action::Send { .. });
+        let mut db = self.db.borrow_mut();
+        let previous = db.total_changes();
+        let result = store::change(&mut db, user, action)?;
+        let changed = db.total_changes() != previous;
+        drop(db);
+        if changed {
+            self.update();
+            if send {
+                let id = result["id"].as_i64().unwrap();
+                alerts::dispatch(self, id);
+                if user.local {
+                    standalone::trigger(self, id, user.id == 1, target);
+                }
+            }
+        }
+        Ok(result)
     }
 
     async fn route(self: &Rc<Self>, req: Request<Incoming>) -> Result<Reply> {
@@ -295,7 +308,7 @@ impl App {
         if req.method() == Method::GET {
             if let Some(id) = path.strip_prefix("/files/") {
                 let (user, _) = self.identify(req.headers(), None)?;
-                let (mime, data) =
+                let (mime, _, data) =
                     store::file(&self.db.borrow(), user.id, id.parse().map_err(|_| denied())?)?;
                 let mut r = response(StatusCode::OK, &mime, data);
                 if !mime.starts_with("image/") {
@@ -403,7 +416,7 @@ async fn run() -> anyhow::Result<()> {
     let app = Rc::new(App {
         workspace,
         vapid,
-        wiring: agents::Wiring::default(),
+        notify: RefCell::new(None),
         client: reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .no_proxy()
@@ -418,7 +431,7 @@ async fn run() -> anyhow::Result<()> {
         let _ = std::fs::remove_file(&socket);
         let listener = tokio::net::UnixListener::bind(socket)?;
         if env::var_os("DARUDE_PLATFORM_SOCKET").is_some() {
-            agents::register(app.clone());
+            api::register(app.clone());
         }
         loop {
             serve(listener.accept().await?.0, app.clone());

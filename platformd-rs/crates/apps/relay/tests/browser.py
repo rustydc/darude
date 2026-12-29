@@ -127,6 +127,8 @@ def grain_avatars(browser, port):
     # Simulate Darude's state fields and its same-origin avatar endpoint.
     peer = Client(port, "Peer")
     message = peer.send(1, "Hello from another account")
+    service = Client(port, "Service")
+    reply = service.send(1, "Here are the results")
     page = browser.new_page()
 
     def grain(route):
@@ -138,16 +140,26 @@ def grain_avatars(browser, port):
         people = {p["id"]: p for p in data["people"]}
         people[data["me"]].update(name="Ada Lovelace", darudeId="user-42")
         people[peer.me].update(name="Grace Hopper", darudeId="user-75")
+        people[service.me].update(name="Team Assistant", apiHandle="tars")
         route.fulfill(response=response, json=data)
 
     page.route("**/api", grain)
     endpoint = "/_darude/avatar/user-42.webp"
     image = Path(__file__).resolve().parents[1] / "assets" / "icon-192.png"
     page.route("**/_darude/avatar/*", lambda route: route.fulfill(path=image))
+    page.route("**/_darude/avatar/by-handle/tars.webp", lambda route: route.fulfill(path=image))
     page.goto(f"http://127.0.0.1:{port}/")
     expect(page.locator("#account img.portrait")).to_have_js_property("naturalWidth", 192)
     partner = page.locator(f"#feed [data-msg='{message}'] img.portrait")
     expect(partner).to_have_attribute("src", "./_darude/avatar/user-75.webp")
+    expect(page.locator("#bar [data-act=agents]")).to_have_count(0)
+    response = page.locator(f"#feed [data-msg='{reply}']")
+    expect(response.locator("img.portrait")).to_have_attribute("src", "./_darude/avatar/by-handle/tars.webp")
+    expect(response.locator(".agent-badge")).to_have_text("API")
+    page.click("#composer [data-act=mention]")
+    page.click(f"#popup [data-act=insert][data-id='{service.me}']")
+    expect(page.locator("#composer textarea")).to_have_value("@tars ")
+    page.fill("#composer textarea", "")
     page.click("#account button")
     expect(page.locator("dialog img.portrait")).to_have_attribute("src", "." + endpoint)
     expect(page.locator("dialog .avatars")).to_have_count(0)

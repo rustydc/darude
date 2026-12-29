@@ -1684,11 +1684,16 @@ dependencies = [
 
 [[package]]
 name = "darude-relay"
-version = "0.2.2"
+version = "0.3.0"
 dependencies = [
  "anyhow",
  "base64",
+ "capnp",
+ "capnp-rpc",
+ "capnpc",
+ "darude-agent-core",
  "darude-runtime",
+ "darude-schema-docs",
  "darude-web-push",
  "darude-wire",
  "futures",

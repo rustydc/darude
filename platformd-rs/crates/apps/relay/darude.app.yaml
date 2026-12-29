@@ -1,6 +1,6 @@
 id: relay
 name: Relay Chat
-version: 0.2.2
+version: 0.3.0
 icon: icon.svg
 rights: [edit, view]
 runtime:
@@ -12,6 +12,7 @@ routes:
   - path: /
     type: http
 service_worker: /worker.js
+api: relay.v1
 requires:
   self: { interface: self.v1, rights: [read] }
   notify: { interface: user-notify.v1, rights: [notify] }
