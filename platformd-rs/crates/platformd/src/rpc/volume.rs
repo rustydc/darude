@@ -455,6 +455,45 @@ impl fs_v1::Server for VolumeFsImpl {
         })
     }
 
+    fn append_file(
+        &mut self,
+        params: fs_v1::AppendFileParams,
+        mut results: fs_v1::AppendFileResults,
+    ) -> Promise<(), Error> {
+        use std::io::Write;
+        pry!(self.require(crate::volumes::RIGHT_WRITE));
+        let p = pry!(params.get());
+        let rel = pry!(pry!(p.get_path()).to_str()).to_owned();
+        let path = pry!(self.resolve(&rel));
+        let offset = p.get_offset();
+        let bytes = pry!(pry!(p.get_blob()).get_data());
+        if bytes.is_empty() || bytes.len() as u64 > fileio::MAX_FILE_BLOB_BYTES {
+            return Promise::err(Error::failed("appendFile requires 1 byte to 16 MiB".into()));
+        }
+        let data = bytes.to_vec();
+        Promise::from_future(async move {
+            let size = tokio::task::spawn_blocking(move || {
+                // Serialize competing appends to the same inode, including
+                // requests via different grants or subtree handles.
+                let mut file = std::fs::OpenOptions::new().append(true).open(path)?;
+                file.try_lock()?;
+                let meta = file.metadata()?;
+                if !meta.is_file() || meta.len() != offset {
+                    return Err(std::io::Error::other(
+                        "expected an existing file of the requested length",
+                    ));
+                }
+                file.write_all(&data)?;
+                Ok(offset + data.len() as u64)
+            })
+            .await
+            .map_err(|e| Error::failed(format!("appendFile {rel}: {e}")))?
+            .map_err(|e| Error::failed(format!("appendFile {rel}: {e}")))?;
+            results.get().set_size_bytes(size);
+            Ok(())
+        })
+    }
+
     fn mkdir(
         &mut self,
         params: fs_v1::MkdirParams,
@@ -766,6 +805,40 @@ mod tests {
             b.set_data(data);
         }
         req.send().promise.await.map(|_| ())
+    }
+
+    #[tokio::test]
+    async fn volume_append_checks_length_and_authority() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (broker, db, dir, vol) = setup("append");
+                let cap = grant(&broker, &vol, &["read", "write"]);
+                let c = client(&broker, &db, &dir, &vol, &cap);
+                let view = grant(&broker, &vol, &["read"]);
+                let reader = client(&broker, &db, &dir, &vol, &view);
+                async fn append(c: &fs_v1::Client, path: &str, offset: u64) -> Result<u64, Error> {
+                    let mut req = c.append_file_request();
+                    req.get().set_path(path);
+                    req.get().set_offset(offset);
+                    req.get().init_blob().set_data(b"XYZ");
+                    Ok(req.send().promise.await?.get()?.get_size_bytes())
+                }
+                assert!(append(&c, "part", 0).await.is_err());
+                write(&c, "part", b"abc").await.unwrap();
+                assert!(append(&reader, "part", 3).await.is_err());
+                assert!(append(&c, "../part", 3).await.is_err());
+                assert!(append(&c, "part", 5).await.is_err());
+                let (a, b) = tokio::join!(append(&c, "part", 3), append(&c, "part", 3));
+                assert_ne!(a.is_ok(), b.is_ok());
+                assert_eq!(a.or(b).unwrap(), 6);
+                assert!(append(&c, "part", 3).await.is_err());
+                let mut req = c.read_file_request();
+                req.get().set_path("part");
+                let resp = req.send().promise.await.unwrap();
+                assert_eq!(resp.get().unwrap().get_blob().unwrap().get_data().unwrap(), b"abcXYZ");
+                let _ = std::fs::remove_dir_all(dir);
+            })
+            .await;
     }
 
     // The full loop: write → list/stat → readFile → rename-as-publish →

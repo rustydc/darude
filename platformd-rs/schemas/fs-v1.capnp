@@ -19,7 +19,7 @@
 #
 # Rights: `read` (or better) unlocks the observe surface — list /
 # stat / readFile / readLines / search / glob / hash / du / quota /
-# openDir. Mutations — writeFile / mkdir / remove / rename / copy —
+# openDir. Mutations — writeFile / appendFile / mkdir / remove / rename / copy —
 # require `write` (or `owner`). Enforced per call against the live
 # grant row, so attenuating or severing the grant re-shapes the
 # surface on the next call.
@@ -204,6 +204,14 @@ interface FsV1 {
   # specifics via changesSince(cursor). Registering is idempotent per
   # (holder, subtree) while live. 'read'-scoped.
   watch @16 (req :WatchRequest) -> (watch :Watch);
+
+  # Platform volumes only. Append one blob (up to 16 MiB) to an existing
+  # file if its current size equals offset. Requires write. Use writeFile
+  # for the first part, appendFile for the rest, then rename to publish.
+  #
+  # Use a unique temporary path. After a lost response check stat before
+  # resuming. A stale offset fails without appending.
+  appendFile @17 (path :Text, offset :UInt64, blob :Blob) -> (sizeBytes :UInt64);
 
   # Handle to a live subscription from watch().
   interface Watch {
