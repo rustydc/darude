@@ -1,0 +1,155 @@
+# Relay Chat
+
+One Relay grain is a team workspace. Share the grain to invite teammates.
+Relay also runs as a standalone HTTP server. Both modes serve the same UI
+and keep a SQLite database. Each deployment has its own conversations.
+
+## Standalone
+
+Unpack the Linux x86-64 archive, run `./relay`, and open
+[localhost](http://127.0.0.1:8787/). Relay defaults to a loopback listener
+and writes `relay-data/relay.sqlite3` under the working directory. Set
+`RELAY_DATA` to choose a different directory. Keep the directory private
+and stop Relay before copying it for a backup.
+
+Click your name in the sidebar to choose a display name, portrait and theme.
+A random HTTP-only cookie identifies each browser profile. A second profile
+makes a useful second user for testing. Stay on the same hostname and port.
+Clearing the cookie creates a new identity and loses access to past DMs.
+
+For a small trusted group, set `RELAY_BIND` to a socket address and
+`RELAY_INVITE` to a strong shared invite code. A non-loopback bind requires a
+code. Use an HTTPS reverse proxy and a dedicated origin when sharing beyond
+localhost. Set an invite code even when proxying the loopback listener.
+New visitors enter the code once. Changing it only affects new visitors.
+All standalone members can post. Darude provides managed identities,
+read-only invitations and revocation.
+
+## Darude
+
+Launch **Relay Chat** from Apps or install the grain archive first. The shell
+supplies identity on each request. Relay trusts Darude headers only on its
+Unix socket. Guests use their Darude guest identity. Members appear after
+their first visit and stay in the directory for attribution.
+
+- Everyone with access can read every channel. Owners and editors can start
+  channels, set topics, post, reply, react and pin. Authors can change or
+  delete their own messages. Replies survive a deleted parent.
+- DMs are limited to their two participants, including search results,
+  threads and attachments. Data is stored in the server database without
+  end-to-end encryption. Treat server and backup access accordingly.
+- Read positions and saved messages are personal, including for viewers.
+- The grain uses Darude's notification and capability discovery interfaces.
+  It needs no direct network egress. An owner chooses which Agent Chat
+  connections to make available in each channel.
+
+## Using Relay
+
+Use **Ctrl/⌘ K** to find channels and search message text and filenames.
+**Threads** shows conversations you've joined. Pins are shared with the
+conversation and bookmarks are personal. Hover, tab to or tap a message
+for actions. On desktop, Enter sends and Shift+Enter adds a line. On a
+phone, tap Send. Drag, paste or attach one file up to 5 MB per message.
+
+## Offline access
+
+Open Relay on its own HTTPS origin (localhost works for development) and
+select **Notifications & offline → Make available offline**. This is
+optional per device. To launch Relay directly, add its own address to the
+Home Screen. Use a grain subdomain in Darude. The path proxy is for tests.
+
+Relay keeps the most recent 60 top-level posts in each conversation you
+open, plus threads you visit, in IndexedDB. It caches the app shell
+separately. Received attachments, search, edits, reactions and membership
+changes require a connection. Text drafts stay in the current tab.
+
+Send posts and replies offline, including a file up to 5 MB. The outbox
+persists across reloads. Open Relay when back online to sync. Each send
+keeps its original nonce across retries. Use the outbox banner to review
+or discard pending sends. Server rejections stay visible for retry.
+
+Only enable this on a trusted device. Local copies can be read while it
+is disconnected. Clearing site data or browser eviction can lose unsent
+work. A different account or workspace clears the previous account's
+offline data, including unsent messages. Revocation blocks future sync
+but cannot erase an offline device. Use **Remove offline copies** before
+handing a device to another person.
+
+## Mobile push
+
+Choose the bell for each channel to receive all messages, mentions and
+thread replies, or none. DMs default to on. Already-read messages and your
+own posts do not generate alerts. Lock screens can show channel names.
+Message text and attachment names stay out of push payloads.
+
+- In Darude, run the platform version from this branch. The shell's
+  **Account → Notifications** panel registers each device and opts into
+  the Relay grain. Delivery uses the new explicit-recipient
+  `user-notify.v1.notifyUsers` method. Older hosts cannot deliver these
+  notifications. The platform rechecks current grants, guest sessions and
+  subscriptions, and applies its six-call-per-minute grain limit.
+- In standalone mode, serve over HTTPS, set `RELAY_PUSH_CONTACT` to an
+  operator contact such as `mailto:admin@example.org`, and use **Enable on
+  this device**. Keep `vapid_key.txt` private and backed up with the
+  database. The localhost default contact is for development. Relay uses
+  standard Web Push with Apple, Google, Mozilla or Windows push endpoints.
+- On iPhone or iPad, add the relevant app to the Home Screen and launch
+  it there before granting permission. Use Darude for grain notifications
+  and Relay for standalone notifications.
+
+## Channel agents
+
+Open the robot button in a channel. The grain owner or first standalone
+profile manages agents. Set up that first profile before sharing a
+standalone server. Channels start without agents. Connect an agent before
+adding it to a channel.
+
+- In Darude, connect a configured Agent Chat grain to Relay's **agents**
+  slot through the powerbox. The slot accepts multiple `subagent.v1`
+  grants with edit access. Add the connected agent to the channel and
+  choose a handle, for example `tars`.
+- Standalone operators can set `RELAY_AGENT_URL` to an OpenAI-compatible
+  chat completions endpoint (full HTTPS URL or loopback HTTP) and
+  `RELAY_AGENT_MODEL` to the model name. Optional `RELAY_AGENT_KEY` and
+  `RELAY_AGENT_NAME` set the server-side bearer token and display name.
+
+Start a post or reply with the handle, for example `@tars draft a launch
+checklist`. Connected agents receive only the text after the mention.
+Each call starts a fresh task and its answer appears in the same Relay
+thread. The agent can retain the task, call its tools and expose results
+to everyone in the channel. Only the owner can invoke connected agents
+unless they explicitly enable all editors, including editing guests.
+Agents cannot join DMs. Removing a channel membership stops new requests
+and suppresses outstanding replies. Work already dispatched may continue.
+An interrupted call is never automatically repeated after a restart.
+
+## Development
+
+From the repository's `platformd-rs` directory with the Darude Rust toolchain
+and `capnp` installed, run
+
+```sh
+cargo run --locked -p darude-relay
+```
+
+Build and test with
+
+```sh
+cargo test --locked -p darude-relay
+cargo build --locked -p darude-relay
+cd crates/apps/relay
+python3 tests/server.py
+python3 tests/agents.py
+python3 tests/browser.py
+python3 tests/device.py
+```
+
+The server checks require only Python's standard library. The browser suite
+uses Python Playwright and Chromium at `/usr/bin/chromium` or `$CHROMIUM`.
+All four scripts accept a binary path as the first argument.
+
+Run `bash scripts/pack-first-party.sh` from the repository root to build
+`img.tar` alongside the manifest. For an upload package, run
+`tar -czf relay-grain.tar.gz darude.app.yaml icon.svg img.tar` from the app
+directory. The server embeds Inter from the Whiteboard assets and serves
+its license at `./Inter-LICENSE.txt`.

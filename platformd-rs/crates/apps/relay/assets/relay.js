@@ -1,0 +1,732 @@
+
+'use strict'
+const $ = (q, el=document) => el.querySelector(q)
+const $$ = (q, el=document) => [...el.querySelectorAll(q)]
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]))
+const feed = $('#feed'), detail = $('#detail'), panel = $('aside'), modal = $('#modal'), popup = $('#popup')
+const apple = /Mac|iPhone|iPad/.test(navigator.platform)
+const mobile = matchMedia('(max-width: 740px)')
+const shortTime = new Intl.DateTimeFormat(undefined,{hour:'numeric',minute:'2-digit'})
+const monthDay = new Intl.DateTimeFormat(undefined,{weekday:'long',month:'short',day:'numeric'})
+const emojis = ['👍','❤️','😂','🎉','👀','🙌','🔥','✅','🚀','🙏','😍','👋','✨','😊','🤣','💯','🤔','🫶','💡','😅','👏','🥳','😎','😮','💜','💪','☕','😢','😄','🤝']
+let me, state, room=1, thread=null, before=null, panelName='', pageTrail=[]
+let highlightReply=null, typingTimer
+let lookup={}, refreshId=0, waiter, target=null, endFeed=true, endThread=false, connected=false
+let toastTimer, searchTimer, typingTime=0, savedView=[], wave=0
+const person = id => lookup[id] || {id,name:'Member',avatar:0}
+const channel = id => state.rooms.find(r=>r.id===id)
+const label = r => r.peer ? person(r.peer).name : '#'+r.name
+const online = id => state.online.includes(id)
+const ids = s => s ? s.split(',').map(Number) : []
+const current = () => channel(room)
+const bottom = el => el.scrollHeight-el.scrollTop-el.clientHeight<65
+const btn = (act, type, title, value='', cls='') => `<button class="icon ${cls}" data-act="${act}" data-id="${value}" title="${esc(title)}" aria-label="${esc(title)}">${icon(type)}</button>`
+const line = (act, type, title, value='', cls='') => `<button data-act="${act}" class="row ${cls}" data-id="${value}">${icon(type)}<span>${esc(title)}</span></button>`
+const faces = (id,size=34,status=false) => `<span class="face">${portrait(person(id).avatar,size)}${status?`<i class="status ${online(id)?'online':''}"></i>`:''}</span>`
+function paint(el, html) {
+  if (el && el._html!==html) {el.innerHTML=html;el._html=html}
+}
+function dateTitle(ms) {
+  let now=new Date(), then=new Date(ms)
+  if (then.toDateString()===now.toDateString()) return 'Today'
+  now.setDate(now.getDate()-1)
+  if (then.toDateString()===now.toDateString()) return 'Yesterday'
+  return monthDay.format(ms)+(then.getFullYear()!==now.getFullYear()?` ${then.getFullYear()}`:'')
+}
+function toast(text) {
+  clearTimeout(toastTimer)
+  $('#toast').textContent=text
+  toastTimer=setTimeout(()=>$('#toast').textContent='',3400)
+}
+async function api(op, data={}, signal) {
+  const res=await fetch('./api',{method:'POST',signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({op,me,syncKey,...data})})
+  if (res.redirected || !res.headers.get('content-type')?.startsWith('application/json')) {
+    const status=res.redirected ? 401 : res.status
+    throw Object.assign(new Error('Reconnect to your workspace to continue'),{status})
+  }
+  const value=await res.json()
+  if (!res.ok) throw Object.assign(new Error(value.error||'Request failed'),{status:res.status})
+  return value
+}
+function report(e) {
+  if (e.name==='AbortError') return
+  if (modal.open && $('#error')) $('#error').textContent=e.message
+  else toast(e.message)
+}
+function setConnection(ok) {
+  connected=ok
+  document.body.classList.toggle('offline',!ok)
+  if (state) account()
+  statusLine()
+}
+async function begin(invite) {
+  try {
+    await loadDevice(await api('join',{invite}))
+    modal.close()
+    openHash()
+  } catch(e) {
+    if (e instanceof TypeError) {
+      const identity=await storedAccount().catch(()=>null)
+      if (identity) {
+        await loadDevice(identity,true)
+        const recent=await record(t=>t.get('recent'))
+        if (!location.hash && recent) history.replaceState(null,'',`#room/${recent.room}`)
+        modal.close()
+        openHash()
+        return
+      }
+    }
+    if ([401,403,409].includes(e.status)) {
+      const previous=await storedAccount().catch(()=>null)
+      if (previous) await clearLocal(previous.key)
+    }
+    if (e.status===401) {
+      form('Join Relay','join',`<label>Workspace invite code<input name="invite" required type="password" autocomplete="off"></label>`, 'Join workspace',false)
+      if (invite) $('#error').textContent='That invite code didn’t match.'
+    } else {
+      form('Can’t connect to Relay','join',`<p>${esc(e.message)}</p>`,'Try again',false)
+    }
+  }
+}
+function refresh() {
+  const id=++refreshId
+  waiter?.abort()
+  waiter=new AbortController()
+  follow(id,waiter.signal)
+}
+async function follow(id,signal) {
+  while (id===refreshId) {
+    try {
+      const next=await api('state',{room,parent:thread,before},signal)
+      if (id!==refreshId) return
+      state=next
+      lookup=Object.fromEntries(state.people.map(p=>[p.id,p]))
+      setConnection(true)
+      render()
+      if (deviceOptIn) {
+        if (!before) await remember(next,room,thread)
+        if (outbox.length) drain()
+      }
+      await api('wait',{version:state.version},signal)
+    } catch(e) {
+      if (id!==refreshId || e.name==='AbortError') return
+      if (e.status===403 && room!==1) {go(1);toast('Conversation unavailable');return}
+      if ([401,403,409].includes(e.status)) {
+        if (deviceOptIn) await clearLocal()
+        modal.close()
+        document.body.classList.add('locked')
+        form('Reconnect to Relay','reload',`<p>${esc(e.message)}</p>`,'Reload',false)
+        return
+      }
+      if (!(e instanceof TypeError)) console.error(e)
+      setConnection(false)
+      if (deviceOptIn) {
+        const snapshot=await cached(room,thread).catch(()=>null)
+        if (id!==refreshId) return
+        if (snapshot) {
+          state=snapshot
+          lookup=Object.fromEntries(state.people.map(p=>[p.id,p]))
+          account()
+          statusLine()
+          render()
+        } else if (!state || !current()) {
+          const last=await record(t=>t.get('recent')).catch(()=>null)
+          if (last && last.room!==room) {go(last.room);return}
+        }
+      } else if (!state || !current() || !$('#composer textarea')) {
+        paint(feed,'<p class="empty">Reconnect to open this conversation.</p>')
+      }
+      await new Promise(resolve=>setTimeout(resolve,2500))
+    }
+  }
+}
+function openHash() {
+  const link=location.hash.match(/^#room\/(\d+)(?:\/(\d+))?(?:\/(\d+))?$/)
+  go(Number(link?.[1])||1,Number(link?.[2])||null,Number(link?.[3])||null,false)
+}
+function go(next,parent=null,jump=null,push=true) {
+  const changed=next!==room
+  highlightReply=null
+  document.body.classList.remove('drawer')
+  modal.close()
+  closePopup()
+  if (changed) {
+    paint(feed,'')
+    paint($('#composer'),'')
+    paint($('#bar'),'')
+  }
+  if (changed || jump) {
+    pageTrail=[]
+    before=jump && !(state && !changed && state.feed.some(m=>m.id===jump)) ? jump+1 : null
+  }
+  room=next
+  target=jump
+  endFeed=changed || !parent || !!jump
+  setPanel(parent?'thread':'',parent)
+  const hash=`#room/${room}${parent?`/${parent}`:''}`
+  if (push && hash!==location.hash) history.pushState(null,'',hash)
+  refresh()
+}
+function setPanel(name, parent=null) {
+  panelName=name
+  thread=parent
+  endThread=!!parent
+  panel.hidden=!name
+  paint(detail,'')
+  paint($('#reply'),'')
+  if (!name) return
+  const title={thread:'Thread',pins:'Pinned messages',threads:'Threads',saved:'Saved',members:'Members'}[name]
+  $('aside header').innerHTML=`<b>${title}</b>${btn('close-panel','x','Close panel')}`
+}
+function side(name) {
+  if (thread) history.replaceState(null,'',`#room/${room}`)
+  setPanel(name===panelName?'':name)
+  render()
+  refresh()
+}
+function account() {
+  const p=person(me)
+  paint($('#account'),`<button class="row" data-act="profile">${faces(me,35,true)}
+    <span class="identity"><b>${esc(p.name)}</b><small>${connected?(state.edit?'Online':'View only'):'Reconnecting…'}</small></span>
+    ${icon('more',21)}</button>`)
+}
+function navigation() {
+  const total=state.rooms.reduce((n,r)=>n+r.unread,0)
+  document.title=`${total?`(${total}) `:''}${label(current())} · Relay`
+  const editable=state.edit
+  $('.brand button').hidden=!editable
+  paint($('.settings-link'),icon('bell',17)+'<span>Notifications & offline</span>')
+  paint($('.brand button'), icon('pen',18))
+  paint($('.search'),`${icon('search',17)} Search <kbd>${apple?'⌘':'Ctrl'} K</kbd>`)
+  paint($('.links'),['threads','saved'].map(k=>line(k,k==='threads'?'thread':'saved',k==='threads'?'Threads':'Saved','',panelName===k?'picked':'')).join(''))
+  const heading=(name,act,title)=>`<div class="section">${name}${editable?btn(act,'plus',title):''}</div>`
+  const entry=r=>`<button class="row room ${r.id===room?'active':''} ${r.unread?'unread':''}" data-act="room" data-id="${r.id}" ${r.id===room?'aria-current="page"':''}>
+    ${r.peer?faces(r.peer,23,true):icon('hash',17)}<span>${esc(r.peer?label(r):r.name)}</span>
+    ${r.unread?`<em>${r.unread}</em>`:''}</button>`
+  const dms=state.rooms.filter(r=>r.peer)
+  paint($('#rooms'),heading('Channels','channel','New channel')+state.rooms.filter(r=>!r.peer).map(entry).join('')+
+    heading('Direct messages','new','New direct message')+dms.map(entry).join('')+
+    (!dms.length?editable?line('new','plus','Start a conversation','','quiet'):'<small>No conversations</small>':''))
+  const r=current(), members=r.peer?[me,r.peer]:[me,...state.people.filter(p=>!p.bot&&p.id!==me).map(p=>p.id)]
+  paint($('#bar'),`${btn('menu','menu','Open sidebar','','mobile')}
+    <button class="title" data-act="${r.peer?'members':'topic'}">
+      ${r.peer?faces(r.peer,32,true):icon('hash',21)}<strong>${esc(r.peer?label(r):r.name)}</strong>${!r.peer?icon('down',15):''}
+    </button>
+    ${r.topic?`<span class="topic">${esc(r.topic)}</span>`:''}
+    <div class="spacer"></div>
+    <button class="roster" data-act="members" aria-label="Members" title="Members">${members.slice(0,3).map(id=>faces(id,26)).join('')}<b>${members.length}</b></button>
+    ${!r.peer?btn('agents','bot','Channel agents','',state.agents.length?'accent':''):''}
+    ${btn('settings','bell','Notifications & offline','',r.alerts==='all'?'accent':'')}
+    ${btn('pins','pin','Pinned messages','',panelName==='pins'?'accent':'')}${btn('search','search','Search workspace')}`)
+}
+function rich(body) {
+  // Work on plain text, never parse or interpolate a user's HTML.
+  const tokens=body.split(/(```[\s\S]*?```|`[^`\n]+`|\*\*[^*\n]+\*\*|_[^_\n]+_|https?:\/\/[^\s<>"']+|#[\w-]+|@[\p{L}\d_-]+)/gu)
+  return tokens.map((s,i)=>{
+    if (!(i%2)) return esc(s)
+    if (s.startsWith('```')) return `<pre>${esc(s.slice(3,-3).trim())}</pre>`
+    if (s.startsWith('`')) return `<code>${esc(s.slice(1,-1))}</code>`
+    if (s.startsWith('**')) return `<strong>${esc(s.slice(2,-2))}</strong>`
+    if (s.startsWith('_')) return `<i>${esc(s.slice(1,-1))}</i>`
+    if (s.startsWith('http')) return `<a href="${esc(s)}" target="_blank" rel="noopener noreferrer">${esc(s)}</a>`
+    if (s.startsWith('@')) return `<mark>${esc(s)}</mark>`
+    const r=state.rooms.find(r=>r.name===s.slice(1))
+    return r?`<button class="link" data-act="room" data-id="${r.id}">${esc(s)}</button>`:esc(s)
+  }).join('')
+}
+function message(m, compact=false, inThread=false) {
+  const time=shortTime.format(m.created)
+  const reply=state.edit&&!m.deleted
+  const filename=esc(m.filename)
+  const file=!m.filename?'':m.mime.startsWith('image/')?
+    `<button class="preview" data-act="picture" data-id="${m.id}"><img alt="${filename}" src="./files/${m.id}"></button>`:
+    `<a class="file" href="./files/${m.id}" download="${filename}">${icon('file',26)}<span>${filename}<small>${Math.ceil(m.size/1024)} KB</small></span>${icon('arrow')}</a>`
+  const reactions=m.reactions.map(r=>{
+    const people=ids(r.people)
+    return `<button data-act="react" data-id="${m.id}" data-emoji="${esc(r.emoji)}" class="react ${people.includes(me)?'mine':''}" title="${esc(people.map(i=>person(i).name).join(', '))}" ${!state.edit?'disabled':''}>${esc(r.emoji)} <span>${people.length}</span></button>`
+  }).join('')
+  const info=m.pinned?`<div class="pin">${icon('pin',13)} Pinned</div>`:''
+  const author=esc(person(m.author).name)
+  return `<article tabindex="0" data-msg="${m.id}" class="${compact?'compact':''} ${m.pinned?'pinned':''}">
+    ${info}
+    <div class="pic">${compact?`<time>${time}</time>`:faces(m.author,38)}</div>
+    <div class="content">
+      ${compact?'':`<div class="by"><b>${author}</b>${person(m.author).bot?'<span class="agent-badge">Agent</span>':''}<time title="${esc(new Date(m.created).toLocaleString())}">${time}</time>${m.saved?icon('saved',14):''}</div>`}
+      <div class="body">${m.deleted?'<i class="muted">Message deleted</i>':rich(m.body)}${m.edited&&!m.deleted?'<small> (edited)</small>':''}</div>
+      ${m.agentStatus==='working'||(!inThread&&m.working)?'<div class="working">Agent is working…</div>':['busy','cancelled','interrupted'].includes(m.agentStatus)?'<small>Agent request '+esc(m.agentStatus)+'. Ask again to retry.</small>':''}
+      ${connected?file:filename?`<small>${filename} · Reconnect to open</small>`:''}${reactions?`<div class="reactions">${reactions}${reply?btn('react-menu','smile','Add reaction',m.id):''}</div>`:''}
+      ${!inThread && m.replies?`<button class="replies" data-act="thread" data-id="${m.id}">
+        ${ids(m.faces).slice(0,3).map(id=>faces(id,21)).join('')} <b>${m.replies} ${m.replies===1?'reply':'replies'}</b><small>${shortTime.format(m.latest)}</small>${icon('right',13)}</button>`:''}
+    </div>
+    ${!m.deleted?`<div class="actions">
+      ${reply?btn('react-menu','smile','Add reaction',m.id):''}
+      ${!inThread?btn('thread','chat','Open thread',m.id):''}
+      ${btn('save','saved',m.saved?'Remove from saved':'Save message',m.id,m.saved?'accent':'')}
+      ${btn('actions','more','More actions',m.id)}
+    </div>`:''}
+  </article>`
+}
+function messages(rows,inThread=false) {
+  return rows.map((m,i)=>{
+    const prev=rows[i-1]
+    const date=dateTitle(m.created), day=!prev||dateTitle(prev.created)!==date
+    const group=!day && !m.pinned&&!prev.pinned&&!m.saved && prev.author===m.author && m.created-prev.created<180000 && !(inThread&&i===1)
+    const divider=inThread?i===1?`<div class="divider">${rows.length-1} ${rows.length===2?'reply':'replies'}</div>`:'':
+      day?`<div class="date"><span>${date}</span></div>`:''
+    return divider+message(m,group,inThread)
+  }).join('')
+}
+function intro() {
+  const r=current()
+  const art=r.peer?faces(r.peer,82):'<img src="./welcome.svg" alt="">'
+  const title=r.peer?esc(label(r)):`Welcome to ${esc(label(r))}`
+  const text=r.peer?`Only you and ${esc(label(r))} can read this conversation.`:room===1?'A space for the whole team. Share an update, ask a question, or just say hello.':'This channel is open to everyone in this workspace.'
+  return `<section class="welcome">${art}<h1>${title}</h1><p>${text}</p>
+    ${state.edit&&!r.peer?`<div><button data-act="invite">${icon('invite',17)} Invite people</button><button data-act="hello">${icon('chat',17)} Say hello</button></div>`:''}</section>`
+}
+
+
+const inputs = new Map()
+function draftKey(parent) {return `relay:${location.pathname}:${syncKey}:${room}:${parent||0}`}
+function draft(parent) {
+  const key=draftKey(parent)
+  if (!inputs.has(key)) {
+    let body=''
+    try {body=sessionStorage.getItem(key)||''} catch {}
+    inputs.set(key,{body,file:null})
+  }
+  return inputs.get(key)
+}
+function resize(text) {
+  text.style.height='auto'
+  text.style.height=Math.min(text.scrollHeight,165)+'px'
+}
+function pendingMessages(parent) {
+  return outbox.filter(m=>m.room===room&&m.parent===parent&&(!connected||m.error)).map(m=>
+    `<article class="pending"><div class="pic">${faces(me,38)}</div><div class="content">
+      <div class="by"><b>${esc(person(me).name)}</b><time>${shortTime.format(m.created)}</time></div>
+      <div class="body">${esc(m.body)}</div>${m.file?`<small>${esc(m.file.name)}</small>`:''}
+      <button class="working" data-act="outbox">${m.error?'Review failed message':'Waiting for connection'}</button>
+    </div></article>`).join('')
+}
+function compose(box,parent) {
+  if (!state.edit) {
+    paint(box,'<div class="readonly">'+icon('lock',15)+' You have view-only access</div>')
+    return
+  }
+  const key=draftKey(parent)
+  if (box.querySelector('.compose')?.dataset.key===key) return
+  const name=esc(label(current()))
+  const ph=parent?'Reply in thread':`Message ${name}`
+  paint(box,`<div class="compose" data-parent="${parent||0}" data-key="${key}">
+    <div class="format" hidden>
+      <button data-act="wrap" data-wrap="**" title="Bold"><b>B</b></button>
+      <button data-act="wrap" data-wrap="_" title="Italic"><i>I</i></button>
+      <button data-act="wrap" data-wrap="\`" title="Inline code">&lt;/&gt;</button>
+      <button data-act="wrap" data-wrap="\`\`\`" title="Code block">{ }</button>
+    </div>
+    <div class="attachment"></div>
+    <textarea rows="1" aria-label="${ph}" placeholder="${ph}" maxlength="8000"></textarea>
+    <div class="tools">
+      ${btn('attach','plus','Attach file','','attach')}<input type="file" hidden>
+      <span class="split"></span><button data-act="format" title="Formatting" aria-label="Formatting" class="icon">Aa</button>
+      ${btn('emoji','smile','Emoji')}${btn('mention','at','Mention someone')}
+      <div class="spacer"></div>${btn('send','send','Send message','','send')}
+    </div>
+  </div><div class="hint"></div>`)
+  const text=$('textarea',box)
+  text.value=draft(parent).body
+  resize(text)
+  composerState($('.compose',box))
+}
+function composerState(box) {
+  const d=draft(Number(box.dataset.parent))
+  const text=$('textarea',box)
+  text.disabled=!!d.sending
+  $('.send',box).disabled=d.sending||(!d.body.trim()&&!d.file)
+  paint($('.attachment',box),d.file?`<span>${icon('clip',16)} ${esc(d.file.name)} ${btn('remove-file','x','Remove attachment')}</span>`:'')
+}
+function changed(text) {
+  const box=text.closest('.compose')
+  const d=draft(Number(box.dataset.parent))
+  d.body=text.value
+  d.nonce=null
+  resize(text)
+  composerState(box)
+  try {sessionStorage.setItem(box.dataset.key,d.body)} catch {}
+  if (connected && Date.now()-typingTime>1800 && d.body.trim()) {
+    typingTime=Date.now()
+    api('typing',{room}).catch(()=>{})
+  }
+}
+function insert(box,value,wrap=false) {
+  const text=$('textarea',box)
+  const a=text.selectionStart,b=text.selectionEnd
+  text.setRangeText(wrap?value+text.value.slice(a,b)+value:value,a,b,'end')
+  if (wrap) text.setSelectionRange(a+value.length,b+value.length)
+  text.focus()
+  changed(text)
+}
+async function send(box) {
+  const parent=Number(box.dataset.parent)||null
+  const d=draft(parent), key=box.dataset.key
+  if (d.sending||(!d.file&&!d.body.trim())) return
+  const text=$('textarea',box)
+  d.sending=true
+  d.nonce ||= crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
+  composerState(box)
+  try {
+    const handle=d.body.trim().match(/^@([a-z0-9_-]+)[,:]?(?:\s|$)/i)?.[1]?.toLowerCase()
+    const agent=state.agents.find(a=>a.handle===handle)
+    if (agent && !state.owner && !agent.shared) throw new Error('Only the owner can ask this agent')
+    const outgoing={room,parent,nonce:d.nonce,body:d.body,file:d.file,agentTarget:agent?.bot||0}
+    if (deviceOptIn) await queueMessage(outgoing)
+    else await api('send',outgoing)
+    d.body='';d.file=null;d.nonce=null
+    try {sessionStorage.removeItem(key)} catch {}
+    if (box.isConnected) {
+      text.value=''
+      resize(text)
+      if (!parent) {endFeed=true;before=null;pageTrail=[]}
+      else endThread=true
+    }
+    refresh()
+  } catch(e) {toast(`${e.message}. Your draft is still here.`)}
+  finally {
+    d.sending=false
+    if (box.isConnected) {composerState(box); if (!mobile.matches) text.focus()}
+  }
+}
+function attach(box,file) {
+  if (!file || !box) return
+  if (!file.size || file.size>5*1024*1024) return toast('Choose a file up to 5 MB')
+  const reader=new FileReader()
+  const d=draft(Number(box.dataset.parent))
+  reader.onload=()=>{
+    if (!box.isConnected || d.sending) return
+    d.file={name:file.name,data:reader.result.split(',')[1]}
+    d.nonce=null
+    composerState(box)
+    $('textarea',box).focus()
+  }
+  reader.onerror=()=>toast('Could not read file')
+  reader.readAsDataURL(file)
+}
+function render() {
+  if (!state || !current()) return
+  navigation()
+  compose($('#composer'),null)
+  const typers=state.typing.map(id=>person(id).name)
+  clearTimeout(typingTimer)
+  if (typers.length) typingTimer=setTimeout(()=>$('#composer .hint')?.replaceChildren(),4500)
+  $('#composer .hint')?.replaceChildren(document.createTextNode(typers.length?
+    `${typers.join(', ')} ${typers.length===1?'is':'are'} typing…`:''))
+  const stay=endFeed||bottom(feed), stick=endThread||bottom(detail)
+  const back=state.more?'<button class="page" data-act="older">Earlier messages</button>':''
+  const forward=before?'<button class="page" data-act="later">Newer messages ↓</button>':''
+  const pending=pendingMessages(null)
+  const timeline=state.offlineMiss?'<p class="empty">No saved messages here yet. Open this conversation online to keep a copy.</p>':state.feed.length?back+messages(state.feed)+forward:before?forward:pending?'':intro()
+  paint(feed,timeline+pending)
+  if (target) {
+    const el=$(`[data-msg="${target}"]`,feed)
+    if (el) {el.scrollIntoView({block:'center'});el.classList.add('flash')}
+    target=null
+  } else if (stay) feed.scrollTop=feed.scrollHeight
+  endFeed=false
+  if (panelName==='thread') {
+    if (state.thread.length) {
+      paint(detail,messages(state.thread,true)+pendingMessages(thread))
+      compose($('#reply'),thread)
+      const highlight=highlightReply && $(`[data-msg="${highlightReply}"]`,detail)
+      if (highlight) {
+        highlight.scrollIntoView({block:'center'})
+        highlight.classList.add('flash')
+      } else if (stick) detail.scrollTop=detail.scrollHeight
+      highlightReply=null
+      endThread=false
+    } else {
+      paint(detail,state.threadMiss?'<p class="empty">Open this thread online to save a copy.</p>':'<p class="empty">This thread is no longer available.</p>')
+      paint($('#reply'),'')
+    }
+  } else if (panelName==='members') {
+    const members=current().peer ? state.people.filter(p=>[me,current().peer].includes(p.id)) : state.people
+    paint(detail,peopleList(members)+(!current().peer&&state.edit?line('invite','invite','Invite people'):''))
+  } else if (panelName && connected) loadList(panelName)
+  else if(panelName) paint(detail,'<p class="empty">Reconnect to refresh this list.</p>')
+  read()
+}
+function peopleList(members) {
+  return members.filter(p=>!p.bot).map(p=>`<button class="row member" data-act="${p.id===me?'profile':'direct'}" data-id="${p.id}" ${!state.edit&&p.id!==me?'disabled':''}>
+    ${faces(p.id,36,true)}<span>${esc(p.name)}${p.id===me?' (you)':''}</span>${p.id!==me&&state.edit?icon('chat',17):''}</button>`).join('')
+}
+function results(list) {
+  return list.map(m=>`<button class="result" data-act="jump" data-id="${m.id}" data-room="${m.room}" data-parent="${m.parent||0}">
+    <small>${esc(label(channel(m.room)))} · ${dateTitle(m.created)} · ${shortTime.format(m.created)}</small>
+    <div>${faces(m.author,24)}<b>${esc(person(m.author).name)}</b></div>
+    <p>${esc(m.body||m.filename||'Message deleted')}</p>
+    ${m.replies?`<strong>${m.replies} ${m.replies===1?'reply':'replies'}</strong>`:''}</button>`).join('')
+}
+async function loadList(kind) {
+  const id=++wave
+  try {
+    const rows=await api('find',{room,kind})
+    if (id!==wave||panelName!==kind) return
+    savedView=rows
+    const hint={threads:'Threads you start or join will show up here.',saved:'Bookmark a message to keep it here.',pins:'Pin a message to share it with this conversation.'}
+    paint(detail,results(rows)||`<p class="empty">${hint[kind]}</p>`)
+  } catch(e){report(e)}
+}
+async function search() {
+  const q=$('#query')?.value.trim()||''
+  const box=$('#matches')
+  const matches=state.rooms.filter(r=>label(r).toLowerCase().includes(q.toLowerCase()))
+  const rooms=matches.map(r=>line('room',r.peer?'lock':'hash',r.peer?label(r):r.name,r.id)).join('')
+  paint(box,rooms)
+  if (!q) return
+  try {
+    const rows=await api('find',{kind:'search',room,query:q})
+    if ($('#query')?.value.trim()!==q) return
+    paint(box,(rooms+results(rows))||'<p class="empty">No matching channels or messages.</p>')
+  } catch(e){report(e)}
+}
+let reading=''
+function read() {
+  const showJump=state && current() && !before && current().unread && !bottom(feed)
+  $('#latest').hidden=!showJump
+  if (showJump) $('#latest').textContent='New messages ↓'
+  if (!connected || !state || !current() || before || document.hidden || !bottom(feed) || (mobile.matches&&(!panel.hidden||document.body.classList.contains('drawer')))) return
+  const r=current()
+  const key=`${room}:${r.last}`
+  if (r.unread && reading!==key) {
+    reading=key
+    api('read',{room,through:r.last}).catch(()=>reading='')
+  }
+}
+function show(title,body,canClose=true) {
+  closePopup()
+  modal.innerHTML=`<header><b>${esc(title)}</b>${canClose?btn('close','x','Close'):''}</header>${body}`
+  modal.dataset.fixed=canClose?'':'yes'
+  if (!modal.open) modal.showModal()
+  $('input:not([type=hidden]),textarea',modal)?.focus()
+}
+function form(title,kind,fields,submit,canClose=true) {
+  show(title,`<form data-kind="${kind}">${fields}<div id="error" role="alert"></div>
+    <footer>${canClose?'<button type="button" data-act="close">Cancel</button>':''}<button class="primary">${submit}</button></footer></form>`,canClose)
+}
+let destination
+function pop(el,html) {
+  destination=el.closest('.compose')
+  popup.innerHTML=html
+  popup.hidden=false
+  const b=el.getBoundingClientRect()
+  const y=b.top-popup.offsetHeight-7
+  popup.style.top=Math.max(8,y>8?y:Math.min(innerHeight-popup.offsetHeight-8,b.bottom+7))+'px'
+  popup.style.left=Math.max(8,Math.min(innerWidth-popup.offsetWidth-8,b.left))+'px'
+}
+function closePopup() {popup.hidden=true}
+function picker(el,id) {
+  pop(el,`<div class="emojis">${emojis.map(e=>`<button data-act="${id?'react':'insert'}" data-id="${id||0}" data-emoji="${e}">${e}</button>`).join('')}</div>`)
+}
+function profile() {
+  const p=person(me)
+  const theme=line('theme',document.body.classList.contains('dark')?'sun':'moon',document.body.classList.contains('dark')?'Light theme':'Dark theme')
+  if (!state.local) return show('Your profile',`<div class="pad">${peopleList([p])}<p>Your name comes from Darude.</p>${theme}</div>`)
+  form('Your profile','profile',`<label>Display name<input name="name" required maxlength="40" value="${esc(p.name)}"></label>
+    <div class="avatars">${Array.from({length:8},(_,i)=>`<label><input aria-label="Portrait ${i+1}" type="radio" name="avatar" value="${i}" ${i===p.avatar?'checked':''}>${portrait(i,40)}</label>`).join('')}</div>
+    <div class="theme">${theme.replace('<button','<button type="button"')}</div>`,'Save changes')
+}
+function chooseMember() {
+  const others=state.people.filter(p=>!p.bot&&p.id!==me)
+  show('New message',`<div class="pad">${others.length?peopleList(others):'<p>People will appear here once they open this workspace.</p>'}
+    ${line('invite','invite','Invite people')}${line('channel','hash','Create a channel')}</div>`)
+}
+function invite() {
+  const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname)
+  const description=state.local?(local?'This workspace is running locally. Open the address in another browser profile on this computer to join. For other devices, configure a network address and invite code on the server.':'Share this address and the workspace invite code with your team.'):
+    'Open Share in Darude for this grain. Choose edit access for teammates who can post, or view access for readers. Everyone with access can read all channels.'
+  show('Invite people',`<div class="pad"><p>${description}</p>${state.local?`<input readonly aria-label="Workspace address" value="${esc(location.origin+location.pathname)}"><button class="primary" data-act="copy-address">${icon('copy')} Copy address</button>`:''}</div>`)
+}
+
+
+function byId(id) {return [...state.feed,...state.thread,...savedView].find(m=>m.id===id)}
+async function act(el) {
+  const action=el.dataset.act, id=Number(el.dataset.id)
+  const box=el.closest('.compose')
+  if (!el.closest('#popup') || !['emoji','mention'].includes(action)) closePopup()
+  if (!state && !['close','reload'].includes(action)) return
+  if (!connected && ['agents','save','pin','edit','delete','react','channel','direct','search','new','older','later','topic'].includes(action)) return toast('Reconnect to use this action.')
+  switch(action) {
+    case 'close': modal.close();break
+    case 'menu': document.body.classList.toggle('drawer');break
+    case 'room': go(id);break
+    case 'jump': {
+      const parent=Number(el.dataset.parent)
+      go(Number(el.dataset.room),parent||(panelName==='threads'&&!modal.open?id:null),parent||id)
+      if (parent) highlightReply=id
+      break
+    }
+    case 'older': pageTrail.push(before);before=state.feed[0].id;endFeed=true;refresh();break
+    case 'later': before=pageTrail.pop()||null;endFeed=true;refresh();break
+    case 'search':
+      show('Search Relay','<div class="pad"><input type="search" id="query" placeholder="Search messages and channels" aria-label="Search messages and channels"><div id="matches"></div></div>')
+      search()
+      break
+    case 'topic':
+      if (!state.edit) return show(label(current()),`<p class="pad">${esc(current().topic||'No channel topic')}</p>`)
+      form(label(current()),'topic',`<label>Channel topic<input maxlength="140" name="topic" value="${esc(current().topic)}"></label>`,'Save topic')
+      break
+    case 'channel':
+      form('New channel','channel',`<label>Name<input name="name" maxlength="48" required placeholder="e.g. design"></label><label>Topic <small>Optional</small><input name="topic" maxlength="140" placeholder="What’s this channel for?"></label><p>Everyone in this workspace can read this channel.</p>`,'Create channel')
+      break
+    case 'profile': profile();break
+    case 'theme':
+      document.body.classList.toggle('dark')
+      try {localStorage.setItem('relay-theme',document.body.classList.contains('dark')?'dark':'light')} catch {}
+      profile()
+      break
+    case 'invite': invite();break
+    case 'copy-address':
+      $('input',modal).select()
+      if (navigator.clipboard) {await navigator.clipboard.writeText(location.origin+location.pathname);modal.close();toast('Workspace address copied')}
+      break
+    case 'new': chooseMember();break
+    case 'direct': go((await api('direct',{person:id})).room);break
+    case 'thread': go(room,id);break
+    case 'close-panel': side('');break
+    case 'pins': case 'members': case 'saved': case 'threads':
+      document.body.classList.remove('drawer')
+      side(action)
+      break
+    case 'actions': {
+      const m=byId(id)
+      pop(el,line('copy','copy','Copy message',id)+(state.edit?line('pin','pin',m.pinned?'Unpin message':'Pin message',id):'')+
+        (state.edit&&m.author===me?line('edit','pen','Edit message',id)+line('delete','trash','Delete message',id,'danger'):''))
+      break
+    }
+    case 'copy':
+      if (navigator.clipboard) {await navigator.clipboard.writeText(byId(id).body);toast('Copied')}
+      else {show('Copy message',`<div class="pad"><textarea readonly>${esc(byId(id).body)}</textarea></div>`);$('textarea',modal).select()}
+      break
+    case 'picture':
+      show(byId(id).filename,`<a href="./files/${id}" download="${esc(byId(id).filename)}"><img class="large" alt="Download image" src="./files/${id}"></a>`)
+      break
+    case 'edit': form('Edit message','edit',`<input name="id" type="hidden" value="${id}"><textarea rows="5" aria-label="Message" name="body" required maxlength="8000">${esc(byId(id).body)}</textarea>`,'Save changes');break
+    case 'delete': form('Delete message?','delete',`<input name="id" type="hidden" value="${id}"><p>This removes your message and its attachment. Replies are preserved.</p>`,'Delete');break
+    case 'react-menu': picker(el,id);break
+    case 'pin':case 'save':case 'react':
+      await api(action,{id,emoji:el.dataset.emoji})
+      refresh()
+      break
+    case 'attach': $('input',box).click();break
+    case 'remove-file': {
+      const d=draft(Number(box.dataset.parent))
+      d.file=null;d.nonce=null;composerState(box)
+      break
+    }
+    case 'latest': before=null;pageTrail=[];endFeed=true;refresh();break
+    case 'hello': {
+      const main=$('#composer .compose')
+      if (!$('textarea',main).value) insert(main,'Hey everyone! 👋 ')
+      else $('textarea',main).focus()
+      break
+    }
+    case 'format': {
+      const tools=$('.format',box)
+      tools.hidden=!tools.hidden
+      el.classList.toggle('accent',!tools.hidden)
+      $('textarea',box).focus()
+      break
+    }
+    case 'wrap': insert(box,el.dataset.wrap,true);break
+    case 'emoji': picker(el);break
+    case 'mention': pop(el,state.agents.filter(a=>a.shared||state.owner).map(a=>
+      `<button class="row" data-act="insert" data-emoji="@${esc(a.handle)}">${icon('bot')} @${esc(a.handle)} <small>Agent</small></button>`).join('')+
+      state.people.filter(p=>!p.bot&&(!current().peer||[current().peer,me].includes(p.id))).map(p=>
+      `<button class="row" data-act="insert" data-id="${p.id}">${faces(p.id,24)}<span>${esc(p.name)}</span></button>`).join(''));break
+    case 'insert': insert(destination,(el.dataset.emoji||'@'+person(id).name.replace(/\s+/g,'_'))+' ');break
+    case 'send': await send(box);break
+    default: await deviceAction(action,el,id)
+  }
+}
+async function submit(form) {
+  const data=Object.fromEntries(new FormData(form))
+  const kind=form.dataset.kind
+  if (kind==='reload') {location.reload();return}
+  if (kind==='join') return begin(data.invite)
+  if (data.id) data.id=Number(data.id)
+  if (data.avatar) data.avatar=Number(data.avatar)
+  const result=kind==='agent' ? await api('agents',{room,...data,shared:data.shared==='on'}) : await api(kind,{room,...data})
+  modal.close()
+  if (result.room) go(result.room)
+  else refresh()
+}
+document.addEventListener('click',e=>{
+  const el=e.target.closest('[data-act]')
+  if (!el && e.target.closest('article') && !e.target.closest('a') && !window.getSelection()?.toString()) {
+    e.target.closest('article').focus({preventScroll:true})
+  }
+  if (el) act(el).catch(report)
+  else if (!popup.contains(e.target)) closePopup()
+})
+document.addEventListener('input',e=>{
+  if (e.target.matches('.compose textarea')) changed(e.target)
+  if (e.target.id==='query') {clearTimeout(searchTimer);searchTimer=setTimeout(search,140)}
+})
+document.addEventListener('change',e=>{
+  if (e.target.type==='file') {attach(e.target.closest('.compose'),e.target.files[0]);e.target.value=''}
+})
+document.addEventListener('paste',e=>{
+  if (e.target.matches('.compose textarea') && e.clipboardData.files.length) {
+    e.preventDefault()
+    attach(e.target.closest('.compose'),e.clipboardData.files[0])
+  }
+})
+document.addEventListener('dragover',e=>{if (e.dataTransfer.types.includes('Files')) e.preventDefault()})
+document.addEventListener('drop',e=>{
+  if (e.dataTransfer.files.length) {
+    e.preventDefault()
+    if (!modal.open) attach($(e.target.closest('aside')?'#reply .compose':'#composer .compose'),e.dataTransfer.files[0])
+  }
+})
+document.addEventListener('submit',e=>{
+  e.preventDefault()
+  const button=$('.primary',e.target)
+  button.disabled=true
+  submit(e.target).catch(report).finally(()=>button.disabled=false)
+})
+document.addEventListener('keydown',e=>{
+  if (e.isComposing) return
+  const mod=e.ctrlKey||e.metaKey
+  if (mod&&e.key.toLowerCase()==='k'&&state&&!modal.open) {
+    e.preventDefault()
+    $('.search').click()
+  }
+  if (e.key==='Enter' && e.target.id==='query') {
+    const item=$('#matches button')
+    if(item) {e.preventDefault();item.click()}
+  }
+  if (e.key==='Escape'&&!modal.open) {
+    if (!popup.hidden) closePopup()
+    else if (document.body.classList.contains('drawer')) document.body.classList.remove('drawer')
+    else if (panelName) side('')
+  }
+  const box=e.target.closest('.compose')
+  if (box && e.target.matches('textarea')) {
+    if (e.key==='Enter'&&!e.shiftKey&&(!mobile.matches||mod)) {
+      e.preventDefault()
+      send(box)
+    }
+    if (mod && ['b','i'].includes(e.key)) {e.preventDefault();insert(box,e.key==='b'?'**':'_',true)}
+  }
+})
+modal.addEventListener('cancel',e=>{if(modal.dataset.fixed)e.preventDefault()})
+modal.addEventListener('click',e=>{if(e.target===modal&&!modal.dataset.fixed)modal.close()})
+feed.addEventListener('scroll',()=>{read();closePopup()})
+feed.addEventListener('load',()=>{if(bottom(feed)||feed.scrollHeight-feed.scrollTop-feed.clientHeight<300) feed.scrollTop=feed.scrollHeight},true)
+detail.addEventListener('scroll',closePopup)
+window.addEventListener('resize',closePopup)
+window.addEventListener('popstate',openHash)
+document.addEventListener('visibilitychange',()=>{if(!document.hidden&&state)refresh()})
+try {
+  document.body.classList.toggle('dark',(localStorage.getItem('relay-theme')|| (matchMedia('(prefers-color-scheme: dark)').matches?'dark':'light'))==='dark')
+} catch {}
