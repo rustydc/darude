@@ -55,25 +55,27 @@ async fn delegated_access() {
             let app = workspace();
             let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
             let watches = WatchSet::load("relay.message", path.clone());
-            let client = |handle: &str, right: &str| -> relay::Client {
+            let client = |id: &str, handle: &str, right: &str| -> relay::Client {
                 capnp_rpc::new_client(Api {
                     app: app.clone(),
                     watches: watches.clone(),
                     rights: vec![right.into()],
                     principal: PrincipalInfo {
+                        user_id: id.into(),
+                        is_agent: id == "agent-42",
                         username: handle.into(),
                         display_name: handle.to_uppercase(),
                     },
                 })
             };
-            for rejected in [client("", "edit"), client("stranger", "other")] {
+            for rejected in [client("", "ada", "edit"), client("456", "stranger", "other")] {
                 assert!(rejected.members_request().send().promise.await.is_err());
             }
-            let human =
-                store::person(&app.db.borrow(), "darude:123", Some("Ada")).unwrap().unwrap();
-            let view = client("tars", "view");
-            let edit = client("tars", "edit");
-            let other = client("ada", "owner");
+            let human = store::darude_person(&app.db.borrow(), "123", "Ada", None).unwrap();
+            let view = client("agent-42", "tars", "view");
+            let edit = client("agent-42", "tars", "edit");
+            let own = client("123", "ada", "view");
+            let other = client("456", "ada", "owner");
             let tars = view.members_request().send().promise.await.unwrap().get().unwrap().get_me();
             assert_eq!(
                 tars,
@@ -126,7 +128,35 @@ async fn delegated_access() {
                 b"abc"
             );
 
-            // An API grant even under the human's own handle has a separate inbox.
+            // The account ID, not the handle or transport, selects the inbox.
+            let rooms = own.conversations_request().send().promise.await.unwrap();
+            assert_eq!(rooms.get().unwrap().get_me(), human);
+            assert!(rooms
+                .get()
+                .unwrap()
+                .get_rooms()
+                .unwrap()
+                .iter()
+                .any(|r| r.get_room_id() == dm));
+            assert!(post(&own, dm, 0, "read-only human").await.is_err());
+            let mut req = client("123", "ada", "edit").direct_request();
+            req.get().set_member_id(tars);
+            assert_eq!(req.send().promise.await.unwrap().get().unwrap().get_room_id(), dm);
+            let authored = post(&client("123", "ada", "edit"), dm, 0, "From Ada").await.unwrap();
+            let state = store::state(
+                &app.db.borrow(),
+                User { id: human, edit: true, local: false },
+                dm,
+                None,
+                None,
+            )
+            .unwrap();
+            assert_eq!(state["people"].as_array().unwrap().len(), 2);
+            assert_eq!(state["feed"][1]["id"], authored);
+            assert_eq!(state["feed"][1]["author"], human);
+            assert!(state["feed"][1]["apiHandle"].is_null());
+
+            // Even a full grant under a matching label cannot access another account's DM.
             let rooms = other.conversations_request().send().promise.await.unwrap();
             let third = rooms.get().unwrap().get_me();
             assert_ne!(third, human);
@@ -156,6 +186,22 @@ async fn delegated_access() {
             let mut file = other.attachment_request();
             file.get().set_message_id(message);
             assert!(file.send().promise.await.is_err());
+
+            // A browser DM between two people stays private from the
+            // service account, even with an edit grant to this grain.
+            let mut open = other.direct_request();
+            open.get().set_member_id(human);
+            let peer_dm = open.send().promise.await.unwrap().get().unwrap().get_room_id();
+            let id = post(&other, peer_dm, 0, "For Ada alone").await.unwrap();
+            let mut history = own.history_request();
+            history.get().set_room_id(peer_dm);
+            let response = history.send().promise.await.unwrap();
+            assert_eq!(response.get().unwrap().get_messages().unwrap().get(0).get_message_id(), id);
+            let mut history = edit.history_request();
+            history.get().set_room_id(peer_dm);
+            assert!(history.send().promise.await.is_err());
+            assert!(post(&edit, peer_dm, 0, "intruder").await.is_err());
+
             let mut req = edit.group_request();
             let mut ids = req.get().init_member_ids(2);
             ids.set(0, human);
@@ -196,7 +242,7 @@ fn mention_watch_skips_own_posts_and_other_peoples_dms() {
         edit: true,
         local: false,
     };
-    let (me, ada, bob) = (user("api:tars"), user("ada"), user("bob"));
+    let (me, ada, bob) = (user("darude:42"), user("ada"), user("bob"));
     let scope =
         Scope { me: me.id, room: 0, mention: Some("tars".into()), scanned: Default::default() };
     let send = |db: &mut Connection, user, room, body: &str| {

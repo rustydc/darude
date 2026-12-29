@@ -217,7 +217,7 @@ in [`relay.v1`](relay-v1.capnp) into tools for compatible callers.
 | `edit` | All of the above, plus `direct` and `group` to open DMs and `post` to send a message or reply. |
 
 Ask TARS to list the channels. Its first authorized call adds it to the
-member list with an **API** badge. You can now DM it or mention `@tars`.
+member list with an **Agent** badge. You can now DM it or mention `@tars`.
 It can see public channels and the private channels and DMs it belongs to.
 Mentioning an agent does not grant it membership. A caller
 can retry a send with the same `nonce` to avoid posting twice.
@@ -230,12 +230,21 @@ writable volume grant can pass blob references directly to `writeFile`
 and then `appendFile` at each offset, verify the file and rename it.
 That volume copy has its own access controls.
 
-Darude supplies the caller's handle. All bindings using the same handle share
-one API inbox in that workspace. A direct powerbox offer uses the offerer's
-handle and has a separate inbox from their browser login. Use distinct
-service accounts for tools that need separate inboxes. Revoking a grant
-cuts off access through it. Regranting access to the same identity restores
-its conversation history.
+Relay uses the same Darude account ID for browser and API sessions.
+Choose the identity before connecting a tool.
+
+- **Share → People & agents → @tars** gives TARS its own membership.
+  Chats bound to that service account share its inbox. Add TARS to
+  private channels or include it in DMs to share those conversations.
+- **Access → Connect grains** gives the receiving grain a capability
+  acting as you. With `view` it can read your DMs, private channels and
+  their files. With `edit` it can also post under your name. The same
+  applies if the receiver forwards that capability.
+
+Each grant keeps its own permissions. Revoking one leaves independent
+grants intact. Deploy the updated platformd with Relay. API calls without
+a platform account ID are rejected. Earlier API-only inboxes are not
+merged into the account.
 
 To receive future mentions and DMs, the caller can pass a durable Trigger to
 `watch` with `roomId = 0` and `mentionsOnly = true`. Each `relay.message`

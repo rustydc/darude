@@ -24,11 +24,15 @@ def check(request, launched):
     def launch(app):
         grain = request(f"/api/apps/{packages[app]}/launch", {"name": app})["instanceId"]
         launched.append(grain)
+        wait_for_status(grain, "ready")
+        return grain
+
+    def wait_for_status(grain, status):
         for _ in range(100):
-            if any(i["id"] == grain and i["status"] == "ready" for i in request("/api/instances")):
-                return grain
+            if any(i["id"] == grain and i["status"] == status for i in request("/api/instances")):
+                return
             time.sleep(.25)
-        raise AssertionError(f"{app} failed to start")
+        raise AssertionError(f"{grain} failed to reach {status}")
 
     source = launch("relay")
     model = launch("llm-fake")
@@ -113,12 +117,35 @@ def check(request, launched):
     time.sleep(3)  # Relay polls every second.
     assert wakes() == events
 
-    # The offerer's API identity has its own inbox.
+    # A direct connection retains the offerer's browser membership. A
+    # separate grant to TARS above never got the owner's private access.
     request("/api/powerbox/offer", dict(target=chat, source=source, interface="relay.v1",
                                        rights=["view"], label="shared"))
-    assert '"messages":[]' in call("search", query="DM just")
-    assert any(p.get("apiHandle") == "tester" for p in relay("state")["people"])
-    print("Relay tools, delegated DMs, callbacks and revocation passed")
+    assert "DM just for TARS" in call("search", query="DM just")
+    assert "internal plans" in call("history", roomId=private)
+    assert "edit" in call("post", roomId=private, text="blocked").lower()
+    assert len(relay("state")["people"]) == 2
+    # Force fresh sessions on both ends before rediscovering the grant.
+    for grain in (chat, source):
+        request(f"/api/instances/{grain}/stop", {})
+        wait_for_status(grain, "stopped")
+    for grain in (source, chat):
+        request(f"/api/instances/{grain}/wake", {})
+        wait_for_status(grain, "ready")
+    assert "internal plans" in call("history", roomId=private)
+    assert "edit" in call("post", roomId=private, text="still blocked").lower()
+    assert len(relay("state")["people"]) == 2
+    invoke = f"/api/grain/{source}/invoke"
+
+    def direct(method, **args):
+        return request(invoke, dict(interface="relay.v1", method=method, params=args))["result"]
+
+    assert int(direct("conversations")["me"]) == me
+    assert int(direct("direct", memberId=tars["id"])["roomId"]) == room
+    direct("post", roomId=private, text="Via API", nonce="mine")
+    last = relay("state", room=private)["feed"][-1]
+    assert last["author"] == me and not last.get("apiHandle") and last["body"] == "Via API"
+    print("Relay shared account identity, service account isolation, callbacks and revocation passed")
 
 
 def volume_transfer(request, chat, relay, endpoint, me, room):

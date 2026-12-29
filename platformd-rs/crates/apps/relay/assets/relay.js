@@ -48,7 +48,7 @@ function avatar(p,size) {
 document.addEventListener('error',({target})=>{
   if (target.matches?.('img.portrait')) target.outerHTML=initials(person(target.dataset.member),target.width)
 },true)
-const badge = p => p.apiHandle?`<span class="agent-badge" title="@${esc(p.apiHandle)}">API</span>`:p.bot?'<span class="agent-badge">Agent</span>':''
+const badge = p => p.apiHandle?`<span class="agent-badge" title="@${esc(p.apiHandle)}">Agent</span>`:p.bot?'<span class="agent-badge">Agent</span>':''
 const faces = (id,size=34,status=false) => `<span class="face">${avatar(person(id),size)}${status&&!person(id).apiHandle?`<i class="status ${online(id)?'online':''}"></i>`:''}</span>`
 function paint(el, html) {
   if (el && el._html!==html) {el.innerHTML=html;el._html=html}

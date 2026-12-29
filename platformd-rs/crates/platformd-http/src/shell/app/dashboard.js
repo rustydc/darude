@@ -435,7 +435,7 @@ function offerSources(arr) {
 }
 
 export function PowerboxTab() {
-  const { grains: arr } = useApp();
+  const { grains: arr, me } = useApp();
   // A grain is a valid target if it can receive caps on either channel:
   // the tool channel or a multi-value slot.
   const targets = arr.filter(
@@ -577,6 +577,10 @@ export function PowerboxTab() {
                 : null}
             </div>`
         : null}
+      ${selectedTarget && selectedSource && html`<p class="status">
+        ${selectedTarget.name} can use this service as <strong>@${me.handle}</strong>.
+        This can include private conversations and files. To give an agent its own access, share with its handle instead.
+      </p>`}
       <label for="tool-label">Tool name prefix (optional)</label>
       <input id="tool-label" value=${label} onInput=${(e) => setLabel(e.target.value)} placeholder="e.g. lunch plans" />
       <${AsyncButton} class="primary" busy="Connecting…" onClick=${offer}
@@ -1444,6 +1448,9 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
                   </tr>`)}
                 </tbody>
               </table>`}
+          ${((offerable && offerTargets.length) || (accepts && offerSources.length)) > 0 && html`
+            <p class="status">Quick offers let the receiving grain use the service as
+              <strong>@${me.handle}</strong>, which can include private conversations and files.</p>`}
           ${offerable && offerTargets.length
             ? html`<label>quick offer — hand this grain's interface to another grain</label>
                 <div class="offer-row">

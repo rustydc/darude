@@ -203,7 +203,7 @@ def grain_avatars(browser, port):
     expect(page.locator("#bar [data-act=agents]")).to_have_count(0)
     response = page.locator(f"#feed [data-msg='{reply}']")
     expect(response.locator("img.portrait")).to_have_attribute("src", "./_darude/avatar/by-handle/tars.webp")
-    expect(response.locator(".agent-badge")).to_have_text("API")
+    expect(response.locator(".agent-badge")).to_have_text("Agent")
     page.click("#composer [data-act=mention]")
     page.click(f"#popup [data-act=insert][data-id='{service.me}']")
     expect(page.locator("#composer textarea")).to_have_value("@tars ")

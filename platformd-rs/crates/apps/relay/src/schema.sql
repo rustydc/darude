@@ -6,6 +6,12 @@ CREATE TABLE IF NOT EXISTS people(
     name TEXT NOT NULL,
     avatar INTEGER NOT NULL
 );
+-- Optional profile metadata. Both humans and service accounts use their
+-- Darude user ID as the people.identity key, independent of transport.
+CREATE TABLE IF NOT EXISTS darude_agents(
+    person INTEGER PRIMARY KEY REFERENCES people,
+    handle TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS rooms(
     id INTEGER PRIMARY KEY,
     name TEXT COLLATE NOCASE UNIQUE,

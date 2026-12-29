@@ -103,8 +103,7 @@ impl App {
                     .map(|h| header(headers, h))
                     .find(|s| !s.trim().is_empty())
                     .unwrap_or("Guest");
-                let id =
-                    store::person(&db, &format!("darude:{id}"), Some(name))?.ok_or_else(denied)?;
+                let id = store::darude_person(&db, id, name, None)?;
                 User { id, edit, local: false }
             }
             Mode::Standalone { invite, port } => {
