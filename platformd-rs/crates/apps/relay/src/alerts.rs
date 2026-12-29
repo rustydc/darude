@@ -81,6 +81,13 @@ struct Notice {
     users: Vec<(i64, String)>,
 }
 
+pub fn mentions(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '@' | '_' | '-'))
+        .filter_map(|s| s.strip_prefix('@'))
+        .map(str::to_lowercase)
+        .collect()
+}
+
 fn audience(db: &Connection, id: i64) -> Result<Option<Notice>> {
     let Some((room,parent,text,name))=db.query_row(
         "SELECT m.room,m.parent,m.body,r.name FROM messages m JOIN rooms r ON m.room=r.id WHERE m.id=? AND NOT m.deleted",
@@ -97,11 +104,7 @@ fn audience(db: &Connection, id: i64) -> Result<Option<Notice>> {
     )?;
     let mut rows = stmt.query([id])?;
     let mut users = vec![];
-    let mentions: Vec<_> = text
-        .split(|c: char| !c.is_alphanumeric() && !matches!(c, '@' | '_' | '-'))
-        .filter_map(|s| s.strip_prefix('@'))
-        .map(str::to_lowercase)
-        .collect();
+    let mentions = mentions(&text);
     while let Some(r) = rows.next()? {
         let mode: String = r.get(3)?;
         let handle =
@@ -133,7 +136,7 @@ pub fn dispatch(app: &Rc<App>, id: i64) {
         }
         let tag = format!("relay-{}", n.room);
         if matches!(app.mode, Mode::Grain) {
-            let Some(cap) = app.wiring.notify.borrow().clone() else { return };
+            let Some(cap) = app.notify.borrow().clone() else { return };
             let ids: Vec<_> = n
                 .users
                 .iter()

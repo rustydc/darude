@@ -35,8 +35,8 @@ pub enum Action {
 }
 
 // Use the same visibility predicate for room lists, deep links and cross-room queries.
-const VISIBLE: &str = "(r.a IS NULL OR r.a=?1 OR r.b=?1)";
-const PAGE: usize = 60;
+pub(crate) const VISIBLE: &str = "(r.a IS NULL OR r.a=?1 OR r.b=?1)";
+pub(crate) const PAGE: usize = 60;
 
 pub fn open(path: &Path) -> Result<Connection> {
     let db = Connection::open(path)?;
@@ -74,10 +74,10 @@ fn message_room(db: &Connection, me: i64, id: i64) -> Result<i64> {
     Ok(room)
 }
 
-pub fn file(db: &Connection, me: i64, id: i64) -> Result<(String, Vec<u8>)> {
+pub fn file(db: &Connection, me: i64, id: i64) -> Result<(String, String, Vec<u8>)> {
     message_room(db, me, id)?;
-    db.query_row("SELECT mime,data FROM files WHERE message=?", [id], |r| {
-        Ok((r.get(0)?, r.get(1)?))
+    db.query_row("SELECT mime,name,data FROM files WHERE message=?", [id], |r| {
+        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
     })
     .optional()?
     .ok_or_else(denied)
@@ -103,9 +103,10 @@ pub(crate) fn list(db: &Connection, sql: &str, args: impl Params) -> Result<Vec<
     Ok(rows.collect::<rusqlite::Result<_>>()?)
 }
 
-fn messages(db: &Connection, filter: &str, args: impl Params) -> Result<Vec<Value>> {
+pub(crate) fn messages(db: &Connection, filter: &str, args: impl Params) -> Result<Vec<Value>> {
     let mut rows = list(db,&format!(
-        "SELECT m.id,m.room,m.author,m.parent,m.body,m.created,m.edited,m.deleted,m.pinned,
+        "SELECT m.id,m.room,m.author,p.name AS authorName,m.parent,m.body,m.created,m.edited,m.deleted,m.pinned,
+          CASE WHEN p.identity GLOB 'api:*' THEN substr(p.identity,5) END AS apiHandle,
           (SELECT status FROM agent_requests WHERE message=m.id) AS agentStatus,
           EXISTS(SELECT 1 FROM agent_requests j JOIN messages x ON x.id=j.message
             WHERE coalesce(x.parent,x.id)=m.id AND j.status='working') AS working,
@@ -114,7 +115,7 @@ fn messages(db: &Connection, filter: &str, args: impl Params) -> Result<Vec<Valu
           (SELECT count(*) FROM messages WHERE parent=m.id AND NOT deleted) AS replies,
           (SELECT max(created) FROM messages WHERE parent=m.id AND NOT deleted) AS latest,
           (SELECT group_concat(DISTINCT author) FROM messages WHERE parent=m.id AND NOT deleted) AS faces
-         FROM messages m JOIN rooms r ON r.id=m.room LEFT JOIN files f ON f.message=m.id
+         FROM messages m JOIN people p ON p.id=m.author JOIN rooms r ON r.id=m.room LEFT JOIN files f ON f.message=m.id
          WHERE {VISIBLE} AND (NOT m.deleted OR EXISTS(
            SELECT 1 FROM messages WHERE parent=m.id AND NOT deleted)) AND {filter}"),args)?;
     for row in &mut rows {
@@ -128,16 +129,8 @@ fn messages(db: &Connection, filter: &str, args: impl Params) -> Result<Vec<Valu
     Ok(rows)
 }
 
-pub fn state(
-    db: &Connection,
-    user: User,
-    room: i64,
-    parent: Option<i64>,
-    before: Option<i64>,
-) -> Result<Value> {
-    let me = user.id;
-    room_access(db, me, room)?;
-    let rooms = list(
+pub fn rooms(db: &Connection, me: i64) -> Result<Vec<Value>> {
+    list(
         db,
         &format!(
             "SELECT r.id,r.name,r.topic,
@@ -151,17 +144,35 @@ pub fn state(
         WHERE {VISIBLE} ORDER BY r.a IS NOT NULL, CASE WHEN r.a IS NULL THEN r.id END, last DESC"
         ),
         [me],
-    )?;
-    // Only Darude member IDs can key platform avatars. Local identities contain
-    // session tokens and agent bindings are not Darude account handles.
-    let people = list(
+    )
+}
+
+pub fn people(db: &Connection, local: bool) -> Result<Vec<Value>> {
+    // Return only platform IDs and session handles. A local identity contains
+    // a bearer token and a historic bot label does not identify an account.
+    list(
         db,
         "SELECT id,name,avatar,identity LIKE 'bot:%' AS bot,
             CASE WHEN NOT ?1 AND identity GLOB 'darude:*'
-                 THEN substr(identity,length('darude:')+1) END AS darudeId
+                 THEN substr(identity,length('darude:')+1) END AS darudeId,
+            CASE WHEN NOT ?1 AND identity GLOB 'api:*'
+                 THEN substr(identity,length('api:')+1) END AS apiHandle
          FROM people ORDER BY name COLLATE NOCASE",
-        [user.local],
-    )?;
+        [local],
+    )
+}
+
+pub fn state(
+    db: &Connection,
+    user: User,
+    room: i64,
+    parent: Option<i64>,
+    before: Option<i64>,
+) -> Result<Value> {
+    let me = user.id;
+    room_access(db, me, room)?;
+    let rooms = rooms(db, me)?;
+    let people = people(db, user.local)?;
     let mut feed = messages(
         db,
         "m.room=?2 AND m.parent IS NULL AND (?3 IS NULL OR m.id<?3)
@@ -176,7 +187,11 @@ pub fn state(
     } else {
         vec![]
     };
-    let agents=list(db,"SELECT a.bot, a.handle, a.shared, p.name FROM channel_agents a JOIN people p ON p.id=a.bot WHERE room=? ORDER BY a.handle",[room])?;
+    let agents = if user.local {
+        list(db,"SELECT a.bot, a.handle, a.shared, p.name FROM channel_agents a JOIN people p ON p.id=a.bot WHERE room=? AND p.identity='bot:model' ORDER BY a.handle",[room])?
+    } else {
+        vec![]
+    };
     Ok(
         json!({"agents":agents,"me":me,"edit":user.edit,"local":user.local,"rooms":rooms,"people":people,
         "feed":feed,"more":more,"thread":thread}),
@@ -432,7 +447,7 @@ mod tests {
     }
 
     #[test]
-    fn retiring_the_builtin_preserves_history_and_connected_agents() -> Result<()> {
+    fn historic_bot_messages_remain_without_grain_bindings() -> Result<()> {
         let db = open(Path::new(":memory:"))?;
         let reader = user(&db, "Alice");
         db.execute_batch(
@@ -443,8 +458,7 @@ mod tests {
         )?;
         db.execute_batch(include_str!("schema.sql"))?;
         let channel = state(&db, reader, 1, Some(1), None)?;
-        assert_eq!(channel["agents"].as_array().unwrap().len(), 1);
-        assert_eq!(channel["agents"][0]["bot"], 3);
+        assert_eq!(channel["agents"], json!([]));
         assert_eq!(state(&db, reader, 2, None, None)?["agents"], json!([]));
         assert_eq!(channel["thread"][1]["body"], "Pinned messages");
         assert_eq!(channel["thread"][1]["author"], 2);
@@ -465,7 +479,7 @@ mod tests {
             *file = Some(Upload { name: "hello.txt".into(), data: STANDARD.encode("Hello") });
         }
         let id = change(&mut db, a, upload)?["id"].as_i64().unwrap();
-        assert_eq!(file(&db, b.id, id)?.1, b"Hello");
+        assert_eq!(file(&db, b.id, id)?.2, b"Hello");
         assert!(file(&db, c.id, id).is_err());
         assert_eq!(state(&db, c, room, None, None).unwrap_err().0, StatusCode::FORBIDDEN);
         assert!(change(&mut db, c, Save { id }).is_err());

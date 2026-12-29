@@ -78,7 +78,11 @@ def check(grain):
     with tempfile.TemporaryDirectory() as directory:
         with serve(directory, grain) as target:
             a = Client(target, "Aria", "owner")
-            assert a("agents") == []
+            if grain:
+                a("agents", status=400)
+                assert a("state")["agents"] == []
+            else:
+                assert a("agents") == []
             a("agents", add="scout", handle="old", status=400)
             b = Client(target, "Blair")
             c = Client(target, "Cara", "view")

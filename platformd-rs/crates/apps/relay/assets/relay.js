@@ -28,18 +28,21 @@ function initials(p,size) {
   const text=first(words[0])+(words.length>1?first(words.at(-1)):'')
   // Match Darude's generated avatar color even when offline.
   let hash=0
-  for (const ch of p.darudeId || String(p.id)) hash=(hash*31+ch.charCodeAt(0))>>>0
+  for (const ch of p.darudeId || p.apiHandle || String(p.id)) hash=(hash*31+ch.charCodeAt(0))>>>0
   return `<span class="portrait initials" aria-hidden="true" style="--size:${size}px;--hue:${hash%360}">${esc(text.toUpperCase()||'?')}</span>`
 }
 function avatar(p,size) {
   if (state.local || p.bot) return portrait(p.avatar,size)
-  if (!connected || !p.darudeId) return initials(p,size)
-  return `<img class="portrait" alt="" width="${size}" height="${size}" data-member="${p.id}" src="./_darude/avatar/${encodeURIComponent(p.darudeId)}.webp">`
+  const key=p.apiHandle || p.darudeId
+  if (!connected || !key) return initials(p,size)
+  const path=(p.apiHandle?'by-handle/':'')+encodeURIComponent(key)
+  return `<img class="portrait" alt="" width="${size}" height="${size}" data-member="${p.id}" src="./_darude/avatar/${path}.webp">`
 }
 document.addEventListener('error',({target})=>{
   if (target.matches?.('img.portrait')) target.outerHTML=initials(person(target.dataset.member),target.width)
 },true)
-const faces = (id,size=34,status=false) => `<span class="face">${avatar(person(id),size)}${status?`<i class="status ${online(id)?'online':''}"></i>`:''}</span>`
+const badge = p => p.apiHandle?`<span class="agent-badge" title="@${esc(p.apiHandle)}">API</span>`:p.bot?'<span class="agent-badge">Agent</span>':''
+const faces = (id,size=34,status=false) => `<span class="face">${avatar(person(id),size)}${status&&!person(id).apiHandle?`<i class="status ${online(id)?'online':''}"></i>`:''}</span>`
 function paint(el, html) {
   if (el && el._html!==html) {el.innerHTML=html;el._html=html}
 }
@@ -218,7 +221,7 @@ function navigation() {
   paint($('.links'),['threads','saved'].map(k=>line(k,k==='threads'?'thread':'saved',k==='threads'?'Threads':'Saved','',panelName===k?'picked':'')).join(''))
   const heading=(name,act,title)=>`<div class="section">${name}${editable?btn(act,'plus',title):''}</div>`
   const entry=r=>`<button class="row room ${r.id===room?'active':''} ${r.unread?'unread':''}" data-act="room" data-id="${r.id}" ${r.id===room?'aria-current="page"':''}>
-    ${r.peer?faces(r.peer,23,true):icon('hash',17)}<span>${esc(r.peer?label(r):r.name)}</span>
+    ${r.peer?faces(r.peer,23,true):icon('hash',17)}<span>${esc(r.peer?label(r):r.name)}</span>${r.peer?badge(person(r.peer)):''}
     ${r.unread?`<em>${r.unread}</em>`:''}</button>`
   const dms=state.rooms.filter(r=>r.peer)
   paint($('#rooms'),heading('Channels','channel','New channel')+state.rooms.filter(r=>!r.peer).map(entry).join('')+
@@ -227,12 +230,12 @@ function navigation() {
   const r=current(), members=r.peer?[me,r.peer]:[me,...state.people.filter(p=>!p.bot&&p.id!==me).map(p=>p.id)]
   paint($('#bar'),`${btn('menu','menu','Open sidebar','','mobile')}
     <button class="title" data-act="${r.peer?'members':'topic'}">
-      ${r.peer?faces(r.peer,32,true):icon('hash',21)}<strong>${esc(r.peer?label(r):r.name)}</strong>${!r.peer?icon('down',15):''}
+      ${r.peer?faces(r.peer,32,true):icon('hash',21)}<strong>${esc(r.peer?label(r):r.name)}</strong>${r.peer?badge(person(r.peer)):''}${!r.peer?icon('down',15):''}
     </button>
     ${r.topic?`<span class="topic">${esc(r.topic)}</span>`:''}
     <div class="spacer"></div>
     <button class="roster" data-act="members" aria-label="Members" title="Members">${members.slice(0,3).map(id=>faces(id,26)).join('')}<b>${members.length}</b></button>
-    ${!r.peer?btn('agents','bot','Channel agents','',state.agents.length?'accent':''):''}
+    ${state.local&&!r.peer?btn('agents','bot','Channel agents','',state.agents.length?'accent':''):''}
     ${btn('settings','bell','Notifications & offline','',r.alerts==='all'?'accent':'')}
     ${btn('pins','pin','Pinned messages','',panelName==='pins'?'accent':'')}${btn('search','search','Search workspace')}`)
 }
@@ -268,7 +271,7 @@ function message(m, compact=false, inThread=false) {
     ${info}
     <div class="pic">${compact?`<time>${time}</time>`:faces(m.author,38)}</div>
     <div class="content">
-      ${compact?'':`<div class="by"><b>${author}</b>${person(m.author).bot?'<span class="agent-badge">Agent</span>':''}<time title="${esc(new Date(m.created).toLocaleString())}">${time}</time>${m.saved?icon('saved',14):''}</div>`}
+      ${compact?'':`<div class="by"><b>${author}</b>${badge(person(m.author))}<time title="${esc(new Date(m.created).toLocaleString())}">${time}</time>${m.saved?icon('saved',14):''}</div>`}
       <div class="body">${m.deleted?'<i class="muted">Message deleted</i>':rich(m.body)}${m.edited&&!m.deleted?'<small> (edited)</small>':''}</div>
       ${m.agentStatus==='working'||(!inThread&&m.working)?'<div class="working">Agent is working…</div>':['busy','cancelled','interrupted'].includes(m.agentStatus)?'<small>Agent request '+esc(m.agentStatus)+'. Ask again to retry.</small>':''}
       ${connected?file:filename?`<small>${filename} · Reconnect to open</small>`:''}${reactions?`<div class="reactions">${reactions}${reply?btn('react-menu','smile','Add reaction',m.id):''}</div>`:''}
@@ -393,10 +396,13 @@ async function send(box) {
   d.nonce ||= crypto.randomUUID?.() || Array.from(crypto.getRandomValues(new Uint32Array(4))).join('-')
   composerState(box)
   try {
-    const handle=d.body.trim().match(/^@([a-z0-9_-]+)[,:]?(?:\s|$)/i)?.[1]?.toLowerCase()
-    const agent=state.agents.find(a=>a.handle===handle)
-    if (agent && !state.owner && !agent.shared) throw new Error('Only the owner can ask this agent')
-    const outgoing={room,parent,nonce:d.nonce,body:d.body,file:d.file,agentTarget:agent?.bot||0}
+    const outgoing={room,parent,nonce:d.nonce,body:d.body,file:d.file}
+    if (state.local) {
+      const handle=d.body.trim().match(/^@([a-z0-9_-]+)[,:]?(?:\s|$)/i)?.[1]?.toLowerCase()
+      const agent=state.agents.find(a=>a.handle===handle)
+      if (agent && !state.owner && !agent.shared) throw new Error('Only the owner can ask this agent')
+      outgoing.agentTarget=agent?.bot||0
+    }
     if (deviceOptIn) await queueMessage(outgoing)
     else await api('send',outgoing)
     d.body='';d.file=null;d.nonce=null
@@ -474,7 +480,7 @@ function render() {
 }
 function peopleList(members) {
   return members.filter(p=>!p.bot).map(p=>`<button class="row member" data-act="${p.id===me?'profile':'direct'}" data-id="${p.id}" ${!state.edit&&p.id!==me?'disabled':''}>
-    ${faces(p.id,36,true)}<span>${esc(p.name)}${p.id===me?' (you)':''}</span>${p.id!==me&&state.edit?icon('chat',17):''}</button>`).join('')
+    ${faces(p.id,36,true)}<span>${esc(p.name)}${p.id===me?' (you)':''}</span>${badge(p)}${p.id!==me&&state.edit?icon('chat',17):''}</button>`).join('')
 }
 function results(list) {
   return list.map(m=>`<button class="result" data-act="jump" data-id="${m.id}" data-room="${m.room}" data-parent="${m.parent||0}">
@@ -659,8 +665,8 @@ async function act(el) {
     case 'mention': pop(el,state.agents.filter(a=>a.shared||state.owner).map(a=>
       `<button class="row" data-act="insert" data-emoji="@${esc(a.handle)}">${icon('bot')} @${esc(a.handle)} <small>Agent</small></button>`).join('')+
       state.people.filter(p=>!p.bot&&(!current().peer||[current().peer,me].includes(p.id))).map(p=>
-      `<button class="row" data-act="insert" data-id="${p.id}">${faces(p.id,24)}<span>${esc(p.name)}</span></button>`).join(''));break
-    case 'insert': insert(destination,(el.dataset.emoji||'@'+person(id).name.replace(/\s+/g,'_'))+' ');break
+      `<button class="row" data-act="insert" data-id="${p.id}">${faces(p.id,24)}<span>${esc(p.name)}</span>${badge(p)}</button>`).join(''));break
+    case 'insert': insert(destination,(el.dataset.emoji||'@'+(person(id).apiHandle||person(id).name.replace(/\s+/g,'_')))+' ');break
     case 'send': await send(box);break
     default: await deviceAction(action,el,id)
   }

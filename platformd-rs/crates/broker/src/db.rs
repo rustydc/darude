@@ -160,6 +160,7 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
         "0055_grain_notifications.sql",
         include_str!("../migrations/0055_grain_notifications.sql"),
     ),
+    (56, "0056_callback_grants.sql", include_str!("../migrations/0056_callback_grants.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {

@@ -265,6 +265,11 @@ pub async fn fire_durable(
     starter: Rc<dyn InstanceStarter>,
 ) -> Result<bool> {
     use darude_broker::FireAction;
+    // A live wrapper may outlast its grant. Reject the fire before it
+    // queues a payload or drains live siblings sharing the same inbox.
+    if parent_cap_id.is_some_and(|id| broker.is_severed(id)) {
+        return Ok(false);
+    }
     match broker.route_saved_cap_fire(holder, token, payload, now)? {
         FireAction::Unknown => Ok(false),
         FireAction::Hold => Ok(true),
@@ -574,7 +579,7 @@ pub async fn drain_durable(
     // Saved cap gone (forgotten / severed out) — let the caller prune the
     // now-orphaned schedule row instead of firing forever.
     let exists = broker.list_saved_caps(holder)?.into_iter().any(|c| c.token == token);
-    if !exists {
+    if !exists || broker.restore_sturdy_ref_privileged(token)?.is_none() {
         return Ok(false);
     }
     let values = take_batch(broker, holder, token)?;
@@ -742,16 +747,17 @@ mod tests {
         let local = tokio::task::LocalSet::new();
         local.block_on(&rt, async {
             let (db, broker, sessions, starter) = deps();
-            broker.record_saved_cap("h", "tok", "digest", Some(60_000), "").unwrap();
+            let token = broker.mint_sturdy_ref("sink", "trigger.v1", None, "sink", None).unwrap();
+            broker.record_saved_cap("h", &token, "digest", Some(60_000), "").unwrap();
 
             // Registered but nothing pending -> alive, nothing delivered.
-            assert!(drain_durable("h", "tok", &db, &broker, sessions.clone(), starter.clone())
+            assert!(drain_durable("h", &token, &db, &broker, sessions.clone(), starter.clone())
                 .await
                 .unwrap());
 
             // Saved cap forgotten -> prune the orphaned schedule row.
-            broker.delete_saved_cap("h", "tok").unwrap();
-            assert!(!drain_durable("h", "tok", &db, &broker, sessions, starter).await.unwrap());
+            broker.delete_saved_cap("h", &token).unwrap();
+            assert!(!drain_durable("h", &token, &db, &broker, sessions, starter).await.unwrap());
         });
     }
 
