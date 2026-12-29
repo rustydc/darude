@@ -107,7 +107,7 @@ fn grain_entry_hook(
         interface.to_string(),
         ctx.starter.clone(),
         ctx.sessions.clone(),
-        PrincipalKey { username: user.handle.clone(), display_name: user.display_name.clone() },
+        PrincipalKey::for_user(user),
         rights,
     );
     mint_caretaker(&ctx.broker, &row, interface, &user.id, session_id, provider)
@@ -517,7 +517,7 @@ impl shelf::Server for NamedShelfImpl {
             let principal = crate::users::get_user_by_id(&self.ctx.db, &item.added_by)
                 .ok()
                 .flatten()
-                .map(|u| PrincipalKey { username: u.handle, display_name: u.display_name })
+                .map(|u| PrincipalKey::for_user(&u))
                 .unwrap_or_else(PrincipalKey::anonymous);
             let Some(row) = self.ctx.broker.get_capability(&item.authority_cap).ok().flatten()
             else {

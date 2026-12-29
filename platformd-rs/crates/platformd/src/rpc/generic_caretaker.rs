@@ -89,7 +89,7 @@ use capnp::private::capability::{ClientHook, ParamsHook, ResultsHook};
 use capnp::schema::{Field, StructSchema};
 use capnp::Error;
 use capnp_rpc::local;
-use darude_broker::{AuditInput, AuditStatus, Broker, GrantParams};
+use darude_broker::{AuditInput, AuditStatus, Broker, GrantDesc, GrantParams};
 use darude_runtime::introspect::SchemaCache;
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -303,6 +303,15 @@ fn cap_type_id() -> u64 {
     <darude_wire::cap_v1_capnp::cap::Client as HasTypeId>::TYPE_ID
 }
 
+#[derive(Hash, Eq, PartialEq)]
+struct DelegationKey {
+    row: String,
+    destination: String,
+    interface: String,
+    user_id: String,
+    rights: Vec<String>,
+}
+
 pub struct GenericCaretaker {
     pub broker: Arc<Broker>,
     pub capability_id: String,
@@ -322,12 +331,12 @@ pub struct GenericCaretaker {
     wrap_cache: RefCell<HashMap<usize, Box<dyn ClientHook>>>,
     /// Dedup for BRANDED caps crossing this caretaker (the delegation
     /// arm — `delegate_branded`, docs/membrane-completion.md): keyed by
-    /// (passed row id, destination subject), so the same handed-on cap
+    /// the passed row, destination and effective session, so the same handed-on cap
     /// reuses one delegation caretaker per crossing direction. Row ids
     /// are UUIDs, so unlike `wrap_cache` there is no allocation-address
     /// ABA to guard against; the broker row itself dedups durably
     /// across sessions (`find_or_create_membrane_delegation`).
-    delegation_cache: RefCell<HashMap<(String, String), Box<dyn ClientHook>>>,
+    delegation_cache: RefCell<HashMap<DelegationKey, Box<dyn ClientHook>>>,
     /// Stage 3 (docs/membrane-completion.md): the eagerly-fetched
     /// recreate key (+ policy/name) for a CAPTURED cap — armed by the
     /// background `Persistent.save()` the crossing fires at mint.
@@ -377,6 +386,31 @@ struct GenericCaretakerHook {
 }
 
 impl GenericCaretakerHook {
+    // A direct cap is bound to a session. Its backing row may be a
+    // share from another user or a broader authority behind a shelf.
+    // Captured sub-objects have their own grant, independent of the
+    // session that happened to carry them across.
+    fn effective_grant(&self) -> Result<GrantDesc, Error> {
+        let mut grant = self
+            .inner
+            .broker
+            .grant_desc(&self.inner.capability_id)
+            .map_err(|e| Error::failed(e.to_string()))?
+            .ok_or_else(|| Error::failed("grant row not found".into()))?;
+        grant.interface.clone_from(&self.inner.interface);
+        let provider = &self.inner.provider;
+        if provider.captured.is_none() && provider.object_id.is_none() {
+            let session = &provider.session;
+            grant.rights.clone_from(&session.rights);
+            grant.offerer = if session.principal.user_id.is_empty() {
+                String::new()
+            } else {
+                session.principal.username.clone()
+            };
+        }
+        Ok(grant)
+    }
+
     fn audit(&self, method_id: u16, status: AuditStatus, error: Option<String>) {
         let _ = self.inner.broker.audit(&AuditInput {
             caretaker_id: self.inner.capability_id.clone(),
@@ -651,20 +685,8 @@ impl GenericCaretakerHook {
     /// on any wire is enough for its holder to learn what it is.
     fn handle_describe(&self, results: Box<dyn ResultsHook>) -> Promise<(), Error> {
         use darude_wire::cap_v1_capnp::cap::{describe_results, Source};
-        let desc = match self.inner.broker.grant_desc(&self.inner.capability_id) {
-            Ok(Some(d)) => d,
-            Ok(None) => return Promise::err(Error::failed("describe: grant row not found".into())),
-            Err(e) => return Promise::err(Error::failed(format!("describe: {e}"))),
-        };
-        // The caretaker's own interface is the authority for a live
-        // edge (the row's offer_interface is a durable hint that may be
-        // absent on older rows). Schema bytes: the live registry
-        // (compiled + announced claims, rehydrated at boot).
-        let iface_name = if desc.interface.is_empty() {
-            self.inner.interface.clone()
-        } else {
-            desc.interface.clone()
-        };
+        let desc = capnp_rpc::pry!(self.effective_grant());
+        let iface_name = desc.interface;
         let (iface_id, bytes) = darude_wire::schema_for_interface(&iface_name).unwrap_or((0, &[]));
         let label = if !desc.offer_label.is_empty() {
             desc.offer_label.clone()
@@ -723,13 +745,7 @@ impl GenericCaretakerHook {
                 Err(e) => return Promise::err(e),
             }
         };
-        let parent = match self.inner.broker.grant_desc(&self.inner.capability_id) {
-            Ok(Some(d)) => d,
-            Ok(None) => {
-                return Promise::err(Error::failed("attenuate: grant row not found".into()))
-            }
-            Err(e) => return Promise::err(Error::failed(format!("attenuate: {e}"))),
-        };
+        let parent = capnp_rpc::pry!(self.effective_grant());
         // Empty = inherit; anything else must subset the parent's own
         // rights vocabulary.
         let child_rights = if rights.is_empty() {
@@ -749,17 +765,20 @@ impl GenericCaretakerHook {
             &child_rights,
             &self.inner.subject_id,
             &self.inner.provider.provider_id,
+            (!parent.offerer.is_empty()).then_some(parent.offerer.as_str()),
         ) {
             Ok(id) => id,
             Err(e) => return Promise::err(Error::failed(e.to_string())),
         };
+        let mut provider = self.inner.provider.clone();
+        provider.session.rights = child_rights;
         let child = GenericCaretaker {
             broker: self.inner.broker.clone(),
             capability_id: child_cap_id,
             subject_id: self.inner.subject_id.clone(),
             session_id: self.inner.session_id.clone(),
             interface: self.inner.interface.clone(),
-            provider: self.inner.provider.clone(),
+            provider,
             wrap_cache: RefCell::new(HashMap::new()),
             delegation_cache: RefCell::new(HashMap::new()),
             eager_restore_key: Rc::new(RefCell::new(None)),
@@ -1195,7 +1214,14 @@ impl GenericCaretakerHook {
                 self.inner.interface, passed.inner.interface
             )));
         }
-        let key = (passed.inner.capability_id.clone(), destination.clone());
+        let session = &passed.inner.provider.session;
+        let key = DelegationKey {
+            row: passed.inner.capability_id.clone(),
+            destination: destination.clone(),
+            interface: passed.inner.interface.clone(),
+            user_id: session.principal.user_id.clone(),
+            rights: session.rights.clone(),
+        };
         if let Some(existing) = self.inner.delegation_cache.borrow().get(&key) {
             return Ok(Some(existing.add_ref()));
         }
@@ -1254,7 +1280,7 @@ impl GenericCaretakerHook {
                 &passed.inner.capability_id,
                 &destination,
                 &passed.inner.upstream_vat,
-                Some(&passed.inner.interface),
+                &passed.effective_grant()?,
                 callback_via,
             )
             .map_err(|e| Error::failed(format!("delegate crossing cap: {e}")))?;
@@ -2770,29 +2796,46 @@ mod tests {
             let broker = Arc::new(Broker::new(Db::memory().unwrap()).unwrap());
             let root = root_cap(&broker);
 
-            // chat's tool grant: hosted by "toolhost", held by "chat".
+            // A shared row can back narrower sessions for distinct accounts.
             let tool_row = broker
                 .grant_capability(&GrantParams {
                     subject_id: "chat".into(),
                     object_id: "toolhost".into(),
-                    rights: vec!["write".into()],
+                    rights: vec!["read".into(), "write".into()],
                     parent_id: Some(root.clone()),
                     logical: None,
                     display_tag: None,
-                    offerer_username: None,
+                    offerer_username: Some("original-sharer".into()),
                     offer_label: None,
                     offer_interface: None,
                 })
                 .unwrap();
-            let raw_tool: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
-            let tool_ct = caretaker_with(
-                &broker,
-                &tool_row,
-                "llm.chat.v1",
-                raw_tool.into_client_hook(),
-                "chat",
+            let pool = Rc::new(SessionPool::new(std::env::temp_dir()));
+            crate::rpc::test_grain::register(
+                &pool,
                 "toolhost",
+                Rc::new(|_| {
+                    let raw: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
+                    HashMap::from([("llm.chat.v1".into(), raw.into_client_hook())])
+                }),
             );
+            let row = broker.get_capability(&tool_row).unwrap().unwrap();
+            let tool = |handle: &str, right: &str| {
+                let provider = LazyProvider::direct(
+                    "toolhost",
+                    "llm.chat.v1",
+                    Rc::new(NoopStarter),
+                    pool.clone(),
+                    PrincipalKey {
+                        username: handle.into(),
+                        user_id: format!("id-{handle}"),
+                        ..Default::default()
+                    },
+                    vec![right.into()],
+                );
+                mint_caretaker(&broker, &row, "llm.chat.v1", "chat", "sess", provider).unwrap()
+            };
+            let tool_ct = tool("alice", "write");
 
             // chat's channel to the third grain, "code-exec".
             let exec_row = broker
@@ -2833,7 +2876,8 @@ mod tests {
                 .expect("delegation row minted under the passed cap's row");
             assert_eq!(del.subject_id, "code-exec", "subject = where the cap landed");
             assert_eq!(del.display_tag.as_deref(), Some("membrane-pass"));
-            assert_eq!(del.rights_json, r#"["write"]"#, "rights copy verbatim from the passed row");
+            assert_eq!(del.offerer_username.as_deref(), Some("alice"));
+            assert_eq!(del.rights_json, r#"["write"]"#, "only the live session's rights survive");
             assert!(
                 child_of(&broker, &exec_row).is_none(),
                 "the crossing channel gains no child — the delegation chains under the sharer"
@@ -2865,6 +2909,21 @@ mod tests {
                 .collect();
             assert_eq!(children.len(), 1, "repeat crossing reuses the delegation row");
             assert_eq!(audit_count(&broker, &del.id, "llm.chat.v1#"), 4);
+
+            // Neither the live cache nor the durable lookup can substitute
+            // a different account or a more powerful session for this pass.
+            for (handle, right) in [("tars", "write"), ("alice", "read")] {
+                let mut request = exec.echo_request();
+                request.get().set_llm(FromClientHook::new(tool(handle, right)));
+                request.send().promise.await.unwrap();
+                assert!(broker
+                    .list_capabilities()
+                    .unwrap()
+                    .iter()
+                    .any(|c| c.parent_id.as_deref() == Some(tool_row.as_str())
+                        && c.offerer_username.as_deref() == Some(handle)
+                        && c.rights_json == format!(r#"["{right}"]"#)));
+            }
 
             // Severing the tool grant kills the delegation by chain.
             broker.sever(&tool_row, "test").unwrap();
@@ -3268,8 +3327,35 @@ mod tests {
                     offer_interface: Some("llm.chat.v1".into()),
                 })
                 .unwrap();
-            let raw: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
-            let ct = caretaker_over(&broker, &cap_id, "llm.chat.v1", raw.into_client_hook());
+            let pool = Rc::new(SessionPool::new(std::env::temp_dir()));
+            let seen = Rc::new(RefCell::new(Vec::new()));
+            let opened = seen.clone();
+            crate::rpc::test_grain::register(
+                &pool,
+                "llm-grain",
+                Rc::new(move |args| {
+                    if !args.is_platform {
+                        opened.borrow_mut().push((args.username, args.rights));
+                    }
+                    let raw: llm_chat_v1::Client = capnp_rpc::new_client(FakeLlm);
+                    HashMap::from([("llm.chat.v1".into(), raw.into_client_hook())])
+                }),
+            );
+            let provider = LazyProvider::direct(
+                "llm-grain",
+                "llm.chat.v1",
+                Rc::new(NoopStarter),
+                pool,
+                PrincipalKey {
+                    username: "bob".into(),
+                    user_id: "user-42".into(),
+                    ..Default::default()
+                },
+                vec!["call".into(), "read".into()],
+            );
+            let row = broker.get_capability(&cap_id).unwrap().unwrap();
+            let ct =
+                mint_caretaker(&broker, &row, "llm.chat.v1", "alice", "sess", provider).unwrap();
             let edge: cap::Client = FromClientHook::new(ct.add_ref());
 
             // describe: the row + registry, no grain in the loop.
@@ -3315,6 +3401,7 @@ mod tests {
                 let r = resp.get().unwrap();
                 let d = r.get_desc().unwrap();
                 assert_eq!(d.get_tag().unwrap().to_str().unwrap(), "alice-agent");
+                assert_eq!(d.get_offerer().unwrap().to_str().unwrap(), "bob");
                 let rights = d.get_rights().unwrap();
                 assert_eq!(rights.len(), 1);
                 assert_eq!(rights.get(0).unwrap().to_str().unwrap(), "read");
@@ -3329,6 +3416,7 @@ mod tests {
                 assert_eq!(text.to_str().unwrap(), "fake-llm-reply");
             }
 
+            assert_eq!(*seen.borrow(), vec![("bob".into(), vec!["read".into()])]);
             // drop the PARENT edge: both parent and child die (ancestry).
             edge.drop_request().send().promise.await.expect("drop");
             let err = match child_edge.describe_request().send().promise.await {

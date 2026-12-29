@@ -336,7 +336,9 @@ replaces the old per-cap `Personable.withIdentity` rebind: identity is
 set once at session setup, not re-asserted on every call — no marker
 interface, no extra round-trip, no returned-cap fragility — and it's
 restart-safe because the principal is rebuilt from `offerer_username`
-on replay.
+on replay. Tagged, attenuated and forwarded grants carry that same
+offerer. The platform looks up the account ID and service account flag
+for the handshake. Relay uses this ID to match browser membership.
 
 **[18] Empty pad failure mode.** rustpad-server only sends `History`
 for documents whose `document` table row exists. For a brand-new pad
@@ -348,9 +350,6 @@ to match the patched rustpad frontend.
 
 ## Open follow-ups visible in this flow
 
-- **`offerer_username` doesn't propagate through tagged children
-  yet** — if the user shares their rustpad with another user via
-  `withTag`, the bind identity should follow the chain.
 - **Wave's single-pad-per-grain enforcement is at the frontend, not
   the bridge.** A browser visiting `/foo` instead of `/default`
   would silently edit a separate pad nobody reads.

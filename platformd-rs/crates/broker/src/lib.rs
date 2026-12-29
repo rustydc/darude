@@ -783,7 +783,7 @@ impl Broker {
             parent_id: Some(parent_cap_id.into()),
             logical: None,
             display_tag: Some(tag.into()),
-            offerer_username: None,
+            offerer_username: self.get_capability(parent_cap_id)?.and_then(|p| p.offerer_username),
             offer_label: None,
             offer_interface: None,
         })
@@ -836,14 +836,16 @@ impl Broker {
         rights: &[String],
         subject_id: &str,
         object_id: &str,
+        offerer: Option<&str>,
     ) -> Result<String> {
         let rights_json = serde_json::to_string(rights)?;
         let existing: Option<(String, Option<i64>)> = self.db.with(|c| {
             c.query_row(
                 "SELECT id, revoked_at FROM capabilities
                  WHERE parent_id = ?1 AND display_tag = ?2 AND rights_json = ?3
+                   AND offerer_username IS ?4 AND subject_id = ?5 AND offer_interface IS NULL
                  ORDER BY created_at DESC LIMIT 1",
-                params![parent_cap_id, tag, rights_json],
+                params![parent_cap_id, tag, rights_json, offerer, subject_id],
                 |r| Ok((r.get::<_, String>(0)?, r.get::<_, Option<i64>>(1)?)),
             )
             .ok()
@@ -865,7 +867,7 @@ impl Broker {
             parent_id: Some(parent_cap_id.into()),
             logical: None,
             display_tag: Some(tag.into()),
-            offerer_username: None,
+            offerer_username: offerer.map(Into::into),
             offer_label: None,
             offer_interface: None,
         })
@@ -918,27 +920,35 @@ impl Broker {
     /// cap's OWN row — "re-sharing chains under the sharer" — so a
     /// transitive sever of the original grant reaches the delegation,
     /// and the delegation is severable alone without touching the
-    /// passer. Rights copy verbatim from the parent row: a bare pass
-    /// can't widen and doesn't attenuate. Deduped durably: the same
-    /// (cap, destination, callback grant) reuses its live row across sessions and
-    /// hibernation cycles. `offer_interface` records what the row vends
-    /// (the passed caretaker's interface) so the holder's discovery
-    /// walk can list and re-vend it after a restart.
+    /// passer. Persist the passed caretaker's effective identity, interface
+    /// and rights. A single authority row can back several shelf entries
+    /// with different rights, so only deduplicate equivalent grants.
     pub fn find_or_create_membrane_delegation(
         &self,
         parent_cap_id: &str,
         subject_id: &str,
         object_id: &str,
-        offer_interface: Option<&str>,
+        grant: &GrantDesc,
         callback_via: Option<&str>,
     ) -> Result<String> {
+        let offerer = (!grant.offerer.is_empty()).then_some(grant.offerer.as_str());
+        let rights_json = serde_json::to_string(&grant.rights)?;
         let existing: Option<String> = self.db.with(|c| {
             c.query_row(
                 "SELECT id FROM capabilities
                  WHERE parent_id = ?1 AND subject_id = ?2 AND display_tag = ?3
                    AND revoked_at IS NULL AND callback_via IS ?4
+                   AND offerer_username IS ?5 AND rights_json = ?6 AND offer_interface = ?7
                  ORDER BY created_at DESC LIMIT 1",
-                params![parent_cap_id, subject_id, Self::MEMBRANE_PASS_TAG, callback_via],
+                params![
+                    parent_cap_id,
+                    subject_id,
+                    Self::MEMBRANE_PASS_TAG,
+                    callback_via,
+                    offerer,
+                    rights_json,
+                    grant.interface
+                ],
                 |r| r.get::<_, String>(0),
             )
             .ok()
@@ -950,30 +960,17 @@ impl Broker {
                 return Ok(id);
             }
         }
-        let rights: Vec<String> = self
-            .db
-            .with(|c| {
-                c.query_row(
-                    "SELECT rights_json FROM capabilities WHERE id = ?1",
-                    params![parent_cap_id],
-                    |r| r.get::<_, String>(0),
-                )
-                .optional()
-                .map_err(anyhow::Error::from)
-            })?
-            .map(|j| serde_json::from_str(&j).unwrap_or_default())
-            .unwrap_or_default();
         self.grant_via(
             &GrantParams {
                 subject_id: subject_id.into(),
                 object_id: object_id.into(),
-                rights,
+                rights: grant.rights.clone(),
                 parent_id: Some(parent_cap_id.into()),
                 logical: None,
                 display_tag: Some(Self::MEMBRANE_PASS_TAG.into()),
-                offerer_username: None,
+                offerer_username: offerer.map(Into::into),
                 offer_label: None,
-                offer_interface: offer_interface.map(Into::into),
+                offer_interface: Some(grant.interface.clone()),
             },
             callback_via,
         )
@@ -4712,7 +4709,7 @@ mod tests {
                 &callback,
                 "source",
                 "sink",
-                Some("trigger.v1"),
+                &GrantDesc { interface: "trigger.v1".into(), ..Default::default() },
                 Some(via),
             )
         };
@@ -4962,11 +4959,11 @@ mod tests {
             .unwrap();
         let rights = vec!["complete".to_string()];
         let child = b
-            .find_or_create_attenuated_child(&parent, "bob [agent]", &rights, "chat", "llm")
+            .find_or_create_attenuated_child(&parent, "bob [agent]", &rights, "chat", "llm", None)
             .unwrap();
         // Same shape dedupes to the same live row.
         assert_eq!(
-            b.find_or_create_attenuated_child(&parent, "bob [agent]", &rights, "chat", "llm")
+            b.find_or_create_attenuated_child(&parent, "bob [agent]", &rights, "chat", "llm", None)
                 .unwrap(),
             child
         );
@@ -4975,13 +4972,13 @@ mod tests {
         // live sibling that would undo the revocation.
         b.sever(&child, "test").unwrap();
         assert_eq!(
-            b.find_or_create_attenuated_child(&parent, "bob [agent]", &rights, "chat", "llm")
+            b.find_or_create_attenuated_child(&parent, "bob [agent]", &rights, "chat", "llm", None)
                 .unwrap(),
             child
         );
         // A DIFFERENT tag is a new lane — that one still mints live.
         let other = b
-            .find_or_create_attenuated_child(&parent, "carol [agent]", &rights, "chat", "llm")
+            .find_or_create_attenuated_child(&parent, "carol [agent]", &rights, "chat", "llm", None)
             .unwrap();
         assert_ne!(other, child);
     }

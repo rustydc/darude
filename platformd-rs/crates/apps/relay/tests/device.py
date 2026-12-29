@@ -1,5 +1,7 @@
 """Real service worker, offline restarts and user changes. Simulated push service."""
 import os
+import base64
+from pathlib import Path
 import tempfile
 from playwright.sync_api import sync_playwright, expect
 from server import serve, Client
@@ -37,7 +39,10 @@ def exercise(browser, port):
     """)
     p.goto(url)
     p.wait_for_selector(".welcome")
-    send(p, "Where should we meet?")
+    icon = Path(__file__).resolve().parents[1] / "assets" / "icon-192.png"
+    p.evaluate("data=>api('addEmoji',{name:'meet',data})", base64.b64encode(icon.read_bytes()).decode())
+    send(p, "Where should we meet? :meet:")
+    expect(p.locator("#feed .custom-emoji")).to_have_js_property("naturalWidth", 128)
     p.click("#bar [data-act=agents]")
     expect(p.locator("[data-act=add-agent]")).to_have_count(1)
     p.click("[data-act=add-agent]")
@@ -88,9 +93,14 @@ def exercise(browser, port):
     expect(p.locator("#connection")).to_contain_text("Offline")
     p.reload(wait_until="domcontentloaded")
     expect(p.locator("#detail")).to_contain_text("@helper Done")
+    expect(p.locator("#feed")).to_contain_text(":meet:")
+    expect(p.locator("#feed img.custom-emoji")).to_have_count(0)
     send(p,"Queued thread reply","#reply")
     p.click("[data-act=close-panel]")
-    send(p,"Queued top-level post")
+    p.fill("#composer textarea","Queued top-level post :mee")
+    p.press("#composer textarea","Enter")
+    expect(p.locator("#composer textarea")).to_have_value("Queued top-level post :meet: ")
+    p.click("#composer .send")
     expect(p.locator("#connection")).to_contain_text("2 in outbox")
     p.reload(wait_until="domcontentloaded")
     expect(p.locator("#connection")).to_contain_text("2 in outbox")
@@ -100,6 +110,7 @@ def exercise(browser, port):
     p.click("dialog [data-act=close]")
     context.set_offline(False)
     expect(p.locator("#feed")).to_contain_text("Queued top-level post")
+    expect(p.locator("#feed article:not(.pending) img.custom-emoji")).to_have_count(2)
     p.click(".replies")
     expect(p.locator("#detail")).to_contain_text("Queued thread reply")
     p.click("[data-act=close-panel]")

@@ -229,10 +229,11 @@ impl SelfImpl {
         // Dial as the offerer for an offered cap, else as the session
         // principal — the requires resolver's exact rule.
         let source_principal = match row.offerer_username.as_deref() {
-            Some(u) if !u.is_empty() => PrincipalKey {
-                username: u.to_string(),
-                display_name: super::offer::lookup_display_name(&self.db, u).unwrap_or_default(),
-            },
+            Some(u) if !u.is_empty() => PrincipalKey::for_offerer(&self.db, u),
+            // An unbound pass must never pick up the recipient's identity on replay.
+            _ if row.display_tag.as_deref() == Some(Broker::MEMBRANE_PASS_TAG) => {
+                PrincipalKey::anonymous()
+            }
             _ => self.principal.clone(),
         };
         // A crossing-minted row with an eager recreate key (its own, or

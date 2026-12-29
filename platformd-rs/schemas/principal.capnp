@@ -19,4 +19,9 @@ struct Principal {
   # in `X-Darude-Display-Name`. May differ from username; empty
   # means "fall back to username for display."
   displayName @1 :Text;
+  # The account ID sent as X-Darude-User-Id on the HTTP path.
+  # Unset for system and grain principals without a Darude account.
+  userId      @2 :Text;
+  # Presentation hint for service accounts. Rights come from the grant.
+  isAgent     @3 :Bool;
 }

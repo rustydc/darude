@@ -1,6 +1,6 @@
 //! The Relay grain is a capability provider. Caller identity comes from the
 //! platform session, never a field in a message or a browser request.
-use crate::{alerts, bad, denied, relay_v1_capnp::relay_v1 as relay, store, App, User};
+use crate::{alerts, bad, relay_v1_capnp::relay_v1 as relay, store, App, User};
 use capnp::{
     capability::{FromClientHook, Promise},
     Error,
@@ -79,20 +79,18 @@ impl Api {
                 if write { "Edit access required" } else { "View access required" }.into(),
             ));
         }
-        // The registration session has no principal. Never pool unidentified
-        // grants into a shared inbox or alias a human's HTTP session.
-        if self.principal.username.is_empty() {
-            return Err(Error::failed("A named Darude principal is required".into()));
+        if self.principal.user_id.is_empty() {
+            return Err(Error::failed("A Darude account ID is required".into()));
         }
         let db = self.app.db.borrow();
         let previous = db.total_changes();
-        let id = store::person(
+        let id = store::darude_person(
             &db,
-            &format!("api:{}", self.principal.username),
-            Some(self.principal.display()),
+            &self.principal.user_id,
+            self.principal.display(),
+            self.principal.is_agent.then_some(self.principal.username.as_str()),
         )
-        .map_err(failure)?
-        .ok_or_else(|| failure(denied()))?;
+        .map_err(failure)?;
         if db.total_changes() != previous {
             self.app.update();
         }

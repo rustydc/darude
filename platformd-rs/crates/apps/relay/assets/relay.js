@@ -48,7 +48,7 @@ function avatar(p,size) {
 document.addEventListener('error',({target})=>{
   if (target.matches?.('img.portrait')) target.outerHTML=initials(person(target.dataset.member),target.width)
 },true)
-const badge = p => p.apiHandle?`<span class="agent-badge" title="@${esc(p.apiHandle)}">API</span>`:p.bot?'<span class="agent-badge">Agent</span>':''
+const badge = p => p.apiHandle?`<span class="agent-badge" title="@${esc(p.apiHandle)}">Agent</span>`:p.bot?'<span class="agent-badge">Agent</span>':''
 const faces = (id,size=34,status=false) => `<span class="face">${avatar(person(id),size)}${status&&!person(id).apiHandle?`<i class="status ${online(id)?'online':''}"></i>`:''}</span>`
 function paint(el, html) {
   if (el && el._html!==html) {el.innerHTML=html;el._html=html}
@@ -142,6 +142,7 @@ async function follow(id,signal) {
         paint(detail,'')
       }
       state=next
+      linkCards.sync()
       lookup=Object.fromEntries(state.people.map(p=>[p.id,p]))
       setConnection(true)
       render()
@@ -267,13 +268,14 @@ function navigation() {
 }
 function rich(body) {
   // Work on plain text, never parse or interpolate a user's HTML.
-  const tokens=body.split(/(```[\s\S]*?```|`[^`\n]+`|\*\*[^*\n]+\*\*|_[^_\n]+_|https?:\/\/[^\s<>"']+|#[\w-]+|@[\p{L}\d_-]+)/gu)
+  const tokens=body.split(/(```[\s\S]*?```|`[^`\n]+`|\*\*[^*\n]+\*\*|:[a-zA-Z0-9_-]{1,30}:|_[^_\n]+_|https?:\/\/[^\s<>"']+|#[\w-]+|@[\p{L}\d_-]+)/gu)
   return tokens.map((s,i)=>{
     if (!(i%2)) return esc(s)
+    if (s.startsWith(':')) return customEmoji.image(s)
     if (s.startsWith('```')) return `<pre>${esc(s.slice(3,-3).trim())}</pre>`
     if (s.startsWith('`')) return `<code>${esc(s.slice(1,-1))}</code>`
-    if (s.startsWith('**')) return `<strong>${esc(s.slice(2,-2))}</strong>`
-    if (s.startsWith('_')) return `<i>${esc(s.slice(1,-1))}</i>`
+    if (s.startsWith('**')) return `<strong>${customEmoji.expand(s.slice(2,-2))}</strong>`
+    if (s.startsWith('_')) return `<i>${customEmoji.expand(s.slice(1,-1))}</i>`
     if (s.startsWith('http')) return `<a href="${esc(s)}" target="_blank" rel="noopener noreferrer">${esc(s)}</a>`
     if (s.startsWith('@')) return `<mark>${esc(s)}</mark>`
     const r=state.rooms.find(r=>r.name===s.slice(1))
@@ -292,7 +294,7 @@ function message(m, compact=false, inThread=false) {
     `<a class="file" href="./files/${m.id}" download="${filename}">${icon('file',26)}<span>${filename}<small>${fileSize(m.size)}</small></span>${icon('arrow')}</a>`
   const reactions=m.reactions.map(r=>{
     const people=ids(r.people)
-    return `<button data-act="react" data-id="${m.id}" data-emoji="${esc(r.emoji)}" class="react ${people.includes(me)?'mine':''}" title="${esc(people.map(i=>person(i).name).join(', '))}" ${!state.edit?'disabled':''}>${esc(r.emoji)} <span>${people.length}</span></button>`
+    return `<button data-act="react" data-id="${m.id}" data-emoji="${esc(r.emoji)}" class="react ${people.includes(me)?'mine':''}" title="${esc(people.map(i=>person(i).name).join(', '))}" ${!state.edit?'disabled':''}>${customEmoji.image(r.emoji)} <span>${people.length}</span></button>`
   }).join('')
   const info=m.pinned?`<div class="pin">${icon('pin',13)} Pinned</div>`:''
   const author=esc(person(m.author).name)
@@ -301,7 +303,8 @@ function message(m, compact=false, inThread=false) {
     <div class="pic">${compact?`<time>${time}</time>`:faces(m.author,38)}</div>
     <div class="content">
       ${compact?'':`<div class="by"><b>${author}</b>${badge(person(m.author))}<time title="${esc(new Date(m.created).toLocaleString())}">${time}</time>${m.saved?icon('saved',14):''}</div>`}
-      <div class="body">${m.deleted?'<i class="muted">Message deleted</i>':rich(m.body)}${m.edited&&!m.deleted?'<small> (edited)</small>':''}</div>
+      <div class="body${customEmoji.jumbo(m.body)?' jumbo':''}">${m.deleted?'<i class="muted">Message deleted</i>':rich(m.body)}${m.edited&&!m.deleted?'<small> (edited)</small>':''}</div>
+      ${linkCards.card(m)}
       ${m.agentStatus==='working'||(!inThread&&m.working)?'<div class="working">Agent is working…</div>':['busy','cancelled','interrupted'].includes(m.agentStatus)?'<small>Agent request '+esc(m.agentStatus)+'. Ask again to retry.</small>':''}
       ${connected?file:filename?`<small>${filename} · Reconnect to open</small>`:''}${reactions?`<div class="reactions">${reactions}${reply?btn('react-menu','smile','Add reaction',m.id):''}</div>`:''}
       ${!inThread && m.replies?`<button class="replies" data-act="thread" data-id="${m.id}">
@@ -359,7 +362,7 @@ function pendingMessages(parent) {
   return outbox.filter(m=>m.room===room&&m.parent===parent&&(!connected||m.error)).map(m=>
     `<article class="pending"><div class="pic">${faces(me,38)}</div><div class="content">
       <div class="by"><b>${esc(person(me).name)}</b><time>${shortTime.format(m.created)}</time></div>
-      <div class="body">${esc(m.body)}</div>${m.file?`<small>${esc(m.file.name)}</small>`:''}
+      <div class="body">${rich(m.body)}</div>${m.file?`<small>${esc(m.file.name)}</small>`:''}
       <button class="working" data-act="outbox">${m.error?'Review failed message':'Waiting for connection'}</button>
     </div></article>`).join('')
 }
@@ -467,6 +470,7 @@ function attach(box,file) {
 }
 function render() {
   if (!state || !current()) return
+  customEmoji.update()
   navigation()
   compose($('#composer'),null)
   const typers=state.typing.map(id=>person(id).name)
@@ -526,7 +530,7 @@ function results(list) {
   return list.filter(m=>channel(m.room)).map(m=>`<button class="result" data-act="jump" data-id="${m.id}" data-room="${m.room}" data-parent="${m.parent||0}">
     <small>${esc(label(channel(m.room)))} · ${dateTitle(m.created)} · ${shortTime.format(m.created)}</small>
     <div>${faces(m.author,24)}<b>${esc(person(m.author).name)}</b></div>
-    <p>${esc(m.body||m.filename||'Message deleted')}</p>
+    <p>${m.body?customEmoji.expand(m.body):esc(m.filename||'Message deleted')}</p>
     ${m.replies?`<strong>${m.replies} ${m.replies===1?'reply':'replies'}</strong>`:''}</button>`).join('')
 }
 async function loadList(kind) {
@@ -570,7 +574,7 @@ function show(title,body,canClose=true) {
   modal.innerHTML=`<header><b>${esc(title)}</b>${canClose?btn('close','x','Close'):''}</header>${body}`
   modal.dataset.fixed=canClose?'':'yes'
   if (!modal.open) modal.showModal()
-  $('input:not([type=hidden]),textarea',modal)?.focus()
+  $('input:not([type=hidden],[hidden]),textarea',modal)?.focus()
 }
 function form(title,kind,fields,submit,canClose=true) {
   show(title,`<form data-kind="${kind}">${fields}<div id="error" role="alert"></div>
@@ -581,15 +585,13 @@ function pop(el,html) {
   destination=el.closest('.compose')
   popup.innerHTML=html
   popup.hidden=false
+  popup.scrollTop=0
   const b=el.getBoundingClientRect()
   const y=b.top-popup.offsetHeight-7
   popup.style.top=Math.max(8,y>8?y:Math.min(innerHeight-popup.offsetHeight-8,b.bottom+7))+'px'
   popup.style.left=Math.max(8,Math.min(innerWidth-popup.offsetWidth-8,b.left))+'px'
 }
 function closePopup() {popup.hidden=true}
-function picker(el,id) {
-  pop(el,`<div class="emojis">${emojis.map(e=>`<button data-act="${id?'react':'insert'}" data-id="${id||0}" data-emoji="${e}">${e}</button>`).join('')}</div>`)
-}
 function profile() {
   const p=person(me)
   const theme=line('theme',document.body.classList.contains('dark')?'sun':'moon',document.body.classList.contains('dark')?'Light theme':'Dark theme')
@@ -639,7 +641,7 @@ async function act(el) {
   const box=el.closest('.compose')
   if (!el.closest('#popup') || !['emoji','mention'].includes(action)) closePopup()
   if (!state && !['close','reload'].includes(action)) return
-  if (!connected && ['agents','save','pin','edit','delete','react','channel','direct','group','add-member','remove-member','search','new','older','later','topic'].includes(action)) return toast('Reconnect to use this action.')
+  if (!connected && ['agents','save','pin','edit','delete','preview','removePreview','play-link','react','channel','direct','group','add-member','remove-member','search','new','older','later','topic'].includes(action)) return toast('Reconnect to use this action.')
   switch(action) {
     case 'close': modal.close();break
     case 'call': calls.open();break
@@ -707,7 +709,7 @@ async function act(el) {
       break
     case 'actions': {
       const m=byId(id)
-      pop(el,line('copy','copy','Copy message',id)+(state.edit?line('pin','pin',m.pinned?'Unpin message':'Pin message',id):'')+
+      pop(el,line('copy','copy','Copy message',id)+linkCards.actions(m)+(state.edit?line('pin','pin',m.pinned?'Unpin message':'Pin message',id):'')+
         (state.edit&&m.author===me?line('edit','pen','Edit message',id)+line('delete','trash','Delete message',id,'danger'):''))
       break
     }
@@ -715,12 +717,15 @@ async function act(el) {
       if (navigator.clipboard) {await navigator.clipboard.writeText(byId(id).body);toast('Copied')}
       else {show('Copy message',`<div class="pad"><textarea readonly>${esc(byId(id).body)}</textarea></div>`);$('textarea',modal).select()}
       break
+    case 'play-link': linkCards.play(byId(id));break
+    case 'preview': linkCards.confirm(byId(id));break
+    case 'removePreview': await api(action,{id});refresh();break
     case 'picture':
       show(byId(id).filename,`<a href="./files/${id}" download="${esc(byId(id).filename)}"><img class="large" alt="Download image" src="./files/${id}"></a>`)
       break
     case 'edit': form('Edit message','edit',`<input name="id" type="hidden" value="${id}"><textarea rows="5" aria-label="Message" name="body" required maxlength="8000">${esc(byId(id).body)}</textarea>`,'Save changes');break
     case 'delete': form('Delete message?','delete',`<input name="id" type="hidden" value="${id}"><p>This removes your message and its attachment. Replies are preserved.</p>`,'Delete');break
-    case 'react-menu': picker(el,id);break
+    case 'react-menu': customEmoji.picker(el,id);break
     case 'pin':case 'save':case 'react':
       await api(action,{id,emoji:el.dataset.emoji})
       refresh()
@@ -746,7 +751,11 @@ async function act(el) {
       break
     }
     case 'wrap': insert(box,el.dataset.wrap,true);break
-    case 'emoji': picker(el);break
+    case 'emoji': customEmoji.picker(el);break
+    case 'add-emoji': customEmoji.add(id);break
+    case 'manage-emoji': customEmoji.manage();break
+    case 'remove-emoji': customEmoji.remove(id);break
+    case 'complete-emoji': customEmoji.complete(el);break
     case 'mention': pop(el,state.agents.filter(a=>a.shared||state.owner).map(a=>
       `<button class="row" data-act="insert" data-emoji="@${esc(a.handle)}">${icon('bot')} @${esc(a.handle)} <small>Agent</small></button>`).join('')+
       roomPeople(current()).map(p=>
@@ -762,6 +771,7 @@ async function submit(form) {
   const kind=form.dataset.kind
   if (kind==='reload') {location.reload();return}
   if (kind==='join') return begin(data.invite)
+  if (kind==='addEmoji') return customEmoji.upload(form,data)
   if (kind==='switch-call') {
     modal.close()
     calls.leave()
@@ -794,7 +804,10 @@ document.addEventListener('click',e=>{
   else if (!popup.contains(e.target)) closePopup()
 })
 document.addEventListener('input',e=>{
-  if (e.target.matches('.compose textarea')) changed(e.target)
+  if (e.target.matches('.compose textarea')) {
+    changed(e.target)
+    if (!e.isComposing) customEmoji.suggest(e.target)
+  }
   if (e.target.matches('.member-picker input[type=search]')) filterPicker(e.target)
   if (e.target.id==='query') {clearTimeout(searchTimer);searchTimer=setTimeout(search,140)}
 })
@@ -811,7 +824,7 @@ document.addEventListener('change',e=>{
     $('small[aria-live]',picker).textContent=count?`You + ${count} selected`:'You’re included automatically'
     $('#error').textContent=''
   }
-  if (e.target.type==='file') {attach(e.target.closest('.compose'),e.target.files[0]);e.target.value=''}
+  if (e.target.matches('.compose input[type=file]')) {attach(e.target.closest('.compose'),e.target.files[0]);e.target.value=''}
 })
 document.addEventListener('paste',e=>{
   if (e.target.matches('.compose textarea') && e.clipboardData.files.length) {
@@ -833,7 +846,7 @@ document.addEventListener('submit',e=>{
   submit(e.target).catch(report).finally(()=>button.disabled=false)
 })
 document.addEventListener('keydown',e=>{
-  if (e.isComposing || calls.onKey(e)) return
+  if (e.isComposing || customEmoji.onKey(e) || calls.onKey(e)) return
   const mod=e.ctrlKey||e.metaKey
   if (mod&&e.key.toLowerCase()==='k'&&state&&!modal.open) {
     e.preventDefault()

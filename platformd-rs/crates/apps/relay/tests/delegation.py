@@ -24,11 +24,15 @@ def check(request, launched):
     def launch(app):
         grain = request(f"/api/apps/{packages[app]}/launch", {"name": app})["instanceId"]
         launched.append(grain)
+        wait_for_status(grain, "ready")
+        return grain
+
+    def wait_for_status(grain, status):
         for _ in range(100):
-            if any(i["id"] == grain and i["status"] == "ready" for i in request("/api/instances")):
-                return grain
+            if any(i["id"] == grain and i["status"] == status for i in request("/api/instances")):
+                return
             time.sleep(.25)
-        raise AssertionError(f"{app} failed to start")
+        raise AssertionError(f"{grain} failed to reach {status}")
 
     source = launch("relay")
     model = launch("llm-fake")
@@ -84,10 +88,12 @@ def check(request, launched):
     revoke(view)
 
     edit = grant("edit")
+    icon = Path(__file__).resolve().parents[1] / "assets" / "icon-192.png"
+    emoji = relay("addEmoji", name="roger", data=base64.b64encode(icon.read_bytes()).decode())
     for _ in range(2):
-        call("post", roomId=room, text="Got it", nonce="reply", parentId=first)
+        call("post", roomId=room, text="Got it :roger:", nonce="reply", parentId=first)
     thread = relay("state", room=room, parent=first)["thread"]
-    assert len(thread) == 2 and thread[-1]["author"] == tars["id"] and thread[-1]["body"] == "Got it"
+    assert len(thread) == 2 and thread[-1]["author"] == tars["id"] and thread[-1]["body"] == "Got it :roger:"
 
     # Exercise the callback crossing through the model, with real revocation.
     conversation = f"/app/{chat}/api/conversations/c1"
@@ -113,12 +119,53 @@ def check(request, launched):
     time.sleep(3)  # Relay polls every second.
     assert wakes() == events
 
-    # The offerer's API identity has its own inbox.
+    # A direct connection retains the offerer's browser membership. A
+    # separate grant to TARS above never got the owner's private access.
     request("/api/powerbox/offer", dict(target=chat, source=source, interface="relay.v1",
                                        rights=["view"], label="shared"))
-    assert '"messages":[]' in call("search", query="DM just")
-    assert any(p.get("apiHandle") == "tester" for p in relay("state")["people"])
-    print("Relay tools, delegated DMs, callbacks and revocation passed")
+    assert "DM just for TARS" in call("search", query="DM just")
+    assert "internal plans" in call("history", roomId=private)
+    assert "edit" in call("post", roomId=private, text="blocked").lower()
+    assert len(relay("state")["people"]) == 2
+    # Force fresh sessions on both ends before rediscovering the grant.
+    for grain in (chat, source):
+        request(f"/api/instances/{grain}/stop", {})
+        wait_for_status(grain, "stopped")
+    for grain in (source, chat):
+        request(f"/api/instances/{grain}/wake", {})
+        wait_for_status(grain, "ready")
+    assert relay("state")["emoji"] == [emoji]
+    assert request(f"/app/{source}/emoji/{emoji['id']}", raw=True).startswith(b"\x89PNG")
+    assert "internal plans" in call("history", roomId=private)
+    assert "edit" in call("post", roomId=private, text="still blocked").lower()
+    assert len(relay("state")["people"]) == 2
+    invoke = f"/api/grain/{source}/invoke"
+
+    def direct(method, **args):
+        return request(invoke, dict(interface="relay.v1", method=method, params=args))["result"]
+
+    assert int(direct("conversations")["me"]) == me
+    assert int(direct("direct", memberId=tars["id"])["roomId"]) == room
+    direct("post", roomId=private, text="Via API", nonce="mine")
+    last = relay("state", room=private)["feed"][-1]
+    assert last["author"] == me and not last.get("apiHandle") and last["body"] == "Via API"
+    print("Relay shared account identity, service account isolation, callbacks and revocation passed")
+
+    # Prompt mode records this attempt before DNS. No Internet is required.
+    request("/api/egress/mode", dict(instanceId=source, mode="prompt"))
+    assert relay("state")["linkPreviews"]
+    relay("send", room=private, body="https://private.example/test", nonce="no-preview")
+    relay("send", room=1, body="https://public.example/test", nonce="preview")
+    for _ in range(50):
+        pending = [p["host"] for p in request("/api/egress/pending")["pending"]
+                   if p["instanceId"] == source]
+        if pending:
+            break
+        time.sleep(.1)
+    assert pending == ["public.example"], pending
+    message = relay("state")["feed"][-1]
+    assert message["link"] == "https://public.example/test" and not message.get("linkTitle")
+    print("Relay honored Darude egress prompts and kept private links local")
 
 
 def volume_transfer(request, chat, relay, endpoint, me, room):

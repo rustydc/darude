@@ -8,8 +8,8 @@ interface RelayV1 {
   # privateChannelCreatorId identifies a private channel.
   conversations @0 () -> (me :Int64, rooms :List(Room));
 
-  # Find a teammate's memberId for a direct conversation. API members have a
-  # Darude handle and a separate inbox from browser members.
+  # Find a teammate's memberId. An account has the same inbox on the web
+  # and through a capability. Service accounts also list an apiHandle.
   members @1 () -> (me :Int64, people :List(Member));
 
   # Read recent messages and replies in a room, oldest first. Set threadId to

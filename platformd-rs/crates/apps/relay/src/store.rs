@@ -92,6 +92,28 @@ pub fn person(db: &Connection, key: &str, name: Option<&str>) -> Result<Option<i
     Ok(db.query_row("SELECT id FROM people WHERE identity=?", [key], |r| r.get(0)).optional()?)
 }
 
+// HTTP and RPC are two ways to exercise the same account's membership.
+// Never substitute a display name, handle, or grain ID for a missing user ID.
+pub fn darude_person(
+    db: &Connection,
+    user_id: &str,
+    name: &str,
+    agent: Option<&str>,
+) -> Result<i64> {
+    if user_id.is_empty() {
+        return Err(denied());
+    }
+    let id = person(db, &format!("darude:{user_id}"), Some(name))?.ok_or_else(denied)?;
+    if let Some(handle) = agent {
+        db.execute(
+            "INSERT INTO darude_agents(person,handle) VALUES(?,?)
+            ON CONFLICT(person) DO UPDATE SET handle=excluded.handle WHERE handle!=excluded.handle",
+            (id, handle),
+        )?;
+    }
+    Ok(id)
+}
+
 pub fn room_access(db: &Connection, me: i64, room: i64) -> Result<()> {
     let visible: bool = db.query_row(
         &format!("SELECT EXISTS(SELECT 1 FROM conversations r WHERE r.id=?2 AND {VISIBLE})"),
@@ -136,19 +158,25 @@ pub(crate) fn list(db: &Connection, sql: &str, args: impl Params) -> Result<Vec<
 pub(crate) fn messages(db: &Connection, filter: &str, args: impl Params) -> Result<Vec<Value>> {
     let mut rows = list(db,&format!(
         "SELECT m.id,m.room,m.author,p.name AS authorName,m.parent,m.body,m.created,m.edited,m.deleted,m.pinned,
-          CASE WHEN p.identity GLOB 'api:*' THEN substr(p.identity,5) END AS apiHandle,
+          (SELECT handle FROM darude_agents WHERE person=p.id) AS apiHandle,
           (SELECT status FROM agent_requests WHERE message=m.id) AS agentStatus,
           EXISTS(SELECT 1 FROM agent_requests j JOIN messages x ON x.id=j.message
             WHERE coalesce(x.parent,x.id)=m.id AND j.status='working') AS working,
           f.name AS filename,f.mime,length(f.data) AS size,
+          lp.title AS linkTitle,lp.description AS linkDescription,
+          CASE WHEN lp.thumbnail IS NOT NULL THEN lp.id END AS thumbnail,
           EXISTS(SELECT 1 FROM saved WHERE person=?1 AND message=m.id) AS saved,
           (SELECT count(*) FROM messages WHERE parent=m.id AND NOT deleted) AS replies,
           (SELECT max(created) FROM messages WHERE parent=m.id AND NOT deleted) AS latest,
           (SELECT group_concat(DISTINCT author) FROM messages WHERE parent=m.id AND NOT deleted) AS faces
-         FROM messages m JOIN people p ON p.id=m.author JOIN conversations r ON r.id=m.room LEFT JOIN files f ON f.message=m.id
+         FROM messages m JOIN people p ON p.id=m.author JOIN conversations r ON r.id=m.room
+         LEFT JOIN files f ON f.message=m.id LEFT JOIN link_previews lp ON lp.message=m.id
          WHERE {VISIBLE} AND (NOT m.deleted OR EXISTS(
            SELECT 1 FROM messages WHERE parent=m.id AND NOT deleted)) AND {filter}"),args)?;
     for row in &mut rows {
+        if let Some(url) = row["body"].as_str().and_then(crate::links::first) {
+            row["link"] = url.as_str().into();
+        }
         row["reactions"] = Value::Array(list(
             db,
             "SELECT emoji,group_concat(person) AS people FROM reactions WHERE message=?
@@ -196,8 +224,7 @@ pub fn people(db: &Connection, local: bool) -> Result<Vec<Value>> {
         "SELECT id,name,avatar,identity LIKE 'bot:%' AS bot,
             CASE WHEN NOT ?1 AND identity GLOB 'darude:*'
                  THEN substr(identity,length('darude:')+1) END AS darudeId,
-            CASE WHEN NOT ?1 AND identity GLOB 'api:*'
-                 THEN substr(identity,length('api:')+1) END AS apiHandle
+            CASE WHEN NOT ?1 THEN (SELECT handle FROM darude_agents WHERE person=people.id) END AS apiHandle
          FROM people ORDER BY name COLLATE NOCASE",
         [local],
     )
@@ -481,6 +508,7 @@ pub fn change(db: &mut Connection, user: User, action: Action) -> Result<Value> 
                     if emoji.is_empty()
                         || emoji.len() > 32
                         || emoji.chars().any(char::is_whitespace)
+                        || (emoji.starts_with(':') && !crate::emoji::exists(&tx, &emoji)?)
                     {
                         return Err(bad("Invalid reaction"));
                     }

@@ -6,6 +6,19 @@ CREATE TABLE IF NOT EXISTS people(
     name TEXT NOT NULL,
     avatar INTEGER NOT NULL
 );
+-- Optional profile metadata. Both humans and service accounts use their
+-- Darude user ID as the people.identity key, independent of transport.
+CREATE TABLE IF NOT EXISTS darude_agents(
+    person INTEGER PRIMARY KEY REFERENCES people,
+    handle TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS custom_emoji(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    name TEXT UNIQUE NOT NULL,
+    creator INTEGER NOT NULL REFERENCES people,
+    mime TEXT NOT NULL,
+    data BLOB NOT NULL
+);
 CREATE TABLE IF NOT EXISTS rooms(
     id INTEGER PRIMARY KEY,
     name TEXT COLLATE NOCASE UNIQUE,
@@ -48,6 +61,18 @@ CREATE TABLE IF NOT EXISTS messages(
 );
 CREATE INDEX IF NOT EXISTS history ON messages(room,parent,id);
 CREATE INDEX IF NOT EXISTS replies ON messages(parent,id);
+-- A new id for each fetch keeps stale responses from replacing edited cards.
+CREATE TABLE IF NOT EXISTS link_previews(
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    message INTEGER UNIQUE NOT NULL REFERENCES messages ON DELETE CASCADE,
+    title TEXT,
+    description TEXT,
+    thumbnail BLOB
+);
+CREATE TRIGGER IF NOT EXISTS clear_link_preview AFTER UPDATE OF body,deleted ON messages
+BEGIN
+    DELETE FROM link_previews WHERE message=NEW.id;
+END;
 CREATE TABLE IF NOT EXISTS files(
     message INTEGER PRIMARY KEY REFERENCES messages,
     name TEXT NOT NULL,

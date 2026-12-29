@@ -44,7 +44,7 @@ offline and keeps the portrait picker for standalone workspaces.
   stores data without end-to-end encryption. Protect databases and backups.
 - Read positions and saved messages are personal, including for viewers.
 - The grain uses Darude's notification and capability discovery interfaces.
-  It needs no direct network egress. Other grains can use the
+  It requests proxied egress for link previews. Other grains can use the
   [`relay.v1` API](relay-v1.capnp) through Darude's existing grants.
 
 ## Using Relay
@@ -64,6 +64,51 @@ and remove people from **Members**. New members see earlier messages
 and files. Other members with edit access can leave. Workspace rights
 still apply, so a viewer invited to the channel remains a viewer.
 Existing public channels stay public.
+
+### Link previews and video
+
+In public channels, Relay looks up the first eligible HTTPS link when
+someone posts or edits a message. To skip a link, put it in angle brackets
+like `<https://example.org/>` or use inline code. In private channels and
+DMs, the author must choose **More actions → Add link preview** and confirm.
+Fetching discloses the URL, including its query string, to the site. Avoid
+previewing sensitive links. The site may redirect or specify an image on
+another host. Relay sends no browser cookies and stores a small local
+thumbnail under the message's access rules. The author can remove the
+preview from the same menu. Editing or deleting the message clears it.
+
+Darude checks each connection against the grain's egress policy. In prompt
+mode, approve new sites in the shell and use **Add link preview** to retry.
+Blocked requests leave the message intact. Standalone previews are off by
+default. To enable them, set `RELAY_PREVIEW_PROXY` to a trusted HTTP CONNECT
+proxy that resolves destinations itself and blocks private, loopback and
+metadata addresses, including after DNS resolution.
+
+YouTube and Twitter/X links also have a click-to-load player, even without
+a metadata preview. **Play from 1:30** honors YouTube timestamps such as
+`?t=90`, `?t=1m30s`, `?start=90` and `#t=1:30`. **View post** loads X's
+embedded post, including video when available. Opening a player connects
+your browser to the provider and shares the Relay origin. Use the original
+link if embedding is restricted or the provider requires sign-in.
+
+### Custom emoji
+
+Open **Emoji → Add emoji** in a message or reaction picker. Choose a PNG,
+JPEG, WebP or animated GIF and give it a name like `big_win`. Type
+`:big` in a draft or reply to find it. Use the arrow keys and Tab or
+Enter to complete `:big_win:`, or tap a suggestion. Shortcodes are
+searchable and stay readable offline and through the API.
+
+Editors can add emoji. Everyone in the workspace can see them, including
+emoji uploaded from a private channel or DM. The uploader or workspace
+owner can remove an emoji under **Emoji → Manage**. Removing it clears
+its reactions and leaves the shortcodes in messages.
+
+Each workspace holds up to 256 emoji. Uploads can be up to 2 MB and
+2048 × 2048 pixels. GIFs can have up to 100 frames at 256 × 256 pixels
+and must fit in 512 KiB after encoding. Relay re-encodes images at up to
+128 × 128 pixels and stores them in the workspace. No external host is
+contacted.
 
 ## Offline access
 
@@ -217,7 +262,7 @@ in [`relay.v1`](relay-v1.capnp) into tools for compatible callers.
 | `edit` | All of the above, plus `direct` and `group` to open DMs and `post` to send a message or reply. |
 
 Ask TARS to list the channels. Its first authorized call adds it to the
-member list with an **API** badge. You can now DM it or mention `@tars`.
+member list with an **Agent** badge. You can now DM it or mention `@tars`.
 It can see public channels and the private channels and DMs it belongs to.
 Mentioning an agent does not grant it membership. A caller
 can retry a send with the same `nonce` to avoid posting twice.
@@ -230,12 +275,21 @@ writable volume grant can pass blob references directly to `writeFile`
 and then `appendFile` at each offset, verify the file and rename it.
 That volume copy has its own access controls.
 
-Darude supplies the caller's handle. All bindings using the same handle share
-one API inbox in that workspace. A direct powerbox offer uses the offerer's
-handle and has a separate inbox from their browser login. Use distinct
-service accounts for tools that need separate inboxes. Revoking a grant
-cuts off access through it. Regranting access to the same identity restores
-its conversation history.
+Relay uses the same Darude account ID for browser and API sessions.
+Choose the identity before connecting a tool.
+
+- **Share → People & agents → @tars** gives TARS its own membership.
+  Chats bound to that service account share its inbox. Add TARS to
+  private channels or include it in DMs to share those conversations.
+- **Access → Connect grains** gives the receiving grain a capability
+  acting as you. With `view` it can read your DMs, private channels and
+  their files. With `edit` it can also post under your name. The same
+  applies if the receiver forwards that capability.
+
+Each grant keeps its own permissions. Revoking one leaves independent
+grants intact. Deploy the updated platformd with Relay. API calls without
+a platform account ID are rejected. Earlier API-only inboxes are not
+merged into the account.
 
 To receive future mentions and DMs, the caller can pass a durable Trigger to
 `watch` with `roomId = 0` and `mentionsOnly = true`. Each `relay.message`

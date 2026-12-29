@@ -1977,7 +1977,7 @@ function GrainFrame({ inst }) {
   }, [inst.id]);
   // Only the Relay frame may prompt for media. The browser still requires
   // user consent, and the delegation is restricted to the frame's source.
-  const media = inst.app_id === "relay" ? "camera 'src'; microphone 'src'; display-capture 'src'; autoplay 'src'" : undefined;
+  const media = inst.app_id === "relay" ? "camera 'src'; microphone 'src'; display-capture 'src'; autoplay 'src'; fullscreen 'src'; encrypted-media 'src'; picture-in-picture 'src'" : undefined;
   return html`<iframe id="grain-frame" title="grain" allow=${media} src=${src || undefined}></iframe>`;
 }
 

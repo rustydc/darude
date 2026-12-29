@@ -57,8 +57,9 @@ class Client:
         if isinstance(self.target, str):
             conn.sock = socket.socket(socket.AF_UNIX)
             conn.sock.connect(self.target)
-        if op == "file":
-            conn.request("GET", "/files/" + str(fields["id"]), headers=self.headers)
+        if op in ("file", "emoji"):
+            path = "/files/" if op == "file" else "/emoji/"
+            conn.request("GET", path + str(fields["id"]), headers=self.headers)
         elif op == "upload":
             raw = fields.pop("raw")
             meta = json.dumps(dict(op="send", me=self.me, **fields)).encode() + b"\n"
@@ -73,10 +74,59 @@ class Client:
         data = res.read()
         conn.close()
         assert res.status == status, (op, res.status, data[:200])
-        return data if op == "file" else json.loads(data)
+        return data if op in ("file", "emoji") else json.loads(data)
 
     def send(self, room, body, **args):
         return self("send", room=room, body=body, nonce=str(uuid.uuid4()), **args)["id"]
+
+
+def custom_emoji(grain):
+    image = (Path(__file__).resolve().parents[1] / "assets" / "icon-192.png").read_bytes()
+    data = base64.b64encode(image).decode()
+    with tempfile.TemporaryDirectory() as directory:
+        with serve(directory, grain) as target:
+            owner = Client(target, "Owner", "owner")
+            creator, other = Client(target, "Creator"), Client(target, "Other")
+            added = creator("addEmoji", name="Big_Win", data=data)
+            assert added["name"] == "big_win" and added["creator"] == creator.me
+            assert other("state")["emoji"] == [added]
+            owner("addEmoji", name="big_win", data=data, status=409)
+            owner("addEmoji", name="bad/code", data=data, status=400)
+            owner("addEmoji", name="oops", data=base64.b64encode(b"<svg/>").decode(), status=400)
+            owner("addEmoji", name="large", data="A"*3000000, status=400)
+            eid = added["id"]
+            other("removeEmoji", id=eid, owner=True, status=403)
+            if grain:
+                reader = Client(target, "Reader", "view")
+                reader("addEmoji", name="other", data=data, status=403)
+                reader("removeEmoji", id=eid, status=403)
+                assert reader("emoji", id=eid).startswith(b"\x89PNG")
+                reader.headers["X-Darude-Permissions"] = ""
+                reader("emoji", id=eid, status=403)
+            else:
+                guest = Client(target, "Guest")
+                del guest.headers["Cookie"]
+                guest("emoji", id=eid, status=401)
+            msg = creator.send(1, "Thanks :big_win:")
+            other("react", id=msg, emoji=":unknown:", status=400)
+            creator("react", id=msg, emoji=":big_win:")
+            other("react", id=msg, emoji=":big_win:")
+            other("react", id=msg, emoji=":big_win:")
+            assert owner("state")["feed"][0]["reactions"] == [{"emoji": ":big_win:", "people": str(creator.me)}]
+        with serve(directory, grain, target) as restarted:
+            owner.target = creator.target = restarted
+            assert owner("state")["emoji"] == [added]
+            png = owner("emoji", id=eid)
+            assert int.from_bytes(png[16:20], "big") == 128
+            owner("removeEmoji", id=eid)
+            owner("emoji", id=eid, status=404)
+            old = creator("state")["feed"][0]
+            assert old["body"] == "Thanks :big_win:" and not old["reactions"]
+            new = creator("addEmoji", name="tiny", data=data)
+            assert new["id"] != eid
+            creator("removeEmoji", id=new["id"])
+            assert not owner("state")["emoji"]
+    print("Custom emoji passed in", "grain" if grain else "standalone")
 
 
 def private_conversations(grain):
@@ -242,6 +292,8 @@ def check(grain):
 
 
 if __name__ == "__main__":
+    custom_emoji(True)
+    custom_emoji(False)
     check(True)
     check(False)
     private_conversations(True)

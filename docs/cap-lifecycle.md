@@ -67,7 +67,7 @@ is transitive down `parent_id` chains.
 | Launch-time wiring (`from:` cluster wires, `offer_to:` auto-offers, `install.rs`) | platform-rooted | `display_tag: cluster-wire` / pinned offer |
 | `spawn.v1` (`rpc/spawner.rs::do_spawn`) | **the spawner's authority cap** — severing the spawner cascades to everything it spawned | `display_tag: spawn:<pkg8>` |
 | Membrane crossing, raw cap (a grain-local object passed through a caretaker call, `generic_caretaker.rs`) | the cap it crossed through; deduped by cap identity | re-wrapped child row |
-| Membrane crossing, branded cap (an already-caretakered cap handed on to a third grain — docs/membrane-completion.md) | **the passed cap's own row** — re-sharing chains under the sharer; deduped durably by (row, destination) | `display_tag: membrane-pass`, rights copied verbatim; return-home / same-holder passes mint nothing |
+| Membrane crossing, branded cap (an already-caretakered cap handed on to a third grain — docs/membrane-completion.md) | **the passed cap's own row**. Repeat passes to the same destination reuse the grant when the account, interface, rights and callback grant match. | `display_tag: membrane-pass` retains the effective session's rights and identity. Return-home and same-holder passes mint nothing. |
 
 Two structural consequences worth stating plainly:
 
@@ -175,7 +175,9 @@ The mechanics (`rpc/session_pool.rs`,
 - **Per-binding label** = `offer_label` (else the logical name); `many:`
   consumers key on it — the workspace names `~/repos/<label>` from it.
 - **Source-side principal** = the row's `offerer_username` when present
-  (powerbox/agent deliveries), else the session's own principal. This is
+  (powerbox/agent deliveries), else the session's own principal. Forwarded
+  capabilities retain the original account, including anonymous sessions.
+  The platform resolves the account ID and agent flag for the handshake. This is
   why a push from the workspace reaches Forgejo *as `@coder`*: the cap
   carries its actor.
 - Each registration's slot snapshot is **complete — replace, don't

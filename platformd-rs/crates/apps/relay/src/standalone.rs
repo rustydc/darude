@@ -165,7 +165,9 @@ fn finish(app: &Rc<App>, job: &Job, text: Option<String>) -> Result<()> {
     )?;
     drop(db);
     app.update();
-    crate::alerts::dispatch(app, reply["id"].as_i64().unwrap());
+    let id = reply["id"].as_i64().unwrap();
+    crate::links::posted(app, id);
+    crate::alerts::dispatch(app, id);
     Ok(())
 }
 
