@@ -16,6 +16,23 @@ CREATE TABLE IF NOT EXISTS rooms(
     CHECK ((name IS NOT NULL AND a IS NULL AND b IS NULL)
         OR (name IS NULL AND a IS NOT NULL AND b IS NOT NULL AND a < b))
 );
+-- A private channel has a creator. A group DM has a fixed, canonical
+-- participant set. Existing public channels and pairs need no migration.
+CREATE TABLE IF NOT EXISTS restricted_rooms(
+    room INTEGER PRIMARY KEY REFERENCES rooms,
+    creator INTEGER REFERENCES people,
+    group_key TEXT UNIQUE,
+    CHECK ((creator IS NULL) != (group_key IS NULL))
+);
+CREATE TABLE IF NOT EXISTS room_members(
+    room INTEGER NOT NULL REFERENCES restricted_rooms,
+    person INTEGER NOT NULL REFERENCES people,
+    PRIMARY KEY(room,person)
+);
+CREATE VIEW IF NOT EXISTS conversations AS
+    SELECT r.id,CASE WHEN x.group_key IS NULL THEN r.name END AS name,r.topic,r.a,r.b,
+           r.a IS NULL AND x.room IS NULL AS public,x.creator,x.group_key IS NOT NULL AS groupDM
+    FROM rooms r LEFT JOIN restricted_rooms x ON x.room=r.id;
 CREATE TABLE IF NOT EXISTS messages(
     id INTEGER PRIMARY KEY,
     room INTEGER NOT NULL REFERENCES rooms,

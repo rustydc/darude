@@ -127,6 +127,30 @@ def exercise(browser, port):
     other=Client(port, "other")
     assert len(other("find",kind="search",query="Exactly once"))==1
 
+    # Files are binary blobs in IndexedDB. Queue one above the old limit
+    # and reload offline before sending it to a private channel.
+    member = p.evaluate("me")
+    private = other("channel", name="studio", topic="", private=True, members=[member])["room"]
+    other.send(private,"Confidential")
+    p.locator("nav .room", has_text="studio").click()
+    expect(p.locator("#feed")).to_contain_text("Confidential")
+    wait_for(f"async()=>!!(await record(t=>t.get('room:{private}:0')))")
+    context.set_offline(True)
+    expect(p.locator("#connection")).to_contain_text("Offline")
+    p.evaluate("""()=>attach(document.querySelector('#composer .compose'),
+        new File([new Uint8Array(6*1024*1024)],'mix.bin'))""")
+    send(p,"Rough mix")
+    p.reload(wait_until="domcontentloaded")
+    expect(p.locator("#connection")).to_contain_text("1 in outbox")
+    context.set_offline(False)
+    expect(p.locator("#feed a.file")).to_contain_text("mix.bin")
+    uploaded = other("state", room=private)["feed"][-1]
+    assert other("file",id=uploaded["id"]) == bytes(6*1024*1024)
+    other("membership", room=private, person=member, add=False)
+    expect(p.locator("#bar")).to_contain_text("general")
+    wait_for(f"async()=>!(await record(t=>t.get('room:{private}:0')))")
+    assert not p.evaluate(f"cached({private},null)")
+
     # A different account cannot replay or read a prior account's stored outbox.
     context.set_offline(True)
     expect(p.locator("#connection")).to_contain_text("Offline")

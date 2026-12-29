@@ -8,7 +8,7 @@ fn published_schema_lowers_without_a_relay_adapter() {
     let cache = SchemaCache::new();
     cache.load(SCHEMA).unwrap();
     let interface = cache.interface(INTERFACE_ID).unwrap();
-    assert_eq!(interface.methods.len(), 8);
+    assert_eq!(interface.methods.len(), 9);
     for method in &interface.methods {
         assert!(method.doc.is_some(), "missing docs for {}", method.name);
         let tool = darude_agent_core::lower_method("chat", method, &cache).unwrap().unwrap();
@@ -25,6 +25,7 @@ fn published_schema_lowers_without_a_relay_adapter() {
 
 fn workspace() -> Rc<App> {
     Rc::new(App {
+        dir: Default::default(),
         workspace: "Team".into(),
         mode: crate::Mode::Grain,
         db: RefCell::new(store::open(Path::new(":memory:")).unwrap()),
@@ -127,7 +128,8 @@ async fn delegated_access() {
 
             // An API grant even under the human's own handle has a separate inbox.
             let rooms = other.conversations_request().send().promise.await.unwrap();
-            assert_ne!(rooms.get().unwrap().get_me(), human);
+            let third = rooms.get().unwrap().get_me();
+            assert_ne!(third, human);
             assert!(rooms
                 .get()
                 .unwrap()
@@ -154,6 +156,32 @@ async fn delegated_access() {
             let mut file = other.attachment_request();
             file.get().set_message_id(message);
             assert!(file.send().promise.await.is_err());
+            let mut req = edit.group_request();
+            let mut ids = req.get().init_member_ids(2);
+            ids.set(0, human);
+            ids.set(1, third);
+            let group = req.send().promise.await.unwrap().get().unwrap().get_room_id();
+            let response = other.conversations_request().send().promise.await.unwrap();
+            let row = response
+                .get()
+                .unwrap()
+                .get_rooms()
+                .unwrap()
+                .iter()
+                .find(|row| row.get_room_id() == group)
+                .unwrap();
+            assert!(row.get_group_dm());
+            assert_eq!(row.get_member_ids().unwrap().len(), 3);
+            assert!(view.group_request().send().promise.await.is_err());
+            let mut range = view.attachment_request();
+            range.get().set_message_id(message);
+            range.get().set_offset(1);
+            range.get().set_limit(1);
+            let response = range.send().promise.await.unwrap();
+            let result = response.get().unwrap();
+            assert_eq!(result.get_total_bytes(), 3);
+            assert_eq!(result.get_next_offset(), 2);
+            assert_eq!(result.get_file().unwrap().get_data().unwrap(), b"b");
             std::fs::remove_dir(path).unwrap();
         })
         .await;
@@ -201,4 +229,29 @@ fn mention_watch_skips_own_posts_and_other_peoples_dms() {
         [("roomId".into(), dm.to_string()), ("threadId".into(), direct.to_string())]
     );
     assert!(next_message(db, &scope, direct).unwrap().is_none());
+    let group = store::change(db, ada, store::Action::Group { members: vec![bob.id, me.id] })
+        .unwrap()["room"]
+        .as_i64()
+        .unwrap();
+    let last = send(db, bob, group, "group hello");
+    assert_eq!(next_message(db, &scope, direct).unwrap().unwrap().next_cursor, last);
+    let room = store::change(
+        db,
+        ada,
+        store::Action::Channel {
+            name: "private".into(),
+            topic: String::new(),
+            private: true,
+            members: vec![me.id],
+        },
+    )
+    .unwrap()["room"]
+        .as_i64()
+        .unwrap();
+    let private = Scope { me: me.id, room, mention: None, scanned: Default::default() };
+    send(db, ada, room, "@tars update");
+    assert!(next_message(db, &private, last).unwrap().is_some());
+    store::change(db, ada, store::Action::Membership { room, person: me.id, add: false }).unwrap();
+    assert!(next_message(db, &private, last).unwrap().is_none());
+    assert!(next_message(db, &scope, last).unwrap().is_none());
 }

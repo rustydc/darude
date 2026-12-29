@@ -1,6 +1,7 @@
 mod alerts;
 mod api;
 mod calls;
+mod files;
 mod standalone;
 mod store;
 
@@ -29,7 +30,7 @@ use tokio::{
 };
 use uuid::Uuid;
 
-type Reply = Response<Full<Bytes>>;
+type Reply = Response<http_body_util::Either<Full<Bytes>, files::Download>>;
 type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
 struct Error(StatusCode, &'static str);
@@ -60,6 +61,7 @@ struct Presence {
 }
 
 struct App {
+    dir: PathBuf,
     workspace: String,
     notify: RefCell<Option<darude_wire::user_notify_v1_capnp::user_notify_v1::Client>>,
     vapid: Option<darude_web_push::Vapid>,
@@ -178,7 +180,12 @@ impl App {
         }
     }
 
-    async fn api(self: &Rc<Self>, headers: &HeaderMap, body: Value) -> Result<Reply> {
+    async fn api(
+        self: &Rc<Self>,
+        headers: &HeaderMap,
+        body: Value,
+        upload: Option<files::IncomingFile>,
+    ) -> Result<Reply> {
         let op = body["op"].as_str().unwrap_or_default();
         let join = (op == "join").then(|| body["invite"].as_str().unwrap_or_default());
         let (user, cookie) = self.identify(headers, join)?;
@@ -258,8 +265,19 @@ impl App {
             )?),
             _ => {
                 let target = body["agentTarget"].as_i64();
-                let action: store::Action =
+                let mut action: store::Action =
                     serde_json::from_value(body).map_err(|_| bad("Invalid request"))?;
+                if let Some(incoming) = upload {
+                    let store::Action::Send { room, file: Some(file), .. } = &mut action else {
+                        return Err(bad("Missing file metadata"));
+                    };
+                    if !user.edit {
+                        return Err(denied());
+                    }
+                    store::room_access(&self.db.borrow(), me, *room)?;
+                    file.stage(&self.dir, incoming).await?;
+                    // change() rechecks membership inside the commit transaction.
+                }
                 let send = matches!(action, store::Action::Send { .. });
                 let result = self.apply(user, action, target)?;
                 if send {
@@ -284,12 +302,22 @@ impl App {
         target: Option<i64>,
     ) -> Result<Value> {
         let send = matches!(action, store::Action::Send { .. });
+        let removed = match action {
+            store::Action::Membership { room, person, add: false } => Some((room, person)),
+            _ => None,
+        };
         let mut db = self.db.borrow_mut();
         let previous = db.total_changes();
         let result = store::change(&mut db, user, action)?;
         let changed = db.total_changes() != previous;
         drop(db);
         if changed {
+            if let Some((room, person)) = removed {
+                self.calls.borrow_mut().remove(room, person);
+                if let Some(p) = self.here.borrow_mut().get_mut(&person) {
+                    p.typing = p.typing.filter(|(channel, _)| *channel != room);
+                }
+            }
             self.update();
             if send {
                 let id = result["id"].as_i64().unwrap();
@@ -315,13 +343,7 @@ impl App {
         if req.method() == Method::GET {
             if let Some(id) = path.strip_prefix("/files/") {
                 let (user, _) = self.identify(req.headers(), None)?;
-                let (mime, _, data) =
-                    store::file(&self.db.borrow(), user.id, id.parse().map_err(|_| denied())?)?;
-                let mut r = response(StatusCode::OK, &mime, data);
-                if !mime.starts_with("image/") {
-                    r.headers_mut().insert("content-disposition", "attachment".parse().unwrap());
-                }
-                return Ok(r);
+                return files::download(self.clone(), user.id, id.parse().map_err(|_| denied())?);
             }
             let (mime, data): (&str, &'static [u8]) = match path {
                 "/" | "/index.html" => {
@@ -352,19 +374,28 @@ impl App {
         }
         if req.method() != Method::POST
             || path != "/api"
-            || header(req.headers(), "content-type").split(';').next() != Some("application/json")
             || header(req.headers(), "sec-fetch-site") == "cross-site"
         {
             return Err(denied());
         }
         let (parts, stream) = req.into_parts();
-        let data = Limited::new(stream, 7 * 1024 * 1024)
-            .collect()
-            .await
-            .map_err(|_| bad("Upload too large"))?
-            .to_bytes();
-        let body = serde_json::from_slice(&data).map_err(|_| bad("Invalid request"))?;
-        self.api(&parts.headers, body).await
+        match header(&parts.headers, "content-type").split(';').next() {
+            Some("application/octet-stream") => {
+                let (body, file) = files::split(stream).await?;
+                self.api(&parts.headers, body, Some(file)).await
+            }
+            Some("application/json") => {
+                // Includes small, base64-encoded files already in old outboxes.
+                let data = Limited::new(stream, 7 * 1024 * 1024)
+                    .collect()
+                    .await
+                    .map_err(|_| Error(StatusCode::PAYLOAD_TOO_LARGE, "Request too large"))?
+                    .to_bytes();
+                let body = serde_json::from_slice(&data).map_err(|_| bad("Invalid request"))?;
+                self.api(&parts.headers, body, None).await
+            }
+            _ => Err(denied()),
+        }
     }
 }
 
@@ -373,7 +404,7 @@ fn response(status: StatusCode, mime: &str, data: impl Into<Bytes>) -> Reply {
         .header("cache-control","private, no-store").header("x-content-type-options","nosniff")
         .header("referrer-policy","no-referrer")
         .header("content-security-policy","default-src 'self'; img-src 'self' blob:; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; form-action 'self'")
-        .body(Full::new(data.into())).unwrap()
+        .body(http_body_util::Either::Left(Full::new(data.into()))).unwrap()
 }
 fn json_response(status: StatusCode, value: Value) -> Reply {
     response(status, "application/json", value.to_string())
@@ -423,6 +454,7 @@ async fn run() -> anyhow::Result<()> {
         if tcp.is_some() { Some(darude_web_push::Vapid::load_or_create(&dir)?) } else { None };
     let app = Rc::new(App {
         workspace,
+        dir: dir.clone(),
         vapid,
         notify: RefCell::new(None),
         client: reqwest::Client::builder()

@@ -15,7 +15,14 @@ let lookup={}, refreshId=0, waiter, target=null, endFeed=true, endThread=false, 
 let toastTimer, searchTimer, typingTime=0, savedView=[], wave=0
 const person = id => lookup[id] || {id,name:'Member',avatar:0}
 const channel = id => state.rooms.find(r=>r.id===id)
-const label = r => r.peer ? person(r.peer).name : '#'+r.name
+const isDM = r => !!(r.peer || r.groupDM)
+const label = r => r.groupDM ? r.members.filter(id=>id!==me).map(id=>person(id).name).join(', ') :
+  r.peer ? person(r.peer).name : '#'+r.name
+const roomIcon = r => r.groupDM?'people':r.creator||r.peer?'lock':'hash'
+const roomPeople = r => {
+  const ids=r.members || (r.peer?[me,r.peer]:null)
+  return ids ? ids.map(person) : state.people.filter(p=>!p.bot)
+}
 const online = id => state.online.includes(id)
 const ids = s => s ? s.split(',').map(Number) : []
 const current = () => channel(room)
@@ -59,7 +66,13 @@ function toast(text) {
   toastTimer=setTimeout(()=>$('#toast').textContent='',3400)
 }
 async function api(op, data={}, signal) {
-  const res=await fetch('./api',{method:'POST',signal,headers:{'Content-Type':'application/json'},body:JSON.stringify({op,me,syncKey,...data})})
+  const request={op,me,syncKey,...data}
+  const raw=op==='send' && data.file?.blob
+  if (raw) request.file={name:data.file.name}
+  const json=JSON.stringify(request)
+  const body=raw?new Blob([json,'\n',raw]):json
+  const headers={'Content-Type':raw?'application/octet-stream':'application/json'}
+  const res=await fetch('./api',{method:'POST',signal,headers,body})
   if (res.redirected || !res.headers.get('content-type')?.startsWith('application/json')) {
     const status=res.redirected ? 401 : res.status
     throw Object.assign(new Error('Reconnect to your workspace to continue'),{status})
@@ -120,12 +133,20 @@ async function follow(id,signal) {
     try {
       const next=await api('state',{room,parent:thread,before},signal)
       if (id!==refreshId) return
+      if (state?.rooms.some(r=>r.creator && !next.rooms.some(n=>n.id===r.id))) {
+        // Close any open search, attachment or member picker for a lost room.
+        modal.close()
+        modal.replaceChildren()
+        closePopup()
+        savedView=[]
+        paint(detail,'')
+      }
       state=next
       lookup=Object.fromEntries(state.people.map(p=>[p.id,p]))
       setConnection(true)
       render()
       if (deviceOptIn) {
-        if (!before) await remember(next,room,thread)
+        await remember(next,room,thread,before)
         if (outbox.length) drain()
       }
       await api('wait',{version:state.version},signal)
@@ -224,23 +245,23 @@ function navigation() {
   paint($('.links'),['threads','saved'].map(k=>line(k,k==='threads'?'thread':'saved',k==='threads'?'Threads':'Saved','',panelName===k?'picked':'')).join(''))
   const heading=(name,act,title)=>`<div class="section">${name}${editable?btn(act,'plus',title):''}</div>`
   const entry=r=>`<button class="row room ${r.id===room?'active':''} ${r.unread?'unread':''}" data-act="room" data-id="${r.id}" ${r.id===room?'aria-current="page"':''}>
-    ${r.peer?faces(r.peer,23,true):icon('hash',17)}<span>${esc(r.peer?label(r):r.name)}</span>${r.peer?badge(person(r.peer)):''}
+    ${r.peer?faces(r.peer,23,true):icon(roomIcon(r),17)}<span title="${esc(label(r))}">${esc(isDM(r)?label(r):r.name)}</span>${r.peer?badge(person(r.peer)):''}
     ${connected&&state.calls?.[r.id]?`<b class="call-dot" title="In call">${icon('camera',14)} ${state.calls[r.id]}</b>`:''}
     ${r.unread?`<em>${r.unread}</em>`:''}</button>`
-  const dms=state.rooms.filter(r=>r.peer)
-  paint($('#rooms'),heading('Channels','channel','New channel')+state.rooms.filter(r=>!r.peer).map(entry).join('')+
+  const dms=state.rooms.filter(isDM)
+  paint($('#rooms'),heading('Channels','channel','New channel')+state.rooms.filter(r=>!isDM(r)).map(entry).join('')+
     heading('Direct messages','new','New direct message')+dms.map(entry).join('')+
     (!dms.length?editable?line('new','plus','Start a conversation','','quiet'):'<small>No conversations</small>':''))
-  const r=current(), members=r.peer?[me,r.peer]:[me,...state.people.filter(p=>!p.bot&&p.id!==me).map(p=>p.id)]
+  const r=current(), members=[me,...roomPeople(r).filter(p=>p.id!==me).map(p=>p.id)]
   paint($('#bar'),`${btn('menu','menu','Open sidebar','','mobile')}
-    <button class="title" data-act="${r.peer?'members':'topic'}">
-      ${r.peer?faces(r.peer,32,true):icon('hash',21)}<strong>${esc(r.peer?label(r):r.name)}</strong>${r.peer?badge(person(r.peer)):''}${!r.peer?icon('down',15):''}
+    <button class="title" data-act="${isDM(r)?'members':'topic'}" title="${esc(r.creator?'Private channel · '+label(r):label(r))}">
+      ${r.peer?faces(r.peer,32,true):icon(roomIcon(r),21)}<strong>${esc(isDM(r)?label(r):r.name)}</strong>${r.peer?badge(person(r.peer)):''}${!isDM(r)?icon('down',15):''}
     </button>
     ${r.topic?`<span class="topic">${esc(r.topic)}</span>`:''}
     <div class="spacer"></div>
     <button class="roster" data-act="members" aria-label="Members" title="Members">${members.slice(0,3).map(id=>faces(id,26)).join('')}<b>${members.length}</b></button>
     ${calls.button(r)}
-    ${state.local&&!r.peer?btn('agents','bot','Channel agents','',state.agents.length?'accent':''):''}
+    ${state.local&&!isDM(r)&&!r.creator?btn('agents','bot','Channel agents','',state.agents.length?'accent':''):''}
     ${btn('settings','bell','Notifications & offline','',r.alerts==='all'?'accent':'')}
     ${btn('pins','pin','Pinned messages','',panelName==='pins'?'accent':'')}${btn('search','search','Search workspace')}`)
 }
@@ -259,13 +280,16 @@ function rich(body) {
     return r?`<button class="link" data-act="room" data-id="${r.id}">${esc(s)}</button>`:esc(s)
   }).join('')
 }
+function fileSize(size) {
+  return size>=1048576?Number((size/1048576).toFixed(1))+' MB':Math.ceil(size/1024)+' KB'
+}
 function message(m, compact=false, inThread=false) {
   const time=shortTime.format(m.created)
   const reply=state.edit&&!m.deleted
   const filename=esc(m.filename)
   const file=!m.filename?'':m.mime.startsWith('image/')?
     `<button class="preview" data-act="picture" data-id="${m.id}"><img alt="${filename}" src="./files/${m.id}"></button>`:
-    `<a class="file" href="./files/${m.id}" download="${filename}">${icon('file',26)}<span>${filename}<small>${Math.ceil(m.size/1024)} KB</small></span>${icon('arrow')}</a>`
+    `<a class="file" href="./files/${m.id}" download="${filename}">${icon('file',26)}<span>${filename}<small>${fileSize(m.size)}</small></span>${icon('arrow')}</a>`
   const reactions=m.reactions.map(r=>{
     const people=ids(r.people)
     return `<button data-act="react" data-id="${m.id}" data-emoji="${esc(r.emoji)}" class="react ${people.includes(me)?'mine':''}" title="${esc(people.map(i=>person(i).name).join(', '))}" ${!state.edit?'disabled':''}>${esc(r.emoji)} <span>${people.length}</span></button>`
@@ -303,11 +327,16 @@ function messages(rows,inThread=false) {
 }
 function intro() {
   const r=current()
-  const art=r.peer?faces(r.peer,82):'<img src="./welcome.svg" alt="">'
-  const title=r.peer?esc(label(r)):`Welcome to ${esc(label(r))}`
-  const text=r.peer?`Only you and ${esc(label(r))} can read this conversation.`:room===1?'A space for the whole team. Share an update, ask a question, or just say hello.':'This channel is open to everyone in this workspace.'
+  const art=r.peer?faces(r.peer,82):r.groupDM||r.creator?`<div class="room-art">${icon(roomIcon(r),38)}</div>`:'<img src="./welcome.svg" alt="">'
+  const title=isDM(r)?esc(label(r)):`Welcome to ${esc(label(r))}`
+  const text=r.groupDM?'Only the people in this group can read these messages. A different group has its own history.':
+    r.creator?'This channel is private. Only members can see it and read its history.':
+    r.peer?`Only you and ${esc(label(r))} can read this conversation.`:
+    room===1?'A space for the whole team. Share an update, ask a question, or just say hello.':'This channel is open to everyone in this workspace.'
+  const invite=r.creator?`<button data-act="members">${icon('people',17)} Members</button>`:
+    `<button data-act="invite">${icon('invite',17)} Invite people</button>`
   return `<section class="welcome">${art}<h1>${title}</h1><p>${text}</p>
-    ${state.edit&&!r.peer?`<div><button data-act="invite">${icon('invite',17)} Invite people</button><button data-act="hello">${icon('chat',17)} Say hello</button></div>`:''}</section>`
+    ${state.edit&&!isDM(r)?`<div>${invite}<button data-act="hello">${icon('chat',17)} Say hello</button></div>`:''}</section>`
 }
 
 
@@ -369,7 +398,7 @@ function composerState(box) {
   const text=$('textarea',box)
   text.disabled=!!d.sending
   $('.send',box).disabled=d.sending||(!d.body.trim()&&!d.file)
-  paint($('.attachment',box),d.file?`<span>${icon('clip',16)} ${esc(d.file.name)} ${btn('remove-file','x','Remove attachment')}</span>`:'')
+  paint($('.attachment',box),d.file?`<span>${icon('clip',16)} ${esc(d.file.name)} · ${fileSize(d.file.blob.size)} ${d.sending?'Sending…':btn('remove-file','x','Remove attachment')}</span>`:'')
 }
 function changed(text) {
   const box=text.closest('.compose')
@@ -427,18 +456,14 @@ async function send(box) {
 }
 function attach(box,file) {
   if (!file || !box) return
-  if (!file.size || file.size>5*1024*1024) return toast('Choose a file up to 5 MB')
-  const reader=new FileReader()
+  if (!file.size || file.size>100*1024*1024) return toast('Choose a nonempty file up to 100 MB')
   const d=draft(Number(box.dataset.parent))
-  reader.onload=()=>{
-    if (!box.isConnected || d.sending) return
-    d.file={name:file.name,data:reader.result.split(',')[1]}
-    d.nonce=null
-    composerState(box)
-    $('textarea',box).focus()
-  }
-  reader.onerror=()=>toast('Could not read file')
-  reader.readAsDataURL(file)
+  if (!box.isConnected || d.sending) return
+  // Blob parts stream directly through fetch and survive IndexedDB queueing.
+  d.file={name:file.name,blob:file.slice()}
+  d.nonce=null
+  composerState(box)
+  $('textarea',box).focus()
 }
 function render() {
   if (!state || !current()) return
@@ -477,18 +502,28 @@ function render() {
       paint($('#reply'),'')
     }
   } else if (panelName==='members') {
-    const members=current().peer ? state.people.filter(p=>[me,current().peer].includes(p.id)) : state.people
-    paint(detail,peopleList(members)+(!current().peer&&state.edit?line('invite','invite','Invite people'):''))
+    const r=current()
+    const manage=state.edit && r.creator===me
+    const info=r.creator?`<div class="room-note">${icon('lock',16)} Private channel · Created by ${esc(person(r.creator).name)}</div>`:
+      r.groupDM?`<div class="room-note">${icon('people',16)} Group message · ${r.members.length} people</div>`:''
+    let action=''
+    if (state.edit && !isDM(r)) {
+      if (!r.creator) action=line('invite','invite','Invite people')
+      else if (!manage) action=line('remove-member','x','Leave channel',me,'danger')
+      else action=line('add-member','invite','Add a member','','accent')
+    }
+    paint(detail,info+action+peopleList(roomPeople(r),manage))
   } else if (panelName && connected) loadList(panelName)
   else if(panelName) paint(detail,'<p class="empty">Reconnect to refresh this list.</p>')
   read()
 }
-function peopleList(members) {
-  return members.filter(p=>!p.bot).map(p=>`<button class="row member" data-act="${p.id===me?'profile':'direct'}" data-id="${p.id}" ${!state.edit&&p.id!==me?'disabled':''}>
-    ${faces(p.id,36,true)}<span>${esc(p.name)}${p.id===me?' (you)':''}</span>${badge(p)}${p.id!==me&&state.edit?icon('chat',17):''}</button>`).join('')
+function peopleList(members,manage=false) {
+  const remove=p=>manage && p.id!==me?btn('remove-member','x','Remove '+p.name,p.id):''
+  return members.filter(p=>!p.bot).map(p=>`<div class="member-line"><button class="row member" data-act="${p.id===me?'profile':'direct'}" data-id="${p.id}" ${!state.edit&&p.id!==me?'disabled':''}>
+    ${faces(p.id,36,true)}<span>${esc(p.name)}${p.id===me?' (you)':''}</span>${badge(p)}${p.id!==me&&state.edit?icon('chat',17):''}</button>${remove(p)}</div>`).join('')
 }
 function results(list) {
-  return list.map(m=>`<button class="result" data-act="jump" data-id="${m.id}" data-room="${m.room}" data-parent="${m.parent||0}">
+  return list.filter(m=>channel(m.room)).map(m=>`<button class="result" data-act="jump" data-id="${m.id}" data-room="${m.room}" data-parent="${m.parent||0}">
     <small>${esc(label(channel(m.room)))} · ${dateTitle(m.created)} · ${shortTime.format(m.created)}</small>
     <div>${faces(m.author,24)}<b>${esc(person(m.author).name)}</b></div>
     <p>${esc(m.body||m.filename||'Message deleted')}</p>
@@ -508,7 +543,7 @@ async function search() {
   const q=$('#query')?.value.trim()||''
   const box=$('#matches')
   const matches=state.rooms.filter(r=>label(r).toLowerCase().includes(q.toLowerCase()))
-  const rooms=matches.map(r=>line('room',r.peer?'lock':'hash',r.peer?label(r):r.name,r.id)).join('')
+  const rooms=matches.map(r=>line('room',roomIcon(r),isDM(r)?label(r):r.name,r.id)).join('')
   paint(box,rooms)
   if (!q) return
   try {
@@ -565,13 +600,35 @@ function profile() {
 }
 function chooseMember() {
   const others=state.people.filter(p=>!p.bot&&p.id!==me)
-  show('New message',`<div class="pad">${others.length?peopleList(others):'<p>People will appear here once they open this workspace.</p>'}
+  show('New message',`<div class="pad">${line('group','people','New group message','','group-link')}
+    ${others.length?peopleList(others):'<p>People will appear here once they open this workspace.</p>'}
     ${line('invite','invite','Invite people')}${line('channel','hash','Create a channel')}</div>`)
+}
+function memberPicker(exclude=[me],single=false) {
+  const people=state.people.filter(p=>!p.bot&&!exclude.includes(p.id))
+  if (!people.length) return '<p class="room-note">No other workspace members available.</p>'
+  return `<div class="member-picker">
+    <input type="search" aria-label="Find people" placeholder="Find people" autocomplete="off">
+    <div class="choices">${people.map(p=>`<label class="row" data-person="${p.id}">
+      ${faces(p.id,30,true)}<span>${esc(p.name)}${p.apiHandle?` <small>@${esc(p.apiHandle)}</small>`:''}</span>${badge(p)}
+      <input type="${single?'radio':'checkbox'}" name="${single?'person':'members'}" value="${p.id}" ${single?'required':''}>
+    </label>`).join('')}<p hidden>No matching people</p></div>
+    ${single?'':'<small aria-live="polite">You’re included automatically</small>'}
+  </div>`
+}
+function filterPicker(input) {
+  const q=input.value.toLowerCase().trim()
+  const list=input.nextElementSibling
+  for (const row of $$('label',list)) {
+    const p=person(row.dataset.person)
+    row.hidden=![p.name,p.apiHandle&&'@'+p.apiHandle].some(v=>v?.toLowerCase().includes(q))
+  }
+  $('p',list).hidden=!!$('label:not([hidden])',list)
 }
 function invite() {
   const local=['localhost','127.0.0.1','[::1]'].includes(location.hostname)
   const description=state.local?(local?'This workspace is running locally. Open the address in another browser profile on this computer to join. For other devices, configure a network address and invite code on the server.':'Share this address and the workspace invite code with your team.'):
-    'Open Share in Darude for this grain. Choose edit access for teammates who can post, or view access for readers. Everyone with access can read all channels.'
+    'Open Share in Darude for this grain. Choose edit access for teammates who can post, or view access for readers. Workspace access includes public channels. Private channels require a separate invitation.'
   show('Invite people',`<div class="pad"><p>${description}</p>${state.local?`<input readonly aria-label="Workspace address" value="${esc(location.origin+location.pathname)}"><button class="primary" data-act="copy-address">${icon('copy')} Copy address</button>`:''}</div>`)
 }
 
@@ -582,7 +639,7 @@ async function act(el) {
   const box=el.closest('.compose')
   if (!el.closest('#popup') || !['emoji','mention'].includes(action)) closePopup()
   if (!state && !['close','reload'].includes(action)) return
-  if (!connected && ['agents','save','pin','edit','delete','react','channel','direct','search','new','older','later','topic'].includes(action)) return toast('Reconnect to use this action.')
+  if (!connected && ['agents','save','pin','edit','delete','react','channel','direct','group','add-member','remove-member','search','new','older','later','topic'].includes(action)) return toast('Reconnect to use this action.')
   switch(action) {
     case 'close': modal.close();break
     case 'call': calls.open();break
@@ -605,8 +662,30 @@ async function act(el) {
       form(label(current()),'topic',`<label>Channel topic<input maxlength="140" name="topic" value="${esc(current().topic)}"></label>`,'Save topic')
       break
     case 'channel':
-      form('New channel','channel',`<label>Name<input name="name" maxlength="48" required placeholder="e.g. design"></label><label>Topic <small>Optional</small><input name="topic" maxlength="140" placeholder="What’s this channel for?"></label><p>Everyone in this workspace can read this channel.</p>`,'Create channel')
+      form('New channel','channel',`<label>Name<input name="name" maxlength="48" required placeholder="e.g. design"></label><label>Topic <small>Optional</small><input name="topic" maxlength="140" placeholder="What’s this channel for?"></label>
+        <label class="row privacy">${icon('lock',18)}<span>Private channel</span><input type="checkbox" name="private"></label>
+        <p id="access">Everyone in this workspace can read this channel.</p>
+        <div id="invited" hidden>${memberPicker()}</div>`,'Create channel')
       break
+    case 'group':
+      form('New group message','group',`<p>Choose at least two people. The same group shares one history. A different group starts a separate conversation.</p>${memberPicker()}`,'Open group')
+      break
+    case 'add-member': {
+      const r=current()
+      if (r.members.length===state.people.filter(p=>!p.bot).length) {
+        show('Add a member','<p class="pad">Everyone in this workspace is already in the channel.</p>')
+        break
+      }
+      form('Add to '+label(r),'membership',`<input type="hidden" name="add" value="yes"><p>New members can read all earlier messages and files in this private channel.</p>${memberPicker(r.members,true)}`,'Add member')
+      break
+    }
+    case 'remove-member': {
+      const leave=id===me
+      const title=leave?'Leave '+label(current())+'?':'Remove '+person(id).name+'?'
+      form(title,'membership',`<input type="hidden" name="person" value="${id}">
+        <p>${leave?'You’ll':'They’ll'} lose access to this private channel and its calls. Previously downloaded copies may still exist.</p>`,leave?'Leave channel':'Remove member')
+      break
+    }
     case 'profile': profile();break
     case 'theme':
       document.body.classList.toggle('dark')
@@ -670,7 +749,7 @@ async function act(el) {
     case 'emoji': picker(el);break
     case 'mention': pop(el,state.agents.filter(a=>a.shared||state.owner).map(a=>
       `<button class="row" data-act="insert" data-emoji="@${esc(a.handle)}">${icon('bot')} @${esc(a.handle)} <small>Agent</small></button>`).join('')+
-      state.people.filter(p=>!p.bot&&(!current().peer||[current().peer,me].includes(p.id))).map(p=>
+      roomPeople(current()).map(p=>
       `<button class="row" data-act="insert" data-id="${p.id}">${faces(p.id,24)}<span>${esc(p.name)}</span>${badge(p)}</button>`).join(''));break
     case 'insert': insert(destination,(el.dataset.emoji||'@'+(person(id).apiHandle||person(id).name.replace(/\s+/g,'_')))+' ');break
     case 'send': await send(box);break
@@ -678,7 +757,8 @@ async function act(el) {
   }
 }
 async function submit(form) {
-  const data=Object.fromEntries(new FormData(form))
+  const fields=new FormData(form)
+  const data=Object.fromEntries(fields)
   const kind=form.dataset.kind
   if (kind==='reload') {location.reload();return}
   if (kind==='join') return begin(data.invite)
@@ -688,11 +768,21 @@ async function submit(form) {
     calls.open()
     return
   }
+  if (kind==='channel') data.private=fields.has('private')
+  if (kind==='group'||kind==='channel') {
+    data.members=kind==='group'||data.private?fields.getAll('members').map(Number):[]
+    if (kind==='group' && data.members.length<2) throw new Error('Choose at least two other members.')
+  }
+  if (kind==='membership') {
+    data.person=Number(data.person)
+    data.add=fields.has('add')
+  }
   if (data.id) data.id=Number(data.id)
   if (data.avatar) data.avatar=Number(data.avatar)
   const result=kind==='agent' ? await api('agents',{room,...data,shared:data.shared==='on'}) : await api(kind,{room,...data})
   modal.close()
-  if (result.room) go(result.room)
+  if (kind==='membership' && data.person===me) go(1)
+  else if (result.room) go(result.room)
   else refresh()
 }
 document.addEventListener('click',e=>{
@@ -705,9 +795,22 @@ document.addEventListener('click',e=>{
 })
 document.addEventListener('input',e=>{
   if (e.target.matches('.compose textarea')) changed(e.target)
+  if (e.target.matches('.member-picker input[type=search]')) filterPicker(e.target)
   if (e.target.id==='query') {clearTimeout(searchTimer);searchTimer=setTimeout(search,140)}
 })
 document.addEventListener('change',e=>{
+  if (e.target.name==='private') {
+    $('#invited').hidden=!e.target.checked
+    $('#access').textContent=e.target.checked?
+      'Only invited people can read this channel. You manage membership. New members can see earlier messages and files.':
+      'Everyone in this workspace can read this channel.'
+  }
+  if (e.target.name==='members') {
+    const picker=e.target.closest('.member-picker')
+    const count=$$('input:checked',picker).length
+    $('small[aria-live]',picker).textContent=count?`You + ${count} selected`:'You’re included automatically'
+    $('#error').textContent=''
+  }
   if (e.target.type==='file') {attach(e.target.closest('.compose'),e.target.files[0]);e.target.value=''}
 })
 document.addEventListener('paste',e=>{

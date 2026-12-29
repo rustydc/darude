@@ -78,9 +78,14 @@ experiment, and its comments are field-tested tool descriptions:
 - `stat(path)`, `readFile(path, offset, limit) -> Blob` (ranged, the
   `workspace.readFile` shape), `readLines`, `search` (ripgrep
   semantics, `byteOffset` seams), `glob`.
-- `writeFile(path, blob)`, `mkdir`, `remove`, `rename` — rename is
-  the atomic-publish primitive (write into `incoming/`, rename into
-  `complete/`), so it's API, not convention.
+- `writeFile(path, blob)`, `mkdir`, `remove`, `rename`. To publish a file
+  atomically, write into `incoming/` and rename into `complete/`.
+- Platform volumes also expose `appendFile(path, offset, blob)` with write
+  access. Write the first chunk to a unique staging path with `writeFile`.
+  Append subsequent chunks of up to 16 MiB at the current byte length.
+  Concurrent appends to the same file use an advisory file lock. A stale
+  offset fails. Check `stat` after an interrupted call and verify the final
+  size or hash before renaming. Use a single writer per staging file.
 - `copy(from, to)` — server-side, running the reflink ladder
   (`grain-templates.md`): duplicating a 40 GB file is O(metadata) on
   btrfs/XFS/ZFS and never moves bytes through RPC.

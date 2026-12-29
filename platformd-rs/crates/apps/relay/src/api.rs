@@ -119,6 +119,14 @@ impl relay::Server for Api {
             room.set_topic(r["topic"].as_str().unwrap_or_default());
             room.set_peer_id(r["peer"].as_i64().unwrap_or_default());
             room.set_last_message_id(r["last"].as_i64().unwrap());
+            room.set_group_dm(r["groupDM"] == 1);
+            room.set_private_channel_creator_id(r["creator"].as_i64().unwrap_or_default());
+            if let Some(ids) = r["members"].as_array() {
+                let mut members = room.init_member_ids(ids.len() as u32);
+                for (i, id) in ids.iter().enumerate() {
+                    members.set(i as u32, id.as_i64().unwrap());
+                }
+            }
         }
         Promise::ok(())
     }
@@ -215,6 +223,19 @@ impl relay::Server for Api {
         Promise::ok(())
     }
 
+    fn group(
+        &mut self,
+        params: relay::GroupParams,
+        mut results: relay::GroupResults,
+    ) -> Promise<(), Error> {
+        let user = pry!(self.caller(true));
+        let members = pry!(pry!(params.get()).get_member_ids()).iter().collect();
+        let value =
+            pry!(self.app.apply(user, store::Action::Group { members }, None).map_err(failure));
+        results.get().set_room_id(value["room"].as_i64().unwrap());
+        Promise::ok(())
+    }
+
     fn post(
         &mut self,
         params: relay::PostParams,
@@ -241,11 +262,31 @@ impl relay::Server for Api {
         mut results: relay::AttachmentResults,
     ) -> Promise<(), Error> {
         let me = pry!(self.caller(false)).id;
-        let id = pry!(params.get()).get_message_id();
-        let (mime, name, data) = pry!(store::file(&self.app.db.borrow(), me, id).map_err(failure));
+        let p = pry!(params.get());
+        let id = p.get_message_id();
+        let db = self.app.db.borrow();
+        let info = pry!(crate::files::info(&db, me, id).map_err(failure));
+        let offset = p.get_offset() as usize;
+        let count = match p.get_limit() {
+            0 if info.size > 8 * 1024 * 1024 => {
+                return Promise::err(failure(bad(
+                    "Set offset and limit to read this file in chunks up to 4 MiB",
+                )))
+            }
+            0 => info.size,
+            n => (n as usize).min(4 * 1024 * 1024),
+        };
+        let data = pry!(crate::files::read(&db, me, id, offset, count).map_err(failure));
+        results.get().set_total_bytes(info.size as u32);
+        results.get().set_next_offset((offset + data.len()) as u32);
         let mut file = results.get().init_file();
-        file.set_mime_type(&mime);
-        file.set_file_name(&name);
+        // Partial images must travel as binary chunks, not model input.
+        file.set_mime_type(if data.len() == info.size {
+            &info.mime
+        } else {
+            "application/octet-stream"
+        });
+        file.set_file_name(&info.name);
         file.set_data(&data);
         Promise::ok(())
     }
@@ -309,6 +350,7 @@ fn write_messages(
         item.set_deleted(m["deleted"] == 1);
         item.set_pinned(m["pinned"] == 1);
         item.set_file_name(m["filename"].as_str().unwrap_or_default());
+        item.set_file_bytes(m["size"].as_u64().unwrap_or_default() as u32);
         item.set_replies(m["replies"].as_u64().unwrap() as u32);
     }
 }
@@ -331,8 +373,8 @@ fn next_message(
     cursor: i64,
 ) -> rusqlite::Result<Option<Hit<Scope>>> {
     let mut stmt = db.prepare_cached(&format!(
-        "SELECT m.id,m.room,coalesce(m.parent,m.id),r.a IS NOT NULL,m.body
-         FROM messages m JOIN rooms r ON r.id=m.room
+        "SELECT m.id,m.room,coalesce(m.parent,m.id),r.name IS NULL,m.body
+         FROM messages m JOIN conversations r ON r.id=m.room
          WHERE {} AND m.id>?2 AND m.author!=?1 AND NOT m.deleted
          AND (?3=0 OR m.room=?3) ORDER BY m.id",
         store::VISIBLE

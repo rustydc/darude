@@ -36,12 +36,12 @@ Relay displays your Darude profile photo or initials throughout the grain.
 Darude serves the image directly to your browser. Relay shows initials
 offline and keeps the portrait picker for standalone workspaces.
 
-- Everyone with access can read every channel. Owners and editors can start
+- Everyone with access can read public channels. Owners and editors can start
   channels, set topics, post, reply, react and pin. Authors can change or
   delete their own messages. Replies survive a deleted parent.
-- DMs are limited to their two participants, including search results,
-  threads and attachments. Data is stored in the server database without
-  end-to-end encryption. Treat server and backup access accordingly.
+- Only conversation members can see private channels and DMs, including
+  search results, threads, files, calls and notifications. The server
+  stores data without end-to-end encryption. Protect databases and backups.
 - Read positions and saved messages are personal, including for viewers.
 - The grain uses Darude's notification and capability discovery interfaces.
   It needs no direct network egress. Other grains can use the
@@ -53,7 +53,17 @@ Use **Ctrl/⌘ K** to find channels and search message text and filenames.
 **Threads** shows conversations you've joined. Pins are shared with the
 conversation and bookmarks are personal. Hover, tab to or tap a message
 for actions. On desktop, Enter sends and Shift+Enter adds a line. On a
-phone, tap Send. Drag, paste or attach one file up to 5 MB per message.
+phone, tap Send. Drag, paste or attach one file up to 100 MB per message.
+
+Choose **New message → New group message** and select at least two other
+people. Selecting the same people reopens their history. Changing the
+participants opens a different conversation.
+
+Select **Private channel** when creating a channel. The creator can add
+and remove people from **Members**. New members see earlier messages
+and files. Other members with edit access can leave. Workspace rights
+still apply, so a viewer invited to the channel remains a viewer.
+Existing public channels stay public.
 
 ## Offline access
 
@@ -67,7 +77,8 @@ open, plus threads you visit, in IndexedDB. It caches the app shell
 separately. Received attachments, search, edits, reactions and membership
 changes require a connection. Text drafts stay in the current tab.
 
-Send posts and replies offline, including a file up to 5 MB. The outbox
+Send posts and replies offline, including a file up to 100 MB if the
+browser has enough local storage. The outbox
 persists across reloads. Open Relay when back online to sync. Each send
 keeps its original nonce across retries. Use the outbox banner to review
 or discard pending sends. Server rejections stay visible for retry.
@@ -75,8 +86,9 @@ or discard pending sends. Server rejections stay visible for retry.
 Only enable this on a trusted device. Local copies can be read while it
 is disconnected. Clearing site data or browser eviction can lose unsent
 work. A different account or workspace clears the previous account's
-offline data, including unsent messages. Revocation blocks future sync
-but cannot erase an offline device. Use **Remove offline copies** before
+offline data, including unsent messages. Relay removes cached channels
+and threads when a refresh shows you lost access. Revocation cannot erase
+copies on a disconnected device. Use **Remove offline copies** before
 handing a device to another person.
 
 ## Mobile push
@@ -118,7 +130,8 @@ first. The new call opens in preview with your mic and camera off.
 Changing conversations during a preview cancels it. Leaving a call or
 closing the page ends your participation.
 
-Channels support up to six people per call. DMs are limited to the pair.
+Channels and group DMs support up to six people per call. One-to-one
+DM calls are limited to the pair.
 Participants need edit access. One tab or device can represent a member in
 each call. Joining from a second tab replaces the first. The room list
 shows active call counts to eligible members. Calls do not ring devices.
@@ -201,12 +214,21 @@ in [`relay.v1`](relay-v1.capnp) into tools for compatible callers.
 | Grant | Available operations |
 | --- | --- |
 | `view` | List `conversations` and `members`, read `history` (including threads), `search`, get an `attachment` and `watch` for new messages. |
-| `edit` | All of the above, plus `direct` to open a DM and `post` to send a message or reply. |
+| `edit` | All of the above, plus `direct` and `group` to open DMs and `post` to send a message or reply. |
 
 Ask TARS to list the channels. Its first authorized call adds it to the
 member list with an **API** badge. You can now DM it or mention `@tars`.
-It can see all channels and only DMs in which it participates. A caller
+It can see public channels and the private channels and DMs it belongs to.
+Mentioning an agent does not grant it membership. A caller
 can retry a send with the same `nonce` to avoid posting twice.
+
+The `attachment` tool returns a whole file up to 8 MiB by default.
+For bigger files, request up to 4 MiB at a time with `offset` and `limit`.
+Start at zero and continue at `nextOffset` until it equals `totalBytes`.
+Each request checks the caller's current access. An agent with a separate
+writable volume grant can pass blob references directly to `writeFile`
+and then `appendFile` at each offset, verify the file and rename it.
+That volume copy has its own access controls.
 
 Darude supplies the caller's handle. All bindings using the same handle share
 one API inbox in that workspace. A direct powerbox offer uses the offerer's
@@ -237,7 +259,7 @@ invoke it. You can allow all members to ask it in that channel.
 Start a post or reply with the handle, for example `@helper draft a launch
 checklist`. The configured model receives the text after the mention and
 its answer appears in the same thread. The standalone assistant cannot
-join DMs. Removing it from a channel suppresses outstanding replies. Work
+join DMs or private channels. Removing it from a channel suppresses outstanding replies. Work
 already dispatched may continue. Interrupted calls aren't replayed.
 
 ## Development
@@ -281,3 +303,5 @@ To test grants, private messages and subscription revocation across live
 grains, run `python3 tests/delegation.py` after packaging Relay, basic-chat
 and llm-fake. The test starts a temporary loopback server using
 `platformd-rs/target/debug/platformd` or `$BIN` and a scripted local model.
+Set `RELAY_TEST_VOLUME=1` to transfer a 100 MB attachment through the
+agent to a new test volume, verify its digest and read back a range.

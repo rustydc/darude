@@ -3,8 +3,9 @@
 using Blob = import "/blob.capnp".Blob;
 
 interface RelayV1 {
-  # List this workspace's channels and the caller's own direct conversations.
-  # Use roomId for history, post or watch. A nonzero peerId identifies a DM.
+  # List visible conversations. A nonzero peerId means a one-to-one DM.
+  # Group DMs and private channels list memberIds. A nonzero
+  # privateChannelCreatorId identifies a private channel.
   conversations @0 () -> (me :Int64, rooms :List(Room));
 
   # Find a teammate's memberId for a direct conversation. API members have a
@@ -18,7 +19,7 @@ interface RelayV1 {
       -> (messages :List(Message), more :Bool);
 
   # Find text or filenames in visible messages, newest first. RoomId 0 searches
-  # all channels and only your own DMs. Use beforeId 0 for the first page and
+  # visible channels and DMs. Use beforeId 0 for the first page and
   # the last returned ID for older results. Limit defaults to 30, max 60.
   search @3 (query :Text, roomId :Int64, beforeId :Int64, limit :UInt32)
       -> (messages :List(Message), more :Bool);
@@ -32,14 +33,20 @@ interface RelayV1 {
   # only to retry the same send. Requires edit.
   post @5 (roomId :Int64, text :Text, parentId :Int64, nonce :Text) -> (messageId :Int64);
 
-  # Read the file attached to a visible message. Use history or search to find
-  # a message with a nonempty fileName.
-  attachment @6 (messageId :Int64) -> (file :Blob);
+  # Read a visible attachment. Above 8 MiB use offset and limit (up to
+  # 4 MiB per range). Repeat at nextOffset until it equals totalBytes.
+  # A writable volume can assemble these blobs with writeFile and appendFile.
+  attachment @6 (messageId :Int64, offset :UInt32, limit :UInt32)
+      -> (file :Blob, totalBytes :UInt32, nextOffset :UInt32);
 
   # Subscribe a durable Trigger to new messages from others. RoomId 0 covers
   # all visible rooms. Set mentionsOnly for @yourhandle and incoming DMs.
   # relay.message gives roomId, threadId and nextCursor. Read history for text.
   watch @7 (roomId :Int64, mentionsOnly :Bool, notifyMe :Capability) -> (watch :Watch);
+
+  # Open or reuse a group DM with at least two other members. The caller
+  # joins automatically. A different set has separate history. Requires edit.
+  group @8 (memberIds :List(Int64)) -> (roomId :Int64);
 
   interface Watch {
     # Stop this subscription and forget the saved trigger.
@@ -52,6 +59,9 @@ interface RelayV1 {
     topic @2 :Text;
     peerId @3 :Int64;
     lastMessageId @4 :Int64;
+    groupDm @5 :Bool;
+    privateChannelCreatorId @6 :Int64;
+    memberIds @7 :List(Int64);
   }
 
   struct Member {
@@ -74,5 +84,6 @@ interface RelayV1 {
     fileName @10 :Text;
     replies @11 :UInt32;
     apiHandle @12 :Text;
+    fileBytes @13 :UInt32;
   }
 }

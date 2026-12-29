@@ -53,12 +53,17 @@ class Client:
         self.me = self("join", invite=invite)["me"]
 
     def __call__(self, op, status=200, **fields):
-        conn = http.client.HTTPConnection("127.0.0.1", self.target, timeout=3)
+        conn = http.client.HTTPConnection("127.0.0.1", self.target, timeout=20)
         if isinstance(self.target, str):
             conn.sock = socket.socket(socket.AF_UNIX)
             conn.sock.connect(self.target)
         if op == "file":
             conn.request("GET", "/files/" + str(fields["id"]), headers=self.headers)
+        elif op == "upload":
+            raw = fields.pop("raw")
+            meta = json.dumps(dict(op="send", me=self.me, **fields)).encode() + b"\n"
+            headers = {**self.headers, "Content-Type": "application/octet-stream"}
+            conn.request("POST", "/api", meta + raw, headers=headers)
         else:
             conn.request("POST", "/api", json.dumps(dict(op=op, me=self.me, **fields)), self.headers)
         res = conn.getresponse()
@@ -72,6 +77,90 @@ class Client:
 
     def send(self, room, body, **args):
         return self("send", room=room, body=body, nonce=str(uuid.uuid4()), **args)["id"]
+
+
+def private_conversations(grain):
+    with tempfile.TemporaryDirectory() as directory:
+        with serve(directory, grain) as target:
+            a, b, c, d = [Client(target, name) for name in ("Ari", "Ben", "Cam", "Dee")]
+            group = a("group", members=[c.me, b.me, b.me])["room"]
+            assert c("group", members=[b.me, a.me, c.me])["room"] == group
+            assert a("group", members=[b.me, d.me])["room"] != group
+            b("group", members=[a.me, a.me, b.me], status=400)
+            a("group", members=[b.me, 999], status=400)
+            a("membership", room=group, person=d.me, add=True, status=403)
+            a("topic", room=group, topic="not a channel", status=403)
+            a("membership", room=1, person=b.me, add=False, status=403)
+            a("channel", name="vault", topic="", private=True, members=[999], status=400)
+            private = a("channel", name="vault", topic="private", private=True, members=[b.me])["room"]
+            a("topic", room=private, topic="confidential")
+            if not grain:
+                for room in (private, group):
+                    a("agents", room=room, status=403)
+            for room in (private, group):
+                msg = a.send(room, "Only insiders", file=dict(name="memo.txt", data="YWJj"))
+                b("save", id=msg)
+                b.send(room, "Reply", parent=msg)
+                assert b("file", id=msg) == b"abc"
+                assert room not in [r["id"] for r in d("state")["rooms"]]
+                d("state", room=room, parent=msg, status=403)
+                d("topic", room=room, topic="intruder", status=403)
+                d("file", id=msg, status=403)
+                d("alerts", room=room, level="all", status=403)
+                d("typing", room=room, status=403)
+                d("call", room=room, action="join", status=403)
+                d("send", room=room, nonce="x", body="no", status=403)
+                d("react", id=msg, emoji="x", status=403)
+                assert not d("find", kind="search", query="insiders")
+                assert not d("find", kind="search", query="memo.txt")
+            assert "group:" not in json.dumps(a("state"))
+            b("membership", room=private, person=d.me, add=True, status=403)
+            b("membership", room=private, person=a.me, add=False, status=403)
+            a("membership", room=private, person=a.me, add=False, status=403)
+            d("membership", room=private, person=d.me, add=True, status=403)
+            a("membership", room=private, person=c.me, add=True)
+            assert c("state", room=private)["feed"][0]["body"] == "Only insiders"
+            c("membership", room=private, person=c.me, add=False)
+            c("state", room=private, status=403)
+            first = a("call", room=private, action="join")["session"]
+            second = b("call", room=private, action="join")["session"]
+            b("call", room=private, action="sync", session=second,
+              signals=[dict(to=first, kind="offer", data="sdp")])
+            b("typing", room=private)
+            assert str(private) not in d("state").get("calls", {})
+            a("membership", room=private, person=b.me, add=False)
+            assert a("state", room=private)["typing"] == []
+            sync = a("call", room=private, action="sync", session=first)
+            assert not sync["peers"] and not sync["signals"]
+            b("call", room=private, action="sync", session=second, status=403)
+            b("state", room=private, status=403)
+            for kind in ("saved", "threads", "search"):
+                assert [m["room"] for m in b("find", kind=kind, query="insiders")] == [group]
+            if grain:
+                b.headers["X-Darude-Permissions"] = "view"
+                b("group", members=[a.me, c.me], status=403)
+                b("send", room=group, body="no", nonce="read-only", status=403)
+        with serve(directory, grain, target) as restarted:
+            a.target = b.target = restarted
+            assert a("group", members=[b.me, c.me])["room"] == group
+            assert b("state", room=group)["feed"][0]["body"] == "Only insiders"
+            b("state", room=private, status=403)
+            print("Private channels and group DMs passed", "in grain" if grain else "standalone")
+
+
+def upload_limit():
+    with tempfile.TemporaryDirectory() as directory, serve(directory, True) as target:
+        a, b = Client(target, "Alice"), Client(target, "Bob")
+        room = a("channel", name="large", topic="", private=True)["room"]
+        data = bytes(range(256)) * (100 * 4096)
+        meta = dict(room=room, body="Large", nonce="large", file=dict(name="file.bin"))
+        msg = a("upload", **meta, raw=data)["id"]
+        assert a("file", id=msg) == data
+        b("file", id=msg, status=403)
+        b("upload", **meta, raw=b"hidden", status=403)
+        a("upload", **{**meta, "nonce":"overflow"}, raw=data + b"x", status=413)
+        assert len(a("state", room=room)["feed"]) == 1
+        print("100 MB attachment round trip and rejection above limit passed")
 
 
 def check(grain):
@@ -155,6 +244,9 @@ def check(grain):
 if __name__ == "__main__":
     check(True)
     check(False)
+    private_conversations(True)
+    private_conversations(False)
+    upload_limit()
     with tempfile.TemporaryDirectory() as tmp, serve(tmp, False, invite="private") as target:
         member = Client(target, "Alice", invite="private")
         member.headers.pop("Cookie")

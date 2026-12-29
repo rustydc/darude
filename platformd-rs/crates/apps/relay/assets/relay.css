@@ -166,6 +166,13 @@ aside header,dialog header{justify-content:space-between;font-size:17px;letter-s
 #detail{padding:14px 0}
 #detail .row{margin:0 8px;width:calc(100% - 16px)}
 .member{min-height:54px}
+.member-line{display:flex;align-items:center}
+.member-line .member{min-width:0;flex:1}
+.member-line .icon{margin-right:12px}
+.member-line .icon:hover{color:#de5048}
+.room-note{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--muted);padding:6px 18px 12px;overflow-wrap:anywhere}
+.room-art{background:var(--tint);color:var(--accent);border-radius:24px;padding:22px;margin-bottom:18px}
+.group-link{background:var(--tint);color:var(--accent);margin-bottom:8px;min-height:44px}
 .member svg:last-child:not(.portrait){color:var(--muted)}
 .result{display:block;text-align:left;width:100%;padding:14px var(--gutter);border-radius:0;border-bottom:1px solid var(--edge);overflow-wrap:anywhere}
 .result div{display:flex;align-items:center;gap:7px;margin:6px 0}
@@ -183,6 +190,16 @@ form,.pad{padding:20px}
 dialog label{display:block;font-size:13px;font-weight:600;margin-bottom:16px}
 dialog label small{margin-left:5px;font-weight:400}
 dialog input{margin-top:6px;font-weight:420;font-size:15px}
+dialog label.row{align-items:center;margin:0;border-radius:9px;cursor:pointer;font-size:14px;min-height:46px}
+dialog label.row:hover{background:var(--soft)}
+dialog label.row:has(input:checked){background:var(--tint);color:var(--accent)}
+dialog label.privacy{border:1px solid var(--edge);margin-bottom:9px}
+dialog label.row input{width:18px;height:18px;accent-color:var(--accent);margin:0;flex:none;cursor:pointer}
+.member-picker{margin-top:12px}
+.member-picker .choices{max-height:min(26dvh,240px);overflow:auto;margin:8px 0;overscroll-behavior:contain}
+.member-picker .choices p{padding:12px;text-align:center}
+.member-picker>small{display:block;color:var(--accent)}
+.member-picker+.room-note,dialog .room-note{padding:10px 0}
 dialog p{color:var(--muted);line-height:1.65}
 dialog p+.row,.pad .primary{margin-top:14px}
 dialog:has(.large){width:fit-content;max-width:92vw}
