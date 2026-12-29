@@ -159,6 +159,7 @@ async function follow(id,signal) {
         modal.close()
         paint(feed,'')
         paint(detail,'')
+        sidebar.drawer(false)
         document.body.classList.add('locked')
         form('Reconnect to Relay','reload',`<p>${esc(e.message)}</p>`,'Reload',false)
         return
@@ -192,7 +193,7 @@ function openHash() {
 function go(next,parent=null,jump=null,push=true) {
   const changed=next!==room
   highlightReply=null
-  document.body.classList.remove('drawer')
+  sidebar.drawer(false)
   modal.close()
   closePopup()
   if (changed) {
@@ -251,9 +252,9 @@ function navigation() {
     ${connected&&state.calls?.[r.id]?`<b class="call-dot" title="In call">${icon('camera',14)} ${state.calls[r.id]}</b>`:''}
     ${r.unread?`<em>${r.unread}</em>`:''}</button>`
   const dms=state.rooms.filter(isDM)
-  paint($('#rooms'),heading('Channels','channel','New channel')+state.rooms.filter(r=>!isDM(r)).map(entry).join('')+
+  paint($('#rooms'),sidebar.list(entry)+
     heading('Direct messages','new','New direct message')+dms.map(entry).join('')+
-    (!dms.length?editable?line('new','plus','Start a conversation','','quiet'):'<small>No conversations</small>':''))
+    (!dms.length?editable?line('new','plus','Start a conversation','','quiet'):'<small>No conversations</small>':'')+sidebar.archived(entry))
   const r=current(), members=[me,...roomPeople(r).filter(p=>p.id!==me).map(p=>p.id)]
   paint($('#bar'),`${btn('menu','menu','Open sidebar','','mobile')}
     <button class="title" data-act="${isDM(r)?'members':'topic'}" title="${esc(r.creator?'Private channel · '+label(r):label(r))}">
@@ -263,7 +264,7 @@ function navigation() {
     <div class="spacer"></div>
     <button class="roster" data-act="members" aria-label="Members" title="Members">${members.slice(0,3).map(id=>faces(id,26)).join('')}<b>${members.length}</b></button>
     ${calls.button(r)}
-    ${state.local&&!isDM(r)&&!r.creator?btn('agents','bot','Channel agents','',state.agents.length?'accent':''):''}
+    ${state.local&&!r.archived&&!isDM(r)&&!r.creator?btn('agents','bot','Channel agents','',state.agents.length?'accent':''):''}
     ${btn('settings','bell','Notifications & offline','',r.alerts==='all'?'accent':'')}
     ${btn('pins','pin','Pinned messages','',panelName==='pins'?'accent':'')}${btn('search','search','Search workspace')}`)
 }
@@ -288,14 +289,14 @@ function fileSize(size) {
 }
 function message(m, compact=false, inThread=false) {
   const time=shortTime.format(m.created)
-  const reply=state.edit&&!m.deleted
+  const reply=state.edit&&!current().archived&&!m.deleted
   const filename=esc(m.filename)
   const file=!m.filename?'':m.mime.startsWith('image/')?
     `<button class="preview" data-act="picture" data-id="${m.id}"><img alt="${filename}" src="./files/${m.id}"></button>`:
     `<a class="file" href="./files/${m.id}" download="${filename}">${icon('file',26)}<span>${filename}<small>${fileSize(m.size)}</small></span>${icon('arrow')}</a>`
   const reactions=m.reactions.map(r=>{
     const people=ids(r.people)
-    return `<button data-act="react" data-id="${m.id}" data-emoji="${esc(r.emoji)}" class="react ${people.includes(me)?'mine':''}" title="${esc(people.map(i=>person(i).name).join(', '))}" ${!state.edit?'disabled':''}>${customEmoji.image(r.emoji)} <span>${people.length}</span></button>`
+    return `<button data-act="react" data-id="${m.id}" data-emoji="${esc(r.emoji)}" class="react ${people.includes(me)?'mine':''}" title="${esc(people.map(i=>person(i).name).join(', '))}" ${!reply?'disabled':''}>${customEmoji.image(r.emoji)} <span>${people.length}</span></button>`
   }).join('')
   const info=m.pinned?`<div class="pin">${icon('pin',13)} Pinned</div>`:''
   const author=esc(person(m.author).name)
@@ -340,7 +341,7 @@ function intro() {
   const invite=r.creator?`<button data-act="members">${icon('people',17)} Members</button>`:
     `<button data-act="invite">${icon('invite',17)} Invite people</button>`
   return `<section class="welcome">${art}<h1>${title}</h1><p>${text}</p>
-    ${state.edit&&!isDM(r)?`<div>${invite}<button data-act="hello">${icon('chat',17)} Say hello</button></div>`:''}</section>`
+    ${state.edit&&!r.archived&&!isDM(r)?`<div>${invite}<button data-act="hello">${icon('chat',17)} Say hello</button></div>`:''}</section>`
 }
 
 
@@ -368,6 +369,11 @@ function pendingMessages(parent) {
     </div></article>`).join('')
 }
 function compose(box,parent) {
+  if (current().archived) {
+    const restore=!parent && connected && state.canArchive?'<button class="link" data-act="archive">Restore</button>':''
+    paint(box,`<div class="readonly">${icon('archive',16)} Archived · Read-only ${restore}</div>`)
+    return
+  }
   if (!state.edit) {
     paint(box,'<div class="readonly">'+icon('lock',15)+' You have view-only access</div>')
     return
@@ -503,6 +509,7 @@ function render() {
   if (!state || !current()) return
   customEmoji.update()
   navigation()
+  calls.layout()
   compose($('#composer'),null)
   const typers=state.typing.map(id=>person(id).name)
   clearTimeout(typingTimer)
@@ -545,7 +552,7 @@ function render() {
     if (state.edit && !isDM(r)) {
       if (!r.creator) action=line('invite','invite','Invite people')
       else if (!manage) action=line('remove-member','x','Leave channel',me,'danger')
-      else action=line('add-member','invite','Add a member','','accent')
+      else if (!r.archived) action=line('add-member','invite','Add a member','','accent')
     }
     paint(detail,info+action+peopleList(roomPeople(r),manage))
   } else if (panelName && connected) loadList(panelName)
@@ -559,7 +566,7 @@ function peopleList(members,manage=false) {
 }
 function results(list) {
   return list.filter(m=>channel(m.room)).map(m=>`<button class="result" data-act="jump" data-id="${m.id}" data-room="${m.room}" data-parent="${m.parent||0}">
-    <small>${esc(label(channel(m.room)))} · ${dateTitle(m.created)} · ${shortTime.format(m.created)}</small>
+    <small>${esc(label(channel(m.room)))}${channel(m.room).archived?' · Archived':''} · ${dateTitle(m.created)} · ${shortTime.format(m.created)}</small>
     <div>${faces(m.author,24)}<b>${esc(person(m.author).name)}</b></div>
     <p>${m.body?customEmoji.expand(m.body):esc(m.filename||'Message deleted')}</p>
     ${m.replies?`<strong>${m.replies} ${m.replies===1?'reply':'replies'}</strong>`:''}</button>`).join('')
@@ -578,7 +585,7 @@ async function search() {
   const q=$('#query')?.value.trim()||''
   const box=$('#matches')
   const matches=state.rooms.filter(r=>label(r).toLowerCase().includes(q.toLowerCase()))
-  const rooms=matches.map(r=>line('room',roomIcon(r),isDM(r)?label(r):r.name,r.id)).join('')
+  const rooms=matches.map(r=>line('room',r.archived?'archive':roomIcon(r),isDM(r)?label(r):r.name+(r.archived?' · Archived':''),r.id)).join('')
   paint(box,rooms)
   if (!q) return
   try {
@@ -592,7 +599,7 @@ function read() {
   const showJump=state && current() && !before && current().unread && !bottom(feed)
   $('#latest').hidden=!showJump
   if (showJump) $('#latest').textContent='New messages ↓'
-  if (!connected || !state || !current() || before || document.hidden || !bottom(feed) || (mobile.matches&&(!panel.hidden||document.body.classList.contains('drawer')))) return
+  if (!connected || !state || !current() || before || document.hidden || !bottom(feed) || (mobile.matches&&(!panel.hidden||sidebar.open()))) return
   const r=current()
   const key=`${room}:${r.last}`
   if (r.unread && reading!==key) {
@@ -605,7 +612,8 @@ function show(title,body,canClose=true) {
   modal.innerHTML=`<header><b>${esc(title)}</b>${canClose?btn('close','x','Close'):''}</header>${body}`
   modal.dataset.fixed=canClose?'':'yes'
   if (!modal.open) modal.showModal()
-  $('input:not([type=hidden],[type=file],[hidden]),textarea',modal)?.focus()
+  const focus=$('[autofocus]',modal)||$('input:not([type=hidden],[type=file],[hidden]),textarea',modal)
+  focus?.focus()
 }
 function form(title,kind,fields,submit,canClose=true) {
   show(title,`<form data-kind="${kind}">${fields}<div id="error" role="alert"></div>
@@ -672,11 +680,14 @@ async function act(el) {
   const box=el.closest('.compose')
   if (!el.closest('#popup') || !['emoji','mention'].includes(action)) closePopup()
   if (!state && !['close','reload'].includes(action)) return
-  if (!connected && ['agents','save','pin','edit','delete','preview','removePreview','react','channel','direct','group','add-member','remove-member','search','new','older','later','topic'].includes(action)) return toast('Reconnect to use this action.')
+  if (!connected && ['agents','save','pin','edit','delete','preview','removePreview','react','channel','direct','group','add-member','remove-member','search','new','older','later','topic','organize','archive'].includes(action)) return toast('Reconnect to use this action.')
   switch(action) {
     case 'close': modal.close();break
     case 'call': calls.open();break
-    case 'menu': document.body.classList.toggle('drawer');break
+    case 'menu': sidebar.drawer(!sidebar.open());read();break
+    case 'organize': sidebar.organize();break
+    case 'fold': await sidebar.fold(id);break
+    case 'archives': sidebar.archives();break
     case 'room': go(id);break
     case 'jump': {
       const parent=Number(el.dataset.parent)
@@ -690,10 +701,21 @@ async function act(el) {
       show('Search Relay','<div class="pad"><input type="search" id="query" placeholder="Search messages and channels" aria-label="Search messages and channels"><div id="matches"></div></div>')
       search()
       break
-    case 'topic':
-      if (!state.edit) return show(label(current()),`<p class="pad">${esc(current().topic||'No channel topic')}</p>`)
-      form(label(current()),'topic',`<label>Channel topic<input maxlength="140" name="topic" value="${esc(current().topic)}"></label>`,'Save topic')
+    case 'topic': {
+      const r=current()
+      const manage=state.canArchive?`<button type="button" data-act="archive" class="row archive-action">${icon('archive',17)} ${r.archived?'Restore':'Archive'} channel</button>`:''
+      if (r.archived || !state.edit) return show(label(r),`<div class="pad"><p>${esc(r.topic||'No channel topic')}</p>${manage}</div>`)
+      form(label(r),'topic',`<label>Channel topic<input maxlength="140" name="topic" value="${esc(r.topic)}"></label>${manage}`,'Save topic')
       break
+    }
+    case 'archive': {
+      const r=current()
+      const action=r.archived?'Restore':'Archive'
+      const info=r.archived?'This channel will return to members’ channel lists. They can post and start calls again.':
+        'This moves the channel to Archived for all members and ends any active call. Messages and files stay searchable and read-only until the channel is restored.'
+      form(action+' '+label(r)+'?','archive',`<input type="hidden" name="archived" value="${!r.archived}"><p>${info}</p>`,action+' channel')
+      break
+    }
     case 'channel':
       form('New channel','channel',`<label>Name<input name="name" maxlength="48" required placeholder="e.g. design"></label><label>Topic <small>Optional</small><input name="topic" maxlength="140" placeholder="What’s this channel for?"></label>
         <label class="row privacy">${icon('lock',18)}<span>Private channel</span><input type="checkbox" name="private"></label>
@@ -735,13 +757,14 @@ async function act(el) {
     case 'thread': go(room,id);break
     case 'close-panel': side('');break
     case 'pins': case 'members': case 'saved': case 'threads':
-      document.body.classList.remove('drawer')
+      sidebar.drawer(false)
       side(action)
       break
     case 'actions': {
       const m=byId(id)
-      pop(el,line('copy','copy','Copy message',id)+linkCards.actions(m)+(state.edit?line('pin','pin',m.pinned?'Unpin message':'Pin message',id):'')+
-        (state.edit&&m.author===me?line('edit','pen','Edit message',id)+line('delete','trash','Delete message',id,'danger'):''))
+      const editable=state.edit&&!current().archived
+      pop(el,line('copy','copy','Copy message',id)+(editable?linkCards.actions(m):'')+(editable?line('pin','pin',m.pinned?'Unpin message':'Pin message',id):'')+
+        (editable&&m.author===me?line('edit','pen','Edit message',id)+line('delete','trash','Delete message',id,'danger'):''))
       break
     }
     case 'copy':
@@ -808,6 +831,8 @@ async function submit(form) {
     calls.open()
     return
   }
+  if (kind==='sidebar') data.layout=sidebar.draft(form)
+  if (kind==='archive') data.archived=data.archived==='true'
   if (kind==='channel') data.private=fields.has('private')
   if (kind==='group'||kind==='channel') {
     data.members=kind==='group'||data.private?fields.getAll('members').map(Number):[]
@@ -888,7 +913,7 @@ document.addEventListener('keydown',e=>{
   }
   if (e.key==='Escape'&&!modal.open) {
     if (!popup.hidden) closePopup()
-    else if (document.body.classList.contains('drawer')) document.body.classList.remove('drawer')
+    else if (sidebar.open()) {sidebar.drawer(false);read()}
     else if (panelName) side('')
   }
   const box=e.target.closest('.compose')

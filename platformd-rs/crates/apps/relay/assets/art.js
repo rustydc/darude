@@ -1,5 +1,9 @@
 
 const strokes = {
+  archive:'M3 4h18v4H3zM5 8v12h14V8m-9 4h4',
+  organize:'M4 7h6m4 0h6M4 17h10m4 0h2M10 5v4h4V5zM14 15v4h4v-4z',
+  grip:'M9 5v.5M15 5v.5M9 12v.5M15 12v.5M9 19v.5M15 19v.5',
+  up:'m6 15 6-6 6 6',
   external:'M14 4h6v6M20 4 10 14M10 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5',
   bell:'M5 10a7 7 0 0 1 14 0v4l2 4H3l2-4V10m5 11q2 2 4 0',
   cloud:'M6 18a5 5 0 0 1-1-10 7 7 0 0 1 14 1 4.5 4.5 0 0 1-1 9M12 10v12m-4-4 4 4 4-4',

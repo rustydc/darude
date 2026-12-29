@@ -1,6 +1,7 @@
 mod alerts;
 mod api;
 mod calls;
+mod channels;
 mod emoji;
 mod files;
 mod links;
@@ -232,6 +233,19 @@ impl App {
             }
             "agents" if user.local => standalone::manage(self, room, owner, &body)?,
             "call" => self.call(user, body)?,
+            "archive" => {
+                let archived =
+                    body["archived"].as_bool().ok_or_else(|| bad("Choose archive or restore"))?;
+                channels::archive(&mut self.db.borrow_mut(), user, owner, room, archived)?;
+                if archived {
+                    self.calls.borrow_mut().close_room(room);
+                    for p in self.here.borrow_mut().values_mut() {
+                        p.typing = p.typing.filter(|(channel, _)| *channel != room);
+                    }
+                }
+                self.update();
+                json!({})
+            }
             "alerts" => alerts::settings(self, me, room, &body)?,
             "preview" | "removePreview" => {
                 let id = body["id"].as_i64().ok_or_else(|| bad("Choose a message"))?;
@@ -275,6 +289,8 @@ impl App {
                     value["calls"] = self.calls.borrow().counts(&value["rooms"]);
                 }
                 value["owner"] = owner.into();
+                value["canArchive"] =
+                    channels::can_archive(&self.db.borrow(), user, owner, room)?.into();
                 value["linkPreviews"] = self.previews.is_some().into();
                 value["emoji"] = emoji::catalog(&self.db.borrow())?;
                 value["syncKey"] = sync_key.into();
@@ -295,7 +311,7 @@ impl App {
                     return Err(denied());
                 }
                 if room != 0 {
-                    store::room_access(&self.db.borrow(), me, room)?;
+                    channels::writable(&self.db.borrow(), me, room)?;
                 }
                 self.pulse(me, Some(room));
                 json!({})
@@ -318,7 +334,7 @@ impl App {
                     if !user.edit {
                         return Err(denied());
                     }
-                    store::room_access(&self.db.borrow(), me, *room)?;
+                    channels::writable(&self.db.borrow(), me, *room)?;
                     file.stage(&self.dir, incoming).await?;
                     // change() rechecks membership inside the commit transaction.
                 }
@@ -415,6 +431,7 @@ impl App {
                 "/worker.js" => ("text/javascript", include_bytes!("../assets/worker.js")),
                 "/device.js" => ("text/javascript", include_bytes!("../assets/device.js")),
                 "/relay.js" => ("text/javascript", include_bytes!("../assets/relay.js")),
+                "/sidebar.js" => ("text/javascript", include_bytes!("../assets/sidebar.js")),
                 "/links.js" => ("text/javascript", include_bytes!("../assets/links.js")),
                 "/emoji.js" => ("text/javascript", include_bytes!("../assets/emoji.js")),
                 "/calls.js" => ("text/javascript", include_bytes!("../assets/calls.js")),

@@ -68,7 +68,7 @@ async function remember(next,r,parent,before=null) {
         if (parent) t.put(snapshot,snapshotKey(r,parent))
         t.put({...snapshot,thread:[]},snapshotKey(r,null))
       }
-      t.put({room:r,rooms:next.rooms,people:next.people,emoji:next.emoji,me,edit:next.edit,owner:next.owner,
+      t.put({room:r,rooms:next.rooms,sidebar:next.sidebar,people:next.people,emoji:next.emoji,me,edit:next.edit,owner:next.owner,
         local:next.local,syncKey,online:[],typing:[],feed:[],thread:[],agents:[]},'recent')
     })
   } catch {toast('Could not refresh the offline copy. Check device storage.')}

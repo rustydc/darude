@@ -80,6 +80,74 @@ class Client:
         return self("send", room=room, body=body, nonce=str(uuid.uuid4()), **args)["id"]
 
 
+def channels(grain):
+    with tempfile.TemporaryDirectory() as directory:
+        with serve(directory, grain) as target:
+            owner = Client(target, "Owner", "owner")
+            a, b = Client(target, "Ada"), Client(target, "Bea")
+            private = a("channel", name="launch", topic="", private=True, members=[b.me, owner.me])["room"]
+            public = a("channel", name="team", topic="")["room"]
+            dm = a("direct", person=b.me)["room"]
+            group = a("group", members=[owner.me, b.me])["room"]
+            layout = dict(revision=0, sections=[
+                dict(name="Projects", rooms=[private, public], collapsed=True),
+                dict(name="", rooms=[2, 1])])
+            b("sidebar", layout=layout)
+            b("sidebar", layout=layout, status=409)
+            sections = b("state")["sidebar"]["sections"]
+            assert sections[0] == layout["sections"][0] and sections[1]["rooms"] == [2, 1, 3]
+            assert a("state")["sidebar"]["sections"][0]["rooms"] == [1, 2, 3, private, public]
+            for rooms in [[dm], [group], [1, 1], [12345]]:
+                b("sidebar", layout=dict(revision=1, sections=[dict(name="", rooms=rooms)]), status=400)
+            if grain:
+                reader = Client(target, "Bea", "view")
+                reader("sidebar", layout=dict(revision=1, sections=sections))
+                reader("archive", room=public, archived=True, status=403)
+
+            for r in (1, dm, group, private):
+                owner("archive", room=r, archived=True, status=403)
+            a("archive", room=dm, archived=True, status=403)
+            owner("archive", room=2, archived=True)
+            owner("archive", room=2, archived=False)
+            assert a("state", room=public)["canArchive"] and not b("state", room=public)["canArchive"]
+            b("archive", room=public, archived=True, owner=True, status=403)
+            msg = b.send(public, "archived-history", file=dict(name="log.txt", data="YWJj"))
+            b("call", room=public, action="join")
+            a("archive", room=public, archived=True)
+            snapshot = a("state", room=public)
+            assert str(public) not in snapshot["calls"]
+            assert next(r for r in snapshot["rooms"] if r["id"] == public)["unread"] == 0
+            assert snapshot["feed"][0]["id"] == msg
+            assert b("find", kind="search", query="archived-history")[0]["id"] == msg
+            assert a("file", id=msg) == b"abc"
+            b("save", id=msg)
+            for op, data in [
+                ("send", dict(body="blocked", nonce="blocked")),
+                ("send", dict(body="reply", nonce="reply", parent=msg)),
+                ("upload", dict(file=dict(name="test"), raw=b"abc", body="", nonce="file")),
+                ("edit", dict(id=msg, body="changed")), ("delete", dict(id=msg)),
+                ("react", dict(id=msg, emoji="👍")), ("pin", dict(id=msg)),
+                ("topic", dict(topic="changed")), ("call", dict(action="join")), ("typing", {}),
+                ("removePreview", dict(id=msg)),
+            ]:
+                assert "archived" in b(op, room=public, status=400, **data)["error"]
+            a("archive", room=private, archived=True)
+            a("membership", room=private, person=b.me, add=False)
+            a("membership", room=private, person=b.me, add=True, status=400)
+            b("state", room=private, status=403)
+            assert b("state")["sidebar"]["sections"][0]["rooms"] == [public]
+        with serve(directory, grain, target) as restarted:
+            owner.target = a.target = b.target = restarted
+            assert b("state")["sidebar"]["sections"][0]["rooms"] == [public]
+            b("send", room=public, body="still archived", nonce="late", status=400)
+            b("archive", room=public, archived=False, status=403)
+            owner("archive", room=public, archived=False)
+            b.send(public, "restored", parent=msg)
+            assert a("state", room=public, parent=msg)["thread"][1]["body"] == "restored"
+            a("archive", room=private, archived=False)
+            print("Grain" if grain else "Standalone", "personal sections, archiving and restore passed")
+
+
 def custom_emoji(grain):
     image = (Path(__file__).resolve().parents[1] / "assets" / "icon-192.png").read_bytes()
     data = base64.b64encode(image).decode()
@@ -292,6 +360,8 @@ def check(grain):
 
 
 if __name__ == "__main__":
+    channels(True)
+    channels(False)
     custom_emoji(True)
     custom_emoji(False)
     check(True)

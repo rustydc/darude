@@ -61,7 +61,46 @@ nav .picked{background:#ffffff12;color:white}
 #rooms{flex:1;overflow-y:auto;padding-bottom:20px;scrollbar-width:thin;scrollbar-color:#ffffff24 transparent}
 .section{display:flex;align-items:center;justify-content:space-between;color:var(--muted);font-size:12px;letter-spacing:.015em;font-weight:610;margin:17px 4px 6px 11px;min-height:29px}
 .section .icon{width:27px;height:27px}
-.section .icon svg{width:16px}
+.section .icon svg{width:17px}
+.section:has(.fold){margin-left:1px;gap:2px}
+.fold{flex:1;min-width:0;justify-content:flex-start;padding:6px 4px;gap:6px;font:inherit;letter-spacing:inherit}
+.fold span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.fold em{margin-left:auto}
+.fold:hover{color:white}
+.archive-action{color:var(--muted);background:var(--soft)}
+.archive-action:hover{color:var(--accent)}
+.readonly .link{font-weight:600}
+/* Personal channel organizer */
+dialog:has(.buckets){width:min(485px,96vw);overflow:hidden}
+form[data-kind=sidebar]{display:flex;flex-direction:column;max-height:calc(85dvh - 66px);padding:16px 18px}
+form[data-kind=sidebar] p{font-size:13px}
+.add-section{padding:10px 6px;margin:4px 0;align-self:flex-start;font-size:13px;font-weight:650;color:var(--accent)}
+.buckets{overflow-y:auto;overscroll-behavior:contain;scrollbar-width:thin;scroll-padding:3px;min-height:0;padding:2px}
+.bucket{border-radius:14px;border:1px solid var(--edge);overflow:hidden}
+.bucket+.bucket{margin-top:12px}
+.bucket-title,.placement{display:flex;align-items:center;padding:3px 6px;gap:4px;min-height:44px}
+.bucket-title{background:var(--soft);color:var(--muted)}
+.bucket-title b{display:flex;gap:8px;align-items:center;margin-left:7px;font-size:13px}
+.bucket-title input{font-weight:600;line-height:20px;margin:3px 2px;padding:6px 8px;min-width:0;color:var(--text)}
+.bucket-title [data-move=remove]:hover{color:#d6574e}
+.buckets .icon{height:36px;width:36px;-webkit-tap-highlight-color:transparent}
+.buckets .icon:active:not(:disabled){color:var(--accent);background:var(--tint)}
+.buckets .icon:disabled{opacity:.22}
+.placements:not(:has(.placement))::after{content:"Drag channels here";display:block;padding:14px;text-align:center;font-size:13px;color:var(--muted)}
+.placement{font-weight:550}
+.placement+.placement{border-top:1px solid var(--edge)}
+.placement>svg{color:var(--muted)}
+.grip{align-self:stretch;display:grid;place-items:center;cursor:grab;width:32px;color:var(--muted);touch-action:none;user-select:none;-webkit-user-select:none}
+.grip svg{stroke-width:3}
+.placement.moving{background:var(--tint);color:var(--accent);box-shadow:inset 3px 0 var(--accent)}
+.buckets:has(.moving){cursor:grabbing;user-select:none}
+.channel-name{margin-left:3px;flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+form[data-kind=sidebar] footer{margin-top:6px}
+@media(max-height:500px){
+  form[data-kind=sidebar]{padding-block:5px}
+  form[data-kind=sidebar] p{display:none}
+  .add-section{padding:5px;margin-block:0}
+}
 nav .active,nav .active:not(:disabled):hover{background:#d7cafd;color:#312551;font-weight:650}
 nav .active svg:not(.portrait){color:#625092}
 nav .quiet{color:#beb8d0;font-size:13px}
@@ -269,9 +308,21 @@ footer{display:flex;justify-content:flex-end;gap:10px;padding-top:20px}
   .topic{display:none}
 }
 @media(max-width:740px){
-  nav{display:none;position:fixed;inset:0 auto 0 0;width:min(300px,88vw);z-index:7}
-  .drawer nav{display:flex}
-  .drawer #scrim{display:block;position:fixed;inset:0;background:#17132966;z-index:6;border-radius:0}
+  nav{position:fixed;inset:0 auto 0 0;width:min(310px,88vw);z-index:7;transform:translateX(-100%)}
+  nav,#scrim{visibility:hidden;transition:transform .22s cubic-bezier(.2,.75,.25,1),opacity .2s,visibility 0s .22s}
+  #scrim{display:block;position:fixed;inset:0;background:#17132980;z-index:6;border-radius:0;opacity:0}
+  #scrim:hover:not(:disabled){background:#17132980}
+  #scrim:active:not(:disabled){transform:none}
+  body:not(.drawer) :is(nav,#scrim){pointer-events:none}
+  .drawer nav{transform:translateX(0)}
+  .drawer #scrim{opacity:1}
+  .drawer :is(nav,#scrim),.swiping :is(nav,#scrim){visibility:visible;transition-delay:0s}
+  .swiping :is(nav,#scrim){transition:none;user-select:none}
+  #feed,#detail,#bar,aside header,nav,#rooms,#scrim{touch-action:pan-y pinch-zoom}
+  #rooms{overscroll-behavior:contain}
+  .section .icon{width:35px;height:35px}
+  nav .room{min-height:42px}
+  @media(prefers-reduced-motion:reduce){nav,#scrim{transition:none}}
   .mobile{display:inline-flex}
   main,aside{--gutter:14px}
   aside{width:100%;border:0}

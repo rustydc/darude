@@ -1,5 +1,5 @@
 use crate::files::Upload;
-use crate::{bad, denied, now, Result};
+use crate::{bad, channels, denied, now, Result};
 use rusqlite::{params, Connection, OptionalExtension, Params};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -15,6 +15,9 @@ pub struct User {
 #[derive(Deserialize)]
 #[serde(tag = "op", rename_all = "lowercase")]
 pub enum Action {
+    Sidebar {
+        layout: channels::Layout,
+    },
     Profile {
         name: String,
         avatar: u8,
@@ -191,14 +194,15 @@ pub fn rooms(db: &Connection, me: i64) -> Result<Vec<Value>> {
     let mut rows = list(
         db,
         &format!(
-            "SELECT r.id,r.name,r.topic,r.creator,r.groupDM,
+            "SELECT r.id,r.name,r.topic,r.creator,r.groupDM,coalesce(i.archived,0) AS archived,
         coalesce((SELECT level FROM alerts WHERE person=?1 AND room=r.id),'mentions') AS alerts,
         CASE WHEN r.a=?1 THEN r.b ELSE r.a END AS peer,
         coalesce((SELECT max(id) FROM messages WHERE room=r.id),0) AS last,
         coalesce(c.through,0) AS seen,
-        (SELECT count(*) FROM messages WHERE room=r.id AND id>coalesce(c.through,0)
-             AND author!=?1 AND NOT deleted) AS unread
+        CASE WHEN i.archived THEN 0 ELSE (SELECT count(*) FROM messages WHERE room=r.id AND id>coalesce(c.through,0)
+             AND author!=?1 AND NOT deleted) END AS unread
         FROM conversations r LEFT JOIN cursors c ON c.room=r.id AND c.person=?1
+        LEFT JOIN channel_info i ON i.room=r.id
         WHERE {VISIBLE} ORDER BY r.name IS NULL, CASE WHEN r.name IS NOT NULL THEN r.id END, last DESC"
         ),
         [me],
@@ -240,6 +244,7 @@ pub fn state(
     let me = user.id;
     room_access(db, me, room)?;
     let rooms = rooms(db, me)?;
+    let sidebar = channels::layout(db, me, &rooms)?;
     let people = people(db, user.local)?;
     let mut feed = messages(
         db,
@@ -261,7 +266,7 @@ pub fn state(
         vec![]
     };
     Ok(
-        json!({"agents":agents,"me":me,"edit":user.edit,"local":user.local,"rooms":rooms,"people":people,
+        json!({"sidebar":sidebar,"agents":agents,"me":me,"edit":user.edit,"local":user.local,"rooms":rooms,"people":people,
         "feed":feed,"more":more,"thread":thread}),
     )
 }
@@ -320,13 +325,14 @@ fn add_member(db: &Connection, room: i64, person: i64) -> Result<()> {
 
 pub fn change(db: &mut Connection, user: User, action: Action) -> Result<Value> {
     use Action::*;
-    if !user.edit && !matches!(action, Save { .. } | Read { .. }) {
+    if !user.edit && !matches!(action, Save { .. } | Read { .. } | Sidebar { .. }) {
         return Err(denied());
     }
     let me = user.id;
     let tx = db.transaction()?;
     let mut result = json!({});
     match action {
+        Sidebar { layout } => channels::save(&tx, me, layout)?,
         Profile { name, avatar } => {
             if !user.local {
                 return Err(denied());
@@ -356,7 +362,9 @@ pub fn change(db: &mut Connection, user: User, action: Action) -> Result<Value> 
                 return Err(bad("That channel name is unavailable"));
             }
             let room = tx.last_insert_rowid();
-            if private {
+            if !private {
+                tx.execute("INSERT INTO channel_info(room,created_by) VALUES(?,?)", [room, me])?;
+            } else {
                 tx.execute("INSERT INTO restricted_rooms(room,creator) VALUES(?,?)", [room, me])?;
                 for person in std::iter::once(me).chain(members) {
                     add_member(&tx, room, person)?;
@@ -409,13 +417,14 @@ pub fn change(db: &mut Connection, user: User, action: Action) -> Result<Value> 
             }
             room_access(&tx, me, room)?;
             if add {
+                channels::active(&tx, room)?;
                 add_member(&tx, room, person)?;
             } else {
                 tx.execute("DELETE FROM room_members WHERE room=? AND person=?", [room, person])?;
             }
         }
         Topic { room, topic } => {
-            room_access(&tx, me, room)?;
+            channels::writable(&tx, me, room)?;
             if tx.execute(
                 "UPDATE rooms SET topic=? WHERE id IN (SELECT id FROM conversations WHERE id=? AND name IS NOT NULL)",
                 params![check_text(&topic, 140)?, room],
@@ -453,6 +462,7 @@ pub fn change(db: &mut Connection, user: User, action: Action) -> Result<Value> 
                 }
                 return Ok(json!({"id":id}));
             }
+            channels::active(&tx, room)?;
             if let Some(root) = parent {
                 if !tx.query_row("SELECT EXISTS(SELECT 1 FROM messages WHERE id=? AND room=? AND parent IS NULL
                     AND (NOT deleted OR EXISTS(SELECT 1 FROM messages WHERE parent=? AND NOT deleted)))",
@@ -473,7 +483,7 @@ pub fn change(db: &mut Connection, user: User, action: Action) -> Result<Value> 
             result["id"] = id.into();
         }
         Edit { id, ref body } => {
-            message_room(&tx, me, id)?;
+            channels::active(&tx, message_room(&tx, me, id)?)?;
             let body = check_text(body, 8000)?;
             if body.is_empty() {
                 return Err(bad("Message is empty"));
@@ -487,7 +497,7 @@ pub fn change(db: &mut Connection, user: User, action: Action) -> Result<Value> 
             }
         }
         Delete { id } => {
-            message_room(&tx, me, id)?;
+            channels::active(&tx, message_room(&tx, me, id)?)?;
             if tx.execute("UPDATE messages SET deleted=1,body='',pinned=0 WHERE id=? AND author=? AND NOT deleted",[id,me])?==0 {
                 return Err(denied());
             }
@@ -497,7 +507,10 @@ pub fn change(db: &mut Connection, user: User, action: Action) -> Result<Value> 
             tx.execute("DELETE FROM reactions WHERE message=?", [id])?;
         }
         React { id, .. } | Save { id } | Pin { id } => {
-            message_room(&tx, me, id)?;
+            let room = message_room(&tx, me, id)?;
+            if !matches!(action, Save { .. }) {
+                channels::active(&tx, room)?;
+            }
             if tx.query_row("SELECT deleted FROM messages WHERE id=?", [id], |r| {
                 r.get::<_, bool>(0)
             })? {
