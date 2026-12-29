@@ -18,7 +18,7 @@ pub fn manage(app: &App, room: i64, owner: bool, body: &Value) -> Result<Value> 
         return Err(denied());
     }
     if !app.db.borrow().query_row(
-        "SELECT EXISTS(SELECT 1 FROM rooms WHERE id=? AND a IS NULL)",
+        "SELECT EXISTS(SELECT 1 FROM conversations WHERE id=? AND public)",
         [room],
         |r| r.get::<_, bool>(0),
     )? {
@@ -84,7 +84,7 @@ fn prepare(db: &Connection, id: i64, owner: bool, target: Option<i64>) -> Result
     let Some((bot, shared)) = db
         .query_row(
             "SELECT a.bot,a.shared FROM channel_agents a JOIN people p ON p.id=a.bot
-         JOIN rooms r ON r.id=a.room WHERE a.room=? AND r.a IS NULL AND a.handle=? AND p.identity='bot:model'",
+         JOIN conversations r ON r.id=a.room WHERE a.room=? AND r.public AND a.handle=? AND p.identity='bot:model'",
             params![room, name.trim_end_matches([',', ':'])],
             |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
         )

@@ -1,4 +1,6 @@
 """End-to-end check with platformd and packaged relay, basic-chat and llm-fake."""
+import base64
+import hashlib
 import http.cookiejar
 import json
 import os
@@ -60,15 +62,25 @@ def check(request, launched):
         return request(f"/api/grain/{chat}/invoke", run)["result"]["result"]
 
     view = grant("view")
-    assert len(tools()["tools"]) == 8
+    assert len(tools()["tools"]) == 9
     assert "general" in call("conversations")
     assert "edit" in call("post", roomId=1, text="blocked").lower()
     assert not relay("state")["feed"]
     tars = next(p for p in relay("state")["people"] if p.get("apiHandle") == "tars")
     assert tars["name"] == "TARS"
+    private = relay("channel", name="research", topic="", private=True)["room"]
+    relay("send", room=private, body="internal plans", nonce="plans")
+    assert "research" not in call("conversations")
+    relay("membership", room=private, person=tars["id"], add=True)
+    assert "internal plans" in call("history", roomId=private)
+    relay("membership", room=private, person=tars["id"], add=False)
+    assert "internal plans" not in call("history", roomId=private)
+    assert "research" not in call("conversations")
     room = relay("direct", person=tars["id"])["room"]
     first = relay("send", room=room, body="DM just for TARS", nonce="first")["id"]
     assert "DM just for TARS" in call("history", roomId=room)
+    if os.environ.get("RELAY_TEST_VOLUME"):
+        volume_transfer(request, chat, tools()["handle"], endpoint, me, room)
     revoke(view)
 
     edit = grant("edit")
@@ -109,6 +121,51 @@ def check(request, launched):
     print("Relay tools, delegated DMs, callbacks and revocation passed")
 
 
+def volume_transfer(request, chat, relay, endpoint, me, room):
+    # A fake model emits two real tool calls per turn. Derive the same
+    # content-addressed ref as agent_core::content_blob_id so the scripted
+    # second call can name the first call's blob without a model provider.
+    def ref(chunk):
+        value = 0xcbf29ce484222325
+        for byte in base64.b64encode(chunk):
+            value = ((value ^ byte) * 0x100000001b3) & 0xffffffffffffffff
+        return f"blob://f{value:016x}"
+
+    def invoke(*steps):
+        steps = (("expand", dict(handle=relay)), ("expand", dict(handle=fs)), *steps)
+        task = "\n".join(f"!tool {method} {json.dumps(args)}" for method, args in steps)
+        run = dict(interface="subagent.v1", method="run", params=dict(task=task))
+        return request(f"/api/grain/{chat}/invoke", run)["result"]["result"]
+
+    volume = request("/api/volumes", dict(name="transfers"))["id"]
+    grant = request(f"/api/volumes/{volume}/share", dict(instanceId=chat, rights=["read", "write"]))
+    caps = request(f"/app/{chat}/api/tools")["caps"]
+    fs = next(c["handle"] for c in caps if c["interface"] in ("fs.v1","FsV1"))
+    size = 4 * 1024 * 1024
+    raw = b"".join(bytes([i])*size for i in range(25))
+    meta = dict(op="send", me=me, nonce="binary", body="", room=room, file=dict(name="clip.bin"))
+    msg = request(endpoint, json.dumps(meta).encode()+b"\n"+raw)["id"]
+    assert request(endpoint.removesuffix("api")+f"files/{msg}",raw=True) == raw
+    path = "incoming/clip.part"
+    for offset in range(0,len(raw),size):
+        blob = ref(raw[offset:offset+size])
+        read = (relay+"_attachment", dict(messageId=msg, offset=offset, limit=size))
+        write = ((fs+"_appendFile", dict(path=path,blob=blob,offset=offset)) if offset else
+                 (fs+"_writeFile", dict(path=path,blob=blob)))
+        reply = invoke(read,write)
+        assert blob in reply and '"error":' not in reply, reply[-800:]
+    reply = invoke((fs+"_rename", {"from":path, "to":"clip.bin"}))
+    assert '"error":' not in reply, reply[-800:]
+    # The volume browser caps one HTTP download at 64 MiB. Check the
+    # entire file via the volume API, then read back the final range.
+    reply = invoke((fs+"_hash",dict(path="clip.bin")))
+    assert hashlib.sha256(raw).hexdigest() in reply, reply[-800:]
+    reply = invoke((fs+"_readFile",dict(path="clip.bin",offset=len(raw)-size,limit=size)))
+    assert blob in reply, reply
+    request(f"/api/volumes/{volume}/shares/{grant['capabilityId']}", method="DELETE")
+    print("100 MB sent through Relay and reassembled byte for byte by agent tools on a volume")
+
+
 def run(directory, check=check):
     env = dict(os.environ, DARUDE_DATA_DIR=str(directory), DARUDE_BIND_HOST="127.0.0.1",
                DARUDE_PORT=str(PORT), DARUDE_PATH_PROXY="1")
@@ -116,11 +173,13 @@ def run(directory, check=check):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
         urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
-    def request(path, body=None, method=None):
-        data = None if body is None else json.dumps(body).encode()
+    def request(path, body=None, method=None, raw=False):
+        binary = isinstance(body,bytes)
+        data = body if binary or body is None else json.dumps(body).encode()
         req = urllib.request.Request(BASE + path, data=data, method=method,
-                                     headers={"Content-Type": "application/json"})
-        return json.loads(opener.open(req, timeout=15).read() or b"null")
+            headers={"Content-Type": "application/octet-stream" if binary else "application/json"})
+        result = opener.open(req, timeout=45).read()
+        return result if raw else json.loads(result or b"null")
 
     launched = []
     log = directory / "platformd.log"

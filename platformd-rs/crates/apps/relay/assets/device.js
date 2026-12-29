@@ -50,16 +50,24 @@ async function loadDevice(user,offline=false) {
   } catch(e) {if (offline) throw e}
 }
 function snapshotKey(r,parent) {return `room:${r}:${parent||0}`}
-async function remember(next,r,parent) {
+async function remember(next,r,parent,before=null) {
   if (!deviceOptIn || next.syncKey!==syncKey) return
   try {
-    // Older snapshots can include retired agents. Keep their messages
-    // but only suggest agents from a refreshed channel roster.
-    const {agents,calls,...data}=next
-    const snapshot={...data,connectedAgents:agents,online:[],typing:[]}
+    // Keep the directory in one place so revoked rooms disappear from
+    // all offline views, including previously saved threads.
+    const snapshot={feed:next.feed,thread:next.thread,connectedAgents:next.agents}
     await record(t=>{
-      if (parent) t.put(snapshot,snapshotKey(r,parent))
-      t.put({...snapshot,thread:[]},snapshotKey(r,null))
+      const previous=t.get('recent')
+      previous.onsuccess=()=>{
+        const visible=new Set(next.rooms.map(c=>c.id))
+        for (const c of previous.result?.rooms||[]) {
+          if (!visible.has(c.id)) t.delete(IDBKeyRange.bound('room:'+c.id+':','room:'+c.id+':~'))
+        }
+      }
+      if (!before) {
+        if (parent) t.put(snapshot,snapshotKey(r,parent))
+        t.put({...snapshot,thread:[]},snapshotKey(r,null))
+      }
       t.put({room:r,rooms:next.rooms,people:next.people,me,edit:next.edit,owner:next.owner,
         local:next.local,syncKey,online:[],typing:[],feed:[],thread:[],agents:[]},'recent')
     })
@@ -171,12 +179,12 @@ async function deviceSettings() {
   const mode=current().alerts
   const appleMobile=/iPad|iPhone|iPod/.test(navigator.userAgent)||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1)
   const install=appleMobile&&!navigator.standalone&&!matchMedia('(display-mode: standalone)').matches
-  const modes=current().peer?[['mentions','Direct messages'],['off','Muted']]:
+  const modes=isDM(current())?[['mentions','Direct messages'],['off','Muted']]:
     [['all','All messages'],['mentions','Mentions & replies'],['off','Muted']]
   show('Notifications & offline',`<div class="pad settings">
     <h3>${icon('bell')} ${esc(label(current()))}</h3>
     <div class="levels">${modes.map(([value,name])=>`<button ${connected?'':'disabled'} class="${value===mode?'selected':''}" data-act="alert-level" data-level="${value}">${name}</button>`).join('')}</div>
-    <p>${current().peer?'Alerts never include message text.':'Get alerts for @mentions and replies to threads you joined, or choose all messages.'}</p>
+    <p>${isDM(current())?'Alerts never include message text.':'Get alerts for @mentions and replies to threads you joined, or choose all messages.'}</p>
     <hr><h3>${icon('phone')} Mobile push</h3>
     ${!state.local?`<p>In Darude, open Account → Notifications. Enable this device and turn on this Relay grain. On iPhone or iPad, launch Darude from the Home Screen.</p>`:
       install?'<p>Use Share → Add to Home Screen in Safari. Open Relay from its icon to enable notifications.</p>':

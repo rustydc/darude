@@ -89,19 +89,36 @@ pub fn mentions(text: &str) -> Vec<String> {
 }
 
 fn audience(db: &Connection, id: i64) -> Result<Option<Notice>> {
-    let Some((room,parent,text,name))=db.query_row(
-        "SELECT m.room,m.parent,m.body,r.name FROM messages m JOIN rooms r ON m.room=r.id WHERE m.id=? AND NOT m.deleted",
-        [id],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,Option<i64>>(1)?,r.get::<_,String>(2)?,r.get::<_,Option<String>>(3)?))).optional()? else{return Ok(None)};
-    let mut stmt = db.prepare(
+    let Some((room, parent, text, name, private)) = db
+        .query_row(
+            "SELECT m.room,m.parent,m.body,r.name,r.creator IS NOT NULL
+         FROM messages m JOIN conversations r ON m.room=r.id WHERE m.id=? AND NOT m.deleted",
+            [id],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, Option<i64>>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, Option<String>>(3)?,
+                    r.get::<_, bool>(4)?,
+                ))
+            },
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let mut stmt = db.prepare(&format!(
         "SELECT p.id,p.identity,p.name,coalesce(a.level,'mentions'),
         EXISTS(SELECT 1 FROM messages prev WHERE (prev.id=m.parent OR prev.parent=m.parent)
                     AND prev.author=p.id AND NOT prev.deleted AND prev.id<m.id) AS participant
-        FROM messages m JOIN rooms r ON m.room=r.id JOIN people p
+        FROM messages m JOIN conversations r ON m.room=r.id JOIN people p
         LEFT JOIN alerts a ON a.person=p.id AND a.room=m.room
         LEFT JOIN cursors c ON c.person=p.id AND c.room=m.room
-        WHERE m.id=? AND p.id!=m.author AND (r.a IS NULL OR r.a=p.id OR r.b=p.id)
+        WHERE m.id=? AND p.id!=m.author AND {}
         AND p.identity NOT LIKE 'bot:%' AND coalesce(c.through,0)<m.id",
-    )?;
+        store::VISIBLE.replace("?1", "p.id")
+    ))?;
     let mut rows = stmt.query([id])?;
     let mut users = vec![];
     let mentions = mentions(&text);
@@ -118,8 +135,11 @@ fn audience(db: &Connection, id: i64) -> Result<Option<Notice>> {
             users.push((r.get(0)?, r.get(1)?));
         }
     }
-    let title =
-        name.map(|s| format!("Relay · #{s}")).unwrap_or_else(|| "Relay · Direct message".into());
+    let title = match name {
+        Some(_) if private => "Relay · Private channel".into(),
+        Some(s) => format!("Relay · #{s}"),
+        None => "Relay · Direct message".into(),
+    };
     let body =
         if parent.is_some() { "New reply in a thread" } else { "You have a new message" }.into();
     Ok(Some(Notice { room, parent, title, body, users }))
@@ -220,6 +240,30 @@ mod tests {
         ] {
             assert!(!provider(url));
         }
+    }
+    #[test]
+    fn restricted_audience_checks_current_membership() -> Result<()> {
+        let db = store::open(std::path::Path::new(":memory:"))?;
+        db.execute_batch(
+            "INSERT INTO people VALUES(1,'darude:a','Alice',0),(2,'darude:b','Bob',1),
+                (3,'darude:c','Cathy',2),(4,'darude:d','Dan',3);
+            INSERT INTO rooms(id,name) VALUES(4,'plans'),(5,'group:1,2,3');
+            INSERT INTO restricted_rooms VALUES(4,1,NULL),(5,NULL,'1,2,3');
+            INSERT INTO room_members VALUES(4,1),(4,2),(5,1),(5,2),(5,3);
+            INSERT INTO messages(id,author,room,body,created,nonce) VALUES
+                (1,1,4,'@Bob @Cathy',1,'a'),(2,1,5,'Hello',2,'b');
+            INSERT INTO alerts VALUES(3,4,'all'),(4,5,'all');",
+        )?;
+        let notice = audience(&db, 1)?.unwrap();
+        assert_eq!(notice.users, vec![(2, "darude:b".into())]);
+        assert!(!notice.title.contains("plans"));
+        assert_eq!(
+            audience(&db, 2)?.unwrap().users,
+            vec![(2, "darude:b".into()), (3, "darude:c".into())]
+        );
+        db.execute("DELETE FROM room_members WHERE room=4 AND person=2", [])?;
+        assert!(audience(&db, 1)?.unwrap().users.is_empty());
+        Ok(())
     }
     #[test]
     fn private_alerts_and_mutes() -> Result<()> {

@@ -92,6 +92,17 @@ impl Calls {
         changed
     }
 
+    pub fn remove(&mut self, room: i64, person: i64) {
+        let Some(peers) = self.rooms.get_mut(&room) else { return };
+        let Some(removed) = peers.remove(&person) else { return };
+        for peer in peers.values_mut() {
+            peer.inbox.retain(|signal| signal["from"] != removed.id);
+        }
+        if peers.is_empty() {
+            self.rooms.remove(&room);
+        }
+    }
+
     // Project only onto rooms already authorized by the normal state query.
     pub fn counts(&self, rooms: &Value) -> Value {
         let mut counts = json!({});
@@ -158,10 +169,7 @@ impl App {
         let peers = calls.rooms.get_mut(&req.room).ok_or_else(expired)?;
         let caller = peers.get_mut(&user.id).filter(|p| p.id == req.session).ok_or_else(expired)?;
         if req.action == "leave" {
-            peers.remove(&user.id);
-            if peers.is_empty() {
-                calls.rooms.remove(&req.room);
-            }
+            calls.remove(req.room, user.id);
             self.update();
             return Ok(json!({}));
         }
