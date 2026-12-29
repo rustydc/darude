@@ -20,6 +20,30 @@ sign in again. After expiry, existing recipients can still open the grain
 from their shelf. **Access** lets the sender revoke the link, including
 after expiry or the last use. Other grants remain intact.
 
+## Notifications
+
+Open Darude over HTTPS. On iOS or iPadOS 16.4 or later, add the Darude
+shell to your Home Screen from Safari and launch it there. On Android,
+you can use Chrome directly. A separate install for each grain is optional.
+
+1. Open **Account menu → Notifications → Enable on this device** and
+   grant browser permission. Repeat on each device you want to use.
+2. Under **Grain alerts**, turn on the grains you want. You can also
+   open **Notifications** from a supported grain’s details. Each choice
+   applies to all devices you enabled for this account.
+3. **Test all devices** sends a test to your registered devices. Tapping
+   a grain alert opens that grain in Darude.
+
+After an upgrade, existing device registrations still work for platform
+access requests. Everyone, including owners, needs to opt into grain alerts.
+Turning off one device preserves your grain choices. Revoking the grant
+used to subscribe ends delivery. A new invitation needs fresh consent.
+Guest preferences end when the guest session expires or is replaced.
+
+Agent Chat sends unattended replies to the requester and reminder results
+to the user who set the reminder. Reply previews can appear on a lock
+screen, subject to device settings.
+
 ## Working in the shell
 
 | Page | Path | Main task |

@@ -237,7 +237,10 @@ fn added_access_names_only_what_is_new() {
     let ping = "requires:\n  n: { interface: user-notify.v1 }\ncaps: [CAP_CHOWN]\n";
     assert_eq!(
         added("", ping),
-        ["Send you notifications", "Extra privileges inside its sandbox (CAP_CHOWN)"]
+        [
+            "Send notifications to users who opt in",
+            "Extra privileges inside its sandbox (CAP_CHOWN)"
+        ]
     );
     assert!(added(ping, ping).is_empty());
 }

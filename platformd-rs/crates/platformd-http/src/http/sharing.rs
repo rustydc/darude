@@ -282,6 +282,9 @@ pub(super) async fn signup_post(
     let Ok(session) = create_session(&state.db, &user.id, None) else {
         return Problem::Failed.json();
     };
+    if end_guest_session(&state, &headers).is_err() {
+        return Problem::Failed.json();
+    }
     let mut response = json(
         StatusCode::OK,
         serde_json::json!({

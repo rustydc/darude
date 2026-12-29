@@ -451,6 +451,7 @@ export function GrainDetails({ grain, close }) {
       <div class="row-actions">
         <button class="primary" onClick=${() => { close(); openGrain(grain); }}>${grain.route_url ? "Open" : "View service"}</button>
         ${manage && grain.route_url && html`<button onClick=${() => { close(); openShare(grain.id, grain.name); }}>Share & access</button>`}
+        ${grain.can_notify && html`<button onClick=${() => { close(); app.openNotifications(grain.id); }}>Notifications</button>`}
         ${manage && grain.embodied && html`<button onClick=${() => app.editProfile(grain.id)}>Instructions & notes</button>`}
         ${manage && html`<button onClick=${() => app.promptRename(grain)}>Rename</button>`}
         ${entry && html`<${AsyncButton} onClick=${toggleHidden} busy="Saving…">${entry.hidden ? "Show on home" : "Hide from home"}<//>`}

@@ -368,6 +368,8 @@ impl Drop for CompactingGuard {
 /// push collaborator messages to every connected client so the view
 /// live-updates without a reload.
 struct Subscriber {
+    /// Authenticated by the platform proxy, never supplied by the tab.
+    user_id: String,
     /// Whether the tab is foregrounded (Page Visibility, reported at
     /// subscribe time and on visibilitychange). A hidden tab keeps its
     /// stream but does not count as "someone saw the reply".
@@ -440,13 +442,12 @@ struct AppCtx {
     /// a raw hook (Client isn't Clone), like `tagged`.
     principal: Rc<RefCell<Option<Box<dyn capnp::private::capability::ClientHook>>>>,
     /// The platform's user-notify.v1 (the `notify` require) — the
-    /// attention channel to the grain owner's devices. Mirrored into
+    /// attention channel to subscribed users' devices. Mirrored into
     /// the stash so the model gets it as a tool; held here for the
     /// app-level unattended-turn pings and viewed-acknowledgements.
     notify_cap: Rc<RefCell<Option<user_notify_v1::Client>>>,
-    /// Latched when an unattended-turn ping went out; the next viewer
-    /// attach clears it and retracts the card on every device.
-    notified: Rc<Cell<bool>>,
+    /// Only the recipient's next foreground view acknowledges their ping.
+    notified: Rc<RefCell<HashSet<String>>>,
     /// This grain's depth in a subagent tree: 0 for a launched chat,
     /// parent depth + 1 for a spawned one (read from init.dat). Gates
     /// the manager tool so recursion bottoms out.
@@ -491,7 +492,7 @@ impl AppCtx {
             self_cap: Rc::new(RefCell::new(None)),
             principal: Rc::new(RefCell::new(None)),
             notify_cap: Rc::new(RefCell::new(None)),
-            notified: Rc::new(Cell::new(false)),
+            notified: Rc::new(RefCell::new(HashSet::new())),
             depth,
             tagged: Rc::new(RefCell::new(HashMap::new())),
             stash: Rc::new(RefCell::new(Vec::new())),
@@ -641,16 +642,13 @@ impl AppCtx {
         self.broadcast(conv_id, origin_client, "message", &data.to_string());
     }
 
-    /// Open a long-lived SSE stream for a conversation: register a
-    /// Ping the grain owner's devices about a completed agent turn
-    /// they likely didn't see: always for trigger-fired turns
-    /// (`forced` — the owner was absent by definition), otherwise only
-    /// when no live client is attached at completion (they sent, then
-    /// closed the tab). Fire-and-forget: a failed or rate-limited ping
-    /// never fails the turn. Uses the grain's default tag (empty), so
-    /// repeated unattended replies coalesce to one card per grain, and
-    /// arms the latch the viewer-attach acknowledgement keys on.
-    fn notify_unattended(&self, forced: bool, reply: &str) {
+    /// Notify the requester of a completed turn, even when another
+    /// collaborator is watching. Scheduled turns target the reminder creator.
+    fn notify_unattended(&self, user_id: &str, forced: bool, reply: &str) {
+        // Never turn a missing identity into the owner or broadcast selector.
+        if matches!(user_id, "" | "*" | "anonymous") {
+            return;
+        }
         if !forced {
             // Prune dead connections BEFORE deciding "attended": a
             // closed tab's subscriber row lingers until a send to it
@@ -660,16 +658,18 @@ impl AppCtx {
             subs.retain(|s| s.tx.send(Bytes::from(": ping\n\n")).is_ok());
             // Attended means a FOREGROUND tab is watching — a backgrounded
             // tab keeps its stream but nobody is looking at it.
-            if subs.iter().any(|s| s.visible) {
+            if subs.iter().any(|s| s.user_id == user_id && s.visible) {
                 return;
             }
         }
         let Some(cap) = self.notify_cap.borrow().clone() else { return };
         let title = if forced { "Agent update" } else { "Agent finished" };
         let body: String = reply.chars().take(200).collect();
-        self.notified.set(true);
+        let recipient = user_id.to_owned();
+        self.notified.borrow_mut().insert(recipient.clone());
         tokio::task::spawn_local(async move {
             let mut req = cap.notify_request();
+            req.get().set_recipient(&recipient);
             req.get().set_title(title);
             req.get().set_body(&body);
             if let Err(e) = req.send().promise.await {
@@ -683,13 +683,16 @@ impl AppCtx {
     /// platform pushes a dismiss; each service worker closes by tag).
     /// The latch bounds dismiss traffic to at most one per ping, so
     /// SSE reconnect churn can't drain the notify rate budget.
-    fn dismiss_notified(&self) {
-        if !self.notified.replace(false) {
+    fn dismiss_notified(&self, user_id: &str) {
+        if !self.notified.borrow_mut().remove(user_id) {
             return;
         }
         let Some(cap) = self.notify_cap.borrow().clone() else { return };
+        let recipient = user_id.to_owned();
         tokio::task::spawn_local(async move {
-            if let Err(e) = cap.dismiss_request().send().promise.await {
+            let mut req = cap.dismiss_request();
+            req.get().set_recipient(&recipient);
+            if let Err(e) = req.send().promise.await {
                 tracing::debug!("notify dismiss failed: {e}");
             }
         });
@@ -699,26 +702,27 @@ impl AppCtx {
     /// subscriber rows, and treat a hidden->visible flip as a viewing
     /// (the user brought the chat back to the foreground) — the moment
     /// the cross-device acknowledgement should fire.
-    fn set_visibility(&self, client_id: &str, visible: bool) {
+    fn set_visibility(&self, user_id: &str, client_id: &str, visible: bool) {
         let mut became_visible = false;
         for sub in self.subscribers.borrow_mut().iter_mut() {
-            if sub.client_id == client_id {
+            if sub.user_id == user_id && sub.client_id == client_id {
                 became_visible |= visible && !sub.visible;
                 sub.visible = visible;
             }
         }
         if became_visible {
-            self.dismiss_notified();
+            self.dismiss_notified(user_id);
         }
     }
 
-    /// subscriber and return a streaming response whose body drains the
+    /// Register a subscriber and return a streaming response whose body drains the
     /// subscriber's channel. Each collaborator message broadcast to
     /// `conv_id` arrives as a `message` event. The subscriber is pruned
     /// when the client disconnects (the next broadcast finds a closed
     /// channel).
     fn subscribe_events(
         &self,
+        user_id: &str,
         conv_id: &str,
         client_id: &str,
         visible: bool,
@@ -728,13 +732,14 @@ impl AppCtx {
         // A background tab's auto-reconnect is not a viewing — its ack
         // waits for the visibility flip (set_visibility).
         if visible {
-            self.dismiss_notified();
+            self.dismiss_notified(user_id);
         }
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel::<Bytes>();
         // A leading comment opens the stream so the browser's
         // EventSource fires `onopen` promptly.
         let _ = tx.send(Bytes::from_static(b": connected\n\n"));
         self.subscribers.borrow_mut().push(Subscriber {
+            user_id: user_id.to_owned(),
             visible,
             conv_id: conv_id.to_string(),
             client_id: client_id.to_string(),
@@ -1396,7 +1401,7 @@ impl AppCtx {
                 // A trigger-fired turn is unattended by definition —
                 // this is exactly the "agent replied while you were
                 // away" moment the phone should hear about.
-                self.notify_unattended(true, text.as_str());
+                self.notify_unattended(&rem.user_id, true, text.as_str());
                 self.broadcast_message(&conv_id, "", &reply, mi);
             }
             Err(e) => tracing::warn!(memo_id, "fired turn agent() failed: {e}"),
@@ -3363,7 +3368,7 @@ fn start_streaming_send(
                     // the message index.
                     ctx_done.broadcast_message(&conv_id_done, "", &reply, mi);
                     // Same unattended rule as the non-streaming path.
-                    ctx_done.notify_unattended(false, &text);
+                    ctx_done.notify_unattended(&user_id_done, false, &text);
                     let meta = serde_json::json!({
                         "reply": text,
                         "model": reported_model,
@@ -3856,7 +3861,7 @@ async fn handle(
         let Some(v) = serde_json::from_slice::<VisBody>(&body_bytes).ok() else {
             return Ok(err_resp(StatusCode::BAD_REQUEST, "expected {clientId, visible}"));
         };
-        ctx.set_visibility(&v.client_id, v.visible);
+        ctx.set_visibility(&u.user_id, &v.client_id, v.visible);
         return Ok(json_resp(StatusCode::OK, &serde_json::json!({ "ok": true })));
     }
     if method == Method::PUT && path == "/api/models/select" {
@@ -3899,7 +3904,7 @@ async fn handle(
                     .find(|(k, _)| k == "visible")
                     .map(|(_, v)| v != "0" && v != "false")
                     .unwrap_or(true);
-                return Ok(ctx.subscribe_events(conv_id, &client_id, visible));
+                return Ok(ctx.subscribe_events(&u.user_id, conv_id, &client_id, visible));
             }
         }
     }
@@ -4388,8 +4393,8 @@ async fn run_send_turn(
     ctx.record_context(idx, mi, &snapshot);
     ctx.note_model_used(&u.user_id, &req_model);
     // The sender may have closed the tab mid-turn; ping
-    // only if nobody is attached anymore.
-    ctx.notify_unattended(false, &text);
+    // only if the requester has no foreground tab.
+    ctx.notify_unattended(&u.user_id, false, &text);
     // Fan the assistant reply out to every watcher (the
     // sender's tab dedups on the message index).
     ctx.broadcast_message(&id, "", &reply_msg, mi);
@@ -4496,8 +4501,8 @@ fn main() -> Result<()> {
                     }
                     // The platform's user-notify.v1 (the `notify`
                     // require) goes straight into the tool stash: the
-                    // model sees an ordinary `notify` tool — "ping my
-                    // owner's devices" — and can forward it into
+                    // model sees a `notify` tool for opted-in
+                    // recipients and can forward it into
                     // code-exec like any stashed cap. Dedup like the
                     // accept path: re-handshakes replace, not stack.
                     if let Some(nc) = requires
@@ -4680,6 +4685,55 @@ mod tests {
                 Ok(())
             })
         }
+    }
+
+    #[test]
+    fn notifications_follow_the_requester_and_only_their_visible_sessions_acknowledge() {
+        struct Capture(tokio::sync::mpsc::UnboundedSender<(&'static str, String)>);
+        impl user_notify_v1::Server for Capture {
+            fn notify(
+                &mut self,
+                params: user_notify_v1::NotifyParams,
+                mut results: user_notify_v1::NotifyResults,
+            ) -> Promise<(), capnp::Error> {
+                let recipient =
+                    params.get().unwrap().get_recipient().unwrap().to_str().unwrap().to_string();
+                self.0.send(("notify", recipient)).unwrap();
+                results.get().set_delivered(1);
+                Promise::ok(())
+            }
+            fn dismiss(
+                &mut self,
+                params: user_notify_v1::DismissParams,
+                _: user_notify_v1::DismissResults,
+            ) -> Promise<(), capnp::Error> {
+                let recipient =
+                    params.get().unwrap().get_recipient().unwrap().to_str().unwrap().to_string();
+                self.0.send(("dismiss", recipient)).unwrap();
+                Promise::ok(())
+            }
+        }
+        run(async {
+            let ctx = AppCtx::new(Rc::new(Store::open(None).unwrap()), 0, 60_000, 6);
+            let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+            *ctx.notify_cap.borrow_mut() = Some(capnp_rpc::new_client(Capture(tx)));
+            let _alice = ctx.subscribe_events("alice", "conversation", "a", true);
+            let _bob = ctx.subscribe_events("bob", "conversation", "b", false);
+            ctx.notify_unattended("alice", false, "already viewing");
+            ctx.notify_unattended("bob", false, "reply");
+            assert_eq!(rx.recv().await.unwrap(), ("notify", "bob".into()));
+
+            // An unrelated foreground tab (even one reporting the same tab
+            // ID) must not suppress or clear Bob's alert.
+            ctx.set_visibility("alice", "b", true);
+            let _other = ctx.subscribe_events("alice", "conversation", "c", true);
+            assert!(ctx.notified.borrow().contains("bob"));
+            ctx.set_visibility("bob", "b", true);
+            assert_eq!(rx.recv().await.unwrap(), ("dismiss", "bob".into()));
+            assert!(ctx.notified.borrow().is_empty());
+            ctx.notify_unattended("alice", true, "scheduled");
+            assert_eq!(rx.recv().await.unwrap(), ("notify", "alice".into()));
+        });
     }
 
     #[test]

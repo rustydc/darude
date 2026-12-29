@@ -49,11 +49,8 @@ requires:
   spawner:
     interface: spawn.v1
     rights: ["spawn:basic-chat", "spawn:llm-enforcer"]
-  # The attention channel: platform-served user-notify.v1, launch-
-  # granted (never powerbox-mediated — consent lives at the device
-  # subscription, the severable grant row, and the platform rate
-  # limit). Lands in the tool stash, so the model gets a `notify`
-  # tool: "tell me when the build is done" with no new machinery.
+  # Launch grants the notify tool. Delivery requires device registration
+  # and separate consent from each recipient for this grain.
   notify:
     interface: user-notify.v1
     rights: [notify]

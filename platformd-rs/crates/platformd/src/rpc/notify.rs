@@ -1,13 +1,5 @@
-// NotifyImpl — platform-side server for user-notify.v1
-// (schemas/user-notify-v1.capnp): a grain pings its OWNER's subscribed
-// devices through the Web Push machinery (push.rs).
-//
-// The "attention" platform cap, next to powerbox_request.v1's "asking"
-// cap on the same rung: manifest-declared, launch-granted
-// (install::grant_user_notify_caps), sever-anchored on its grant row
-// like every platform cap. No consent dialog by design — consent lives
-// at the device level (the owner subscribed a phone, or didn't), at
-// the row (sever = mute this grain), and in the rate limit below.
+// user-notify.v1 sends Web Push to opted-in recipients with current access.
+// Every call is anchored to the grain's revocable platform grant.
 //
 // The rate limit keys on the AUTHORITY ROW, not the calling session:
 // the cap forwarded into a code-exec script (no-double-wrap: the
@@ -24,7 +16,7 @@ use capnp_rpc::pry;
 use darude_broker::{Broker, Db};
 use darude_wire::user_notify_v1_capnp::user_notify_v1;
 
-use crate::push;
+use crate::{notifications, push};
 
 /// Budget: at most RATE_MAX accepted notify() calls per authority row
 /// in any sliding RATE_WINDOW. Small on purpose — this is a phone
@@ -76,6 +68,7 @@ fn clip(s: &str, max: usize) -> String {
     format!("{}…", &s[..end])
 }
 
+#[derive(Clone)]
 pub struct NotifyImpl {
     pub db: Db,
     pub broker: Arc<Broker>,
@@ -86,65 +79,92 @@ pub struct NotifyImpl {
     pub limiter: NotifyLimiter,
 }
 
+impl NotifyImpl {
+    // Both operations consume one slot per call, regardless of audience size.
+    fn reserve(&self) -> Result<(), capnp::Error> {
+        if self.broker.is_severed(&self.authority_cap_id) {
+            return Err(capnp::Error::failed("notify: capability revoked".into()));
+        }
+        if !self.limiter.try_acquire(&self.authority_cap_id, Instant::now()) {
+            return Err(capnp::Error::overloaded(format!(
+                "notify: rate limited ({RATE_MAX} per {}s per capability)",
+                RATE_WINDOW.as_secs()
+            )));
+        }
+        Ok(())
+    }
+
+    async fn deliver(
+        &self,
+        recipient: &str,
+        tag: &str,
+        message: Option<(&str, &str)>,
+    ) -> anyhow::Result<u32> {
+        use futures::{stream, StreamExt, TryStreamExt};
+        let users = notifications::candidates(&self.broker, &self.instance_id, recipient)?;
+        if recipient.is_empty() && users.is_empty() {
+            anyhow::bail!("this grain has no owner to notify");
+        }
+        // Scope replacements and retractions to this grain. A caller-supplied
+        // tag must never match a system alert or another grain's notification.
+        let tag = if tag.is_empty() {
+            format!("grain:{}", self.instance_id)
+        } else {
+            format!("grain:{}:{}", self.instance_id, clip(tag, 128))
+        };
+        let url = format!("/shell/grain/{}", self.instance_id);
+        let note =
+            message.map(|(title, body)| push::Notification { title, body, url: &url, tag: &tag });
+        let deliveries = stream::iter(users).map(|user| {
+            let note = note.as_ref();
+            let tag = &tag;
+            async move {
+                if self.broker.is_severed(&self.authority_cap_id)
+                    || !notifications::eligible(&self.broker, &user, &self.instance_id)?
+                {
+                    return Ok(0usize);
+                }
+                match note {
+                    Some(n) => push::send_to_user(&self.push, &self.db, &user, n).await,
+                    None => push::send_dismiss_to_user(&self.push, &self.db, &user, tag).await,
+                }
+            }
+        });
+        deliveries
+            .buffer_unordered(8)
+            .try_fold(0u32, |sum, n| async move { Ok(sum.saturating_add(n as u32)) })
+            .await
+    }
+}
+
+fn delivery_error(e: anyhow::Error) -> capnp::Error {
+    capnp::Error::failed(format!("notify: {e:#}"))
+}
+
 impl user_notify_v1::Server for NotifyImpl {
     fn notify(
         &mut self,
         params: user_notify_v1::NotifyParams,
         mut results: user_notify_v1::NotifyResults,
     ) -> Promise<(), capnp::Error> {
-        if self.broker.is_severed(&self.authority_cap_id) {
-            return Promise::err(capnp::Error::failed(format!(
-                "notify: capability {} has been revoked",
-                self.authority_cap_id
-            )));
-        }
         let p = pry!(params.get());
         let title = clip(pry!(pry!(p.get_title()).to_str()).trim(), TITLE_CLIP);
         let body = clip(pry!(pry!(p.get_body()).to_str()).trim(), BODY_CLIP);
-        let tag = pry!(pry!(p.get_tag()).to_str()).trim().to_string();
+        let tag = pry!(pry!(p.get_tag()).to_str()).trim().to_owned();
+        let recipient = pry!(pry!(p.get_recipient()).to_str()).to_owned();
         if title.is_empty() && body.is_empty() {
             return Promise::err(capnp::Error::failed(
                 "notify: title and body are both empty".into(),
             ));
         }
-        // Owner resolution happens per call, not at grant time — the
-        // ping goes to whoever owns the grain NOW (same rule as the
-        // powerbox consent queue). Platform-owned grains have no one
-        // to ping.
-        let owner = match crate::owners::get_owner(&self.db, &self.instance_id) {
-            Ok(Some(u)) => u,
-            Ok(None) => {
-                return Promise::err(capnp::Error::failed(
-                    "notify: this grain has no owner to notify".into(),
-                ))
-            }
-            Err(e) => return Promise::err(capnp::Error::failed(format!("notify: owner: {e:#}"))),
-        };
-        if !self.limiter.try_acquire(&self.authority_cap_id, Instant::now()) {
-            return Promise::err(capnp::Error::overloaded(format!(
-                "notify: rate limited ({RATE_MAX} per {}s per capability) — coalesce with a tag \
-                 and slow down",
-                RATE_WINDOW.as_secs()
-            )));
-        }
-        // Empty tag still coalesces per grain — a tag-less caller must
-        // not be able to stack unbounded cards on the device.
-        let tag = if tag.is_empty() { format!("grain:{}", self.instance_id) } else { tag };
-        // Tapping the notification opens the grain in the shell.
-        let url = format!("/shell/grain/{}", self.instance_id);
-        let (db, push, instance_id) =
-            (self.db.clone(), self.push.clone(), self.instance_id.clone());
+        pry!(self.reserve());
+        let sender = self.clone();
         Promise::from_future(async move {
-            let note = push::Notification { title: &title, body: &body, url: &url, tag: &tag };
-            let delivered = push::send_to_user(&push, &db, &owner, &note)
+            let delivered = sender
+                .deliver(&recipient, &tag, Some((&title, &body)))
                 .await
-                .map_err(|e| capnp::Error::failed(format!("notify: {e:#}")))?;
-            tracing::info!(
-                target: "darude::notify",
-                grain = %instance_id, owner = %owner, delivered,
-                "user-notify: pinged owner"
-            );
-            results.get().set_delivered(delivered as u32);
+                .map_err(delivery_error)?;
+            results.get().set_delivered(delivered);
             Ok(())
         })
     }
@@ -154,43 +174,13 @@ impl user_notify_v1::Server for NotifyImpl {
         params: user_notify_v1::DismissParams,
         _results: user_notify_v1::DismissResults,
     ) -> Promise<(), capnp::Error> {
-        // Same gate order as notify(), same budget: an acknowledgement
-        // is still a push the grain spends, so a dismiss storm can't
-        // outrun the limiter either.
-        if self.broker.is_severed(&self.authority_cap_id) {
-            return Promise::err(capnp::Error::failed(format!(
-                "notify: capability {} has been revoked",
-                self.authority_cap_id
-            )));
-        }
-        let tag = pry!(pry!(pry!(params.get()).get_tag()).to_str()).trim().to_string();
-        let owner = match crate::owners::get_owner(&self.db, &self.instance_id) {
-            Ok(Some(u)) => u,
-            Ok(None) => {
-                return Promise::err(capnp::Error::failed(
-                    "notify: this grain has no owner to notify".into(),
-                ))
-            }
-            Err(e) => return Promise::err(capnp::Error::failed(format!("notify: owner: {e:#}"))),
-        };
-        if !self.limiter.try_acquire(&self.authority_cap_id, Instant::now()) {
-            return Promise::err(capnp::Error::overloaded(format!(
-                "notify: rate limited ({RATE_MAX} per {}s per capability)",
-                RATE_WINDOW.as_secs()
-            )));
-        }
-        let tag = if tag.is_empty() { format!("grain:{}", self.instance_id) } else { tag };
-        let (db, push, instance_id) =
-            (self.db.clone(), self.push.clone(), self.instance_id.clone());
+        let p = pry!(params.get());
+        let tag = pry!(pry!(p.get_tag()).to_str()).trim().to_owned();
+        let recipient = pry!(pry!(p.get_recipient()).to_str()).to_owned();
+        pry!(self.reserve());
+        let sender = self.clone();
         Promise::from_future(async move {
-            push::send_dismiss_to_user(&push, &db, &owner, &tag)
-                .await
-                .map_err(|e| capnp::Error::failed(format!("notify dismiss: {e:#}")))?;
-            tracing::info!(
-                target: "darude::notify",
-                grain = %instance_id, owner = %owner, tag = %tag,
-                "user-notify: dismissed"
-            );
+            sender.deliver(&recipient, &tag, None).await.map_err(delivery_error)?;
             Ok(())
         })
     }
@@ -225,6 +215,112 @@ mod tests {
         assert!(c.len() <= BODY_CLIP + '…'.len_utf8());
     }
 
+    fn fixture() -> (Arc<Broker>, crate::users::UserRow, String) {
+        let db = Db::memory().unwrap();
+        let broker = Arc::new(darude_broker::Broker::new(db.clone()).unwrap());
+        let alice = crate::users::create_user(&db, "alice", "A", "hunter2hunter2", false).unwrap();
+        db.with(|c| {
+            for inst in ["inst-owned", "inst-orphan"] {
+                c.execute(
+                    "INSERT INTO objects (id, type, name, created_at)
+                             VALUES (?1, 'app_instance', ?1, 0)",
+                    rusqlite::params![inst],
+                )
+                .unwrap();
+            }
+            c.execute(
+                "INSERT INTO app_packages
+                            (id, source_url, source_ref, resolved_commit, manifest_json, created_at)
+                         VALUES ('pkg', 'file:///nowhere', 'local', 'local', '{}', 0)",
+                [],
+            )
+            .unwrap();
+            for inst in ["inst-owned", "inst-orphan"] {
+                c.execute(
+                    "INSERT INTO app_instances
+                                (id, package_id, name, state_path, route_path, status, created_at)
+                             VALUES (?1, 'pkg', ?1, '/tmp/x', '/app/x/', 'ready', 0)",
+                    rusqlite::params![inst],
+                )
+                .unwrap();
+            }
+        });
+        crate::owners::set_owner(&broker, "inst-owned", &alice.id, &["owner".into()]).unwrap();
+        let cap_id = broker
+            .grant_capability(&darude_broker::GrantParams {
+                subject_id: "inst-owned".into(),
+                object_id: "inst-owned".into(),
+                rights: vec!["notify".into()],
+                parent_id: None,
+                logical: Some("notify".into()),
+                display_tag: Some("platform:notify".into()),
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: None,
+            })
+            .unwrap();
+
+        (broker, alice, cap_id)
+    }
+
+    #[test]
+    fn private_multicast_and_guest_expiry_follow_current_access() {
+        use crate::notifications::{candidates, eligible, set_enabled};
+        use crate::share_links::{
+            create_share_link, redeem_share_token, revoke_share_link, CreateShareLinkOpts,
+        };
+        let (broker, owner, _) = fixture();
+        let db = broker.db();
+        let id = "inst-owned";
+        let guest = crate::users::create_anonymous_user(&db).unwrap();
+        let session = crate::auth::create_session(&db, &guest.id, None).unwrap();
+        let invite = || {
+            let (token, _) = create_share_link(
+                &broker,
+                &CreateShareLinkOpts {
+                    creator_user_id: owner.id.clone(),
+                    instance_id: id.into(),
+                    allow_anonymous: true,
+                    permissions: vec!["read".into()],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+            redeem_share_token(&broker, &token, &guest.id).unwrap();
+            token
+        };
+        let recipients = |recipient| {
+            let mut users = candidates(&broker, id, recipient).unwrap();
+            users.retain(|user| eligible(&broker, user, id).unwrap());
+            users
+        };
+        assert!(!set_enabled(&broker, &guest, &session.id, id, true).unwrap());
+        let token = invite();
+        assert!(recipients("").is_empty(), "owners must opt in too");
+        assert!(recipients("*").is_empty());
+        assert!(!set_enabled(&broker, &guest, "wrong-session", id, true).unwrap());
+        assert!(set_enabled(&broker, &guest, &session.id, id, true).unwrap());
+        assert!(recipients("").is_empty());
+        assert_eq!(recipients("*"), std::slice::from_ref(&guest.id));
+        assert!(set_enabled(&broker, &owner, "", id, true).unwrap());
+        assert_eq!(recipients(""), std::slice::from_ref(&owner.id));
+        assert_eq!(recipients(&guest.id), std::slice::from_ref(&guest.id));
+        assert!(recipients("unrelated").is_empty());
+        assert_eq!(recipients("*").len(), 2);
+        assert!(set_enabled(&broker, &owner, "", id, false).unwrap());
+        assert_eq!(recipients("*"), std::slice::from_ref(&guest.id));
+
+        revoke_share_link(&broker, &token, "owner").unwrap();
+        assert!(recipients("*").is_empty());
+        invite();
+        assert!(recipients(&guest.id).is_empty(), "a new grant needs new consent");
+        assert!(set_enabled(&broker, &guest, &session.id, id, true).unwrap());
+        db.with(|c| c.execute("UPDATE sessions SET expires_at = 0 WHERE id = ?1", [&session.id]))
+            .unwrap();
+        assert!(recipients("*").is_empty());
+        assert!(recipients(&guest.id).is_empty());
+    }
+
     // The full gate order over the capnp surface: severed check, empty
     // payload, owner resolution, rate limit — and the no-device happy
     // path (delivered = 0, not an error). vapid: None keeps the test
@@ -233,52 +329,8 @@ mod tests {
     async fn notify_gates_and_owner_resolution() {
         tokio::task::LocalSet::new()
             .run_until(async {
-                let db = Db::memory().unwrap();
-                let broker = Arc::new(darude_broker::Broker::new(db.clone()).unwrap());
-                let alice =
-                    crate::users::create_user(&db, "alice", "A", "hunter2hunter2", false).unwrap();
-                db.with(|c| {
-                    for inst in ["inst-owned", "inst-orphan"] {
-                        c.execute(
-                            "INSERT INTO objects (id, type, name, created_at)
-                             VALUES (?1, 'app_instance', ?1, 0)",
-                            rusqlite::params![inst],
-                        )
-                        .unwrap();
-                    }
-                    c.execute(
-                        "INSERT INTO app_packages
-                            (id, source_url, source_ref, resolved_commit, manifest_json, created_at)
-                         VALUES ('pkg', 'file:///nowhere', 'local', 'local', '{}', 0)",
-                        [],
-                    )
-                    .unwrap();
-                    for inst in ["inst-owned", "inst-orphan"] {
-                        c.execute(
-                            "INSERT INTO app_instances
-                                (id, package_id, name, state_path, route_path, status, created_at)
-                             VALUES (?1, 'pkg', ?1, '/tmp/x', '/app/x/', 'ready', 0)",
-                            rusqlite::params![inst],
-                        )
-                        .unwrap();
-                    }
-                });
-                crate::owners::set_owner(&broker, "inst-owned", &alice.id, &["owner".into()])
-                    .unwrap();
-                let cap_id = broker
-                    .grant_capability(&darude_broker::GrantParams {
-                        subject_id: "inst-owned".into(),
-                        object_id: "inst-owned".into(),
-                        rights: vec!["notify".into()],
-                        parent_id: None,
-                        logical: Some("notify".into()),
-                        display_tag: Some("platform:notify".into()),
-                        offerer_username: None,
-                        offer_label: None,
-                        offer_interface: None,
-                    })
-                    .unwrap();
-
+                let (broker, _, cap_id) = fixture();
+                let db = broker.db();
                 let mk = |instance: &str, cap: &str| -> user_notify_v1::Client {
                     capnp_rpc::new_client(NotifyImpl {
                         db: db.clone(),

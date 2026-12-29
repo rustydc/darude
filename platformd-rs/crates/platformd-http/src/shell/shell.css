@@ -387,6 +387,23 @@ dialog { padding: 0; border: 1px solid var(--border); border-radius: 16px; backg
 dialog.wide { max-width: 680px; }
 dialog::backdrop { background: #0a112961; }
 dialog .body { padding: 24px; }
+.notification-settings header { display: flex; justify-content: space-between; align-items: center; }
+.notification-settings p { margin: 6px 0 12px; font-size: 13px; color: var(--muted); }
+.notification-settings .err { color: var(--danger); }
+.push-device { background: var(--bg); padding: 16px; border-radius: 14px; margin-top: 16px; }
+.push-device .pill:not(.alive) { color: var(--muted); background: var(--border); }
+.push-device p:last-child { margin-bottom: 0; }
+.push-device button { min-height: 38px; }
+.push-grain {
+  display: flex; justify-content: flex-start; gap: 12px; text-align: left; width: 100%;
+  border: 0; border-top: 1px solid var(--border); border-radius: 0; padding: 14px 4px;
+}
+.push-grain span { flex: 1; overflow-wrap: anywhere; font-size: 14px; }
+.push-grain small { display: block; font-weight: 400; margin-top: 3px; }
+.push-grain i { flex: none; width: 40px; height: 24px; padding: 3px; border-radius: 16px; background: var(--muted); }
+.push-grain i::before { content: ""; display: block; width: 18px; height: 18px; border-radius: 50%; background: white; }
+.push-grain[aria-checked=true] i { background: var(--primary); }
+.push-grain[aria-checked=true] i::before { transform: translateX(16px); }
 dialog h3 { overflow-wrap: anywhere; }
 dialog p { overflow-wrap: anywhere; }
 dialog .err, .consent-card .err { margin-top: 10px; font-size: 13px; }

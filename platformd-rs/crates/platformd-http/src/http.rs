@@ -86,6 +86,7 @@ fn shell_asset(name: &str) -> Option<(&'static str, &'static str)> {
         "invite.js" => (CT_JS, include_str!("shell/invite.js")),
         "shell.css" => ("text/css; charset=utf-8", include_str!("shell/shell.css")),
         "app/main.js" => (CT_JS, APP_MAIN_JS),
+        "app/notifications.js" => (CT_JS, include_str!("shell/app/notifications.js")),
         "app/preact.js" => (CT_JS, APP_PREACT_JS),
         "app/api.js" => (CT_JS, APP_API_JS),
         "app/ui.js" => (CT_JS, APP_UI_JS),
@@ -177,6 +178,78 @@ struct PushSubscribeKeys {
 #[derive(Deserialize)]
 struct PushUnsubscribePayload {
     endpoint: String,
+}
+
+#[derive(Deserialize)]
+struct PushPreferences {
+    endpoint: Option<String>,
+}
+
+// The endpoint is a secret, so pass it in the body, never the URL. A
+// PushSubscription may belong to a previous login on this same browser.
+async fn route_push_preferences(
+    State(state): State<AppState>,
+    ext: Option<axum::Extension<std::sync::Arc<darude_platformd_lib::push::PushCtx>>>,
+    headers: HeaderMap,
+    Json(p): Json<PushPreferences>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let Ok(grains) = darude_platformd_lib::notifications::preferences(&state.broker, &user.id)
+    else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Couldn’t load notification preferences.");
+    };
+    let registered = match state.db.with(|c| {
+        c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM push_subscriptions WHERE user_id = ?1 AND endpoint = ?2)",
+            rusqlite::params![user.id, p.endpoint],
+            |row| row.get::<_, bool>(0),
+        )
+    }) {
+        Ok(registered) => registered,
+        Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "Couldn’t check this device."),
+    };
+    json(
+        StatusCode::OK,
+        serde_json::json!({
+            "available": ext.is_some_and(|ctx| ctx.vapid.is_some()),
+            "registered": registered, "grains": grains,
+        }),
+    )
+}
+
+#[derive(Deserialize)]
+struct GrainNotificationSetting {
+    enabled: bool,
+}
+
+async fn route_grain_notifications(
+    State(state): State<AppState>,
+    axum::extract::Path(instance_id): axum::extract::Path<String>,
+    headers: HeaderMap,
+    Json(p): Json<GrainNotificationSetting>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    let cookies = parse_cookies(headers.get("cookie").and_then(|v| v.to_str().ok()));
+    let Some(session) = cookies.get(SESSION_COOKIE_NAME) else {
+        return err(StatusCode::UNAUTHORIZED, "not logged in");
+    };
+    match darude_platformd_lib::notifications::set_enabled(
+        &state.broker,
+        &user,
+        session,
+        &instance_id,
+        p.enabled,
+    ) {
+        Ok(true) => json(StatusCode::OK, serde_json::json!({"enabled": p.enabled})),
+        Ok(false) => {
+            err(StatusCode::FORBIDDEN, "This grain is no longer available for notifications.")
+        }
+        Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Couldn’t save notification preferences."),
+    }
 }
 
 fn push_ctx_or_503(
@@ -679,6 +752,7 @@ fn dummy_password_hash() -> &'static str {
 
 async fn route_login_post(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(body): Json<LoginPayload>,
 ) -> Response {
     let handle_key = body.handle.trim().to_ascii_lowercase();
@@ -721,6 +795,12 @@ async fn route_login_post(
         Ok(s) => s,
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
+    if end_guest_session(&state, &headers).is_err() {
+        return err(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "Couldn’t close the previous guest session.",
+        );
+    }
     let next = sanitize_next_path(body.next.as_deref()).unwrap_or_else(|| "/shell/".to_string());
     let mut resp = json(
         StatusCode::OK,
@@ -732,6 +812,18 @@ async fn route_login_post(
     );
     resp.headers_mut().insert("set-cookie", session_cookie(&session.id, cookie_secure(&state)));
     resp
+}
+
+// Replacing the guest cookie on sign-in also ends its notification consent.
+fn end_guest_session(state: &AppState, headers: &HeaderMap) -> Result<()> {
+    let cookies = parse_cookies(headers.get("cookie").and_then(|v| v.to_str().ok()));
+    if let Some(token) = cookies.get(SESSION_COOKIE_NAME) {
+        state.db.with(|c| c.execute(
+            "DELETE FROM sessions WHERE id = ?1 AND user_id IN (SELECT id FROM users WHERE is_anonymous = 1)",
+            [token],
+        ))?;
+    }
+    Ok(())
 }
 
 async fn route_logout(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -6916,6 +7008,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/icon-192.png", get(route_icon_192))
         .route("/icon-512.png", get(route_icon_512))
         .route("/api/push/vapid-key", get(route_api_push_vapid_key))
+        .route("/api/push/preferences", post(route_push_preferences))
+        .route("/api/push/grains/:instance_id", axum::routing::put(route_grain_notifications))
         .route("/api/push/subscribe", post(route_api_push_subscribe))
         .route("/api/push/unsubscribe", post(route_api_push_unsubscribe))
         .route("/api/push/test", post(route_api_push_test))
@@ -8470,6 +8564,33 @@ mod tests {
             darude_platformd_lib::push::subscriptions_for_user(&state.db, &user.id).unwrap().len(),
             1
         );
+
+        // An already-registered browser still works for platform alerts.
+        // Registering a device by itself grants no grain consent.
+        for (endpoint, expected) in [
+            ("https://fcm.googleapis.com/fcm/send/tok1", true),
+            ("https://fcm.googleapis.com/fcm/send/other", false),
+        ] {
+            let r = with_push(state.clone())
+                .oneshot(
+                    Request::builder()
+                        .method("POST")
+                        .uri("/api/push/preferences")
+                        .header("cookie", &cookie)
+                        .header("content-type", "application/json")
+                        .body(Body::from(serde_json::json!({"endpoint":endpoint}).to_string()))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), 200);
+            let v: serde_json::Value =
+                serde_json::from_slice(&to_bytes(r.into_body(), usize::MAX).await.unwrap())
+                    .unwrap();
+            assert_eq!(v["available"], true);
+            assert_eq!(v["registered"], expected);
+            assert!(!v["grains"].as_array().unwrap().iter().any(|g| g["enabled"] == true));
+        }
 
         let r = with_push(state.clone())
             .oneshot(
