@@ -6415,6 +6415,29 @@ struct PowerboxOfferPayload {
     slot: Option<String>,
 }
 
+// A powerbox introduction is an onward share. In particular, omitting the
+// picker must not give a recipient every right in the source manifest when
+// the offerer only holds a subset (including shelf-derived access).
+fn powerbox_rights(
+    user: &UserRow,
+    access: Option<&darude_platformd_lib::owners::AccessGrant>,
+    requested: Option<Vec<String>>,
+) -> Result<Option<Vec<String>>, &'static str> {
+    if let Some(picked) = &requested {
+        if !can_delegate(user, access, picked) {
+            return Err("You can only share permissions you have.");
+        }
+        return Ok(requested);
+    }
+    if user.is_admin {
+        return Ok(None);
+    }
+    let grant = access.ok_or("no access to source grain")?;
+    let held: Vec<String> =
+        serde_json::from_str(&grant.rights_json).map_err(|_| "invalid source permissions")?;
+    Ok((!held.iter().any(|r| r == "owner")).then_some(held))
+}
+
 async fn route_api_powerbox_offer(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -6452,6 +6475,10 @@ async fn route_api_powerbox_offer(
     // grant — the owner cap for owners, the share cap otherwise — so
     // revoking the user's own access transitively severs the
     // introduction. None only for cap-less admin access.
+    let rights = match powerbox_rights(&user, source_access.as_ref(), body.rights) {
+        Ok(rights) => rights,
+        Err(message) => return err(StatusCode::FORBIDDEN, message),
+    };
     let parent_id = source_access.and_then(|g| g.cap_id);
     let Some(tx) = state.supervisor_tx.as_ref() else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running (test config)");
@@ -6474,7 +6501,7 @@ async fn route_api_powerbox_offer(
             // The rights the user picked (subset of the interface's
             // declared rights); offer_cap filters + records them so the
             // grain's bridge enforces read vs write.
-            rights: body.rights,
+            rights,
             respond: resp_tx,
         })
         .is_err()
@@ -6589,6 +6616,10 @@ async fn route_api_powerbox_request_approve(
     if !provides {
         return err(StatusCode::BAD_REQUEST, format!("source does not provide {}", req.interface));
     }
+    let rights = match powerbox_rights(&user, source_access.as_ref(), body.rights) {
+        Ok(rights) => rights,
+        Err(message) => return err(StatusCode::FORBIDDEN, message),
+    };
     let parent_id = source_access.and_then(|g| g.cap_id);
     let Some(tx) = state.supervisor_tx.as_ref() else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "supervisor not running");
@@ -6605,7 +6636,7 @@ async fn route_api_powerbox_request_approve(
             label: Some(req.label.clone()),
             parent_id,
             offerer_username: Some(user.handle.clone()),
-            rights: body.rights,
+            rights,
             respond: resp_tx,
         })
         .is_err()
@@ -8129,6 +8160,26 @@ mod tests {
         runtime: { type: image, image: darude.local/t, command: [/bin/true] }\n\
         rights: [read, write]\n\
         api: forge.v1\n";
+
+    #[test]
+    fn powerbox_delegation_is_bounded_by_the_source_grant() {
+        let state = test_state();
+        let user = create_user(&state.db, "peer", "Peer", "hunter2hunter2", false).unwrap();
+        let mut grant = darude_platformd_lib::owners::AccessGrant {
+            rights_json: r#"["view"]"#.into(),
+            cap_id: Some("parent".to_string()),
+            display_tag: None,
+        };
+        let view = Some(vec!["view".to_string()]);
+        let edit = Some(vec!["edit".to_string()]);
+        assert_eq!(powerbox_rights(&user, Some(&grant), None).unwrap(), view);
+        assert_eq!(powerbox_rights(&user, Some(&grant), view.clone()).unwrap(), view);
+        assert!(powerbox_rights(&user, Some(&grant), edit.clone()).is_err());
+        assert!(powerbox_rights(&user, None, None).is_err());
+        grant.rights_json = r#"["owner"]"#.into();
+        assert_eq!(powerbox_rights(&user, Some(&grant), None).unwrap(), None);
+        assert_eq!(powerbox_rights(&user, Some(&grant), edit.clone()).unwrap(), edit);
+    }
 
     /// An agent-share delivery attenuates to the share's rights ∩ the
     /// grain's declared rights (now one vocabulary). None only when the

@@ -1240,6 +1240,13 @@ impl GenericCaretakerHook {
             return Ok(Some(hook));
         }
         WRAP_COUNT.with(|c| c.set(c.get() + 1));
+        // A callback passed through a tool can already have its own
+        // caretaker (e.g. a Trigger minted by the caller's chat). Its
+        // original parent still governs it. Revoking the grant used to
+        // subscribe must also stop deliveries, just like a raw callback.
+        let callback_via = (origin == CapOrigin::Caller
+            && super::same_interface(&passed.inner.interface, "trigger.v1"))
+        .then_some(self.inner.capability_id.as_str());
         let child_id = self
             .inner
             .broker
@@ -1248,6 +1255,7 @@ impl GenericCaretakerHook {
                 &destination,
                 &passed.inner.upstream_vat,
                 Some(&passed.inner.interface),
+                callback_via,
             )
             .map_err(|e| Error::failed(format!("delegate crossing cap: {e}")))?;
         let child = GenericCaretaker {

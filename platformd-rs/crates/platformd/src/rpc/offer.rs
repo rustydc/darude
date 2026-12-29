@@ -620,20 +620,11 @@ fn lookup_owner_principal(db: &Db, instance_id: &str) -> Option<PrincipalKey> {
 /// None on any error or missing row — the principal still works,
 /// it just falls back to the username for display.
 pub(crate) fn lookup_display_name(db: &Db, username: &str) -> Option<String> {
-    db.with(|c| -> rusqlite::Result<Option<String>> {
-        c.query_row(
-            "SELECT display_name FROM users WHERE username = ?1",
-            rusqlite::params![username],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            other => Err(other),
-        })
-    })
-    .ok()
-    .flatten()
-    .filter(|s| !s.is_empty())
+    crate::users::get_user_by_handle(db, username)
+        .ok()
+        .flatten()
+        .map(|u| u.display_name)
+        .filter(|name| !name.is_empty())
 }
 
 fn instance_display_name(db: &Db, instance_id: &str) -> Result<Option<String>> {

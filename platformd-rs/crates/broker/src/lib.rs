@@ -435,6 +435,9 @@ struct Inner {
     /// in-memory form, rebuilt by `rehydrate`.
     severed: HashSet<String>,
     parent_of: HashMap<String, String>,
+    /// Additional revocation dependency of a forwarded callback. Keeping
+    /// this separate from parent_of preserves ownership and audit scope.
+    callback_via: HashMap<String, String>,
 }
 
 impl Inner {
@@ -504,15 +507,12 @@ impl Inner {
         }
     }
 
-    /// Expand the severed set to cover every descendant of its current
-    /// members. Used by `rehydrate`, where the set starts as the
-    /// directly-revoked rows; one map inversion, one multi-root DFS.
-    fn expand_severed(&mut self) {
+    /// Follow both authority and callback dependencies on revoke and reload.
+    fn expand_severed(&mut self, mut stack: Vec<String>) {
         let mut children: HashMap<&str, Vec<&str>> = HashMap::new();
-        for (child, parent) in self.parent_of.iter() {
+        for (child, parent) in self.parent_of.iter().chain(&self.callback_via) {
             children.entry(parent.as_str()).or_default().push(child.as_str());
         }
-        let mut stack: Vec<String> = self.severed.iter().cloned().collect();
         let mut visited: HashSet<String> = HashSet::new();
         while let Some(cur) = stack.pop() {
             if !visited.insert(cur.clone()) {
@@ -569,8 +569,12 @@ impl Broker {
     /// parent-map insert is caught below and marked severed in memory;
     /// rehydrate reaches the same answer by re-expanding.)
     pub fn grant_capability(&self, params: &GrantParams) -> Result<String> {
-        if let Some(p) = &params.parent_id {
-            if self.inner.read().unwrap().severed.contains(p) {
+        self.grant_via(params, None)
+    }
+
+    fn grant_via(&self, params: &GrantParams, callback_via: Option<&str>) -> Result<String> {
+        for p in params.parent_id.as_deref().into_iter().chain(callback_via) {
+            if self.is_severed(p) {
                 return Err(anyhow::anyhow!("grant_capability: parent {p} is severed"));
             }
         }
@@ -582,8 +586,8 @@ impl Broker {
                 "INSERT INTO capabilities (
                     id, subject_id, object_id, rights_json,
                     parent_id, logical, display_tag, offerer_username,
-                    offer_label, offer_interface, created_at, expires_at, revoked_at
-                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL)",
+                    offer_label, offer_interface, created_at, expires_at, revoked_at, callback_via
+                ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, ?12)",
                 params![
                     id,
                     params.subject_id,
@@ -596,6 +600,7 @@ impl Broker {
                     params.offer_label,
                     params.offer_interface,
                     created_at,
+                    callback_via,
                 ],
             )?;
             Ok(())
@@ -603,11 +608,16 @@ impl Broker {
         if let Some(p) = &params.parent_id {
             let mut inner = self.inner.write().unwrap();
             inner.parent_of.insert(id.clone(), p.clone());
+            if let Some(via) = callback_via {
+                inner.callback_via.insert(id.clone(), via.to_owned());
+            }
             // A sever expanded between the pre-check and this insert
             // couldn't have seen this row — mark it now so the in-memory
             // set stays transitively complete (rehydrate agrees: it
             // re-expands from the direct rows).
-            if inner.severed.contains(p) {
+            if inner.severed.contains(p)
+                || callback_via.is_some_and(|via| inner.severed.contains(via))
+            {
                 inner.severed.insert(id.clone());
             }
         }
@@ -910,7 +920,7 @@ impl Broker {
     /// and the delegation is severable alone without touching the
     /// passer. Rights copy verbatim from the parent row: a bare pass
     /// can't widen and doesn't attenuate. Deduped durably: the same
-    /// (cap, destination) pair reuses its live row across sessions and
+    /// (cap, destination, callback grant) reuses its live row across sessions and
     /// hibernation cycles. `offer_interface` records what the row vends
     /// (the passed caretaker's interface) so the holder's discovery
     /// walk can list and re-vend it after a restart.
@@ -920,14 +930,15 @@ impl Broker {
         subject_id: &str,
         object_id: &str,
         offer_interface: Option<&str>,
+        callback_via: Option<&str>,
     ) -> Result<String> {
         let existing: Option<String> = self.db.with(|c| {
             c.query_row(
                 "SELECT id FROM capabilities
                  WHERE parent_id = ?1 AND subject_id = ?2 AND display_tag = ?3
-                   AND revoked_at IS NULL
+                   AND revoked_at IS NULL AND callback_via IS ?4
                  ORDER BY created_at DESC LIMIT 1",
-                params![parent_cap_id, subject_id, Self::MEMBRANE_PASS_TAG],
+                params![parent_cap_id, subject_id, Self::MEMBRANE_PASS_TAG, callback_via],
                 |r| r.get::<_, String>(0),
             )
             .ok()
@@ -952,17 +963,20 @@ impl Broker {
             })?
             .map(|j| serde_json::from_str(&j).unwrap_or_default())
             .unwrap_or_default();
-        self.grant_capability(&GrantParams {
-            subject_id: subject_id.into(),
-            object_id: object_id.into(),
-            rights,
-            parent_id: Some(parent_cap_id.into()),
-            logical: None,
-            display_tag: Some(Self::MEMBRANE_PASS_TAG.into()),
-            offerer_username: None,
-            offer_label: None,
-            offer_interface: offer_interface.map(Into::into),
-        })
+        self.grant_via(
+            &GrantParams {
+                subject_id: subject_id.into(),
+                object_id: object_id.into(),
+                rights,
+                parent_id: Some(parent_cap_id.into()),
+                logical: None,
+                display_tag: Some(Self::MEMBRANE_PASS_TAG.into()),
+                offerer_username: None,
+                offer_label: None,
+                offer_interface: offer_interface.map(Into::into),
+            },
+            callback_via,
+        )
     }
 
     /// Record the eagerly-fetched recreate key on a crossing-minted row
@@ -1066,8 +1080,7 @@ impl Broker {
             // Expand: every descendant joins the in-memory set under the
             // same write lock, so no mint can interleave (mints take this
             // lock to insert parent_of, and re-check the parent there).
-            let subtree = inner.subtree_of(capability_id);
-            inner.severed.extend(subtree);
+            inner.expand_severed(vec![capability_id.to_owned()]);
         }
         self.emit(BrokerEvent::Sever {
             capability_id: capability_id.into(),
@@ -2530,6 +2543,9 @@ impl Broker {
         let mut out: Vec<CapDetail> = self
             .list_capabilities_for_subject(subject_id)?
             .iter()
+            // SQL only excludes direct revocations. A revoked parent also
+            // removes its deliveries from Self.held and Principal.held.
+            .filter(|row| !self.is_severed(&row.id))
             .map(CapDetail::from_grant)
             .collect();
         // Merge the principal's durable saved caps, live ones only.
@@ -2962,25 +2978,34 @@ impl Broker {
         self.db.with(|c| -> Result<Vec<Vec<u8>>> {
             // Gather the inbox's tokens with pending, via the sturdy_ref join.
             let mut stmt = c.prepare(
-                "SELECT s.holder_id, s.token, s.pending_payload
+                "SELECT s.holder_id, s.token, s.pending_payload, r.parent_cap_id
                  FROM saved_caps s JOIN sturdy_refs r ON r.token = s.token
                  WHERE r.provider_id = ?1 AND r.object_id = ?2
                    AND s.pending_payload IS NOT NULL
                  ORDER BY s.created_at",
             )?;
-            let rows: Vec<(String, String, Vec<u8>)> = stmt
+            let rows: Vec<_> = stmt
                 .query_map(params![provider_id, object_id], |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, Vec<u8>>(2)?,
+                        r.get::<_, Option<String>>(3)?,
+                    ))
                 })?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
             let mut out = Vec::with_capacity(rows.len());
-            for (holder, token, bytes) in rows {
+            for (holder, token, bytes, parent) in rows {
                 c.execute(
                     "UPDATE saved_caps SET pending_payload = NULL, last_delivered_at = ?3
                      WHERE holder_id = ?1 AND token = ?2",
                     params![holder, token, now],
                 )?;
-                out.push(bytes);
+                // A live sibling must not deliver messages queued by a
+                // revoked subscription to the same callback.
+                if !parent.is_some_and(|p| self.is_severed(&p)) {
+                    out.push(bytes);
+                }
             }
             Ok(out)
         })
@@ -3474,16 +3499,21 @@ impl Inner {
     fn rehydrate(db: &Db) -> Result<Self> {
         let mut inner = Inner::default();
         db.with(|c| -> Result<()> {
-            let mut stmt = c.prepare("SELECT id, parent_id, revoked_at FROM capabilities")?;
+            let mut stmt =
+                c.prepare("SELECT id, parent_id, revoked_at, callback_via FROM capabilities")?;
             let rows = stmt.query_map([], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
                     r.get::<_, Option<String>>(1)?,
                     r.get::<_, Option<i64>>(2)?,
+                    r.get::<_, Option<String>>(3)?,
                 ))
             })?;
             for row in rows {
-                let (id, parent_id, revoked_at) = row?;
+                let (id, parent_id, revoked_at, callback_via) = row?;
+                if let Some(via) = callback_via {
+                    inner.callback_via.insert(id.clone(), via);
+                }
                 if let Some(p) = parent_id {
                     inner.parent_of.insert(id.clone(), p);
                 }
@@ -3497,7 +3527,7 @@ impl Inner {
         // the transitive expansion (one lookup per call). Re-derive it,
         // quarantining any corrupt parent cycle first (fail closed).
         inner.quarantine_cycles();
-        inner.expand_severed();
+        inner.expand_severed(inner.severed.iter().cloned().collect());
         Ok(inner)
     }
 }
@@ -4583,7 +4613,10 @@ mod tests {
         // And it's on the delegate's shelf.
         let sub_held: Vec<_> =
             b.held_caps("subagent").unwrap().iter().map(|c| c.cap_id.clone()).collect();
-        assert_eq!(sub_held, vec![delegated.clone()], "the delegate holds it");
+        assert_eq!(sub_held, vec![delegated], "the delegate holds it");
+
+        b.sever(&my_root, "revoke delegation").unwrap();
+        assert!(b.held_caps("subagent").unwrap().is_empty(), "revoked parent hides the delivery");
     }
 
     #[test]
@@ -4665,6 +4698,53 @@ mod tests {
         b.record_saved_cap("src4", &t4, "debounce", Some(1000), "").unwrap();
         b.set_saved_cap_pending("src4", &t4, b"z").unwrap();
         assert_eq!(b.pending_piggyback_for_target("sink").unwrap(), vec![("src1".to_string(), t1)]);
+    }
+
+    #[test]
+    fn forwarded_callback_requires_both_grants_even_after_restart() {
+        let b = fresh();
+        let callback = grant(&b, None);
+        let share = grant(&b, None);
+        let tool = grant(&b, Some(&share));
+        let other = grant(&b, None);
+        let pass = |via: &str| {
+            b.find_or_create_membrane_delegation(
+                &callback,
+                "source",
+                "sink",
+                Some("trigger.v1"),
+                Some(via),
+            )
+        };
+        let first = pass(&tool).unwrap();
+        assert_eq!(first, pass(&tool).unwrap());
+        let second = pass(&other).unwrap();
+        assert_ne!(first, second);
+        assert!(!b.subtree_cap_ids(&tool).contains(&first), "no extra authority");
+        let save = |id: &str, payload: &[u8]| {
+            let token =
+                b.mint_sturdy_ref("sink", "trigger.v1", Some("inbox"), "sink", Some(id)).unwrap();
+            b.record_saved_cap("source", &token, "piggyback", None, "").unwrap();
+            b.set_saved_cap_pending("source", &token, payload).unwrap();
+            token
+        };
+        let revoked = save(&first, b"private");
+        let live = save(&second, b"allowed");
+        let child = grant(&b, Some(&first));
+        b.sever(&share, "unshare").unwrap();
+        assert!(pass(&tool).is_err());
+        assert!(b.is_severed(&first));
+        assert!(b.is_severed(&child));
+        assert!(!b.is_severed(&callback));
+
+        let b = Broker::new(b.db()).unwrap();
+        assert!(b.is_severed(&child));
+        assert!(b.restore_sturdy_ref_privileged(&revoked).unwrap().is_none());
+        assert!(b.restore_sturdy_ref_privileged(&live).unwrap().is_some());
+        assert_eq!(b.take_inbox_pending("sink", "inbox").unwrap(), vec![b"allowed".to_vec()]);
+        b.sever(&callback, "stop all callbacks").unwrap();
+        assert!(b.restore_sturdy_ref_privileged(&live).unwrap().is_none());
+        assert!(!b.is_severed(&other));
     }
 
     #[test]
