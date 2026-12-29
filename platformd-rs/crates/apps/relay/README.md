@@ -32,6 +32,10 @@ supplies identity on each request. Relay trusts Darude headers only on its
 Unix socket. Guests use their Darude guest identity. Members appear after
 their first visit and stay in the directory for attribution.
 
+Relay displays your Darude profile photo or initials throughout the grain.
+Darude serves the image directly to your browser. Relay shows initials
+offline and keeps the portrait picker for standalone workspaces.
+
 - Everyone with access can read every channel. Owners and editors can start
   channels, set topics, post, reply, react and pin. Authors can change or
   delete their own messages. Replies survive a deleted parent.

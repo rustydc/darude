@@ -152,7 +152,16 @@ pub fn state(
         ),
         [me],
     )?;
-    let people = list(db, "SELECT id,name,avatar,identity LIKE 'bot:%' AS bot FROM people ORDER BY name COLLATE NOCASE", [])?;
+    // Only Darude member IDs can key platform avatars. Local identities contain
+    // session tokens and agent bindings are not Darude account handles.
+    let people = list(
+        db,
+        "SELECT id,name,avatar,identity LIKE 'bot:%' AS bot,
+            CASE WHEN NOT ?1 AND identity GLOB 'darude:*'
+                 THEN substr(identity,length('darude:')+1) END AS darudeId
+         FROM people ORDER BY name COLLATE NOCASE",
+        [user.local],
+    )?;
     let mut feed = messages(
         db,
         "m.room=?2 AND m.parent IS NULL AND (?3 IS NULL OR m.id<?3)

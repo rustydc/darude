@@ -84,6 +84,10 @@ def check(grain):
             c = Client(target, "Cara", "view")
             if grain:
                 assert Client(target, "Aria").me == a.me
+                b.headers["X-Darude-Display-Name"] = "Blair Lee"
+                b("state")
+                members = {p["name"]: p["darudeId"] for p in c("state")["people"]}
+                assert members == {"Aria": "Aria", "Blair Lee": "Blair", "Cara": "Cara"}
                 c("channel", name="no", topic="", status=403)
                 c("send", room=1, body="hi", nonce="x", status=403)
                 c("direct", person=a.me, status=403)
@@ -94,6 +98,10 @@ def check(grain):
             else:
                 assert Client(target, "Aria", "owner").me != a.me
                 a("profile", name="Aria", avatar=4)
+                people = b("state")["people"]
+                assert all(p["darudeId"] is None for p in people)
+                assert a.headers["Cookie"].split("=", 1)[1] not in json.dumps(people)
+                assert next(p for p in people if p["id"] == a.me)["avatar"] == 4
             room = a("channel", name="Test team", topic="Team chat")["room"]
             a("channel", name="test-team", topic="", status=400)
             root = a.send(room, "Hello world")
