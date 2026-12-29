@@ -3,7 +3,7 @@ import os
 from pathlib import Path
 import tempfile
 from playwright.sync_api import sync_playwright, expect
-from server import serve
+from server import Client, serve
 
 def snapshot(page, name):
     if dest := os.environ.get("RELAY_SHOTS"):
@@ -30,9 +30,12 @@ def checks(browser, port):
     a.evaluate("document.fonts.ready")
     snapshot(a,"welcome")
     a.locator("#account button").click()
+    expect(a.locator("dialog .avatars svg.portrait")).to_have_count(8)
+    a.locator("dialog .avatars label").nth(3).click()
     a.fill("input[name=name]","Mira Chen")
     a.locator("form .primary").click()
     expect(a.locator("#account")).to_contain_text("Mira Chen")
+    expect(a.locator("#account svg.portrait")).to_be_visible()
     b = client(390,844)
     snapshot(b,"phone")
     b.click(".mobile")
@@ -120,8 +123,57 @@ def checks(browser, port):
     assert not errors, errors
     print("Browser checks passed")
 
+def grain_avatars(browser, port):
+    # Simulate Darude's state fields and its same-origin avatar endpoint.
+    peer = Client(port, "Peer")
+    message = peer.send(1, "Hello from another account")
+    page = browser.new_page()
+
+    def grain(route):
+        if route.request.post_data_json["op"] != "state":
+            return route.continue_()
+        response = route.fetch()
+        data = response.json()
+        data["local"] = False
+        people = {p["id"]: p for p in data["people"]}
+        people[data["me"]].update(name="Ada Lovelace", darudeId="user-42")
+        people[peer.me].update(name="Grace Hopper", darudeId="user-75")
+        route.fulfill(response=response, json=data)
+
+    page.route("**/api", grain)
+    endpoint = "/_darude/avatar/user-42.webp"
+    image = Path(__file__).resolve().parents[1] / "assets" / "icon-192.png"
+    page.route("**/_darude/avatar/*", lambda route: route.fulfill(path=image))
+    page.goto(f"http://127.0.0.1:{port}/")
+    expect(page.locator("#account img.portrait")).to_have_js_property("naturalWidth", 192)
+    partner = page.locator(f"#feed [data-msg='{message}'] img.portrait")
+    expect(partner).to_have_attribute("src", "./_darude/avatar/user-75.webp")
+    page.click("#account button")
+    expect(page.locator("dialog img.portrait")).to_have_attribute("src", "." + endpoint)
+    expect(page.locator("dialog .avatars")).to_have_count(0)
+    page.keyboard.press("Escape")
+    send(page, "Checking my profile photo")
+    post = page.locator("#feed article", has_text="Checking my profile photo")
+    expect(post.locator("img.portrait")).to_have_attribute("src", "." + endpoint)
+    page.route("**" + endpoint, lambda route: route.abort())
+    page.reload()
+    expect(page.locator("#account .initials")).to_have_text("AL")
+    expect(post.locator(".initials")).to_have_text("AL")
+    expect(partner).to_have_js_property("naturalWidth", 192)
+    page.click("#bar [data-act=settings]")
+    page.click("[data-act=offline]")
+    expect(page.locator("[data-act=offline]")).to_have_text("Remove offline copies")
+    page.context.set_offline(True)
+    page.reload(wait_until="domcontentloaded")
+    expect(page.locator("#connection")).to_contain_text("Offline")
+    expect(page.locator(f"#feed [data-msg='{message}'] .initials")).to_have_text("GH")
+    expect(page.locator("img.portrait")).to_have_count(0)
+    page.close()
+    print("Darude avatars and initials passed")
+
 if __name__=="__main__":
     with tempfile.TemporaryDirectory() as directory, serve(directory,False) as port, sync_playwright() as p:
         browser=p.chromium.launch(executable_path=os.environ.get("CHROMIUM","/usr/bin/chromium"),args=["--no-sandbox"])
         checks(browser,port)
+        grain_avatars(browser,port)
         browser.close()

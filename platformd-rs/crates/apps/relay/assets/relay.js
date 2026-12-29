@@ -22,7 +22,24 @@ const current = () => channel(room)
 const bottom = el => el.scrollHeight-el.scrollTop-el.clientHeight<65
 const btn = (act, type, title, value='', cls='') => `<button class="icon ${cls}" data-act="${act}" data-id="${value}" title="${esc(title)}" aria-label="${esc(title)}">${icon(type)}</button>`
 const line = (act, type, title, value='', cls='') => `<button data-act="${act}" class="row ${cls}" data-id="${value}">${icon(type)}<span>${esc(title)}</span></button>`
-const faces = (id,size=34,status=false) => `<span class="face">${portrait(person(id).avatar,size)}${status?`<i class="status ${online(id)?'online':''}"></i>`:''}</span>`
+function initials(p,size) {
+  const words=p.name.trim().split(/\s+/)
+  const first=word=>Array.from(word)[0]||''
+  const text=first(words[0])+(words.length>1?first(words.at(-1)):'')
+  // Match Darude's generated avatar color even when offline.
+  let hash=0
+  for (const ch of p.darudeId || String(p.id)) hash=(hash*31+ch.charCodeAt(0))>>>0
+  return `<span class="portrait initials" aria-hidden="true" style="--size:${size}px;--hue:${hash%360}">${esc(text.toUpperCase()||'?')}</span>`
+}
+function avatar(p,size) {
+  if (state.local || p.bot) return portrait(p.avatar,size)
+  if (!connected || !p.darudeId) return initials(p,size)
+  return `<img class="portrait" alt="" width="${size}" height="${size}" data-member="${p.id}" src="./_darude/avatar/${encodeURIComponent(p.darudeId)}.webp">`
+}
+document.addEventListener('error',({target})=>{
+  if (target.matches?.('img.portrait')) target.outerHTML=initials(person(target.dataset.member),target.width)
+},true)
+const faces = (id,size=34,status=false) => `<span class="face">${avatar(person(id),size)}${status?`<i class="status ${online(id)?'online':''}"></i>`:''}</span>`
 function paint(el, html) {
   if (el && el._html!==html) {el.innerHTML=html;el._html=html}
 }
@@ -530,7 +547,7 @@ function picker(el,id) {
 function profile() {
   const p=person(me)
   const theme=line('theme',document.body.classList.contains('dark')?'sun':'moon',document.body.classList.contains('dark')?'Light theme':'Dark theme')
-  if (!state.local) return show('Your profile',`<div class="pad">${peopleList([p])}<p>Your name comes from Darude.</p>${theme}</div>`)
+  if (!state.local) return show('Your profile',`<div class="pad">${peopleList([p])}<p>Your name and avatar come from Darude.</p>${theme}</div>`)
   form('Your profile','profile',`<label>Display name<input name="name" required maxlength="40" value="${esc(p.name)}"></label>
     <div class="avatars">${Array.from({length:8},(_,i)=>`<label><input aria-label="Portrait ${i+1}" type="radio" name="avatar" value="${i}" ${i===p.avatar?'checked':''}>${portrait(i,40)}</label>`).join('')}</div>
     <div class="theme">${theme.replace('<button','<button type="button"')}</div>`,'Save changes')
