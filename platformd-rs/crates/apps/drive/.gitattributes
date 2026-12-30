@@ -1,0 +1,6 @@
+assets/drive.js linguist-generated=true
+assets/drive.css linguist-generated=true
+assets/reader.* linguist-generated=true
+assets/pdf.worker.mjs linguist-vendored=true
+assets/licenses.txt linguist-generated=true
+assets/*.wasm linguist-vendored=true

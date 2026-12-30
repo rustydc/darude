@@ -80,6 +80,11 @@ experiment, and its comments are field-tested tool descriptions:
   semantics, `byteOffset` seams), `glob`.
 - `writeFile(path, blob)`, `mkdir`, `remove`, `rename`. To publish a file
   atomically, write into `incoming/` and rename into `complete/`.
+  Platform volumes support `rename(from, to, noReplace = true)` for atomic
+  publication that fails on a destination collision. The default still allows
+  replacement. The SFTP provider rejects exclusive renames. The
+  [Shared Drive grain](../platformd-rs/crates/apps/drive/) uses this option
+  to protect existing files on uploads, copies and moves.
 - Platform volumes also expose `appendFile(path, offset, blob)` with write
   access. Write the first chunk to a unique staging path with `writeFile`.
   Append subsequent chunks of up to 16 MiB at the current byte length.

@@ -1,0 +1,15 @@
+{
+  "name": "darude-drive",
+  "private": true,
+  "scripts": {
+    "build": "node build.mjs"
+  },
+  "dependencies": {
+    "@svar-ui/react-filemanager": "2.6.0",
+    "esbuild": "0.25.12",
+    "lucide-react": "0.545.0",
+    "pdfjs-dist": "5.4.624",
+    "react": "19.3.1",
+    "react-dom": "19.3.1"
+  }
+}

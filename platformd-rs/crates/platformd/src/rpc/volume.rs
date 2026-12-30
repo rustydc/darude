@@ -560,7 +560,15 @@ impl fs_v1::Server for VolumeFsImpl {
                 return Promise::err(Error::failed(format!("rename {to_rel}: mkdir: {e}")));
             }
         }
-        match std::fs::rename(&from, &to) {
+        // A preflight stat followed by rename would race other volume writers.
+        let result = if p.get_no_replace() {
+            use rustix::fs::{renameat_with, RenameFlags, CWD};
+            renameat_with(CWD, &from, CWD, &to, RenameFlags::NOREPLACE)
+                .map_err(std::io::Error::from)
+        } else {
+            std::fs::rename(&from, &to)
+        };
+        match result {
             Ok(()) => Promise::ok(()),
             Err(e) => Promise::err(Error::failed(format!("rename {from_rel} -> {to_rel}: {e}"))),
         }
@@ -836,6 +844,36 @@ mod tests {
                 req.get().set_path("part");
                 let resp = req.send().promise.await.unwrap();
                 assert_eq!(resp.get().unwrap().get_blob().unwrap().get_data().unwrap(), b"abcXYZ");
+                let _ = std::fs::remove_dir_all(dir);
+            })
+            .await;
+    }
+
+    #[tokio::test]
+    async fn exclusive_rename_publishes_only_one_writer() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (broker, db, dir, vol) = setup("publish");
+                let cap = grant(&broker, &vol, &["read", "write"]);
+                let c = client(&broker, &db, &dir, &vol, &cap);
+                write(&c, "first", b"one").await.unwrap();
+                write(&c, "second", b"two").await.unwrap();
+                let publish = |from: &'static str, exclusive| {
+                    let mut req = c.rename_request();
+                    req.get().set_from(from);
+                    req.get().set_to("published");
+                    req.get().set_no_replace(exclusive);
+                    req.send().promise
+                };
+                let (a, b) = tokio::join!(publish("first", true), publish("second", true));
+                assert_ne!(a.is_ok(), b.is_ok());
+                let root = crate::volumes::volume_dir(&dir, &vol.id);
+                let (winner, loser, remaining) =
+                    if a.is_ok() { (b"one", b"two", "second") } else { (b"two", b"one", "first") };
+                assert_eq!(std::fs::read(root.join("published")).unwrap(), winner);
+                assert_eq!(std::fs::read(root.join(remaining)).unwrap(), loser);
+                publish(remaining, false).await.unwrap();
+                assert_eq!(std::fs::read(root.join("published")).unwrap(), loser);
                 let _ = std::fs::remove_dir_all(dir);
             })
             .await;

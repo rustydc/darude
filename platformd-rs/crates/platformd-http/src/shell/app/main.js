@@ -1320,7 +1320,7 @@ function VolumeDialog({ volume, grains, onClose, onChanged }) {
     if (
       !confirm(
         `Share "${volume.name}" with the grain "${(g && g.name) || shareGrain}"? ` +
-          `Its agent can then ${grainWrite ? "read and write" : "read"} the volume's files` +
+          `The grain can then ${grainWrite ? "read and write" : "read"} the volume's files. It may share them with everyone who has access to the grain` +
           (slot
             ? `, and the volume mounts into its "${slot}" slot on the grain's next restart`
             : ``) +
@@ -1451,7 +1451,7 @@ function VolumeDialog({ volume, grains, onClose, onChanged }) {
                 </div>
                 <div class="row">
                   <select value=${shareGrain} onChange=${(e) => setShareGrain(e.target.value)}>
-                    <option value="">share with a grain (its agent)…</option>
+                    <option value="">share with a grain…</option>
                     ${(grains || [])
                       .filter((g) => !g.deleted)
                       .map((g) => html`<option key=${g.id} value=${g.id}>${g.name}</option>`)}

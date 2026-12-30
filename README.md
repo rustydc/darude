@@ -98,6 +98,10 @@ First-party grains (`platformd-rs/crates/apps/`):
   DMs and subscribe to messages under a delegated identity. Run one workspace
   per grain with Darude identities, or run the standalone server with
   `cargo run -p darude-relay` from `platformd-rs`.
+- [**Shared Drive**](platformd-rs/crates/apps/drive/) lets a group browse
+  multiple Darude volumes, search filenames, transfer files and read PDFs.
+  Share a volume with the grain without a mount slot. All grain viewers can
+  read it. Editors can change files on volumes shared with write access.
 - [**Jot**](platformd-rs/crates/apps/jot/) keeps one shared note per grain.
   Paste a shopping list, arrange it in aisle order, and bring checked items
   back on the next trip. Share `jot.v1` with agents to read or edit the note.
