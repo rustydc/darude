@@ -59,6 +59,12 @@ videos**, **Files**, **Take photo** or **Record video**. The device and
 browser decide which picker or camera opens. On desktop **+** opens
 the file chooser directly.
 
+Type `@` or tap the **@** button in a message or thread reply. Search by
+name or handle, then tap a match or use the arrow keys and Enter or Tab.
+Escape dismisses the suggestions. Only members of this conversation are
+suggested. Relay uses underscores for spaces and adds a number to resolve
+duplicate handles. The bell settings still control who gets a notification.
+
 Choose **New message → New group message** and select at least two other
 people. Selecting the same people reopens their history. Changing the
 participants opens a different conversation.

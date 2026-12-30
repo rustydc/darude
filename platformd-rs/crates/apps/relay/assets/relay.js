@@ -390,7 +390,7 @@ function compose(box,parent) {
       <button data-act="wrap" data-wrap="\`\`\`" title="Code block">{ }</button>
     </div>
     <div class="attachment"></div>
-    <textarea rows="1" aria-label="${ph}" placeholder="${ph}" maxlength="8000"></textarea>
+    <textarea rows="1" aria-label="${ph}" aria-autocomplete="list" placeholder="${ph}" maxlength="8000"></textarea>
     <div class="tools">
       ${btn('attach','plus','Attach file','','attach')}<input type="file" hidden>
       <span class="split"></span><button data-act="format" title="Formatting" aria-label="Formatting" class="icon">Aa</button>
@@ -431,6 +431,85 @@ function insert(box,value,wrap=false) {
   if (wrap) text.setSelectionRange(a+value.length,b+value.length)
   text.focus()
   changed(text)
+}
+// Use the same room roster and insertion path for the @ button and typing.
+// Channel models only respond to a leading mention. Darude agents are members.
+const mentionPattern=/(?:^|[\s([{"'“‘,;:!?])@([\p{L}\p{N}\p{M}_-]*)$/u
+function mentionChoices(query,leading) {
+  const people=roomPeople(current()).filter(p=>p.id!==me&&!p.bot)
+  const agents=leading?state.agents.filter(a=>a.shared||state.owner)
+    .map(a=>({...person(a.bot),mentionHandle:a.handle})):[]
+  const matches=[]
+  for (const p of [...people,...agents]) {
+    const handle=p.apiHandle||p.mentionHandle||p.name.trim().replace(/\s+/g,'_')
+    const name=p.name.toLowerCase(), key=handle.toLowerCase()
+    if (!key.includes(query)&&!name.includes(query)) continue
+    const rank=key===query?0:key.startsWith(query)||name.startsWith(query)?1:2
+    matches.push({p,handle,rank})
+  }
+  return matches.sort((a,b)=>a.rank-b.rank).map(({p,handle})=>({
+    id:p.id, token:'@'+handle,
+    html:`${faces(p.id,32,!p.bot)}<span class="mention-name">${esc(p.name)}<small>@${esc(handle)}</small></span>${badge(p)}`
+  }))
+}
+
+let completing
+function suggest(input) {
+  const end=input.selectionStart, prefix=input.value.slice(0,end)
+  const mention=!/https?:\/\/\S*$/i.test(prefix)&&prefix.match(mentionPattern)
+  const match=mention||prefix.match(/(?:^|\s):([a-zA-Z0-9_-]{1,30})$/)
+  if (!match || end!==input.selectionEnd || prefix.split('`').length%2===0) {
+    if (completing) closePopup()
+    return
+  }
+  const query=match[1].toLowerCase(), start=end-match[1].length-1
+  const choices=mention?mentionChoices(query,!prefix.slice(0,start).trim()):customEmoji.choices(query)
+  if (!choices.length) return closePopup()
+  const kind=mention?'mention':'emoji'
+  const html=`<div id="suggestions" class="${kind}-suggest" role="listbox" aria-label="${mention?'Mention someone':'Custom emoji'}">
+    ${choices.map(({id,html,token},i)=>`<button id="suggestion-${i}" role="option" tabindex="-1" aria-selected="false"
+      class="row" data-act="insert" data-id="${id||0}" data-token="${esc(token)}" data-start="${start}" data-end="${end}">${html}</button>`).join('')}
+  </div>`
+  // Keep the keyboard selection and scroll position on live room updates.
+  if (completing?.input===input && completing.html===html) return
+  const selected=completing?.input===input && completing.prefix===prefix && $('[aria-selected=true]',popup)?.dataset.token
+  pop(input,html)
+  completing={input,html,prefix}
+  input.setAttribute('aria-controls','suggestions')
+  const index=selected?choices.findIndex(c=>c.token===selected):0
+  selectSuggestion($('#suggestions').children[Math.max(0,index)])
+}
+function selectSuggestion(option) {
+  $('[aria-selected=true]',popup)?.setAttribute('aria-selected','false')
+  option.setAttribute('aria-selected','true')
+  completing.input.setAttribute('aria-activedescendant',option.id)
+  option.scrollIntoView({block:'nearest'})
+}
+function startMention(box) {
+  const input=$('textarea',box)
+  if (input.disabled) return
+  const prefix=input.value.slice(0,input.selectionStart)
+  if (!mentionPattern.test(prefix)) insert(box,/\S$/.test(prefix)?' @':'@')
+  input.focus()
+  suggest(input)
+}
+function suggestionKey(e) {
+  if (e.target!==completing?.input) return false
+  const selected=$('[aria-selected=true]',popup)
+  if (e.key==='ArrowDown'||e.key==='ArrowUp') {
+    const next=e.key==='ArrowDown'?selected.nextElementSibling||selected.parentNode.firstElementChild:
+      selected.previousElementSibling||selected.parentNode.lastElementChild
+    selectSuggestion(next)
+  } else if ((e.key==='Tab'||e.key==='Enter')&&!e.shiftKey) {
+    selected.click()
+  } else if (e.key==='Escape') {
+    closePopup()
+  } else {
+    if (['ArrowLeft','ArrowRight','Home','End','Enter','Tab'].includes(e.key)) closePopup()
+    return false
+  }
+  e.preventDefault()
+  return true
 }
 async function send(box) {
   const parent=Number(box.dataset.parent)||null
@@ -557,6 +636,10 @@ function render() {
     paint(detail,info+action+peopleList(roomPeople(r),manage))
   } else if (panelName && connected) loadList(panelName)
   else if(panelName) paint(detail,'<p class="empty">Reconnect to refresh this list.</p>')
+  if (completing) {
+    if (completing.input.isConnected) suggest(completing.input)
+    else closePopup()
+  }
   read()
 }
 function peopleList(members,manage=false) {
@@ -621,16 +704,30 @@ function form(title,kind,fields,submit,canClose=true) {
 }
 let destination
 function pop(el,html) {
+  closePopup()
   destination=el.closest('.compose')
   popup.innerHTML=html
   popup.hidden=false
   popup.scrollTop=0
-  const b=el.getBoundingClientRect()
+  positionPopup(el)
+}
+function positionPopup(el) {
+  const anchor=el.matches('textarea')?el.closest('.compose'):el
+  const b=anchor.getBoundingClientRect()
+  popup.style.maxHeight=anchor!==el?Math.max(60,Math.min(300,b.top-16))+'px':''
   const y=b.top-popup.offsetHeight-7
   popup.style.top=Math.max(8,y>8?y:Math.min(innerHeight-popup.offsetHeight-8,b.bottom+7))+'px'
   popup.style.left=Math.max(8,Math.min(innerWidth-popup.offsetWidth-8,b.left))+'px'
 }
-function closePopup() {popup.hidden=true}
+function closePopup() {
+  if (completing) {
+    completing.input.removeAttribute('aria-controls')
+    completing.input.removeAttribute('aria-activedescendant')
+    completing=null
+    popup.replaceChildren()
+  }
+  popup.hidden=true
+}
 function profile() {
   const p=person(me)
   const theme=line('theme',document.body.classList.contains('dark')?'sun':'moon',document.body.classList.contains('dark')?'Light theme':'Dark theme')
@@ -808,12 +905,19 @@ async function act(el) {
     case 'add-emoji': customEmoji.add(id);break
     case 'manage-emoji': customEmoji.manage();break
     case 'remove-emoji': customEmoji.remove(id);break
-    case 'complete-emoji': customEmoji.complete(el);break
-    case 'mention': pop(el,state.agents.filter(a=>a.shared||state.owner).map(a=>
-      `<button class="row" data-act="insert" data-emoji="@${esc(a.handle)}">${icon('bot')} @${esc(a.handle)} <small>Agent</small></button>`).join('')+
-      roomPeople(current()).map(p=>
-      `<button class="row" data-act="insert" data-id="${p.id}">${faces(p.id,24)}<span>${esc(p.name)}</span>${badge(p)}</button>`).join(''));break
-    case 'insert': insert(destination,(el.dataset.emoji||'@'+(person(id).apiHandle||person(id).name.replace(/\s+/g,'_')))+' ');break
+    case 'mention': startMention(box);break
+    case 'insert': {
+      if (!destination?.isConnected) break
+      const input=$('textarea',destination)
+      const {token,emoji,start,end}=el.dataset
+      if (token) {
+        if (input.selectionStart!==Number(end)||input.selectionEnd!==Number(end)) break
+        input.setSelectionRange(Number(start),Number(end))
+      }
+      const space=/^[\s,.!?;:)]/.test(input.value.slice(input.selectionEnd))?'':' '
+      insert(destination,(token||emoji)+space)
+      break
+    }
     case 'send': await send(box);break
     default: await deviceAction(action,el,id)
   }
@@ -850,6 +954,8 @@ async function submit(form) {
   else if (result.room) go(result.room)
   else refresh()
 }
+// Keep the caret and on-screen keyboard in the composing field while picking.
+popup.addEventListener('mousedown',e=>{if (completing) e.preventDefault()})
 document.addEventListener('click',e=>{
   const el=e.target.closest('[data-act]')
   if (!el && e.target.closest('article') && !e.target.closest('a') && !window.getSelection()?.toString()) {
@@ -861,10 +967,14 @@ document.addEventListener('click',e=>{
 document.addEventListener('input',e=>{
   if (e.target.matches('.compose textarea')) {
     changed(e.target)
-    if (!e.isComposing) customEmoji.suggest(e.target)
+    if (!e.isComposing) suggest(e.target)
   }
   if (e.target.matches('.member-picker input[type=search]')) filterPicker(e.target)
   if (e.target.id==='query') {clearTimeout(searchTimer);searchTimer=setTimeout(search,140)}
+})
+document.addEventListener('compositionstart',()=>{if (completing) closePopup()})
+document.addEventListener('compositionend',e=>{
+  if (e.target.matches('.compose textarea')) suggest(e.target)
 })
 document.addEventListener('change',e=>{
   if (e.target.name==='private') {
@@ -901,7 +1011,7 @@ document.addEventListener('submit',e=>{
   submit(e.target).catch(report).finally(()=>button.disabled=false)
 })
 document.addEventListener('keydown',e=>{
-  if (e.isComposing || customEmoji.onKey(e) || calls.onKey(e)) return
+  if (e.isComposing || suggestionKey(e) || calls.onKey(e)) return
   const mod=e.ctrlKey||e.metaKey
   if (mod&&e.key.toLowerCase()==='k'&&state&&!modal.open) {
     e.preventDefault()
@@ -927,12 +1037,12 @@ document.addEventListener('keydown',e=>{
 })
 modal.addEventListener('cancel',e=>{if(modal.dataset.fixed)e.preventDefault()})
 modal.addEventListener('click',e=>{if(e.target===modal&&!modal.dataset.fixed)modal.close()})
-feed.addEventListener('scroll',()=>{read();closePopup()})
+feed.addEventListener('scroll',()=>{read();if (!completing) closePopup()})
 feed.addEventListener('load',e=>{
   if (e.target.tagName!=='IFRAME' && feed.scrollHeight-feed.scrollTop-feed.clientHeight<300) feed.scrollTop=feed.scrollHeight
 },true)
-detail.addEventListener('scroll',closePopup)
-window.addEventListener('resize',closePopup)
+detail.addEventListener('scroll',()=>{if (!completing) closePopup()})
+window.addEventListener('resize',()=>completing?positionPopup(completing.input):closePopup())
 window.addEventListener('popstate',openHash)
 document.addEventListener('visibilitychange',()=>{if(!document.hidden&&state)refresh()})
 try {

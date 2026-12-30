@@ -247,7 +247,13 @@ aside header,dialog header{justify-content:space-between;font-size:17px;letter-s
 .emoji-picker input{padding:7px 10px;margin:4px 0}
 .emojis{display:grid;grid-template-columns:repeat(6,minmax(0,1fr))}
 .emojis button{height:40px;font-size:22px}
-.emojis button:hover,.emoji-suggest [aria-selected=true]{background:var(--tint)}
+.emojis button:hover,#suggestions [aria-selected=true]{background:var(--tint)}
+.mention-suggest{width:min(320px,calc(100vw - 48px))}
+.mention-suggest .row{gap:10px;padding:7px 10px;min-height:50px}
+.mention-name{font-weight:600}
+.mention-name small{display:block;overflow:hidden;text-overflow:ellipsis;font-weight:450}
+.mention-suggest [aria-selected=true] small{color:var(--accent)}
+.mention-suggest .row>.agent-badge{flex:none}
 .emojis img{width:27px;height:27px}
 .custom-grid{overflow:auto;max-height:120px;overscroll-behavior:contain;border-bottom:1px solid var(--edge);margin-bottom:4px}
 .emoji-suggest{width:min(286px,80vw)}
