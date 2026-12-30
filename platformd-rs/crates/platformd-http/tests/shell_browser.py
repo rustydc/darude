@@ -14,6 +14,38 @@ SHELL = Path(__file__).resolve().parents[1] / "src" / "shell"
 ORIGIN = "https://darude.test"
 
 
+def check_mobile_grain(browser, serve):
+    # A separate grain origin can see zero insets even when the shell is edge-to-edge.
+    page = browser.new_page(is_mobile=True, has_touch=True, service_workers="block",
+                            viewport={"width": 410, "height": 914})
+    page.route("**/*", serve)
+    grain = "https://chat.grains.test/"
+    page.route("**/api/grain-handoff?*", lambda route: route.fulfill(json={"url": grain}))
+    page.route(grain, lambda route: route.fulfill(content_type="text/html", body="""
+        <button style="position:fixed;bottom:0;right:0">Send</button>
+    """))
+    page.goto(ORIGIN + "/shell/grain/chat")
+    send = page.frame_locator("#grain-frame").get_by_role("button", name="Send")
+    expect(send).to_be_visible()
+    assert "interactive-widget=resizes-content" in page.locator('meta[name="viewport"]').get_attribute("content")
+    session = page.context.new_cdp_session(page)
+
+    def check_edges(width, height, bottom=0, right=0):
+        page.set_viewport_size({"width": width, "height": height})
+        session.send("Emulation.setSafeAreaInsetsOverride", {
+            "insets": {"top": 24, "bottom": bottom, "left": 0, "right": right},
+        })
+        rect = send.bounding_box()
+        assert rect["y"] + rect["height"] == height - bottom, rect
+        assert rect["x"] + rect["width"] == width - right, rect
+
+    check_edges(410, 914, bottom=48)
+    check_edges(410, 514)  # keyboard takes over the navigation area
+    check_edges(410, 914, bottom=48)
+    check_edges(740, 350, right=48)
+    page.close()
+
+
 def check(browser):
     page = browser.new_page(service_workers="block")
     page.set_default_timeout(6000)
@@ -219,6 +251,7 @@ def check(browser):
     def link(name):
         return page.get_by_role("link", name=name, exact=True)
 
+    check_mobile_grain(browser, serve)
     page.route("**/*", serve)
     page.goto(ORIGIN + "/shell/admin")
     expect(page).to_have_url(ORIGIN + "/shell/")
