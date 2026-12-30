@@ -107,6 +107,21 @@ impl Calls {
         }
     }
 
+    // Only the open conversation needs a roster. Keep the order stable
+    // across updates and leave session IDs and media details in signaling.
+    pub fn participants(&self, room: i64) -> Vec<i64> {
+        let Some(call) = self.rooms.get(&room) else { return Vec::new() };
+        let mut ids: Vec<_> = call.keys().copied().collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    pub fn full(&self, room: i64, me: i64) -> bool {
+        self.rooms
+            .get(&room)
+            .is_some_and(|peers| peers.len() >= MAX_PEERS && !peers.contains_key(&me))
+    }
+
     // Project only onto rooms already authorized by the normal state query.
     pub fn counts(&self, rooms: &Value) -> (Value, Value) {
         let mut counts = json!({});
@@ -144,10 +159,10 @@ impl App {
         let at = now();
         let public = calls.public;
         if req.action == "join" {
-            let peers = calls.rooms.entry(req.room).or_default();
-            if peers.len() >= MAX_PEERS && !peers.contains_key(&user.id) {
+            if calls.full(req.room, user.id) {
                 return Err(Error(StatusCode::CONFLICT, "This call is full"));
             }
+            let peers = calls.rooms.entry(req.room).or_default();
             let id = Uuid::new_v4().to_string();
             // One endpoint per member per room. Moving to a new tab invalidates
             // the old tab, including any in-flight leave or signaling request.
