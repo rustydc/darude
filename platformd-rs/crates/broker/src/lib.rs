@@ -1090,38 +1090,41 @@ impl Broker {
         if self.inner.read().unwrap().severed.contains(capability_id) {
             return Ok(()); // already severed
         }
-        // Durable row first, memory second — the same order as
-        // grant_capability. Severing memory-first would make a failed DB
-        // write return Err while the runtime *behaves* severed, and the
-        // next rehydrate() would read the un-revoked row and silently
-        // resurrect the cap. This way a failure leaves both sides live
-        // and the caller knows to retry. The IS NULL guard keeps the
-        // original revocation timestamp if the row was already revoked
-        // by another path.
-        let now = (self.now)();
-        self.db.with(|c| -> Result<()> {
-            c.execute(
-                "UPDATE capabilities SET revoked_at = ?1
-                 WHERE id = ?2 AND revoked_at IS NULL",
-                params![now, capability_id],
-            )?;
-            Ok(())
-        })?;
-        {
-            let mut inner = self.inner.write().unwrap();
-            if !inner.severed.insert(capability_id.to_string()) {
-                return Ok(()); // raced a concurrent sever; that one emitted
+        self.transaction_with_severs(reason, |_| Ok(((), vec![capability_id.to_owned()])))
+    }
+
+    /// Commit a policy change and the grants it withdraws together. Run the
+    /// closure under the DB lock, update the live graph only after commit,
+    /// then notify listeners outside both locks.
+    pub fn transaction_with_severs<T>(
+        &self,
+        reason: &str,
+        run: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(T, Vec<String>)>,
+    ) -> Result<T> {
+        let (value, revoked) = self.db.with(|c| -> Result<_> {
+            let tx = c.unchecked_transaction()?;
+            let (value, mut ids) = run(&tx)?;
+            let now = (self.now)();
+            {
+                let mut stmt = tx.prepare(
+                    "UPDATE capabilities SET revoked_at = ?1 WHERE id = ?2 AND revoked_at IS NULL",
+                )?;
+                for id in &ids {
+                    stmt.execute(params![now, id])?;
+                }
             }
-            // Expand: every descendant joins the in-memory set under the
-            // same write lock, so no mint can interleave (mints take this
-            // lock to insert parent_of, and re-check the parent there).
-            inner.expand_severed(vec![capability_id.to_owned()]);
+            tx.commit()?;
+            if !ids.is_empty() {
+                let mut inner = self.inner.write().unwrap();
+                ids.retain(|id| inner.severed.insert(id.clone()));
+                inner.expand_severed(ids.clone());
+            }
+            Ok((value, ids))
+        })?;
+        for capability_id in revoked {
+            self.emit(BrokerEvent::Sever { capability_id, reason: reason.into() });
         }
-        self.emit(BrokerEvent::Sever {
-            capability_id: capability_id.into(),
-            reason: reason.into(),
-        });
-        Ok(())
+        Ok(value)
     }
 
     /// Retire a grant from its requires SLOT without touching the

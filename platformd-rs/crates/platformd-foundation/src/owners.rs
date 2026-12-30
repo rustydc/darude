@@ -69,6 +69,33 @@ pub fn get_owner(db: &Db, instance_id: &str) -> Result<Option<String>> {
     })
 }
 
+/// Nearest live user owner, including the owner of a spawned grain's
+/// ancestor. The access and sharing paths use the same capability graph.
+pub fn subtree_owner_id(
+    broker: &Broker,
+    c: &rusqlite::Connection,
+    instance_id: &str,
+) -> Result<Option<String>> {
+    let mut cur = instance_id.to_owned();
+    let mut seen = std::collections::HashSet::new();
+    let mut stmt = c.prepare(
+        "SELECT cap.id, u.id FROM capabilities cap JOIN users u ON u.id = cap.subject_id
+         WHERE cap.object_id = ? AND cap.logical = 'owner' AND cap.revoked_at IS NULL
+         ORDER BY cap.created_at DESC",
+    )?;
+    while seen.insert(cur.clone()) {
+        let mut rows = stmt.query([&cur])?;
+        while let Some(row) = rows.next()? {
+            if !broker.is_severed(&row.get::<_, String>(0)?) {
+                return Ok(Some(row.get(1)?));
+            }
+        }
+        let Some(parent) = instance_parent(c, &cur)? else { break };
+        cur = parent;
+    }
+    Ok(None)
+}
+
 pub fn list_instances_for_user(broker: &Broker, db: &Db, user_id: &str) -> Result<Vec<String>> {
     // Owned and shared alike: any live cap whose subject is the user
     // and whose object is a live instance. The app_instances join
@@ -89,10 +116,23 @@ pub fn list_instances_for_user(broker: &Broker, db: &Db, user_id: &str) -> Resul
         })?;
         Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
     })?;
+    // Disabled grains must not conduct guest access to spawned grains
+    // through a shelf or a directly held ancestor.
+    let denied = db.with(|c| -> Result<std::collections::HashSet<String>> {
+        if !is_guest(c, user_id)? {
+            return Ok(Default::default());
+        }
+        let mut stmt = c.prepare("SELECT id FROM app_instances WHERE guest_links = 'disabled'")?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    })?;
     let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
     for (cap_id, instance_id) in rows {
-        if !broker.is_severed(&cap_id) && seen.insert(instance_id.clone()) {
+        if !denied.contains(&instance_id)
+            && !broker.is_severed(&cap_id)
+            && seen.insert(instance_id.clone())
+        {
             out.push(instance_id);
         }
     }
@@ -102,7 +142,7 @@ pub fn list_instances_for_user(broker: &Broker, db: &Db, user_id: &str) -> Resul
     // descendant pass so grains a shelf-shared grain spawned surface
     // too, exactly as they would under a direct share.
     for id in crate::shelves::shelf_instances_for_user(broker, db, user_id)? {
-        if seen.insert(id.clone()) {
+        if !denied.contains(&id) && seen.insert(id.clone()) {
             out.push(id);
         }
     }
@@ -133,7 +173,7 @@ pub fn list_instances_for_user(broker: &Broker, db: &Db, user_id: &str) -> Resul
         // resolves immediately.
         let mut cur = id.as_str();
         let mut hops = std::collections::HashSet::new();
-        while hops.insert(cur) {
+        while !denied.contains(cur) && hops.insert(cur) {
             let Some(p) = parent_of.get(cur).copied().flatten() else { break };
             if seen.contains(p) {
                 seen.insert(id.clone());
@@ -144,6 +184,14 @@ pub fn list_instances_for_user(broker: &Broker, db: &Db, user_id: &str) -> Resul
         }
     }
     Ok(out)
+}
+
+pub(crate) fn is_guest(c: &rusqlite::Connection, id: &str) -> Result<bool> {
+    Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM users WHERE id = ? AND is_anonymous = 1)",
+        [id],
+        |r| r.get(0),
+    )?)
 }
 
 /// True iff `user_id` may currently access `instance_id` — owner OR
@@ -213,6 +261,7 @@ pub(crate) fn check_app_access_on(
             return Ok(None);
         }
     }
+    let guest = is_guest(c, user_id)?;
     // Direct grant on the instance itself, or — for spawned grains,
     // which are grain-held and never carry user rows — a derived
     // grant from the nearest ancestor the user holds. One rule:
@@ -227,6 +276,12 @@ pub(crate) fn check_app_access_on(
     let mut cur = instance_id.to_string();
     let mut seen = std::collections::HashSet::new();
     while seen.insert(cur.clone()) {
+        if guest && c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM app_instances WHERE id = ? AND guest_links = 'disabled')",
+            [&cur], |r| r.get::<_, bool>(0),
+        )? {
+            return Ok(None);
+        }
         if let Some(grant) = direct_grant(broker, c, user_id, &cur, required_cap)? {
             return Ok(Some(grant));
         }
@@ -664,6 +719,30 @@ mod tests {
             vec!["inst", "child"],
             "descendant pass runs after the shelf fold"
         );
+    }
+
+    #[test]
+    fn disabled_guest_access_stops_shelf_and_spawn_inheritance() {
+        let (broker, db) = fresh();
+        seed(&db);
+        seed_child(&db, "child", "inst");
+        seed_child(&db, "grandchild", "child");
+        shelf_fixture(&broker, &db);
+        db.with(|c| c.execute("UPDATE users SET is_anonymous = 1 WHERE id = 'carol'", [])).unwrap();
+        let can_open = |id| check_app_access(&broker, &db, "carol", id).unwrap().is_some();
+        assert!(can_open("grandchild"));
+        db.with(|c| {
+            c.execute("UPDATE app_instances SET guest_links='disabled' WHERE id='child'", [])
+        })
+        .unwrap();
+        assert!(can_open("inst") && !can_open("child") && !can_open("grandchild"));
+        assert_eq!(list_instances_for_user(&broker, &db, "carol").unwrap(), ["inst"]);
+        assert!(check_app_access(&broker, &db, "alice", "grandchild").unwrap().is_some());
+        db.with(|c| {
+            c.execute("UPDATE app_instances SET guest_links='disabled' WHERE id='inst'", [])
+        })
+        .unwrap();
+        assert!(!can_open("inst"));
     }
 
     #[test]

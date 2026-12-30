@@ -35,6 +35,33 @@ by default. Choose **Allow guests** for browser-local guest access, or
 enable account creation to let visitors sign up with this link. Enabling
 both gives visitors a choice. Leave either limit blank to skip it.
 
+The grain owner can set **Guest access** and **Account creation**
+independently under **Share & access → Access**. Each has three options.
+
+- **Disabled** removes the option from all links, including the owner's.
+- **Owner only** reserves it for the grain owner.
+- **Allowed** lets any signed-in collaborator offer it within their own
+  permissions. Guests cannot invite other guests or offer account creation.
+
+Both settings default to **Owner only** on new grains. Existing grains
+keep **Allowed** for signed-in collaborators after the upgrade. The user
+who owns a parent grain manages its spawned grains. Administrators can
+manage a grain with no user owner.
+
+Restrictions apply to old and new links. Switching to **Owner only**
+keeps existing visitors' grants. Disabling guest access also asks you
+to confirm which guest grants will end. This revokes those grants and
+their downstream shares, closes live guest streams, and blocks indirect
+guest access through shelves and parent grains while disabled. Other
+signed-in grants stay valid. Allowing guests again does not restore
+revoked grants or put guest access back on old links.
+
+Owners can inspect and revoke other collaborators' links without seeing
+the secret URLs. **Remove guest** withdraws one grant. A visitor with a
+usable guest link can join again, so revoke the link to stop new visits.
+Account creation controls only signup through the grain's links. Separate
+server invitations and existing accounts are unaffected.
+
 Opening the invitation alone never uses a place. A guest needs the same
 browser session to return once the limit is reached. An account holder can
 sign in again. After expiry, existing recipients can still open the grain

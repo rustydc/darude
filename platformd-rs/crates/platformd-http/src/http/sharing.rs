@@ -2,7 +2,52 @@
 //! it. Only a deliberate POST can create an identity or use a grant.
 use super::*;
 use axum::extract::Path;
-use darude_platformd_lib::share_links::{self, RedeemOutcome, ShareLinkSummary, TokenStatus};
+use darude_platformd_lib::share_links::{
+    self, policy, Claimant, RedeemOutcome, ShareLinkSummary, TokenStatus,
+};
+
+use darude_platformd_lib::events::BusEvent;
+
+/// Subscribe before the request's access check so a revocation during
+/// upgrade/wake cannot leave a guest's WebSocket or HTTP stream open.
+pub(super) struct GuestWatch {
+    state: AppState,
+    changes: tokio::sync::broadcast::Receiver<BusEvent>,
+    guest: String,
+    grain: String,
+}
+
+impl GuestWatch {
+    pub(super) fn new(state: &AppState, user: &UserRow, grain: &str) -> Option<Self> {
+        user.is_anonymous.then(|| Self {
+            changes: state.events.subscribe(),
+            state: state.clone(),
+            guest: user.id.clone(),
+            grain: grain.to_owned(),
+        })
+    }
+
+    pub(super) async fn revoked(watch: Option<Self>, rights: String) {
+        use tokio::sync::broadcast::error::RecvError;
+        let Some(mut watch) = watch else { return std::future::pending().await };
+        loop {
+            match watch.changes.recv().await {
+                Ok(BusEvent::Instances) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => return,
+                _ => continue,
+            }
+            let current = darude_platformd_lib::owners::check_app_access(
+                &watch.state.broker,
+                &watch.state.db,
+                &watch.guest,
+                &watch.grain,
+            );
+            if !matches!(current, Ok(Some(r)) if r == rights) {
+                return;
+            }
+        }
+    }
+}
 
 pub(super) fn private(mut response: Response) -> Response {
     let headers = response.headers_mut();
@@ -11,6 +56,109 @@ pub(super) fn private(mut response: Response) -> Response {
     headers.insert("x-robots-tag", HeaderValue::from_static("noindex, nofollow"));
     headers.insert("x-frame-options", HeaderValue::from_static("DENY"));
     response
+}
+
+pub(super) fn link_json(s: ShareLinkSummary, viewer: &str) -> serde_json::Value {
+    // A manager needs metadata and the revocation id, never someone else's URL.
+    serde_json::json!({
+        "token": (s.row.created_by == viewer).then_some(s.row.token),
+        "capability_id": s.row.capability_id,
+        "created_by": s.row.created_by,
+        "expires_at": s.row.expires_at,
+        "max_uses": s.row.max_uses,
+        "uses": s.row.uses,
+        "created_at": s.row.created_at,
+        "revoked_at": s.row.revoked_at,
+        "allow_anonymous": s.row.allow_anonymous,
+        "allow_signup": s.row.allow_signup,
+        "status": s.status.as_str(),
+        "instance_id": s.instance_id,
+        "display_tag": s.display_tag,
+        "rights_json": s.rights_json,
+    })
+}
+
+fn failure() -> Response {
+    private(err(StatusCode::INTERNAL_SERVER_ERROR, "Couldn’t process sharing settings."))
+}
+
+pub(super) async fn settings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(grain): Path<String>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "Sign in to continue.");
+    };
+    let permissions = if user.is_admin {
+        None
+    } else {
+        let Ok(Some(rights)) = darude_platformd_lib::owners::check_app_access(
+            &state.broker,
+            &state.db,
+            &user.id,
+            &grain,
+        ) else {
+            return err(StatusCode::FORBIDDEN, "No access to this grain.");
+        };
+        let Ok(held) = serde_json::from_str::<Vec<String>>(&rights) else { return failure() };
+        (!held.iter().any(|p| p == "owner")).then_some(held)
+    };
+    let Ok(settings) = policy::settings(&state.broker, &grain, &user) else {
+        return failure();
+    };
+    let creator = (!settings.can_manage).then_some(user.id.as_str());
+    let Ok(rows) = share_links::list_links_for_grain(&state.broker, &grain, creator) else {
+        return failure();
+    };
+    let links = rows.into_iter().map(|s| link_json(s, &user.id)).collect::<Vec<_>>();
+    private(json(
+        StatusCode::OK,
+        serde_json::json!({"settings": settings, "links": links, "permissions": permissions}),
+    ))
+}
+
+pub(super) async fn update(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(grain): Path<String>,
+    Json(change): Json<policy::Change>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "Sign in to continue.");
+    };
+    private(match policy::update(&state.broker, &grain, &user, change) {
+        Ok(policy::Outcome::Saved) => {
+            state.events.send(BusEvent::Instances);
+            json(StatusCode::OK, serde_json::json!({"ok": true}))
+        }
+        Ok(policy::Outcome::Forbidden) => {
+            err(StatusCode::FORBIDDEN, "Only the grain owner can change sharing settings.")
+        }
+        Ok(policy::Outcome::Stale) => err(
+            StatusCode::CONFLICT,
+            "Access changed. Review the updated guest list and settings, then try again.",
+        ),
+        Err(_) => failure(),
+    })
+}
+
+pub(super) async fn revoke(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((grain, cap_id)): Path<(String, String)>,
+) -> Response {
+    let Some(user) = session_user(&state, &headers) else {
+        return err(StatusCode::UNAUTHORIZED, "Sign in to continue.");
+    };
+    private(match policy::revoke(&state.broker, &grain, &user, &cap_id) {
+        Ok(true) => {
+            state.events.send(BusEvent::Instances);
+            json(StatusCode::OK, serde_json::json!({"ok": true}))
+        }
+        Ok(false) => err(StatusCode::NOT_FOUND, "No matching guest grant or share link to revoke."),
+        Err(_) => failure(),
+    })
 }
 
 struct Invitation {
@@ -29,6 +177,7 @@ enum Problem {
 impl Problem {
     fn message(&self) -> (&'static str, &'static str) {
         match self {
+            Self::Link(TokenStatus::Restricted) => ("Sharing settings changed", "Reopen the link to see the available sign-in options."),
             Self::Link(TokenStatus::Revoked) => ("Link revoked", "The person who shared this grain has withdrawn access."),
             Self::Link(TokenStatus::Expired) => ("Link expired", "If you already joined, open this grain from your shelf. Otherwise, ask for a new link."),
             Self::Link(TokenStatus::Exhausted) => ("All places taken", "This link has reached its limit. Use the account or browser you joined with, or ask for a new link."),
@@ -39,6 +188,7 @@ impl Problem {
     }
     fn status(&self) -> StatusCode {
         match self {
+            Self::Link(TokenStatus::Restricted) => StatusCode::FORBIDDEN,
             Self::Link(_) => StatusCode::BAD_REQUEST,
             Self::Unavailable => StatusCode::SERVICE_UNAVAILABLE,
             Self::Failed => StatusCode::INTERNAL_SERVER_ERROR,
@@ -175,7 +325,7 @@ pub(super) async fn open(
     let outcome = if let Some(u) = &user {
         share_links::redeem_share_token(&state.broker, &token, &u.id)
     } else {
-        share_links::claim_share_token(&state.broker, &token, None, || {
+        share_links::claim_share_token(&state.broker, &token, Claimant::NewGuest, || {
             let guest = darude_platformd_lib::users::create_anonymous_user(&state.db)?;
             let id = guest.id.clone();
             user = Some(guest);
@@ -268,12 +418,13 @@ pub(super) async fn signup_post(
         Err(_) => return Problem::Failed.json(),
     };
     let mut user = None;
-    let outcome = share_links::claim_share_token(&state.broker, &body.token, None, || {
-        let u = create(&state.db)?;
-        let id = u.id.clone();
-        user = Some(u);
-        Ok(id)
-    });
+    let outcome =
+        share_links::claim_share_token(&state.broker, &body.token, Claimant::Signup, || {
+            let u = create(&state.db)?;
+            let id = u.id.clone();
+            user = Some(u);
+            Ok(id)
+        });
     let user = match (outcome, user) {
         (Ok(RedeemOutcome::Ok { .. }), Some(u)) => u,
         (Ok(RedeemOutcome::Refused(s)), _) => return Problem::Link(s).json(),

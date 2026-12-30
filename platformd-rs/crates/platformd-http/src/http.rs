@@ -1396,6 +1396,7 @@ async fn route_app_proxy(
     let Some(entry) = state.snapshot.get(&instance_id) else {
         return err(StatusCode::NOT_FOUND, "no such instance");
     };
+    let watch = sharing::GuestWatch::new(&state, &user, &instance_id);
     // Per-grain access: owner OR share-grantee. Re-checked every request so
     // a post-share revocation takes effect immediately. The granted rights
     // become X-Darude-Permissions verbatim below — the grain declares and
@@ -1455,9 +1456,9 @@ async fn route_app_proxy(
     let path_and_query =
         format!("/{}{}", rest, req.uri().query().map(|q| format!("?{q}")).unwrap_or_default());
     let result = if is_websocket_upgrade(req.headers()) {
-        proxy_ws_to_uds(&sock, &path_and_query, req, out_headers).await
+        proxy_ws_to_uds(&sock, &path_and_query, req, out_headers, watch, rights_json).await
     } else {
-        proxy_to_uds(&sock, &path_and_query, req, out_headers).await
+        proxy_to_uds(&sock, &path_and_query, req, out_headers, watch, rights_json).await
     };
     match result {
         Ok(r) => rewrite_grain_set_cookies(strip_frame_headers(r), &state),
@@ -1546,6 +1547,8 @@ async fn proxy_ws_to_uds(
     path_and_query: &str,
     mut req: Request<Body>,
     out_headers: axum::http::HeaderMap,
+    watch: Option<sharing::GuestWatch>,
+    rights: String,
 ) -> anyhow::Result<Response> {
     use hyper_util::rt::TokioIo;
     // Pull the OnUpgrade out of the incoming request's extensions
@@ -1612,7 +1615,12 @@ async fn proxy_ws_to_uds(
         // them via the tokio AsyncRead/AsyncWrite traits.
         let mut client_io = TokioIo::new(client_up);
         let mut upstream_io = TokioIo::new(upstream_up);
-        if let Err(e) = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io).await {
+        let result = tokio::select! {
+            biased;
+            _ = sharing::GuestWatch::revoked(watch, rights) => return,
+            r = tokio::io::copy_bidirectional(&mut client_io, &mut upstream_io) => r,
+        };
+        if let Err(e) = result {
             // Normal close races land here as a Broken pipe / Connection
             // reset; only worth surfacing at debug level.
             tracing::debug!("ws copy_bidirectional ended: {e}");
@@ -1634,6 +1642,8 @@ async fn proxy_to_uds(
     path_and_query: &str,
     req: Request<Body>,
     out_headers: axum::http::HeaderMap,
+    watch: Option<sharing::GuestWatch>,
+    rights: String,
 ) -> anyhow::Result<Response> {
     use hyper_util::rt::TokioIo;
     let stream = tokio::net::UnixStream::connect(socket_path).await?;
@@ -1645,7 +1655,11 @@ async fn proxy_to_uds(
     // response. tokio::spawn (not spawn_local) because the conn
     // future is Send + axum's request tasks aren't on the LocalSet.
     tokio::spawn(async move {
-        let _ = conn.await;
+        tokio::select! {
+            biased;
+            _ = sharing::GuestWatch::revoked(watch, rights) => {},
+            _ = conn => {},
+        }
     });
     let (parts, body) = req.into_parts();
     let mut out_req = Request::builder().method(parts.method).uri(path_and_query);
@@ -2199,6 +2213,9 @@ async fn route_api_shelf_share_post(
                 Ok(Some(u)) => u,
                 _ => return err(StatusCode::BAD_REQUEST, "no such user"),
             };
+            if target.is_anonymous {
+                return err(StatusCode::FORBIDDEN, "Share shelves with a registered account.");
+            }
             shelves::share_shelf(&state.broker, &state.db, &user, &shelf_id, &target, &body.rights)
                 .map(|cap_id| (cap_id, None))
         }
@@ -3607,27 +3624,8 @@ async fn route_api_share_links_get(State(state): State<AppState>, headers: Heade
     };
     match darude_platformd_lib::share_links::list_share_links_by_creator(&state.broker, &user.id) {
         Ok(rows) => {
-            let json_rows: Vec<_> = rows
-                .into_iter()
-                .map(|s| {
-                    serde_json::json!({
-                        "token": s.row.token,
-                        "capability_id": s.row.capability_id,
-                        "created_by": s.row.created_by,
-                        "expires_at": s.row.expires_at,
-                        "max_uses": s.row.max_uses,
-                        "uses": s.row.uses,
-                        "created_at": s.row.created_at,
-                        "revoked_at": s.row.revoked_at,
-                        "allow_anonymous": s.row.allow_anonymous,
-                        "allow_signup": s.row.allow_signup,
-                        "status": s.status.as_str(),
-                        "instance_id": s.instance_id,
-                        "display_tag": s.display_tag,
-                        "rights_json": s.rights_json,
-                    })
-                })
-                .collect();
+            let json_rows: Vec<_> =
+                rows.into_iter().map(|s| sharing::link_json(s, &user.id)).collect();
             sharing::private(json(StatusCode::OK, json_rows))
         }
         Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -4998,6 +4996,9 @@ async fn route_share_link_create(
         },
     ) {
         Ok(v) => v,
+        Err(e) if e.is::<darude_platformd_lib::share_links::policy::Restricted>() => {
+            return err(StatusCode::FORBIDDEN, e.to_string());
+        }
         Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
     };
     sharing::private(json(
@@ -5078,6 +5079,9 @@ async fn route_share_instance(
         }
         Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "Couldn’t look up the recipient."),
     };
+    if target.is_anonymous {
+        return err(StatusCode::FORBIDDEN, "Use a guest link to share with a guest.");
+    }
     if target.is_agent() {
         match darude_platformd_lib::users::user_root_cap_id(&state.db, &target.id) {
             Ok(Some(root)) if !state.broker.is_severed(&root) => {}
@@ -6208,7 +6212,9 @@ async fn route_grain_subdomain(
             req.uri().path(),
             req.uri().query().map(|q| format!("?{q}")).unwrap_or_default()
         );
-        return match proxy_to_uds(&sock, &path_and_query, req, out_headers).await {
+        return match proxy_to_uds(&sock, &path_and_query, req, out_headers, None, String::new())
+            .await
+        {
             Ok(r) => r,
             Err(e) => err(StatusCode::BAD_GATEWAY, format!("grain proxy: {e}")),
         };
@@ -6247,6 +6253,7 @@ async fn route_grain_subdomain(
     else {
         return err(StatusCode::UNAUTHORIZED, "user gone");
     };
+    let watch = sharing::GuestWatch::new(&state, &user, &entry.instance_id);
     // Re-verify access on every request — picks up post-sever
     // revocation even if the grain cookie is still alive.
     let access = darude_platformd_lib::owners::check_app_access(
@@ -6323,9 +6330,9 @@ async fn route_grain_subdomain(
     );
     let is_favicon = req.uri().path() == "/favicon.ico";
     let result = if is_websocket_upgrade(req.headers()) {
-        proxy_ws_to_uds(&sock, &path_and_query, req, out_headers).await
+        proxy_ws_to_uds(&sock, &path_and_query, req, out_headers, watch, rights_json).await
     } else {
-        proxy_to_uds(&sock, &path_and_query, req, out_headers).await
+        proxy_to_uds(&sock, &path_and_query, req, out_headers, watch, rights_json).await
     };
     match result {
         // Favicons are the grain's business (normal HTTP through the
@@ -7245,6 +7252,11 @@ pub fn build_router(state: AppState) -> Router {
             axum::routing::delete(invites::cancel_share),
         )
         .route("/api/instances/:instance_id/share-link", post(route_share_link_create))
+        .route("/api/instances/:instance_id/sharing", get(sharing::settings).post(sharing::update))
+        .route(
+            "/api/instances/:instance_id/sharing/:cap_id",
+            axum::routing::delete(sharing::revoke),
+        )
         .route("/shared/:token", get(sharing::open).post(sharing::open))
         // Powerbox-offer: the receiver-grain's frontend POSTs here
         // when the user picks a source grain to introduce.

@@ -214,37 +214,11 @@ pub fn resolve_subtree_owner(
     broker: &Broker,
     instance_id: &str,
 ) -> anyhow::Result<Option<crate::users::UserRow>> {
-    let mut cur = instance_id.to_string();
-    let mut hops = std::collections::HashSet::new();
-    while hops.insert(cur.clone()) {
-        let caps: Vec<(String, String)> =
-            db.with(|c| -> anyhow::Result<Vec<(String, String)>> {
-                let mut stmt = c.prepare(
-                    "SELECT id, subject_id FROM capabilities
-                 WHERE object_id = ?1 AND logical = 'owner' AND revoked_at IS NULL
-                 ORDER BY created_at DESC",
-                )?;
-                let rows = stmt.query_map(rusqlite::params![cur], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?;
-                Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-            })?;
-        for (cap_id, subject) in caps {
-            // Transitive severs live only in the broker's in-memory
-            // chain — revoked_at alone is not the truth.
-            if broker.is_severed(&cap_id) {
-                continue;
-            }
-            if let Some(user) = crate::users::get_user_by_id(db, &subject)? {
-                return Ok(Some(user));
-            }
-        }
-        match instance_parent(db, &cur) {
-            Some(p) => cur = p,
-            None => break,
-        }
+    let id = db.with(|c| crate::owners::subtree_owner_id(broker, c, instance_id))?;
+    match id {
+        Some(id) => crate::users::get_user_by_id(db, &id),
+        None => Ok(None),
     }
-    Ok(None)
 }
 
 /// May this Spawn cap instantiate `package_id`, right now? Explicit

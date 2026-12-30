@@ -168,6 +168,11 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
         "0059_pending_grain_shares.sql",
         include_str!("../migrations/0059_pending_grain_shares.sql"),
     ),
+    (
+        60,
+        "0060_grain_sharing_policy.sql",
+        include_str!("../migrations/0060_grain_sharing_policy.sql"),
+    ),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {
@@ -244,6 +249,49 @@ mod tests {
             .query_row("SELECT group_concat(handle) FROM account_invites", [], |r| r.get(0))
             .unwrap();
         assert_eq!(remaining, "current");
+    }
+
+    #[test]
+    fn existing_grains_preserve_sharing_but_guest_links_cannot_invite_more_guests() {
+        let c = Connection::open_in_memory().unwrap();
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
+        for (version, _, sql) in MIGRATIONS {
+            if *version >= 60 {
+                break;
+            }
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO app_packages (id,source_url,source_ref,resolved_commit,manifest_json,created_at)
+             VALUES ('p','','','','{}',0);
+             INSERT INTO app_instances(id, package_id, name, state_path, route_path, status, created_at)
+             VALUES ('old','p','Old','','','running',0);
+             INSERT INTO objects(id,type,created_at) VALUES ('guest','user',0), ('old','app_instance',0);
+             INSERT INTO users(id,handle,display_name,is_anonymous,created_at) VALUES ('guest','anon','Guest',1,0);
+             INSERT INTO capabilities(id,subject_id,object_id,rights_json,created_at) VALUES ('cap','guest','old','[]',0);
+             INSERT INTO share_tokens(token,capability_id,created_by,created_at,allow_anonymous,allow_signup)
+             VALUES ('link','cap','guest',0,1,1);"
+        ).unwrap();
+        run_migrations(&c).unwrap();
+        c.execute("INSERT INTO app_instances(id, package_id, name, state_path, route_path, status, created_at)
+             VALUES ('new','p','New','','','running',0)", []).unwrap();
+        let policies = |id: &str| {
+            c.query_row(
+                "SELECT guest_links, signup_links FROM app_instances WHERE id = ?",
+                [id],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )
+            .unwrap()
+        };
+        assert_eq!(policies("old"), ("allowed".into(), "allowed".into()));
+        assert_eq!(policies("new"), ("owner".into(), "owner".into()));
+        assert!(!c
+            .query_row(
+                "SELECT allow_anonymous OR allow_signup FROM share_tokens WHERE token='link'",
+                [],
+                |r| r.get::<_, bool>(0)
+            )
+            .unwrap());
     }
 
     #[test]

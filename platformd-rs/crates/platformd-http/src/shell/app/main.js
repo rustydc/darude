@@ -848,7 +848,7 @@ function GrainMenu({ menu, inspect, me, shelves, onClose, onOpen, onShare, onAdd
           open in new tab ↗
         </button>`
       : null}
-    ${canManage && routed
+    ${!me.is_anonymous && routed
       ? html`<button onClick=${() => run(() => onShare(inst))}>Share</button>`
       : null}
     <button onClick=${() => run(() => inspect(inst.id))}>Grain details</button>
@@ -1814,6 +1814,7 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
       ${routed
         ? html`<a class="grain-popout" href=${grain.route_url} target="_blank" rel="noopener" title="Open in new tab" aria-label="Open in new tab"><${Icon} name="external" /></a>`
         : null}
+      ${!canManage && routed && !me.is_anonymous && html`<button onClick=${onShare}>Share</button>`}
       ${canManage
         ? html`<div class="grain-menu-wrap" ref=${menuWrap}>
             <button class="icon-btn" title="Grain actions" aria-label="Grain actions" aria-haspopup="true" onClick=${toggleMenu}><${Icon} name="more" /></button>

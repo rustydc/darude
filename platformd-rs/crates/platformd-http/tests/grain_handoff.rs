@@ -363,6 +363,145 @@ mod shared {
     }
 
     #[tokio::test]
+    async fn owner_controls_each_audience_and_can_withdraw_guest_access() {
+        let (state, session, owner) = seed_state();
+        // Exercise the owner's authority without relying on admin privileges.
+        state.db.with(|c| c.execute("UPDATE users SET is_admin=0", [])).unwrap();
+        let alice = format!("{SESSION_COOKIE_NAME}={session}");
+        let bob = create_user(&state.db, "bob", "Bob", "password123", false).unwrap();
+        let peer = format!(
+            "{SESSION_COOKIE_NAME}={}",
+            create_session(&state.db, &bob.id, None).unwrap().id
+        );
+        let app = build_router(state.clone());
+        let base = format!("/api/instances/{INSTANCE_ID}");
+        let sharing = format!("{base}/sharing");
+        let create = format!("{base}/share-link");
+        let direct = format!("{base}/share");
+        let read = json!({"permissions":["read"],"handle":"bob"});
+        let both =
+            json!({"permissions":["read"],"allowAnonymous":true,"allowSignup":true,"tag":"review"});
+        let guests = json!({"permissions":["read"],"allowAnonymous":true});
+        let signup = json!({"permissions":["read"],"allowSignup":true});
+        let owner_only = json!({"guests":"owner","signup":"owner"});
+        let allowed = json!({"guests":"allowed","signup":"allowed"});
+        let disabled = json!({"guests":"disabled","signup":"owner"});
+        let change = |previous: &Value, rules: &Value, ids: &Value| {
+            json!({
+                "previous":previous, "rules":rules, "guestGrantIds":ids
+            })
+        };
+        async fn value(res: Response) -> Value {
+            assert_eq!(res.status(), StatusCode::OK);
+            serde_json::from_str(&text(res).await).unwrap()
+        }
+        assert_eq!(send(&app, "GET", &sharing, &peer, Value::Null).await.status(), 403);
+        let grant = value(send(&app, "POST", &direct, &alice, read).await).await;
+        let start = value(send(&app, "GET", &sharing, &peer, Value::Null).await).await;
+        assert_eq!(start["settings"]["rules"], owner_only);
+        assert_eq!(start["settings"]["canManage"], false);
+        assert_eq!(start["permissions"], json!(["read"]));
+        for body in [&guests, &signup] {
+            assert_eq!(send(&app, "POST", &create, &peer, body.clone()).await.status(), 403);
+        }
+        let enable = change(&owner_only, &allowed, &json!([]));
+        assert_eq!(send(&app, "POST", &sharing, &peer, enable.clone()).await.status(), 403);
+        value(send(&app, "POST", &sharing, &alice, enable.clone()).await).await;
+        assert_eq!(send(&app, "POST", &sharing, &alice, enable).await.status(), 409);
+        let foreign = value(send(&app, "POST", &create, &peer, both.clone()).await).await;
+        let url = foreign["url"].as_str().unwrap();
+        let owner_link = value(send(&app, "POST", &create, &alice, both.clone()).await).await;
+        let peer_view = value(send(&app, "GET", &sharing, &peer, Value::Null).await).await;
+        assert_eq!(peer_view["links"].as_array().unwrap().len(), 1);
+        let overview = value(send(&app, "GET", &sharing, &alice, Value::Null).await).await;
+        assert_eq!(overview["links"].as_array().unwrap().len(), 2);
+        assert!(!overview.to_string().contains(foreign["token"].as_str().unwrap()));
+        let visit = send(&app, "POST", url, "", Value::Null).await;
+        let id = check_handoff(visit.headers()["location"].to_str().unwrap());
+        let cookie = visit.headers()["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+        for body in [&guests, &signup] {
+            assert_eq!(send(&app, "POST", &create, cookie, body.clone()).await.status(), 403);
+        }
+        let guest = darude_platformd_lib::users::get_user_by_id(&state.db, &id).unwrap().unwrap();
+        let direct_guest = json!({"permissions":["read"], "handle":guest.handle});
+        assert_eq!(send(&app, "POST", &direct, &peer, direct_guest).await.status(), 403);
+        // Restricting signup leaves the guest option and existing access intact.
+        let split = json!({"guests":"allowed","signup":"owner"});
+        value(send(&app, "POST", &sharing, &alice, change(&allowed, &split, &json!([]))).await)
+            .await;
+        let preview = text(send(&app, "GET", url, "", Value::Null).await).await;
+        assert!(preview.contains("Open as guest") && !preview.contains("Create an account"));
+        assert_eq!(send(&app, "POST", &create, &peer, signup.clone()).await.status(), 403);
+        let signup_request = json!({"token":foreign["token"],"handle":"denied","displayName":"No","password":"password123"});
+        assert_eq!(send(&app, "POST", "/signup", "", signup_request).await.status(), 400);
+        // Refuse a stale confirmation if the list of affected grants changed.
+        assert_eq!(
+            send(&app, "POST", &sharing, &alice, change(&split, &disabled, &json!([])))
+                .await
+                .status(),
+            409
+        );
+        let view = value(send(&app, "GET", &sharing, &alice, Value::Null).await).await;
+        let ids = &view["settings"]["guestGrantIds"];
+        assert_eq!(ids.as_array().unwrap().len(), 1);
+        let guest_path = format!("{sharing}/{}", ids[0].as_str().unwrap());
+        assert_eq!(send(&app, "DELETE", &guest_path, &peer, Value::Null).await.status(), 404);
+        let regular_path = format!("{sharing}/{}", grant["capabilityId"].as_str().unwrap());
+        assert_eq!(send(&app, "DELETE", &regular_path, &alice, Value::Null).await.status(), 404);
+        value(send(&app, "POST", &sharing, &alice, change(&split, &disabled, ids)).await).await;
+        assert!(owners::check_app_access(&state.broker, &state.db, &id, INSTANCE_ID)
+            .unwrap()
+            .is_none());
+        assert!(owners::check_app_access(&state.broker, &state.db, &bob.id, INSTANCE_ID)
+            .unwrap()
+            .is_some());
+        assert_eq!(send(&app, "POST", &create, &alice, guests).await.status(), 403);
+        let bounce = send(&app, "POST", url, cookie, Value::Null).await;
+        assert!(bounce.headers()["location"].to_str().unwrap().starts_with("/login"));
+        let own_url = owner_link["url"].as_str().unwrap();
+        let signup_page = send(&app, "GET", own_url, "", Value::Null).await;
+        assert!(signup_page.headers()["location"].to_str().unwrap().starts_with("/signup"));
+        value(
+            send(&app, "POST", &sharing, &alice, change(&disabled, &owner_only, &json!([]))).await,
+        )
+        .await;
+        assert!(
+            !find_share_token(&state.broker, foreign["token"].as_str().unwrap())
+                .unwrap()
+                .unwrap()
+                .allow_anonymous
+        );
+        assert!(owners::check_app_access(&state.broker, &state.db, &id, INSTANCE_ID)
+            .unwrap()
+            .is_none());
+        let foreign_row = overview["links"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|s| s["created_by"] == bob.id)
+            .unwrap();
+        assert!(foreign_row["token"].is_null());
+        let revoke = format!("{sharing}/{}", foreign_row["capability_id"].as_str().unwrap());
+        value(send(&app, "DELETE", &revoke, &alice, Value::Null).await).await;
+        assert!(text(send(&app, "GET", url, "", Value::Null).await).await.contains("Link revoked"));
+
+        // Removing a single guest leaves the issuing link intact.
+        let another = invite(&state, &owner, true, false);
+        let visit = send(&app, "POST", &format!("/shared/{another}"), "", Value::Null).await;
+        let who = check_handoff(visit.headers()["location"].to_str().unwrap());
+        let view = value(send(&app, "GET", &sharing, &alice, Value::Null).await).await;
+        let grant_id = view["settings"]["guestGrantIds"][0].as_str().unwrap();
+        value(send(&app, "DELETE", &format!("{sharing}/{grant_id}"), &alice, Value::Null).await)
+            .await;
+        assert!(owners::check_app_access(&state.broker, &state.db, &who, INSTANCE_ID)
+            .unwrap()
+            .is_none());
+        assert!(!state.broker.is_severed(
+            &find_share_token(&state.broker, &another).unwrap().unwrap().capability_id
+        ));
+    }
+
+    #[tokio::test]
     async fn unavailable_grain_never_spends_the_invitation() {
         let (state, _, owner) = seed_state();
         let app = build_router(state.clone());
