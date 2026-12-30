@@ -77,7 +77,7 @@ impl jot::Server for Api {
         r.set_revision(note.revision);
         r.set_title(&note.title);
         r.set_body(&note.body);
-        r.set_checklist(note.checklist);
+        r.set_checklist(true);
         let mut sections = r.reborrow().init_sections(note.sections.len() as u32);
         for (i, section) in note.sections.iter().enumerate() {
             let mut entry = sections.reborrow().get(i as u32);
@@ -238,6 +238,7 @@ mod tests {
                 assert!(blocked.send().promise.await.is_err());
                 let snapshot = viewer.snapshot_request().send().promise.await?;
                 let data = snapshot.get()?;
+                assert!(data.get_checklist());
                 let sections = data.get_sections()?;
                 assert_eq!(sections.len(), 1);
                 assert_eq!(text(sections.get(0).get_text())?, "Market");

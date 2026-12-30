@@ -45,7 +45,6 @@ pub struct Note {
     pub revision: u64,
     pub title: String,
     pub body: String,
-    pub checklist: bool,
     pub color: Color,
     #[serde(default)]
     pub sections: Vec<Section>,
@@ -58,7 +57,6 @@ impl Default for Note {
             revision: 0,
             title: "Shopping list".into(),
             body: String::new(),
-            checklist: true,
             color: Color::Butter,
             sections: vec![],
             items: vec![],
@@ -77,7 +75,6 @@ pub enum Change {
         was: String,
         text: String,
     },
-    Checklist(bool),
     Color(Color),
     Section {
         #[serde(flatten)]
@@ -239,7 +236,6 @@ impl Note {
                 }
                 replace(&mut self.body, was, text)?;
             }
-            Checklist(visible) => self.checklist = visible,
             Color(color) => self.color = color,
             Section { mut section, mut include } => {
                 if self.sections.len() >= 100 {
@@ -262,7 +258,6 @@ impl Note {
                 }
                 added = Some(section.id.clone());
                 self.sections.push(section);
-                self.checklist = true;
             }
             Relabel { id, was, text } => {
                 let i = self.section_index(&id)?;
@@ -314,7 +309,6 @@ impl Note {
                         added = Some(id);
                     }
                 }
-                self.checklist = true;
             }
             Rename { id, was, text } => {
                 let idx = self.index(&id)?;
@@ -591,17 +585,14 @@ mod tests {
     }
 
     #[test]
-    fn list_order_survives_checking_and_switching_to_plain_notes() {
+    fn note_text_and_list_order_survive_restart() {
         let mut s = store();
         let a = s.commit(add("A"), None, &lee()).unwrap().unwrap();
         let b = s.commit(add("B"), None, &lee()).unwrap().unwrap();
         s.commit(Check { id: b.clone(), checked: true }, None, &lee()).unwrap();
         s.commit(Move { section: String::new(), id: b, before: Some(a) }, None, &lee()).unwrap();
-        s.commit(Checklist(false), None, &lee()).unwrap();
         s.commit(Body { was: "".into(), text: "Some text".into() }, None, &lee()).unwrap();
         let mut s = Store::open(s.path).unwrap();
-        assert!(!s.note().checklist);
-        s.commit(Checklist(true), None, &lee()).unwrap();
         s.commit(Reset { revision: s.note().revision }, None, &lee()).unwrap();
         assert_eq!(s.note().items[0].text, "B");
         assert!(!s.note().items[0].checked);

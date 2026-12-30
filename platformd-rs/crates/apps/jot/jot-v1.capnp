@@ -2,7 +2,7 @@
 
 interface JotV1 {
   # Read this grain's single note and its checklist, including checked items.
-  # A plain note keeps its list hidden until checklist mode is enabled.
+  # The body is optional. The checklist is always enabled.
   snapshot @0 () -> (title :Text, body :Text, checklist :Bool, items :List(Item), revision :UInt64, sections :List(Section));
 
   struct Section {
@@ -21,7 +21,7 @@ interface JotV1 {
 
   # Add one item (1 to 500 characters). Reuse a matching checked item or
   # return the existing active item in this section. Use an empty sectionId
-  # for ungrouped items. Enables checklist mode. Requires edit.
+  # for ungrouped items. Requires edit.
   addItem @1 (text :Text, sectionId :Text) -> (id :Text);
 
   # Check an item, or uncheck to put it back in the active list. Requires edit.

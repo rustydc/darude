@@ -1,6 +1,6 @@
 # Jot
 
-Jot is a shared note with an optional checklist. Launch one grain per note
+Jot is a shared checklist with an optional note. Launch one grain per list
 from Darude’s app library. Use **Share & access** to give the household
 **edit** access or send someone a **view** link. Both can read the whole
 note, including checked and hidden items. Each grain has its own data and
@@ -8,8 +8,9 @@ permissions.
 
 ## Take it shopping
 
-- Tap the title to change it. Add quantities, a store name or a reminder
-  in the note underneath. Tap an item to edit it in place.
+- Tap the title or an item to edit it in place. Choose **More options →
+  Add note** to write a reminder under the title. Clear the text and
+  tap away to hide the note again.
 - Type in the **Add an item** row at the end of a list or section. Press
   Enter to keep adding there. Paste several lines into
   **Add an item** to add them together. Jot also understands copied bullets
@@ -33,8 +34,7 @@ permissions.
   delete checked rows. Search matches item text and section names across
   active and checked items. Individual deletions have a short **Undo**
   window while the grain is running.
-- Switch **Checklist → Plain note** for a writing surface. Switching back
-  reveals the list again. Choose a shared color from the palette. Copy
+- Choose a shared color from the palette. Copy
   or download the visible note as text from the top-right menu.
 
 Changes save automatically. Two people can check off different items at

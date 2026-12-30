@@ -36,21 +36,16 @@ main{padding:clamp(30px,6vh,72px) 20px calc(90px + env(safe-area-inset-bottom))}
 #sheet[data-color=lilac]{--accent:#e7ddfc}
 #sheet[data-color=sky]{--accent:#d5eafa}
 #sheet[data-color=paper]{--accent:#fafaf7}
-#cover{position:relative;background:var(--accent);border-radius:inherit;border-bottom-left-radius:0;border-bottom-right-radius:0;padding:26px var(--edge) 32px;transition:background-color .28s;min-height:190px;isolation:isolate}
-#art{width:203px;position:absolute;right:22px;top:24px;z-index:-1;user-select:none;pointer-events:none}
-#mode{gap:6px;padding:3px 10px;min-height:30px;background:#fff9;border-radius:30px;color:#454537;font-size:12px;font-weight:600}
-#mode svg{width:15px;height:15px}
-#mode svg:last-child{width:14px}
+#cover{--picture:148px;display:flex;flex-direction:column;justify-content:center;position:relative;background:var(--accent);border-radius:inherit;border-bottom-left-radius:0;border-bottom-right-radius:0;padding:24px var(--edge);transition:background-color .28s;min-height:124px;isolation:isolate}
+#art{width:var(--picture);position:absolute;right:22px;top:min(50%,74px);transform:translateY(-50%);z-index:-1;user-select:none;pointer-events:none}
 input,textarea{display:block;resize:none;outline:none;padding:0}
 textarea{width:100%;overflow:hidden;overflow-wrap:anywhere}
-#title{margin:17px 0 6px;font-size:clamp(31px,5vw,39px);font-weight:715;letter-spacing:-1.75px;line-height:1.18;width:calc(100% - 186px)}
-#body{font-size:16px;line-height:1.55;color:#444739;width:calc(100% - 188px);letter-spacing:-.2px}
+#cover textarea{width:calc(100% - var(--picture))}
+#title{font-size:clamp(31px,5vw,39px);font-weight:715;letter-spacing:-1.75px;line-height:1.18}
+#body{margin-top:7px;font-size:16px;line-height:1.55;color:#444739;letter-spacing:-.2px}
 #body:placeholder-shown,#title:placeholder-shown{color:#655e49}
 #cover textarea::placeholder{color:#494435b5}
 #cover textarea:focus{box-shadow:0 1px 0 #333a2633}
-#sheet.plain #cover{border-radius:inherit;min-height:385px}
-.plain #art{width:158px;top:9px}
-.plain #body{margin-top:29px;width:100%;min-height:192px;font-size:18px;line-height:1.7}
 #list{padding:26px var(--edge) 24px}
 #find{margin-bottom:15px;position:sticky;top:env(safe-area-inset-top);z-index:1;background:white;box-shadow:0 8px 0 white}
 .row{scroll-margin-top:88px}
@@ -145,7 +140,7 @@ h2{overflow-wrap:anywhere;font-size:20px;letter-spacing:-.6px;margin:0 0 12px}
 .dragging{background:#fff;border-radius:10px;box-shadow:var(--shadow);z-index:2;pointer-events:none;opacity:.9}
 .before:before{top:-1px;content:"";height:3px;background:#4c906b;position:absolute;left:0;right:0;border-radius:3px}
 @media(hover:hover){
- button:not(.tick):not(:disabled):hover,#mode:not(:disabled):hover,#staples button:hover{background:#31493610}
+ button:not(.tick):not(:disabled):hover,#staples button:hover{background:#31493610}
  .solid:not(:disabled):hover{background:#183c29!important}
  .tick:not(:disabled):hover span{border-color:var(--green);box-shadow:0 0 0 4px #4a8d5e12}
  .row:not(:hover,:focus-within) .options{opacity:0}
@@ -163,12 +158,9 @@ h2{overflow-wrap:anywhere;font-size:20px;letter-spacing:-.6px;margin:0 0 12px}
  #tools svg{width:19px}
  main{padding:19px 11px calc(75px + env(safe-area-inset-bottom))}
  #sheet{border-radius:18px}
- #cover{min-height:154px;padding:18px var(--edge) 23px}
- #art{width:clamp(96px,30vw,162px);right:9px;top:20px}
- #title{margin-top:14px;width:calc(100% - 24vw);font-size:clamp(24px,6.8vw,32px);letter-spacing:-1px}
- #body{width:calc(100% - 23vw)}
- .plain #art{width:108px}
- .plain #body{margin-top:25px;font-size:17px}
+ #cover{--picture:clamp(76px,25vw,112px);min-height:94px;padding:18px var(--edge)}
+ #art{right:9px;top:min(50%,56px)}
+ #title{font-size:clamp(24px,6.8vw,32px);letter-spacing:-1px}
  #list{padding:19px var(--edge) 18px}
  #find{padding:5px 6px 5px 12px;gap:8px;min-height:53px}
  .entry{padding-left:22px}
@@ -199,8 +191,6 @@ h2{overflow-wrap:anywhere;font-size:20px;letter-spacing:-.6px;margin:0 0 12px}
 @media(max-width:355px){
  :root{--edge:15px}
  #status .word{display:none}
- #art,.plain #art{top:5px;width:80px}
- #title{width:100%;margin-top:25px}
- #body{width:100%}
+ #cover{--picture:74px;min-height:82px}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}

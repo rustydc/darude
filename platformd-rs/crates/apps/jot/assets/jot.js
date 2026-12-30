@@ -12,7 +12,6 @@ const paths = {
   x: 'M6 6l12 12M18 6 6 18',
   enter: 'M20 5v9H5l5-5m-5 5 5 5',
   note: 'M6 3h12a2 2 0 0 1 2 2v10l-6 6H6a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2ZM14 21v-6h6M8 8h8m-8 4h4',
-  list: 'm3 6 2 2 3-4m3 2h10M3 12l2 2 3-4m3 2h10M3 18l2 2 3-4m3 2h10',
   grip: 'M9 5h.1M15 5h.1M9 12h.1M15 12h.1M9 19h.1M15 19h.1',
   cloud: 'M6 18.5a4.8 4.8 0 0 1-1-9.4A7 7 0 0 1 18.3 8 5.4 5.4 0 0 1 18 18.5M8 13l3 3 5-6',
   delete: 'M3 6h18M9 6V3h6v3M5 6l1 15h12l1-15M10 10v7m4-7v7',
@@ -112,7 +111,7 @@ function preview() {
       for (const item of next.items) if (item.section === value.id) item.section = ''
     }
     else if (key === 'title' || key === 'body') next[key] = value.text
-    else if (key === 'color' || key === 'checklist') next[key] = value
+    else if (key === 'color') next.color = value
     else if (key === 'rename' && row) row.text = value.text
     else if (key === 'check' && row) row.checked = value.checked
     else if (key === 'remove') next.items = next.items.filter(r => r !== row)
@@ -371,8 +370,9 @@ function bind(el,field) {
     }
     if (single && e.key === 'Enter') {
       e.preventDefault()
-      if (field==='title') body.focus()
+      if (field==='title' && !body.hidden) body.focus()
       else if (searching) query.focus()
+      else if (field==='title') $('#active .group:not([hidden]) input')?.focus()
       else {
         const section = el.closest('.group').dataset.section
         const input = $('input',groups.get(section))
@@ -560,26 +560,19 @@ function showGroups(checked,items,term) {
 function render() {
   if (!base || locked || drag) return
   note = preview()
-  const {checklist,items} = note
+  const {items} = note
   sheet.hidden = $('#tools').hidden = false
   $('#loading').hidden = true
   document.title = (note.title || 'Untitled')+' · Jot'
   sheet.dataset.color = note.color
-  sheet.classList.toggle('plain', !checklist)
   sheet.classList.toggle('viewer',!editable)
-  const mode = $('#mode')
-  mode.disabled = !editable
-  mode.replaceChildren(icon(checklist?'list':'note'),checklist?'Checklist':'Note')
-  if (editable) mode.append(icon('down'))
   updateField(title,'title',note.title)
   updateField(body,'body',note.body)
-  body.placeholder = checklist ? 'Add a note…' : 'Start writing…'
-  body.hidden = !editable && !note.body
-  const art = checklist && /shop|grocer|market/i.test(note.title) ? './market.svg' : './pencil.svg'
+  // Live updates must not dismiss a newly opened, still empty editor.
+  body.hidden = !body.value.trim() && !(editable && document.activeElement===body)
+  const art = /shop|grocer|market/i.test(note.title) ? './market.svg' : './pencil.svg'
   if ($('#art').getAttribute('src') !== art) $('#art').src = art
-  $('#list').hidden = !checklist
-  if (!checklist) searching = false
-  $('#search').hidden = !checklist || (!items.length && !searching)
+  $('#search').hidden = !items.length && !searching
   $('#palette').hidden = !editable
   $('#section-tools').hidden = !editable || searching
   $('#include').parentElement.hidden = !items.some(i=>!i.section)
@@ -746,16 +739,6 @@ document.addEventListener('keydown',e => {
 })
 window.addEventListener('scroll',() => closeMenu(),{passive:true})
 window.addEventListener('resize',() => closeMenu())
-$('#mode').onclick = e => {
-  const toggle = value => {
-    if (value!==note.checklist) enqueue({checklist:value})
-    if (!value) body.focus()
-  }
-  menu(e.currentTarget,[
-    button('Checklist',() => toggle(true),'list'),
-    button('Plain note',() => toggle(false),'note')
-  ])
-}
 $('#palette').onclick = e => {
   const swatches = element('div',null,'swatches')
   for (const [color,hex] of Object.entries({Butter:'#fff0ae',Sage:'#d6edcc',Peach:'#ffd9bd',Lilac:'#e7ddfc',Sky:'#d5eafa',Paper:'#fafaf7'})) {
@@ -770,18 +753,21 @@ $('#palette').onclick = e => {
   menu(e.currentTarget,[swatches])
 }
 function asText() {
-  const lines = [note.title,note.body].filter(Boolean)
-  if (note.checklist) {
-    for (const {id,text} of [{id:''},...note.sections]) {
-      if (id) lines.push('',text)
-      for (const item of note.items) {
-        if (item.section===id) lines.push((item.checked?'[x] ':'[ ] ')+item.text)
-      }
+  const lines = [note.title,note.body].filter(s=>s.trim())
+  for (const {id,text} of [{id:''},...note.sections]) {
+    if (id) lines.push('',text)
+    for (const item of note.items) {
+      if (item.section===id) lines.push((item.checked?'[x] ':'[ ] ')+item.text)
     }
   }
   return lines.join('\n')
 }
 $('#more').onclick = e => menu(e.currentTarget,[
+  ...(editable && body.hidden ? [button('Add note',()=>{
+    body.hidden = false
+    fit(body)
+    body.focus()
+  },'note')] : []),
   button('Copy note',async () => {
     try {await navigator.clipboard.writeText(asText());toast('Copied note')}
     catch {ask('Copy note',[element('pre',asText())],null,null,'Done')}
