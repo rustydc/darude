@@ -1371,6 +1371,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-jot"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "capnpc",
+ "darude-runtime",
+ "darude-schema-docs",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "darude-llm-anthropic-provider"
 version = "0.0.0"
 dependencies = [

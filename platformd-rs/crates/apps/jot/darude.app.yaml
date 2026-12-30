@@ -1,0 +1,15 @@
+id: jot
+name: Jot
+version: 0.1.0
+icon: icon.svg
+# view reads this note, edit also changes the text and checklist.
+rights: [edit, view]
+runtime:
+  type: image
+  image: "darude.local/jot"
+  archive: "img.tar"
+  command: ["/jot"]
+routes:
+  - path: /
+    type: http
+api: jot.v1

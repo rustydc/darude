@@ -98,6 +98,9 @@ First-party grains (`platformd-rs/crates/apps/`):
   DMs and subscribe to messages under a delegated identity. Run one workspace
   per grain with Darude identities, or run the standalone server with
   `cargo run -p darude-relay` from `platformd-rs`.
+- [**Jot**](platformd-rs/crates/apps/jot/) keeps one shared note per grain.
+  Paste a shopping list, arrange it in aisle order, and bring checked items
+  back on the next trip. Share `jot.v1` with agents to read or edit the note.
 - [**Whiteboard**](platformd-rs/crates/apps/whiteboard/) supports multiple
   shared canvases in one grain, with pressure-sensitive ink, notes, shapes,
   touch navigation and image export. Its `whiteboard.v1` capability lets other
