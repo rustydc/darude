@@ -573,6 +573,48 @@ impl Broker {
     }
 
     fn grant_via(&self, params: &GrantParams, callback_via: Option<&str>) -> Result<String> {
+        let id = self.db.with(|c| self.insert_grant(c, params, callback_via))?;
+        self.index_grant(&id, params, callback_via);
+        self.emit(BrokerEvent::Mint {
+            capability_id: id.clone(),
+            subject_id: params.subject_id.clone(),
+        });
+        Ok(id)
+    }
+
+    /// Commit a change and its grants together (e.g. creating an invited
+    /// account). The closure runs under the database lock: use only the
+    /// supplied transaction for SQL. No index entries or events on rollback.
+    pub fn transaction_with_grants<T>(
+        &self,
+        run: impl FnOnce(&rusqlite::Transaction<'_>) -> Result<(T, Vec<GrantParams>)>,
+    ) -> Result<T> {
+        let (value, issued) = self.db.with(|c| -> Result<_> {
+            let tx = c.unchecked_transaction()?;
+            let (value, grants) = run(&tx)?;
+            let mut issued = Vec::with_capacity(grants.len());
+            for grant in grants {
+                issued.push((self.insert_grant(&tx, &grant, None)?, grant));
+            }
+            tx.commit()?;
+            for (id, grant) in &issued {
+                self.index_grant(id, grant, None);
+            }
+            Ok((value, issued))
+        })?;
+        // Listeners may themselves query the database.
+        for (capability_id, grant) in issued {
+            self.emit(BrokerEvent::Mint { capability_id, subject_id: grant.subject_id });
+        }
+        Ok(value)
+    }
+
+    fn insert_grant(
+        &self,
+        c: &rusqlite::Connection,
+        params: &GrantParams,
+        callback_via: Option<&str>,
+    ) -> Result<String> {
         for p in params.parent_id.as_deref().into_iter().chain(callback_via) {
             if self.is_severed(p) {
                 return Err(anyhow::anyhow!("grant_capability: parent {p} is severed"));
@@ -581,35 +623,36 @@ impl Broker {
         let id = Uuid::new_v4().to_string();
         let created_at = (self.now)();
         let rights_json = serde_json::to_string(&params.rights)?;
-        self.db.with(|c| -> Result<()> {
-            c.execute(
-                "INSERT INTO capabilities (
+        c.execute(
+            "INSERT INTO capabilities (
                     id, subject_id, object_id, rights_json,
                     parent_id, logical, display_tag, offerer_username,
                     offer_label, offer_interface, created_at, expires_at, revoked_at, callback_via
                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, NULL, NULL, ?12)",
-                params![
-                    id,
-                    params.subject_id,
-                    params.object_id,
-                    rights_json,
-                    params.parent_id,
-                    params.logical,
-                    params.display_tag,
-                    params.offerer_username,
-                    params.offer_label,
-                    params.offer_interface,
-                    created_at,
-                    callback_via,
-                ],
-            )?;
-            Ok(())
-        })?;
+            params![
+                id,
+                params.subject_id,
+                params.object_id,
+                rights_json,
+                params.parent_id,
+                params.logical,
+                params.display_tag,
+                params.offerer_username,
+                params.offer_label,
+                params.offer_interface,
+                created_at,
+                callback_via,
+            ],
+        )?;
+        Ok(id)
+    }
+
+    fn index_grant(&self, id: &str, params: &GrantParams, callback_via: Option<&str>) {
         if let Some(p) = &params.parent_id {
             let mut inner = self.inner.write().unwrap();
-            inner.parent_of.insert(id.clone(), p.clone());
+            inner.parent_of.insert(id.to_owned(), p.clone());
             if let Some(via) = callback_via {
-                inner.callback_via.insert(id.clone(), via.to_owned());
+                inner.callback_via.insert(id.to_owned(), via.to_owned());
             }
             // A sever expanded between the pre-check and this insert
             // couldn't have seen this row — mark it now so the in-memory
@@ -618,14 +661,9 @@ impl Broker {
             if inner.severed.contains(p)
                 || callback_via.is_some_and(|via| inner.severed.contains(via))
             {
-                inner.severed.insert(id.clone());
+                inner.severed.insert(id.to_owned());
             }
         }
-        self.emit(BrokerEvent::Mint {
-            capability_id: id.clone(),
-            subject_id: params.subject_id.clone(),
-        });
-        Ok(id)
     }
 
     /// Change what a live grant allows, in place, keeping everything minted

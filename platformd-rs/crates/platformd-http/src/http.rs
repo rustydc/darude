@@ -4892,6 +4892,10 @@ async fn route_api_egress_root_scope(
 #[derive(Deserialize)]
 struct SharePayload {
     handle: String,
+    // Pin a selected invitation. A stale selection must never grant to
+    // a replacement account or invitation that reused the username.
+    #[serde(default, rename = "inviteId")]
+    invite_id: Option<String>,
     #[serde(default)]
     permissions: Vec<String>,
     // The shell HTML posts {handle, permissions, tag}; e2e tests use
@@ -4932,12 +4936,7 @@ fn can_delegate(
     access: Option<&darude_platformd_lib::owners::AccessGrant>,
     permissions: &[String],
 ) -> bool {
-    if user.is_admin {
-        return true;
-    }
-    let Some(grant) = access else { return false };
-    let held: Vec<String> = serde_json::from_str(&grant.rights_json).unwrap_or_default();
-    held.iter().any(|p| p == "owner") || permissions.iter().all(|p| held.contains(p))
+    user.is_admin || access.is_some_and(|grant| grant.can_delegate(permissions, false))
 }
 
 async fn route_share_link_create(
@@ -5039,16 +5038,6 @@ async fn route_share_instance(
     if body.via_agent.is_none() && !can_delegate(&user, access.as_ref(), &body.permissions) {
         return err(StatusCode::FORBIDDEN, "You can only share permissions you have.");
     }
-    let target = match darude_platformd_lib::users::get_user_by_handle(&state.db, &body.handle) {
-        Ok(Some(u)) => u,
-        _ => return err(StatusCode::BAD_REQUEST, "no such user"),
-    };
-    if target.is_agent() {
-        match darude_platformd_lib::users::user_root_cap_id(&state.db, &target.id) {
-            Ok(Some(root)) if !state.broker.is_severed(&root) => {}
-            _ => return err(StatusCode::BAD_REQUEST, "agent is unavailable or suspended"),
-        }
-    }
     // Where the new grant chains: under the caller's own access cap by
     // default, or — viaAgent — under the named agent's cap on this
     // instance, with permissions capped to a subset of that cap's
@@ -5064,6 +5053,37 @@ async fn route_share_instance(
         Ok(v) => v,
         Err((code, msg)) => return err(code, &msg),
     };
+    let target = match get_user_by_handle(&state.db, &body.handle) {
+        Ok(Some(u)) if body.invite_id.is_none() => u,
+        Ok(_) => {
+            use darude_platformd_lib::users::invites::shares::{queue, NewShare};
+            let share = NewShare {
+                handle: &body.handle,
+                invite_id: body.invite_id.as_deref(),
+                instance_id: &instance_id,
+                parent_id: parent_id.as_deref(),
+                offerer: &offerer_handle,
+                permissions: &body.permissions,
+                tag: body.tag.as_deref(),
+            };
+            return sharing::private(match queue(&state.db, &user, share) {
+                Ok(Some(id)) => json(StatusCode::OK, serde_json::json!({
+                    "ok": true, "pending": true, "pendingShareId": id,
+                })),
+                Ok(None) if body.invite_id.is_some() => err(StatusCode::CONFLICT,
+                    "This invitation is no longer pending. Reopen Share & access to check the recipient."),
+                Ok(None) => err(StatusCode::BAD_REQUEST, "no such user"),
+                Err(_) => err(StatusCode::INTERNAL_SERVER_ERROR, "Couldn’t save the pending share."),
+            });
+        }
+        Err(_) => return err(StatusCode::INTERNAL_SERVER_ERROR, "Couldn’t look up the recipient."),
+    };
+    if target.is_agent() {
+        match darude_platformd_lib::users::user_root_cap_id(&state.db, &target.id) {
+            Ok(Some(root)) if !state.broker.is_severed(&root) => {}
+            _ => return err(StatusCode::BAD_REQUEST, "agent is unavailable or suspended"),
+        }
+    }
     use darude_broker::GrantParams;
     let cap_id = match state.broker.grant_capability(&GrantParams {
         subject_id: target.id.clone(),
@@ -7219,6 +7239,11 @@ pub fn build_router(state: AppState) -> Router {
             get(darude_platformd_lib::backup::route_api_package_download),
         )
         .route("/api/instances/:instance_id/share", post(route_share_instance))
+        .route("/api/instances/:instance_id/pending-shares", get(invites::pending_shares))
+        .route(
+            "/api/instances/:instance_id/pending-shares/:id",
+            axum::routing::delete(invites::cancel_share),
+        )
         .route("/api/instances/:instance_id/share-link", post(route_share_link_create))
         .route("/shared/:token", get(sharing::open).post(sharing::open))
         // Powerbox-offer: the receiver-grain's frontend POSTs here
@@ -7923,7 +7948,8 @@ mod tests {
         use serde_json::{json, Value};
         let state = test_state();
         create_user(&state.db, "host", "Admin", "password123", true).unwrap();
-        create_user(&state.db, "peer", "Peer", "password123", false).unwrap();
+        let sharer = create_user(&state.db, "peer", "Peer", "password123", false).unwrap();
+        stage_instance(&state, "pkg", "inst", FORGE_LIKE);
         let cookie = |name| format!("{SESSION_COOKIE_NAME}={}", login_token(&state, name, ""));
         let admin = cookie("host");
         let peer = cookie("peer");
@@ -7961,6 +7987,42 @@ mod tests {
         let revoke = format!("{api}/{}", list[0]["id"].as_str().unwrap());
         assert_eq!(request("DELETE", &revoke, &peer, Value::Null).await.status(), 403);
 
+        assert!(issued["invite"].get("expiresAt").is_none());
+        let share = "/api/instances/inst/share";
+        let pending = "/api/instances/inst/pending-shares";
+        let data = json!({"handle":"maple","permissions":["read"],"inviteId":list[0]["id"]});
+        assert_eq!(request("GET", pending, "", Value::Null).await.status(), 401);
+        assert_eq!(request("POST", share, &peer, data.clone()).await.status(), 403);
+        let queued = value(request("POST", share, &admin, data.clone()).await).await;
+        assert_eq!(queued["pending"], true);
+        assert!(queued.get("capabilityId").is_none());
+        let id = queued["pendingShareId"].as_str().unwrap();
+        let cancel = format!("{pending}/{id}");
+        assert_eq!(value(request("GET", pending, &peer, Value::Null).await).await, json!([]));
+        assert_eq!(request("DELETE", &cancel, &peer, Value::Null).await.status(), 404);
+        assert_eq!(request("DELETE", &cancel, &admin, Value::Null).await.status(), 200);
+        assert_eq!(value(request("GET", pending, &admin, Value::Null).await).await, json!([]));
+
+        // A non-admin can share by exact handle, within their own permissions.
+        let direct = json!({"handle":"peer","permissions":["read","write"]});
+        let parent = value(request("POST", share, &admin, direct).await).await;
+        let parent = parent["capabilityId"].as_str().unwrap();
+        let over = json!({"handle":"maple","permissions":["owner"]});
+        assert_eq!(request("POST", share, &peer, over).await.status(), 403);
+        let initial = json!({"handle":"Maple","permissions":["read","write"]});
+        let saved = value(request("POST", share, &peer, initial).await).await;
+        assert_eq!(saved["pending"], true);
+        let edit = json!({"handle":"maple","permissions":["read"],"tag":"review"});
+        let saved = value(request("POST", share, &peer, edit).await).await;
+        let response = request("GET", pending, &peer, Value::Null).await;
+        assert_eq!(response.headers()["cache-control"], "private, no-store");
+        assert_eq!(
+            value(response).await,
+            json!([{
+                "id": saved["pendingShareId"], "handle":"maple", "permissions":["read"],
+                "tag":"review", "offerer":"peer"
+            }])
+        );
         let page = request("GET", path, "", Value::Null).await;
         assert_eq!(page.headers()["referrer-policy"], "no-referrer");
         let check = format!("{path}/check");
@@ -7993,6 +8055,27 @@ mod tests {
         assert_eq!(me["handle"], "maple");
         assert_eq!(me["display_name"], "Maple Grove");
         assert_eq!(me["is_admin"], false);
+        let recipient = get_user_by_handle(&state.db, "maple").unwrap().unwrap();
+        let access = || {
+            darude_platformd_lib::owners::check_app_access_full(
+                &state.broker,
+                &state.db,
+                &recipient.id,
+                "inst",
+            )
+            .unwrap()
+        };
+        let grant = access().unwrap();
+        assert_eq!(grant.display_tag.as_deref(), Some("review"));
+        assert_eq!(grant.rights_json, r#"["read"]"#);
+        let cap = state.broker.get_capability(&grant.cap_id.unwrap()).unwrap().unwrap();
+        assert_eq!(cap.parent_id.as_deref(), Some(parent));
+        assert_eq!(cap.offerer_username.as_deref(), Some(sharer.handle.as_str()));
+        assert_eq!(value(request("GET", pending, &admin, Value::Null).await).await, json!([]));
+        // A stale selection cannot turn into a direct grant.
+        assert_eq!(request("POST", share, &admin, data).await.status(), 409);
+        state.broker.sever(parent, "withdraw access").unwrap();
+        assert!(access().is_none());
         assert_eq!(request("POST", path, "", account).await.status(), 410);
         assert_eq!(value(request("GET", api, &admin, Value::Null).await).await, json!([]));
         assert_eq!(
