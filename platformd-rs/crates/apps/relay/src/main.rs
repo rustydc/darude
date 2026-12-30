@@ -286,7 +286,9 @@ impl App {
                     .collect::<Vec<_>>());
                 self.expire_calls();
                 if user.edit {
-                    value["calls"] = self.calls.borrow().counts(&value["rooms"]);
+                    let (calls, screens) = self.calls.borrow().counts(&value["rooms"]);
+                    value["calls"] = calls;
+                    value["screenShares"] = screens;
                 }
                 value["owner"] = owner.into();
                 value["canArchive"] =

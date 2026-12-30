@@ -4,8 +4,8 @@
 const calls = (() => {
   const stage=$('#call'), dock=$('#call-dock'), back=$('[data-act=room]',dock)
   back.insertAdjacentHTML('beforeend',icon('right',16))
-  // Wire order shared with calls/media.rs. Display tracks stay idle
-  // until the browser grants consent and Relay confirms there are viewers.
+  // Wire order shared with calls/media.rs. Keep display tracks local
+  // until Relay confirms the presenting session.
   const slots=['audio','video','screen','screenAudio']
   const mediaKind=slot=>slot==='audio'||slot==='screenAudio'?'audio':'video'
   let active = null
@@ -24,10 +24,16 @@ const calls = (() => {
 
   function button(r) {
     if (!state.edit || r.archived || !connected || (r.peer && person(r.peer).apiHandle)) return ''
-    const count=state.calls?.[room]
-    const title=count?`Join call · ${count} in call`:'Start video call'
+    const count=state.calls?.[r.id], screens=state.screenShares?.[r.id]
+    const title=count?`Join call · ${count} in call`+(screens?' · Screen available':''):'Start video call'
     return `<button data-act="call" title="${title}" aria-label="${title}" class="call-launch ${count?'live':''}">
-      ${icon('camera',18)}${count?`<b>${count}</b>`:''}</button>`
+      ${icon(screens?'screen':'camera',18)}${count?`<b>${count}</b>`:''}</button>`
+  }
+
+  function badge(id) {
+    const count=state.calls?.[id], screens=state.screenShares?.[id]
+    if (!connected || !count) return ''
+    return `<b class="call-dot" title="${screens?'Screen available':'In call'}">${icon(screens?'screen':'camera',14)} ${count}</b>`
   }
 
   function tile(id, local=false) {
@@ -53,8 +59,8 @@ const calls = (() => {
     const c=active
     if (!c) return
     if (state && (!channel(c.room) || channel(c.room).archived)) return leave()
-    if (!c.session && room!==c.room) return leave()
-    const compact=!!c.session && (room!==c.room || (mobile.matches && !panel.hidden))
+    if (!c.session) return room===c.room?controls(c):leave()
+    const compact=room!==c.room || (mobile.matches && !panel.hidden)
     if (compact) {
       const anchor=mobile.matches?(panel.hidden?$('#bar'):$('header',panel)):$('.settings-link')
       if (anchor.nextElementSibling!==dock) anchor.after(dock)
@@ -87,12 +93,18 @@ const calls = (() => {
       button.innerHTML=icon(svg+(on?'':'Off'),20)
       button.disabled=c.pending.has(kind)
     }
-    $('[data-call=join]',c.buttons).disabled=c.pending.size>0 || c.joining
+    if (!c.session) {
+      const join=$('[data-call=join]',c.buttons)
+      join.disabled=c.pending.size>0 || c.joining
+      const text=!state.calls?.[c.room]?'Start call':
+        state.screenShares?.[c.room] && !c.audio && !c.video?'Join to watch':'Join call'
+      if (join.textContent!==text) join.textContent=text
+    }
     presentation(c)
     show(c.local, !!c.audio, !!c.video)
     const count=c.peers.size+1
     $('.call-grid',stage).dataset.count=count
-    const status=count===1?'Waiting for others':count+' in call'
+    const status=count+' in call'
     $('.call-status',stage).textContent=!c.session?'Preview':status+(c.sfu?' · via Relay':'')
     if (!dock.hidden) {
       const name=label(channel(c.room))
@@ -138,7 +150,7 @@ const calls = (() => {
       <p class="call-hint audio-hint" role="status" hidden>Enable audio in the browser picker. System audio can include this call and other apps.</p>
       <div class="call-controls"><button data-call="audio"></button><button data-call="video"></button>
       <div class="share-controls" hidden><button data-call="screen"></button><button data-call="screenAudio"></button></div>
-      <button data-call="join">${state.calls?.[room]?'Join call':'Start call'}</button>
+      <button data-call="join"></button>
       <button data-call="leave" title="Leave call" aria-label="Leave call" hidden>${icon('hangup',21)}<span>Leave</span></button></div>`
     c.buttons=$('.call-controls',stage)
     c.sound=$('[data-call=sound]',stage)
@@ -198,9 +210,9 @@ const calls = (() => {
   function presentation(c) {
     const share=$('[data-call=screen]',c.buttons)
     $('.share-controls',c.buttons).hidden=!c.session || !navigator.mediaDevices?.getDisplayMedia || (stage.hidden && !c.screen)
-    share.disabled=c.pending.has('screen') || (!c.screen && !c.peers.size)
+    share.disabled=c.pending.has('screen')
     const title=c.screen?'Stop sharing':'Share screen'
-    share.title=!c.screen && !c.peers.size?'Waiting for others':title
+    share.title=title
     share.setAttribute('aria-label',title)
     share.setAttribute('aria-pressed',String(!!c.screen))
     paint(share,icon(c.screen?'stopScreen':'screen',20)+'<span>'+title+'</span>')
@@ -343,7 +355,7 @@ const calls = (() => {
 
   async function shareScreen(c) {
     if (c.screen) return stopScreen(c)
-    if (!c.session || c.pending.has('screen') || !c.peers.size) return
+    if (!c.session || c.pending.has('screen')) return
     c.pending.add('screen')
     controls(c)
     try {
@@ -358,7 +370,7 @@ const calls = (() => {
         systemAudio:c.includeAudio?'include':'exclude',windowAudio:c.includeAudio?'window':'exclude'
       })
       const [track]=stream.getVideoTracks()
-      if (active!==c || stage.hidden || !c.peers.size || !track || track.readyState==='ended') {
+      if (active!==c || stage.hidden || !track || track.readyState==='ended') {
         for (const t of stream.getTracks()) t.stop()
         return
       }
@@ -708,5 +720,5 @@ const calls = (() => {
     else return false
     return true
   }
-  return {button,open,leave,layout,onKey}
+  return {button,badge,open,leave,layout,onKey}
 })()

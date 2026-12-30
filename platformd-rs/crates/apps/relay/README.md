@@ -226,9 +226,13 @@ Participants need edit access. One tab or device can represent a member in
 each call. Joining from a second tab replaces the first. The room list
 shows active call counts to eligible members. Calls do not ring devices.
 
-After another person joins, choose **Share screen** and pick a tab, window
-or display in the browser. Each participant can share a screen at the
-same time. Late joiners see all active screens.
+Once in the call, choose **Share screen** and pick a tab, window or display
+in the browser. You can present even when you're the only person in the
+call. Anyone who joins sees your screen and hears any shared audio. Members
+with call access see a screen icon and can choose **Join to watch** with
+their mic and camera off. Only participants receive the media. Each
+participant can share a screen at the same time. Late joiners see all
+active screens.
 
 Screen audio starts off. To share sound, turn on **Include audio** (the
 speaker beside **Share screen**) before sharing, then enable audio in
@@ -246,8 +250,8 @@ mute button and volume control, independent of voice chat. On smaller
 tiles, focus the screen to access the slider. Press Escape to return to chat.
 
 Use **Stop sharing** or the browser's stop control to end your own presentation.
-Leaving the call or losing the last viewer also stops capture. Browsers
-without screen capture support can still view presentations.
+Sharing stays on when other participants leave and stops when you leave
+the call. Browsers without screen capture support can still view presentations.
 
 Use HTTPS (or localhost). Two callers try a direct WebRTC connection first.
 Other participants may see your IP address. With the optional Darude media

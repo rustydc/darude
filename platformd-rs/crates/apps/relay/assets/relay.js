@@ -249,7 +249,7 @@ function navigation() {
   const heading=(name,act,title)=>`<div class="section">${name}${editable?btn(act,'plus',title):''}</div>`
   const entry=r=>`<button class="row room ${r.id===room?'active':''} ${r.unread?'unread':''}" data-act="room" data-id="${r.id}" ${r.id===room?'aria-current="page"':''}>
     ${r.peer?faces(r.peer,23,true):icon(roomIcon(r),17)}<span title="${esc(label(r))}">${esc(isDM(r)?label(r):r.name)}</span>${r.peer?badge(person(r.peer)):''}
-    ${connected&&state.calls?.[r.id]?`<b class="call-dot" title="In call">${icon('camera',14)} ${state.calls[r.id]}</b>`:''}
+    ${calls.badge(r.id)}
     ${r.unread?`<em>${r.unread}</em>`:''}</button>`
   const dms=state.rooms.filter(isDM)
   paint($('#rooms'),sidebar.list(entry)+
