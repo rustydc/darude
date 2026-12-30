@@ -3,7 +3,7 @@ name: LLM Router
 version: 0.1.0
 rights: [complete]
 
-# Hidden building block: fans one llm.chat.v1 across several upstream
+# Fans one llm.chat.v1 across several upstream
 # providers, picking per request by model id. listModels aggregates the
 # upstreams' catalogs (stamped by provider so a UI can group them).
 # Wire-compatible with a single provider, so it drops in wherever an
@@ -20,7 +20,6 @@ rights: [complete]
 # Set DARUDE_ROUTER_DEFAULT to the label that should serve requests with
 # an empty/unknown model (otherwise the first label alphabetically) —
 # point it at a provider you've actually given a key.
-hidden: true
 
 runtime:
   type: image

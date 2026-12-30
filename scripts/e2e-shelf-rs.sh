@@ -113,17 +113,18 @@ EOF
 echo "PASS: grain walks its owner's shelf via shelf.v1 (labels + hidden filter)"
 
 # --- 5. a grain spawns through a factory riding in a shelf entry ------
-# 5a. A hidden package (basic-chat is a building block) projects no
+# 5a. A hidden package (llm-fake is a test grain) projects no
 # factory entry, so a grain can't reach it through the shelf at all.
 # (Boot-time requires are GONE: a bindings-less launch of a package
 # with unbound interface requires now SUCCEEDS — every slot is wired
 # at runtime through the powerbox; the slot e2e covers that story.)
-BASIC_PKG=$(find_package "$COOKIES" "$PORT" basic-chat)
+FAKE_PKG=$(find_package "$COOKIES" "$PORT" llm-fake)
 REFUSED=$(curl -s -b "$COOKIES" -X POST -H 'content-type: application/json' \
-  --data "{\"interface\":\"cap_echo.v1\",\"method\":\"shelfSpawn\",\"params\":{\"appId\":\"$BASIC_PKG\",\"name\":\"nope\"}}" \
+  --data "{\"interface\":\"cap_echo.v1\",\"method\":\"shelfSpawn\",\"params\":{\"appId\":\"$FAKE_PKG\",\"name\":\"nope\"}}" \
   "http://localhost:$PORT/api/grain/$ECHO_ID/invoke")
 echo "$REFUSED" | grep -q "no factory entry" \
   || { echo "FAIL: hidden package reachable through the shelf: $REFUSED"; exit 1; }
+BASIC_PKG=$(find_package "$COOKIES" "$PORT" basic-chat)
 UNBOUND=$(curl -s -b "$COOKIES" -X POST -H 'content-type: application/json' \
   --data '{}' "http://localhost:$PORT/api/apps/$BASIC_PKG/launch")
 echo "$UNBOUND" | grep -q '"ok":true' \

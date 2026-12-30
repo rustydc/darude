@@ -3,14 +3,13 @@ name: Anthropic Provider
 version: 0.1.0
 rights: [complete]
 
-# Hidden building block: an alternate llm.chat.v1 provider that holds
+# An alternate llm.chat.v1 provider that holds
 # ANTHROPIC_API_KEY + egress. Wire-compatible with the OpenAI provider
 # — a consumer (chat / enforcer / a model-router grain) can't tell which
 # is behind the caretaker. Shares the entire agent loop with the OpenAI
 # provider via the agent-core crate; only the ModelClient adapter and
 # HTTP layer differ. Separate process = separate key = disjoint
 # compromise scope (one secret = one provider app).
-hidden: true
 
 runtime:
   type: image
