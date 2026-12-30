@@ -3,7 +3,7 @@ name: OpenRouter Provider
 version: 0.1.0
 rights: [complete]
 
-# Hidden building block: an alternate llm.chat.v1 provider that holds
+# An alternate llm.chat.v1 provider that holds
 # an OpenRouter API key + egress, opening the whole OpenRouter model
 # catalog (many vendors behind one key) to the agent stack. Wire-
 # compatible with the OpenAI and Anthropic providers — a consumer
@@ -13,7 +13,6 @@ rights: [complete]
 # (OpenRouter speaks the OpenAI chat-completions dialect). Separate
 # process = separate key = disjoint compromise scope (one secret = one
 # provider app).
-hidden: true
 
 runtime:
   type: image

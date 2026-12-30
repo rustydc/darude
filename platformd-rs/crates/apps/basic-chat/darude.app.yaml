@@ -4,10 +4,8 @@ version: 0.1.0
 icon: icon.svg
 rights: [edit, view]
 
-# Hidden building block: a bare chat UI whose `llm` slot (declared at
-# registration — the manifest exit) is wired after launch via the
-# powerbox. Not shown in the shell's Apps tab.
-hidden: true
+# A chat UI whose `llm` slot (declared at registration — the manifest
+# exit) is wired after launch via the powerbox.
 
 # Embodiment (docs/grain-abi-v2.md "Principal"): the agent peruses
 # its own authority — the registration provisions a Principal whose

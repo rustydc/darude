@@ -3,10 +3,6 @@ name: Web Search (Brave)
 version: 0.1.0
 rights: [search]
 
-# Hidden building block: bundled into the `agent` package as a tool
-# grain (auto-offered into the chat). Not shown standalone.
-hidden: true
-
 # Provides web.search.v1, backed by the Brave Search API. Install
 # it, set its Brave key in the grain's private state, then offer its
 # cap to a chat via the powerbox; the agent gains a search(query)
