@@ -23,6 +23,7 @@ members = [
     "crates/apps/basic-chat",
     "crates/apps/whiteboard",
     "crates/apps/relay",
+    "crates/apps/jot",
     "crates/apps/grist-bridge",
     "crates/apps/ha-bridge",
     "crates/apps/rms-bridge",
