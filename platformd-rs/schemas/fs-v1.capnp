@@ -157,7 +157,8 @@ interface FsV1 {
   # Creates the destination's parent directories; overwrites a
   # same-type destination (file over file, per rename(2)). Both paths
   # resolve inside this capability's root.
-  rename @13 (from :Text, to :Text) -> ();
+  # Platform volumes support noReplace for collision-safe publication.
+  rename @13 (from :Text, to :Text, noReplace :Bool = false) -> ();
 
   # Server-side copy of one file; overwrites the destination and
   # creates its parent directories. Files only in v1 (copy a tree

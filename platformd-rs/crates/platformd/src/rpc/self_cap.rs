@@ -545,6 +545,14 @@ impl SelfImpl {
         });
         ent.set_offerer(c.offerer_username.as_deref().unwrap_or(""));
         ent.set_tag(c.display_tag.as_deref().unwrap_or(""));
+        if matches!(c.source, CapSource::Grant) {
+            use sha2::{Digest, Sha256};
+            let mut hash = Sha256::new();
+            hash.update(self.subject_id.as_bytes());
+            hash.update([0]);
+            hash.update(c.cap_id.as_bytes());
+            ent.set_key(hex::encode(hash.finalize()).as_str());
+        }
         if let Some(hook) = self.vend_entry(c) {
             ent.init_cap().set_as_capability(hook);
         }

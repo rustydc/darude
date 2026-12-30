@@ -318,6 +318,9 @@ impl fs_v1::Server for SftpFsImpl {
     ) -> Promise<(), Error> {
         pry!(self.require_write());
         let p = pry!(params.get());
+        if p.get_no_replace() {
+            return Promise::err(Error::failed("exclusive rename unavailable over SFTP".into()));
+        }
         let from_rel = pry!(pry!(p.get_from()).to_str()).to_string();
         let to_rel = pry!(pry!(p.get_to()).to_str()).to_string();
         let from = pry!(self.resolve(&from_rel));

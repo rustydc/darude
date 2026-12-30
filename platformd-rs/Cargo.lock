@@ -1186,6 +1186,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-drive"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "darude-runtime",
+ "darude-wire",
+ "form_urlencoded",
+ "futures",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde_json",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "darude-egress-bridge"
 version = "0.1.0"
 dependencies = [
@@ -1714,6 +1732,7 @@ dependencies = [
  "rand 0.8.6",
  "reqwest",
  "rusqlite",
+ "rustix",
  "scrypt 0.11.0",
  "serde",
  "serde_json",

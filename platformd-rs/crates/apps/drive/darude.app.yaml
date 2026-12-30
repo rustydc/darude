@@ -1,0 +1,15 @@
+id: drive
+name: Shared Drive
+version: 0.1.0
+icon: icon.svg
+rights: [edit, view]
+runtime:
+  type: image
+  image: "darude.local/drive"
+  archive: "img.tar"
+  command: ["/drive"]
+routes:
+  - path: /
+    type: http
+requires:
+  self: { interface: self.v1, rights: [read] }

@@ -166,6 +166,9 @@ interface Self {
     # So enumerating still wakes nothing — the "wake" only ever happens
     # on use, for either kind.
     cap         @7 :Capability;
+    # Opaque grant identity (empty for saved caps). Labels can collide or be
+    # reused after revocation. This key cannot be redeemed for authority.
+    key         @8 :Text;
   }
 
   enum Source {
