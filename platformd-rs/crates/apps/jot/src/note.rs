@@ -6,10 +6,27 @@ use tokio::sync::watch;
 use uuid::Uuid;
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Author {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
+pub struct Section {
+    pub id: String,
+    pub text: String,
+}
+
+#[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Item {
     pub id: String,
     pub text: String,
     pub checked: bool,
+    // Empty is the original, unsectioned list. Older rows have no author.
+    #[serde(default)]
+    pub section: String,
+    #[serde(default)]
+    pub added_by: Option<Author>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, PartialEq, Debug)]
@@ -30,6 +47,8 @@ pub struct Note {
     pub body: String,
     pub checklist: bool,
     pub color: Color,
+    #[serde(default)]
+    pub sections: Vec<Section>,
     pub items: Vec<Item>,
 }
 
@@ -41,6 +60,7 @@ impl Default for Note {
             body: String::new(),
             checklist: true,
             color: Color::Butter,
+            sections: vec![],
             items: vec![],
         }
     }
@@ -49,18 +69,69 @@ impl Default for Note {
 #[derive(Deserialize, Debug)]
 #[serde(rename_all = "lowercase")]
 pub enum Change {
-    Title { was: String, text: String },
-    Body { was: String, text: String },
+    Title {
+        was: String,
+        text: String,
+    },
+    Body {
+        was: String,
+        text: String,
+    },
     Checklist(bool),
     Color(Color),
-    Add { lines: Vec<String> },
-    Rename { id: String, was: String, text: String },
-    Check { id: String, checked: bool },
-    Move { id: String, before: Option<String> },
-    Remove(Item),
-    Restore { item: Item, before: Option<String> },
-    Reset { revision: u64 },
-    Clear { revision: u64 },
+    Section {
+        #[serde(flatten)]
+        section: Section,
+        #[serde(default)]
+        include: std::collections::HashSet<String>,
+    },
+    Relabel {
+        id: String,
+        was: String,
+        text: String,
+    },
+    Reorder {
+        id: String,
+        before: Option<String>,
+    },
+    Unsection {
+        id: String,
+        was: String,
+    },
+    Add {
+        lines: Vec<String>,
+        #[serde(default)]
+        section: String,
+    },
+    Rename {
+        id: String,
+        was: String,
+        text: String,
+    },
+    Check {
+        id: String,
+        checked: bool,
+    },
+    Move {
+        id: String,
+        before: Option<String>,
+        #[serde(default)]
+        section: String,
+    },
+    Remove {
+        id: String,
+        text: String,
+        checked: bool,
+    },
+    Restore {
+        id: String,
+    },
+    Reset {
+        revision: u64,
+    },
+    Clear {
+        revision: u64,
+    },
 }
 
 #[derive(Debug, PartialEq)]
@@ -98,14 +169,48 @@ fn replace(value: &mut String, was: String, text: String) -> Result<()> {
     Ok(())
 }
 
+fn heading(text: &str) -> Result<String> {
+    let text = text.trim();
+    if text.is_empty() || text.contains(['\r', '\n']) || text.chars().count() > 100 {
+        return Err(Error::Invalid("Use 1–100 characters for a section name."));
+    }
+    Ok(text.into())
+}
+
+// Only the server can supply a restored row's original author. Keep a small,
+// in-memory undo history, scoped to the editor who removed the item.
+#[derive(Clone)]
+struct Removed {
+    by: String,
+    item: Item,
+    before: Option<String>,
+}
+
 impl Note {
+    fn section_index(&self, id: &str) -> Result<usize> {
+        self.sections.iter().position(|r| r.id == id).ok_or(Error::Conflict)
+    }
+
+    fn check_section(&self, id: &str) -> Result<()> {
+        if !id.is_empty() {
+            self.section_index(id)?;
+        }
+        Ok(())
+    }
+
     fn index(&self, id: &str) -> Result<usize> {
         self.items.iter().position(|r| r.id == id).ok_or(Error::Conflict)
     }
 
     fn insert(&mut self, item: Item, before: Option<String>) -> Result<()> {
         let at = match before {
-            Some(id) => self.index(&id)?,
+            Some(id) => {
+                let index = self.index(&id)?;
+                if self.items[index].section != item.section {
+                    return Err(Error::Conflict);
+                }
+                index
+            }
             None => self.items.len(),
         };
         self.items.insert(at, item);
@@ -113,7 +218,12 @@ impl Note {
     }
 
     // Only called on an uncommitted copy. An invalid paste is all-or-nothing.
-    fn apply(&mut self, change: Change) -> Result<Option<String>> {
+    fn apply(
+        &mut self,
+        change: Change,
+        author: &Author,
+        undo: &mut VecDeque<Removed>,
+    ) -> Result<Option<String>> {
         use Change::*;
         let mut added = None;
         match change {
@@ -131,21 +241,76 @@ impl Note {
             }
             Checklist(visible) => self.checklist = visible,
             Color(color) => self.color = color,
-            Add { lines } => {
+            Section { mut section, mut include } => {
+                if self.sections.len() >= 100 {
+                    return Err(Error::Invalid("Use up to 100 sections."));
+                }
+                if Uuid::parse_str(&section.id).is_err() || self.section_index(&section.id).is_ok()
+                {
+                    return Err(Error::Conflict);
+                }
+                section.text = heading(&section.text)?;
+                // Group exactly the rows the editor saw. A concurrent move
+                // must not silently pull an item out of its new section.
+                for item in &mut self.items {
+                    if item.section.is_empty() && include.remove(&item.id) {
+                        item.section.clone_from(&section.id);
+                    }
+                }
+                if !include.is_empty() {
+                    return Err(Error::Conflict);
+                }
+                added = Some(section.id.clone());
+                self.sections.push(section);
+                self.checklist = true;
+            }
+            Relabel { id, was, text } => {
+                let i = self.section_index(&id)?;
+                replace(&mut self.sections[i].text, was, heading(&text)?)?;
+            }
+            Reorder { id, before } => {
+                let i = self.section_index(&id)?;
+                let section = self.sections.remove(i);
+                let at = match before {
+                    Some(id) => self.section_index(&id)?,
+                    None => self.sections.len(),
+                };
+                self.sections.insert(at, section);
+            }
+            Unsection { id, was } => {
+                let i = self.section_index(&id)?;
+                if self.sections[i].text != was {
+                    return Err(Error::Conflict);
+                }
+                self.sections.remove(i);
+                for item in self.items.iter_mut().filter(|r| r.section == id) {
+                    item.section.clear();
+                }
+            }
+            Add { lines, section } => {
+                self.check_section(&section)?;
                 if lines.is_empty() || lines.len() > 200 {
                     return Err(Error::Invalid("Add between 1 and 200 items at once."));
                 }
                 for line in lines {
                     let text = item_text(&line)?;
                     let key = text.to_lowercase();
-                    if let Some(existing) =
-                        self.items.iter_mut().find(|r| r.text.to_lowercase() == key)
+                    if let Some(existing) = self
+                        .items
+                        .iter_mut()
+                        .find(|r| r.section == section && r.text.to_lowercase() == key)
                     {
                         existing.checked = false;
                         added = Some(existing.id.clone());
                     } else {
                         let id = Uuid::new_v4().to_string();
-                        self.items.push(Item { id: id.clone(), text, checked: false });
+                        self.items.push(Item {
+                            id: id.clone(),
+                            text,
+                            checked: false,
+                            section: section.clone(),
+                            added_by: (!author.id.is_empty()).then(|| author.clone()),
+                        });
                         added = Some(id);
                     }
                 }
@@ -159,23 +324,40 @@ impl Note {
                 let idx = self.index(&id)?;
                 self.items[idx].checked = checked;
             }
-            Move { id, before } => {
+            Move { id, section, before } => {
+                self.check_section(&section)?;
                 let idx = self.index(&id)?;
-                let item = self.items.remove(idx);
+                let mut item = self.items.remove(idx);
+                item.section = section;
                 self.insert(item, before)?;
             }
-            Remove(item) => {
-                let idx = self.index(&item.id)?;
-                if self.items[idx] != item {
+            Remove { id, text, checked } => {
+                let idx = self.index(&id)?;
+                let item = self.items.remove(idx);
+                if item.text != text || item.checked != checked {
                     return Err(Error::Conflict);
                 }
-                self.items.remove(idx);
+                let before = self.items[idx..]
+                    .iter()
+                    .find(|r| r.section == item.section)
+                    .map(|r| r.id.clone());
+                undo.push_back(Removed { by: author.id.clone(), item, before });
+                if undo.len() > 64 {
+                    undo.pop_front();
+                }
             }
-            Restore { mut item, before } => {
-                if Uuid::parse_str(&item.id).is_err() || self.index(&item.id).is_ok() {
-                    return Err(Error::Conflict);
+            Restore { id } => {
+                let idx = undo
+                    .iter()
+                    .position(|r| r.item.id == id && r.by == author.id)
+                    .ok_or(Error::Conflict)?;
+                let Removed { mut item, before, .. } = undo.remove(idx).unwrap();
+                if self.check_section(&item.section).is_err() {
+                    item.section.clear();
                 }
-                item.text = item_text(&item.text)?;
+                let before = before.filter(|id| {
+                    self.items.iter().any(|r| r.id == *id && r.section == item.section)
+                });
                 self.insert(item, before)?;
             }
             Reset { revision } | Clear { revision } if revision != self.revision => {
@@ -202,6 +384,7 @@ struct Saved {
 pub struct Store {
     path: PathBuf,
     saved: Saved,
+    undo: VecDeque<Removed>,
     pub updates: watch::Sender<u64>,
 }
 
@@ -213,14 +396,19 @@ impl Store {
             Err(e) => return Err(e.into()),
         };
         let updates = watch::channel(saved.note.revision).0;
-        Ok(Self { saved, path, updates })
+        Ok(Self { saved, path, updates, undo: VecDeque::new() })
     }
 
     pub fn note(&self) -> &Note {
         &self.saved.note
     }
 
-    pub fn commit(&mut self, change: Change, nonce: Option<String>) -> Result<Option<String>> {
+    pub fn commit(
+        &mut self,
+        change: Change,
+        nonce: Option<String>,
+        author: &Author,
+    ) -> Result<Option<String>> {
         let mut receipts = self.saved.receipts.clone();
         if let Some(nonce) = nonce {
             if receipts.contains(&nonce) {
@@ -232,13 +420,15 @@ impl Store {
             }
         }
         let mut note = self.saved.note.clone();
-        let id = note.apply(change)?;
+        let mut undo = self.undo.clone();
+        let id = note.apply(change, author, &mut undo)?;
         note.revision += 1;
         let next = Saved { note, receipts };
         self.persist(&next).map_err(|err| {
             eprintln!("jot save: {err}");
             Error::Storage
         })?;
+        self.undo = undo;
         self.saved = next;
         self.updates.send_replace(self.saved.note.revision);
         Ok(id)
@@ -268,21 +458,87 @@ mod tests {
         Store::open(file).unwrap()
     }
 
+    fn lee() -> Author {
+        Author { id: "lee".into(), name: "Lee".into() }
+    }
+
     fn add(line: &str) -> Change {
-        Add { lines: vec![line.to_owned()] }
+        Add { section: String::new(), lines: vec![line.to_owned()] }
+    }
+
+    #[test]
+    fn legacy_rows_have_no_invented_author() {
+        let path = store().path;
+        fs::write(
+            &path,
+            r#"{"note":{"revision":3,"title":"Groceries","body":"","checklist":true,
+            "color":"sage","items":[{"id":"a","text":"Basil","checked":true}]},"receipts":[]}"#,
+        )
+        .unwrap();
+        let mut s = Store::open(path).unwrap();
+        assert!(s.note().sections.is_empty());
+        s.commit(add("Basil"), None, &lee()).unwrap();
+        assert_eq!(s.note().items[0].added_by, None);
+        assert!(s.note().items[0].section.is_empty());
+        let change = serde_json::from_str(
+            r#"{"add":{"lines":["Garlic"],"added_by":{"id":"fake","name":"Fake"}}}"#,
+        )
+        .unwrap();
+        s.commit(change, None, &lee()).unwrap();
+        let s = Store::open(s.path).unwrap();
+        assert_eq!(s.note().items[1].added_by, Some(lee()));
+        fs::remove_file(s.path).unwrap();
+    }
+
+    #[test]
+    fn section_changes_are_atomic_and_preserve_authors() {
+        let mut s = store();
+        let sam = Author { id: "sam".into(), name: "Sam".into() };
+        let id = s.commit(add("Milk"), None, &lee()).unwrap().unwrap();
+        let store_id = Uuid::new_v4().to_string();
+        let group = |section_id: String| Change::Section {
+            section: super::Section { id: section_id, text: "Market".into() },
+            include: [id.clone()].into(),
+        };
+        s.commit(group(store_id.clone()), None, &sam).unwrap();
+        let change =
+            Change::Relabel { id: store_id.clone(), was: "Market".into(), text: "Dairy".into() };
+        s.commit(change, None, &sam).unwrap();
+        assert_eq!(s.commit(group(Uuid::new_v4().to_string()), None, &lee()), Err(Error::Conflict));
+        let stale = Unsection { id: store_id.clone(), was: "Market".into() };
+        assert_eq!(s.commit(stale, None, &lee()), Err(Error::Conflict));
+        let other = s.commit(add("Milk"), None, &sam).unwrap().unwrap();
+        assert_ne!(id, other);
+        let bad_move = Move { id: other, section: String::new(), before: Some(id.clone()) };
+        assert_eq!(s.commit(bad_move, None, &sam), Err(Error::Conflict));
+        s.commit(Remove { id: id.clone(), text: "Milk".into(), checked: false }, None, &sam)
+            .unwrap();
+        assert_eq!(s.commit(Restore { id: id.clone() }, None, &lee()), Err(Error::Conflict));
+        s.commit(Restore { id: id.clone() }, None, &sam).unwrap();
+        let mut s = Store::open(s.path).unwrap();
+        assert_eq!(s.note().sections.len(), 1);
+        let row = &s.note().items[s.note().index(&id).unwrap()];
+        assert_eq!(row.section, store_id);
+        assert_eq!(row.added_by, Some(lee()));
+        s.commit(Unsection { id: store_id.clone(), was: "Dairy".into() }, None, &lee()).unwrap();
+        assert!(s.note().items.iter().all(|r| r.section.is_empty()));
+        assert_eq!(s.note().items.len(), 2);
+        let stale_add = Add { lines: vec!["Bread".into()], section: store_id };
+        assert_eq!(s.commit(stale_add, None, &lee()), Err(Error::Conflict));
+        fs::remove_file(s.path).unwrap();
     }
 
     #[test]
     fn retry_after_restart_does_not_uncheck_an_item() {
         let mut s = store();
         let nonce = Some("phone/1".to_owned());
-        let id = s.commit(add("Oats"), nonce.clone()).unwrap().unwrap();
-        s.commit(Check { id: id.clone(), checked: true }, None).unwrap();
+        let id = s.commit(add("Oats"), nonce.clone(), &lee()).unwrap().unwrap();
+        s.commit(Check { id: id.clone(), checked: true }, None, &lee()).unwrap();
         let mut s = Store::open(s.path).unwrap();
-        s.commit(add("Oats"), nonce).unwrap();
+        s.commit(add("Oats"), nonce, &lee()).unwrap();
         assert!(s.note().items[0].checked);
         assert_eq!(s.note().revision, 2);
-        let reopened = s.commit(add(" oats "), None).unwrap().unwrap();
+        let reopened = s.commit(add(" oats "), None, &lee()).unwrap().unwrap();
         assert_eq!(id, reopened);
         assert_eq!(s.note().items.len(), 1);
         assert!(!s.note().items[0].checked);
@@ -292,14 +548,21 @@ mod tests {
     #[test]
     fn independent_edits_merge_and_stale_removal_and_overwrite_fail() {
         let mut s = store();
-        let id = s.commit(add("Limes"), None).unwrap().unwrap();
+        let id = s.commit(add("Limes"), None, &lee()).unwrap().unwrap();
         let original = s.note().items[0].clone();
-        s.commit(Check { id: id.clone(), checked: true }, None).unwrap();
+        s.commit(Check { id: id.clone(), checked: true }, None, &lee()).unwrap();
         let rename = |text: &str| Rename { id: id.clone(), was: "Limes".into(), text: text.into() };
-        s.commit(rename("6 limes"), None).unwrap();
-        assert_eq!(s.commit(rename("8 limes"), None), Err(Error::Conflict));
-        assert_eq!(s.commit(Remove(original), None), Err(Error::Conflict));
-        assert_eq!(s.commit(Clear { revision: 2 }, None), Err(Error::Conflict));
+        s.commit(rename("6 limes"), None, &lee()).unwrap();
+        assert_eq!(s.commit(rename("8 limes"), None, &lee()), Err(Error::Conflict));
+        assert_eq!(
+            s.commit(
+                Remove { id: original.id, text: original.text, checked: original.checked },
+                None,
+                &lee()
+            ),
+            Err(Error::Conflict)
+        );
+        assert_eq!(s.commit(Clear { revision: 2 }, None, &lee()), Err(Error::Conflict));
         let row = &s.note().items[0];
         assert!(row.checked);
         assert_eq!(row.text, "6 limes");
@@ -310,11 +573,18 @@ mod tests {
     #[test]
     fn paste_and_move_never_partly_apply() {
         let mut s = store();
-        let id = s.commit(add("A"), None).unwrap().unwrap();
+        let id = s.commit(add("A"), None, &lee()).unwrap().unwrap();
         let initial = s.note().clone();
-        let paste = Add { lines: vec!["B".into(), "x".repeat(501)] };
-        assert!(matches!(s.commit(paste, None), Err(Error::Invalid(_))));
-        assert_eq!(s.commit(Move { id, before: Some("gone".into()) }, None), Err(Error::Conflict));
+        let paste = Add { section: String::new(), lines: vec!["B".into(), "x".repeat(501)] };
+        assert!(matches!(s.commit(paste, None, &lee()), Err(Error::Invalid(_))));
+        assert_eq!(
+            s.commit(
+                Move { section: String::new(), id, before: Some("gone".into()) },
+                None,
+                &lee()
+            ),
+            Err(Error::Conflict)
+        );
         assert_eq!(s.note(), &initial);
         assert_eq!(Store::open(s.path.clone()).unwrap().note(), &initial);
         fs::remove_file(s.path).unwrap();
@@ -323,16 +593,16 @@ mod tests {
     #[test]
     fn list_order_survives_checking_and_switching_to_plain_notes() {
         let mut s = store();
-        let a = s.commit(add("A"), None).unwrap().unwrap();
-        let b = s.commit(add("B"), None).unwrap().unwrap();
-        s.commit(Check { id: b.clone(), checked: true }, None).unwrap();
-        s.commit(Move { id: b, before: Some(a) }, None).unwrap();
-        s.commit(Checklist(false), None).unwrap();
-        s.commit(Body { was: "".into(), text: "Some text".into() }, None).unwrap();
+        let a = s.commit(add("A"), None, &lee()).unwrap().unwrap();
+        let b = s.commit(add("B"), None, &lee()).unwrap().unwrap();
+        s.commit(Check { id: b.clone(), checked: true }, None, &lee()).unwrap();
+        s.commit(Move { section: String::new(), id: b, before: Some(a) }, None, &lee()).unwrap();
+        s.commit(Checklist(false), None, &lee()).unwrap();
+        s.commit(Body { was: "".into(), text: "Some text".into() }, None, &lee()).unwrap();
         let mut s = Store::open(s.path).unwrap();
         assert!(!s.note().checklist);
-        s.commit(Checklist(true), None).unwrap();
-        s.commit(Reset { revision: s.note().revision }, None).unwrap();
+        s.commit(Checklist(true), None, &lee()).unwrap();
+        s.commit(Reset { revision: s.note().revision }, None, &lee()).unwrap();
         assert_eq!(s.note().items[0].text, "B");
         assert!(!s.note().items[0].checked);
         assert_eq!(s.note().body, "Some text");
@@ -344,7 +614,7 @@ mod tests {
         let mut s = store();
         s.path.push("missing");
         let rx = s.updates.subscribe();
-        assert_eq!(s.commit(add("A"), None), Err(Error::Storage));
+        assert_eq!(s.commit(add("A"), None, &lee()), Err(Error::Storage));
         assert_eq!(s.note(), &Note::default());
         assert!(!rx.has_changed().unwrap());
     }

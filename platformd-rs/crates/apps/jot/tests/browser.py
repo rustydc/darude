@@ -67,6 +67,13 @@ def check(browser, url):
                                 is_mobile=mobile, has_touch=mobile)
         page.set_default_timeout(4500)
         page.on("pageerror", lambda e: errors.append(str(e)))
+        # Darude serves the avatar route outside of the grain. Leave the
+        # second editor without a photo to exercise the fallback.
+        page.route("**/_darude/avatar/Jordan.webp", lambda route: route.fulfill(
+            content_type="image/svg+xml",
+            body='<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24">'
+                 '<rect width="24" height="24" fill="#49765f"/>'
+                 '<path d="M15 6v9a3 3 0 0 1-6 0" stroke="white" stroke-width="2" fill="none"/></svg>'))
         page.goto(url)
         expect(page.locator("#sheet")).to_be_visible()
         return page
@@ -189,6 +196,115 @@ def check(browser, url):
     for width in (320, 360, 390, 480, 640, 675, 900):
         b.set_viewport_size({"width":width,"height":770})
         assert b.evaluate("document.documentElement.scrollWidth <= innerWidth"),width
+    b.set_viewport_size({"width":390, "height":844})
+
+    def row(page, name):
+        return page.locator(".row").filter(has=box(page,name))
+
+    def entry(page, section):
+        return page.get_by_label("Add an item to "+section, exact=True)
+
+    # Checking, renaming and restoring an item keep its original author.
+    expect(row(b, "Oat milk").locator(".author img")).to_have_attribute("src", "./_darude/avatar/Jordan.webp")
+    expect(row(viewer, "Basil").locator(".author")).to_have_attribute("title", "Added by Jordan")
+    row(b,"Sourdough").locator(".author").tap()
+    expect(b.locator("#toast")).to_have_text("Added by Sam")
+    expect(viewer.locator("#new-section")).to_be_hidden()
+    a.locator("#new-section").click()
+    a.locator("#include").check()
+    a.locator("#create input").first.fill("Produce")
+    a.locator("#create input").first.press("Enter")
+    expect(entry(a,"Produce")).to_be_focused()
+    expect(b.get_by_role("list",name="Produce",exact=True).locator(".row")).to_have_count(7)
+    b.locator("#new-section").tap()
+    b.get_by_label("New section name").fill("Store")
+    b.get_by_label("Create section").tap()
+    expect(entry(a,"Store")).to_be_visible()
+    heading = b.locator(".heading textarea").last
+    heading.fill("Grocery store")
+    heading.press("Enter")
+    expect(entry(a,"Grocery store")).to_be_visible()
+    expect(viewer.locator(".heading textarea").last).not_to_be_editable()
+    expect(entry(viewer,"Grocery store")).to_be_hidden()
+    entry(b,"Grocery store").fill("Oranges")
+    entry(a,"Produce").fill("Oranges")
+    entry(a,"Produce").press("Enter")
+    expect(box(b,"Oranges")).to_be_visible()
+    expect(entry(b,"Grocery store")).to_have_value("Oranges")
+    entry(b,"Grocery store").press("Enter")
+    expect(box(a,"Oranges")).to_have_count(2)
+    expect(entry(b,"Grocery store")).to_be_focused()
+    box(a,"Oranges").last.click()
+    expect(b.locator("#done .heading:visible")).to_have_text("Grocery store")
+    entry(b,"Grocery store").fill("ora")
+    b.locator(".matches button").tap()
+    expect(a.locator("#done .row")).to_have_count(0)
+    # Move across sections with both touch menus and the drag handle.
+    for name in ("Oat milk", "Coffee beans"):
+        row(b,name).locator(".options").tap()
+        b.get_by_text("Move to section", exact=True).tap()
+        b.locator("dialog .destination",has_text="Grocery store").tap()
+    destination = a.get_by_role("list",name="Grocery store",exact=True)
+    expect(destination.locator(".row")).to_have_count(3)
+    a.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+    src = row(a,"Sourdough").locator(".grip").bounding_box()
+    dst = entry(a,"Grocery store").bounding_box()
+    a.mouse.move(src["x"]+9,src["y"]+15)
+    a.mouse.down()
+    a.mouse.move(dst["x"],dst["y"]+10,steps=8)
+    a.wait_for_timeout(70)
+    a.mouse.up()
+    expect(b.get_by_role("list",name="Grocery store",exact=True).locator(".row")).to_have_count(4)
+    box(a,"Basil").click()
+    expect(b.locator("#done .heading:visible")).to_have_text("Produce")
+    a.locator("#title").focus()
+    a.locator("#title").blur()
+    b.locator("#title").focus()
+    b.locator("#title").blur()
+    expect(b.locator("#toast")).to_be_hidden()
+    shot(a,"sections")
+    shot(b,"sections-phone")
+    for width in (320,360,430):
+        b.set_viewport_size({"width":width,"height":770})
+        assert b.evaluate("document.documentElement.scrollWidth <= innerWidth"),width
+    a.locator("#search").click()
+    a.locator("#query").fill("grocery")
+    expect(a.locator("#active .row")).to_have_count(4)
+    a.locator("#close-search").click()
+    a.get_by_label("Section options for Grocery store").click()
+    a.get_by_text("Move section up").click()
+    expect(b.locator("#active .heading textarea").first).to_have_value("Grocery store")
+    entry(b,"Produce").fill("Lemons")
+    a.get_by_label("Section options for Produce").click()
+    a.get_by_text("Remove heading",exact=True).click()
+    a.locator("dialog .danger").click()
+    expect(b.locator("#active .heading textarea")).to_have_count(1)
+    expect(b.locator("#add")).to_have_value("Lemons")
+    expect(b.locator("#add")).to_be_focused()
+    expect(box(viewer,"Basil")).to_be_checked()
+    expect(viewer.locator(".row")).to_have_count(9)
+    b.reload()
+    expect(b.locator(".heading textarea")).to_have_value("Grocery store")
+    expect(row(b,"Sourdough").locator(".author")).to_have_attribute("title", "Added by Sam")
+    entry(b,"Grocery store").evaluate(r"""el => {
+        const data = new DataTransfer()
+        data.setData('text/plain', '• Walnuts\n- Flour')
+        el.dispatchEvent(new ClipboardEvent('paste',{clipboardData:data,cancelable:true}))
+    }""")
+    expect(destination.get_by_role("checkbox",name="Walnuts")).to_be_visible()
+    expect(row(a,"Flour").locator(".author")).to_have_attribute("title","Added by Sam")
+    # Concurrent renames use the same conflict UI as item edits.
+    b.context.set_offline(True)
+    heading.fill("Supermarket")
+    heading.blur()
+    a.locator(".heading textarea").fill("Corner store")
+    a.locator(".heading textarea").blur()
+    expect(entry(viewer,"Corner store")).to_have_count(1)
+    b.context.set_offline(False)
+    expect(b.locator("dialog")).to_be_visible(timeout=9000)
+    expect(b.locator("#details")).to_contain_text("Corner store")
+    b.get_by_text("Use mine",exact=True).tap()
+    expect(entry(a,"Supermarket")).to_be_visible()
     assert not errors, errors
 
 

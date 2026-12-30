@@ -13,7 +13,7 @@ use hyper::{
     Method, Request, Response, StatusCode,
 };
 use hyper_util::rt::TokioIo;
-use note::{Change, Error, Store};
+use note::{Author, Change, Error, Store};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
@@ -74,7 +74,11 @@ impl App {
         if user.is_empty() || !(edit || allows(&rights, "view")) {
             return fail(StatusCode::FORBIDDEN, "View access required.");
         }
-        let name = header("x-darude-display-name").to_string();
+        let name = match header("x-darude-display-name") {
+            "" => header("x-darude-username"),
+            display => display,
+        }
+        .to_string();
         let path = req.uri().path();
         let rev = req
             .uri()
@@ -134,7 +138,8 @@ impl App {
                 return fail(StatusCode::BAD_REQUEST, "Invalid edit identifier.");
             }
             let nonce = format!("{user}/{}", body.nonce);
-            if let Err(e) = self.store.borrow_mut().commit(body.change, Some(nonce)) {
+            let author = Author { id: user.clone(), name: name.clone() };
+            if let Err(e) = self.store.borrow_mut().commit(body.change, Some(nonce), &author) {
                 return fail(
                     match e {
                         Error::Invalid(_) => StatusCode::BAD_REQUEST,
