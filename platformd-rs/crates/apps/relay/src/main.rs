@@ -286,9 +286,12 @@ impl App {
                     .collect::<Vec<_>>());
                 self.expire_calls();
                 if user.edit {
-                    let (calls, screens) = self.calls.borrow().counts(&value["rooms"]);
-                    value["calls"] = calls;
+                    let calls = self.calls.borrow();
+                    let (counts, screens) = calls.counts(&value["rooms"]);
+                    value["calls"] = counts;
                     value["screenShares"] = screens;
+                    value["callParticipants"] = json!(calls.participants(room));
+                    value["callFull"] = calls.full(room, me).into();
                 }
                 value["owner"] = owner.into();
                 value["canArchive"] =

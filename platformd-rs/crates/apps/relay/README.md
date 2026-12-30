@@ -224,7 +224,10 @@ Channels and group DMs support up to six people per call. One-to-one
 DM calls are limited to the pair.
 Participants need edit access. One tab or device can represent a member in
 each call. Joining from a second tab replaces the first. The room list
-shows active call counts to eligible members. Calls do not ring devices.
+shows active call counts to eligible members. Open a conversation to see
+who's in the call and whether a screen is being shared. Expand the banner
+to see all participants, or select **Join** to preview your mic and camera
+settings. Calls do not ring devices.
 
 Once in the call, choose **Share screen** and pick a tab, window or display
 in the browser. You can present even when you're the only person in the

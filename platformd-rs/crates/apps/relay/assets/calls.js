@@ -25,8 +25,8 @@ const calls = (() => {
   function button(r) {
     if (!state.edit || r.archived || !connected || (r.peer && person(r.peer).apiHandle)) return ''
     const count=state.calls?.[r.id], screens=state.screenShares?.[r.id]
-    const title=count?`Join call · ${count} in call`+(screens?' · Screen available':''):'Start video call'
-    return `<button data-act="call" title="${title}" aria-label="${title}" class="call-launch ${count?'live':''}">
+    const title=state.callFull?'Call is full':count?`Join call · ${count} in call`+(screens?' · Screen available':''):'Start video call'
+    return `<button data-act="call" title="${title}" aria-label="${title}" class="call-launch ${count?'live':''}" ${state.callFull?'disabled':''}>
       ${icon(screens?'screen':'camera',18)}${count?`<b>${count}</b>`:''}</button>`
   }
 
@@ -34,6 +34,33 @@ const calls = (() => {
     const count=state.calls?.[id], screens=state.screenShares?.[id]
     if (!connected || !count) return ''
     return `<b class="call-dot" title="${screens?'Screen available':'In call'}">${icon(screens?'screen':'camera',14)} ${count}</b>`
+  }
+
+  function banner() {
+    const el=$('#call-banner')
+    const ids=state.callParticipants
+    el.hidden=!connected || !state.edit || !ids?.length || current().archived
+    if (el.hidden) return paint(el,'')
+    const screens=state.screenShares?.[room]
+    const name=id=>esc(id===me?'You':person(id).name)
+    const sharing=screens?` · ${screens===1?'Screen sharing':screens+' screens'}`:''
+    const open=$('details',el)?.open
+    paint(el,`<details>
+        <summary>
+          <span class="call-faces" aria-hidden="true">
+            ${ids.slice(0,3).map(id=>faces(id,28)).join('')}
+            ${ids.length>3?`<b>+${ids.length-3}</b>`:''}
+          </span>
+          <span class="call-info">
+            <strong>${ids.length} in call${sharing}</strong>
+            <span>${ids.map(name).join(', ')}</span>
+          </span>
+          ${icon('down',14)}
+        </summary>
+        <ul>${ids.map(id=>`<li>${faces(id,24)}${name(id)}</li>`).join('')}</ul>
+      </details>
+      ${state.callFull?'<b>Full</b>':`<button data-act="call">${icon(screens?'screen':'camera',16)}Join</button>`}`)
+    if (open) $('details',el).open=true
   }
 
   function tile(id, local=false) {
@@ -95,8 +122,8 @@ const calls = (() => {
     }
     if (!c.session) {
       const join=$('[data-call=join]',c.buttons)
-      join.disabled=c.pending.size>0 || c.joining
-      const text=!state.calls?.[c.room]?'Start call':
+      join.disabled=c.pending.size>0 || c.joining || !!state.callFull
+      const text=state.callFull?'Call is full':!state.calls?.[c.room]?'Start call':
         state.screenShares?.[c.room] && !c.audio && !c.video?'Join to watch':'Join call'
       if (join.textContent!==text) join.textContent=text
     }
@@ -720,5 +747,5 @@ const calls = (() => {
     else return false
     return true
   }
-  return {button,badge,open,leave,layout,onKey}
+  return {button,badge,banner,open,leave,layout,onKey}
 })()
