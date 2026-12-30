@@ -50,7 +50,16 @@ offline and keeps the portrait picker for standalone workspaces.
 ## Using Relay
 
 Use **Ctrl/⌘ K** to find channels and search message text and filenames.
-**Threads** shows conversations you've joined. Pins are shared with the
+**Activity** brings together your posts and reactions, incoming DMs and
+group messages, @mentions, replies in threads you've joined, and reactions
+to your messages. The newest items appear first. Select an item to jump
+to its message or thread reply. Muting alerts does not hide activity.
+Messages use their current text. Deleted messages and withdrawn reactions
+disappear. On upgrade, Relay matches past mentions using current handles.
+Reactions made before version 0.9.0 have no recorded time and remain on
+their messages only.
+
+Pins are shared with the
 conversation and bookmarks are personal. Hover, tab to or tap a message
 for actions. On desktop, Enter sends and Shift+Enter adds a line. On a
 phone, tap Send. Drag, paste or attach one file up to 100 MB per message.

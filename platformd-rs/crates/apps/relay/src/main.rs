@@ -1,3 +1,4 @@
+mod activity;
 mod alerts;
 mod api;
 mod calls;
@@ -321,6 +322,7 @@ impl App {
                 self.pulse(me, Some(room));
                 json!({})
             }
+            "activity" => activity::page(&self.db.borrow(), me, body["before"].as_i64())?,
             "find" => json!(store::find(
                 &self.db.borrow(),
                 me,

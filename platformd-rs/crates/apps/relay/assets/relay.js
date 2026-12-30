@@ -10,7 +10,7 @@ const shortTime = new Intl.DateTimeFormat(undefined,{hour:'numeric',minute:'2-di
 const monthDay = new Intl.DateTimeFormat(undefined,{weekday:'long',month:'short',day:'numeric'})
 const emojis = ['👍','❤️','😂','🎉','👀','🙌','🔥','✅','🚀','🙏','😍','👋','✨','😊','🤣','💯','🤔','🫶','💡','😅','👏','🥳','😎','😮','💜','💪','☕','😢','😄','🤝']
 let me, state, room=1, thread=null, before=null, panelName='', pageTrail=[]
-let highlightReply=null, typingTimer
+let highlightReply=null, typingTimer, activityTrail=[]
 let lookup={}, refreshId=0, waiter, target=null, endFeed=true, endThread=false, connected=false
 let toastTimer, searchTimer, typingTime=0, savedView=[], wave=0
 const person = id => lookup[id] || {id,name:'Member',avatar:0}
@@ -137,6 +137,12 @@ async function follow(id,signal) {
     try {
       const next=await api('state',{room,parent:thread,before},signal)
       if (id!==refreshId) return
+      // Keep recent jumps on the live timeline. Only page back when the
+      // destination predates the current window.
+      if (target && !before && next.more && target<next.feed[0].id) {
+        before=target+1
+        continue
+      }
       if (state?.rooms.some(r=>r.creator && !next.rooms.some(n=>n.id===r.id))) {
         // Close any open search, attachment or member picker for a lost room.
         modal.close()
@@ -207,9 +213,9 @@ function go(next,parent=null,jump=null,push=true) {
     paint($('#call-banner'),'')
     $('#call-banner').hidden=true
   }
-  if (changed || jump) {
+  if (changed || (jump && !state?.feed.some(m=>m.id===jump))) {
     pageTrail=[]
-    before=jump && !(state && !changed && state.feed.some(m=>m.id===jump)) ? jump+1 : null
+    before=null
   }
   room=next
   target=jump
@@ -221,6 +227,7 @@ function go(next,parent=null,jump=null,push=true) {
 }
 function setPanel(name, parent=null) {
   panelName=name
+  activityTrail=[]
   thread=parent
   endThread=!!parent
   panel.hidden=!name
@@ -228,7 +235,7 @@ function setPanel(name, parent=null) {
   paint(detail,'')
   paint($('#reply'),'')
   if (!name) return
-  const title={thread:'Thread',pins:'Pinned messages',threads:'Threads',saved:'Saved',members:'Members'}[name]
+  const title={thread:'Thread',pins:'Pinned messages',activity:'Activity',saved:'Saved',members:'Members'}[name]
   $('aside header').innerHTML=`<b>${title}</b>${btn('close-panel','x','Close panel')}`
 }
 function side(name) {
@@ -251,7 +258,8 @@ function navigation() {
   paint($('.settings-link'),icon('bell',17)+'<span>Notifications & offline</span>')
   paint($('.brand button'), icon('pen',18))
   paint($('.search'),`${icon('search',17)} Search <kbd>${apple?'⌘':'Ctrl'} K</kbd>`)
-  paint($('.links'),['threads','saved'].map(k=>line(k,k==='threads'?'thread':'saved',k==='threads'?'Threads':'Saved','',panelName===k?'picked':'')).join(''))
+  paint($('.links'),line('activity','activity','Activity','',panelName==='activity'?'picked':'')+
+    line('saved','saved','Saved','',panelName==='saved'?'picked':''))
   const heading=(name,act,title)=>`<div class="section">${name}${editable?btn(act,'plus',title):''}</div>`
   const entry=r=>`<button class="row room ${r.id===room?'active':''} ${r.unread?'unread':''}" data-act="room" data-id="${r.id}" ${r.id===room?'aria-current="page"':''}>
     ${r.peer?faces(r.peer,23,true):icon(roomIcon(r),17)}<span title="${esc(label(r))}">${esc(isDM(r)?label(r):r.name)}</span>${r.peer?badge(person(r.peer)):''}
@@ -661,13 +669,45 @@ function results(list) {
     <p>${m.body?customEmoji.expand(m.body):esc(m.filename||'Message deleted')}</p>
     ${m.replies?`<strong>${m.replies} ${m.replies===1?'reply':'replies'}</strong>`:''}</button>`).join('')
 }
+function activityFeed({events,more}) {
+  let day='', html=activityTrail.length?'<button class="page" data-act="newer-activity">Newer activity ↑</button>':''
+  for (const e of events) {
+    const r=channel(e.room)
+    if (!r) continue
+    const date=dateTitle(e.created)
+    if (date!==day) {
+      html+=`<div class="date">${date}</div>`
+      day=date
+    }
+    const own=e.actor===me
+    const who=own?'You':esc(person(e.actor).name)
+    const verbs={sent:e.parent?'replied':isDM(r)?'sent a message':'posted',
+      mention:'mentioned you',dm:r.groupDM?'messaged the group':'messaged you',
+      reply:'replied in a thread',reaction:own?'reacted':'reacted to your message'}
+    const symbol={sent:e.parent?'thread':'send',mention:'at',dm:'chat',reply:'thread'}[e.kind]
+    const mark=e.emoji?customEmoji.image(e.emoji):icon(symbol,13)
+    const context=e.kind==='reaction' && e.author!==me?`<b>${esc(person(e.author).name)}</b> · `:''
+    const preview=e.body?customEmoji.expand(e.body):esc(e.filename)
+    html+=`<button class="event ${e.kind}" data-act="jump" data-id="${e.id}" data-room="${r.id}" data-parent="${e.parent||0}">
+      <span class="event-avatar">${faces(e.actor,34)}<span class="event-mark">${mark}</span></span>
+      <span class="event-content">
+        <span class="event-heading"><span><b>${who}</b> ${verbs[e.kind]}</span>
+          <time title="${esc(new Date(e.created).toLocaleString())}">${shortTime.format(e.created)}</time></span>
+        <span class="event-room">${icon(isDM(r)?'chat':roomIcon(r),13)}<span>${esc(isDM(r)?label(r):r.name)}${r.archived?' · Archived':''}</span></span>
+        <span class="event-preview">${context}${preview}</span>
+      </span></button>`
+  }
+  if (more) html+=`<button class="page" data-act="older-activity" data-id="${events.at(-1).seq}">Older activity ↓</button>`
+  return html||'<p class="empty">Your messages, mentions, DMs, thread replies and reactions will appear here.</p>'
+}
 async function loadList(kind) {
   const id=++wave
   try {
-    const rows=await api('find',{room,kind})
-    if (id!==wave||panelName!==kind) return
+    const rows=kind==='activity'?await api('activity',{before:activityTrail.at(-1)}):await api('find',{room,kind})
+    if (id!==wave||panelName!==kind||!connected) return
+    if (kind==='activity') return paint(detail,activityFeed(rows))
     savedView=rows
-    const hint={threads:'Threads you start or join will show up here.',saved:'Bookmark a message to keep it here.',pins:'Pin a message to share it with this conversation.'}
+    const hint={saved:'Bookmark a message to keep it here.',pins:'Pin a message to share it with this conversation.'}
     paint(detail,results(rows)||`<p class="empty">${hint[kind]}</p>`)
   } catch(e){report(e)}
 }
@@ -795,12 +835,18 @@ async function act(el) {
     case 'room': go(id);break
     case 'jump': {
       const parent=Number(el.dataset.parent)
-      go(Number(el.dataset.room),parent||(panelName==='threads'&&!modal.open?id:null),parent||id)
+      go(Number(el.dataset.room),parent||null,parent||id)
       if (parent) highlightReply=id
       break
     }
     case 'older': pageTrail.push(before);before=state.feed[0].id;endFeed=true;refresh();break
     case 'later': before=pageTrail.pop()||null;endFeed=true;refresh();break
+    case 'older-activity': case 'newer-activity':
+      if (action==='older-activity') activityTrail.push(id)
+      else activityTrail.pop()
+      paint(detail,'')
+      await loadList('activity')
+      break
     case 'search':
       show('Search Relay','<div class="pad"><input type="search" id="query" placeholder="Search messages and channels" aria-label="Search messages and channels"><div id="matches"></div></div>')
       search()
@@ -860,7 +906,7 @@ async function act(el) {
     case 'direct': go((await api('direct',{person:id})).room);break
     case 'thread': go(room,id);break
     case 'close-panel': side('');break
-    case 'pins': case 'members': case 'saved': case 'threads':
+    case 'pins': case 'members': case 'saved': case 'activity':
       sidebar.drawer(false)
       side(action)
       break

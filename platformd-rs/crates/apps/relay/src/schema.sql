@@ -96,6 +96,23 @@ CREATE TABLE IF NOT EXISTS reactions(
     emoji TEXT NOT NULL,
     PRIMARY KEY(message,person,emoji)
 );
+-- A personal index, without copies of message text or attachments. A message
+-- can have multiple reasons to appear, but gets only one row per recipient.
+CREATE TABLE IF NOT EXISTS activity(
+    seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    person INTEGER NOT NULL REFERENCES people,
+    message INTEGER NOT NULL REFERENCES messages,
+    actor INTEGER NOT NULL REFERENCES people,
+    kind TEXT NOT NULL,
+    emoji TEXT NOT NULL DEFAULT '',
+    created INTEGER NOT NULL,
+    UNIQUE(message,actor,emoji,person)
+);
+CREATE INDEX IF NOT EXISTS activity_feed ON activity(person,seq);
+CREATE TRIGGER IF NOT EXISTS remove_reaction_activity AFTER DELETE ON reactions
+BEGIN
+    DELETE FROM activity WHERE message=OLD.message AND actor=OLD.person AND emoji=OLD.emoji;
+END;
 CREATE TABLE IF NOT EXISTS saved(
     person INTEGER REFERENCES people,
     message INTEGER REFERENCES messages,
