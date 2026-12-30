@@ -1,6 +1,6 @@
 # Jot
 
-Jot is a shared note with an optional checklist. Launch one grain per note
+Jot is a shared checklist with an optional note. Launch one grain per list
 from Darude’s app library. Use **Share & access** to give the household
 **edit** access or send someone a **view** link. Both can read the whole
 note, including checked and hidden items. Each grain has its own data and
@@ -8,22 +8,33 @@ permissions.
 
 ## Take it shopping
 
-- Tap the title to change it. Add quantities, a store name or a reminder
-  in the note underneath. Tap an item to edit it in place.
-- Type an item and press Enter to keep adding. Paste several lines into
+- Tap the title or an item to edit it in place. Choose **More options →
+  Add note** to write a reminder under the title. Clear the text and
+  tap away to hide the note again.
+- Type in the **Add an item** row at the end of a list or section. Press
+  Enter to keep adding there. Paste several lines into
   **Add an item** to add them together. Jot also understands copied bullets
   and Markdown checklist prefixes.
-- Pick up an item by its dotted handle to reorder it. You can also use
-  its menu or **Alt + ↑ / ↓**. Set the order once to match the aisles.
+- Choose **Add section** for a store or category. Select **Include ungrouped
+  items** to put your existing list under that heading. Tap the heading
+  to rename it. Its menu lets you reorder sections or remove a heading
+  while keeping the items.
+- Drag an item by its dotted handle to reorder it or drop it in another
+  section. Its menu also offers **Move to section**. **Alt + ↑ / ↓** moves
+  an item within its section.
+- Tap the small avatar next to an item to see who originally added it.
+  Edits, moves and repeat purchases keep that attribution. Items from
+  before version 0.2.0 have no recorded author.
 - Check an item to move it out of the way. Fold **Checked** to hide past
   purchases on this device. For the next trip, type a few letters and
   choose **Add again**. Adding the same name ignores capitalization and
-  restores the original row in its original order.
+  restores the original row in its original order within the section.
+  Different sections can have items with the same name.
 - Use the menu beside **Checked** to uncheck everything or permanently
-  delete checked rows. The search button finds both active and checked
-  items. Individual deletions have a short **Undo** window.
-- Switch **Checklist → Plain note** for a writing surface. Switching back
-  reveals the list again. Choose a shared color from the palette. Copy
+  delete checked rows. Search matches item text and section names across
+  active and checked items. Individual deletions have a short **Undo**
+  window while the grain is running.
+- Choose a shared color from the palette. Copy
   or download the visible note as text from the top-right menu.
 
 Changes save automatically. Two people can check off different items at
@@ -36,14 +47,18 @@ single atomically replaced file, `jot.json`, in its private state directory.
 ## Connect another grain
 
 Share `jot.v1` through Darude’s existing agent or grain-sharing flow.
-`snapshot` reads the note, revision, and all items with stable IDs.
-`addItem`, `renameItem`, `setChecked`, `removeItem` and `editNote` require
-edit rights. The browser and capability API use the same operations.
+`snapshot` reads the note, revision, ordered sections, and all items with
+stable IDs and original authors. Group items by `sectionId` in their
+returned order. An empty section ID means ungrouped. Pass a section ID
+to `addItem` or `moveItem` to target a store. Use `addSection` and
+`renameSection` to organize the list. All changes require edit rights.
+The browser and capability API use the same operations.
 See [jot-v1.capnp](jot-v1.capnp) for parameters and preconditions.
 No external service or network access is needed.
 
 A note can hold 50,000 characters and 2,000 checklist items of up to
-500 characters each. Paste up to 200 items at a time.
+500 characters each, with up to 100 sections of 100 characters each.
+Paste up to 200 items at a time.
 
 ## Build and test
 

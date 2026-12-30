@@ -25,24 +25,10 @@
     <section id="sheet" hidden aria-label="Note">
       <div id="cover">
         <img id="art" alt="">
-        <button id="mode" aria-label="Note type" aria-haspopup="true"></button>
         <textarea id="title" rows="1" placeholder="Title" maxlength="160" aria-label="Title" enterkeyhint="next"></textarea>
-        <textarea id="body" rows="1" placeholder="Add a note…" aria-label="Note text" maxlength="50000"></textarea>
+        <textarea id="body" rows="1" placeholder="Add a note…" aria-label="Note text" maxlength="50000" hidden></textarea>
       </div>
       <div id="list">
-        <form id="form">
-          <div class="entry">
-            <span data-icon="plus"></span>
-            <input id="add" placeholder="Add an item…" aria-label="Add an item" maxlength="500" autocomplete="off" enterkeyhint="done">
-            <button class="solid" type="submit">Add <span data-icon="enter"></span></button>
-          </div>
-          <div id="matches" hidden></div>
-          <div id="pending" role="status" hidden></div>
-        </form>
-        <div id="starter" hidden>
-          <div class="label">Quick add</div>
-          <div id="staples"></div>
-        </div>
         <div id="find" hidden>
           <span data-icon="search"></span>
           <input id="query" type="search" placeholder="Find an item…" aria-label="Search items" autocomplete="off">
@@ -53,13 +39,26 @@
           <span id="count"></span>
           <progress id="progress" aria-label="Checked items"></progress>
         </div>
-        <div id="active" role="list" aria-label="Items"></div>
+        <div id="active"></div>
+        <div id="section-tools">
+          <button id="new-section" data-icon="section">Add section</button>
+          <form id="create" hidden>
+            <input placeholder="Store or category" aria-label="New section name" maxlength="100" autocomplete="off" enterkeyhint="next">
+            <button type="submit" aria-label="Create section" data-icon="check"></button>
+            <button type="button" aria-label="Cancel section" data-icon="x"></button>
+            <label><input id="include" type="checkbox">Include ungrouped items</label>
+          </form>
+        </div>
+        <div id="starter" hidden>
+          <div class="label">Quick add</div>
+          <div id="staples"></div>
+        </div>
         <div id="completed" hidden>
           <div class="section-head">
             <button id="collapse" aria-controls="done" aria-expanded="true"><span data-icon="down"></span><span id="checked"></span></button>
             <button id="bulk" aria-label="Checked item options" title="Checked item options" aria-haspopup="true" data-icon="more"></button>
           </div>
-          <div id="done" role="list" aria-label="Checked items"></div>
+          <div id="done"></div>
         </div>
         <p id="empty" hidden></p>
       </div>
@@ -74,11 +73,30 @@
     <div id="details"></div>
     <div id="actions"></div>
   </dialog>
+  <template id="group">
+    <div class="group">
+      <div class="heading">
+        <textarea rows="1" aria-label="Section name" placeholder="Store or category" maxlength="100" enterkeyhint="next"></textarea>
+        <button class="options" data-icon="more" aria-haspopup="true" title="Section options"></button>
+      </div>
+      <div class="items" role="list"></div>
+      <form class="add-form">
+        <label class="entry">
+          <span data-icon="plus"></span>
+          <input placeholder="Add an item…" aria-label="Add an item" maxlength="500" autocomplete="off" enterkeyhint="done">
+        </label>
+        <button class="submit" type="submit" aria-label="Add item" data-icon="enter"></button>
+        <div class="matches" hidden></div>
+        <div class="pending" role="status" hidden></div>
+      </form>
+    </div>
+  </template>
   <template id="item">
     <div class="row" role="listitem">
       <button class="grip" data-icon="grip" title="Drag to reorder or use Alt + ↑ / ↓"></button>
       <button class="tick" role="checkbox"><span data-icon="check"></span></button>
       <textarea rows="1" maxlength="500" enterkeyhint="done" aria-label="Item text"></textarea>
+      <button class="author" hidden></button>
       <button class="options" aria-haspopup="true" data-icon="more" title="Item options"></button>
     </div>
   </template>

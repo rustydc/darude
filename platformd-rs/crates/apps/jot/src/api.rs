@@ -1,6 +1,6 @@
 use crate::{
     jot_v1_capnp::jot_v1 as jot,
-    note::{Change, Item},
+    note::{Author, Change, Section},
     Shared,
 };
 use capnp::{
@@ -22,7 +22,8 @@ pub fn register(store: Shared) {
         Box::pin(async move {
             let edit = allows(&ctx.rights, "edit");
             let view = edit || allows(&ctx.rights, "view");
-            let client: jot::Client = capnp_rpc::new_client(Api { store, edit, view });
+            let author = Author { name: ctx.principal.display().into(), id: ctx.principal.user_id };
+            let client: jot::Client = capnp_rpc::new_client(Api { store, edit, view, author });
             Ok(SessionProvides::new().add_with_schema(
                 "jot.v1",
                 client.into_client_hook(),
@@ -40,6 +41,7 @@ pub fn register(store: Shared) {
 
 struct Api {
     store: Shared,
+    author: Author,
     edit: bool,
     view: bool,
 }
@@ -49,7 +51,10 @@ impl Api {
         if let Some(e) = deny_if_readonly("Jot", "edit", self.edit) {
             return Err(e);
         }
-        self.store.borrow_mut().commit(change, None).map_err(|e| Error::failed(e.message().into()))
+        self.store
+            .borrow_mut()
+            .commit(change, None, &self.author)
+            .map_err(|e| Error::failed(e.message().into()))
     }
 }
 
@@ -72,13 +77,24 @@ impl jot::Server for Api {
         r.set_revision(note.revision);
         r.set_title(&note.title);
         r.set_body(&note.body);
-        r.set_checklist(note.checklist);
+        r.set_checklist(true);
+        let mut sections = r.reborrow().init_sections(note.sections.len() as u32);
+        for (i, section) in note.sections.iter().enumerate() {
+            let mut entry = sections.reborrow().get(i as u32);
+            entry.set_id(&section.id);
+            entry.set_text(&section.text);
+        }
         let mut rows = r.init_items(note.items.len() as u32);
         for (i, item) in note.items.iter().enumerate() {
             let mut row = rows.reborrow().get(i as u32);
             row.set_id(&item.id);
             row.set_text(&item.text);
             row.set_checked(item.checked);
+            row.set_section_id(&item.section);
+            if let Some(author) = &item.added_by {
+                row.set_added_by(&author.id);
+                row.set_added_by_name(&author.name);
+            }
         }
         Promise::ok(())
     }
@@ -88,8 +104,10 @@ impl jot::Server for Api {
         p: jot::AddItemParams,
         mut out: jot::AddItemResults,
     ) -> Promise<(), Error> {
-        let line = pry!(text(pry!(p.get()).get_text()));
-        let id = pry!(self.commit(Change::Add { lines: vec![line] }));
+        let p = pry!(p.get());
+        let line = pry!(text(p.get_text()));
+        let section = pry!(text(p.get_section_id()));
+        let id = pry!(self.commit(Change::Add { lines: vec![line], section }));
         out.get().set_id(id.unwrap());
         Promise::ok(())
     }
@@ -137,11 +155,100 @@ impl jot::Server for Api {
         _: jot::RemoveItemResults,
     ) -> Promise<(), Error> {
         let p = pry!(p.get());
-        pry!(self.commit(Change::Remove(Item {
+        pry!(self.commit(Change::Remove {
             id: pry!(text(p.get_id())),
             text: pry!(text(p.get_current_text())),
             checked: p.get_checked()
-        })));
+        }));
         Promise::ok(())
+    }
+
+    fn add_section(
+        &mut self,
+        p: jot::AddSectionParams,
+        mut out: jot::AddSectionResults,
+    ) -> Promise<(), Error> {
+        let id = uuid::Uuid::new_v4().to_string();
+        pry!(self.commit(Change::Section {
+            section: Section { id: id.clone(), text: pry!(text(pry!(p.get()).get_text())) },
+            include: Default::default()
+        }));
+        out.get().set_id(&id);
+        Promise::ok(())
+    }
+
+    fn rename_section(
+        &mut self,
+        p: jot::RenameSectionParams,
+        _: jot::RenameSectionResults,
+    ) -> Promise<(), Error> {
+        let p = pry!(p.get());
+        pry!(self.commit(Change::Relabel {
+            id: pry!(text(p.get_id())),
+            was: pry!(text(p.get_current_text())),
+            text: pry!(text(p.get_text()))
+        }));
+        Promise::ok(())
+    }
+
+    fn move_item(&mut self, p: jot::MoveItemParams, _: jot::MoveItemResults) -> Promise<(), Error> {
+        let p = pry!(p.get());
+        pry!(self.commit(Change::Move {
+            id: pry!(text(p.get_id())),
+            section: pry!(text(p.get_section_id())),
+            before: None
+        }));
+        Promise::ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::note::Store;
+    use std::cell::RefCell;
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn section_and_author_follow_the_capability() -> anyhow::Result<()> {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let path =
+                    std::env::temp_dir().join(format!("jot-api-{}.json", uuid::Uuid::new_v4()));
+                let store = Rc::new(RefCell::new(Store::open(path.clone())?));
+                let client = |edit| -> jot::Client {
+                    capnp_rpc::new_client(Api {
+                        store: store.clone(),
+                        edit,
+                        view: true,
+                        author: Author { id: "agent-1".into(), name: "TARS".into() },
+                    })
+                };
+                let editor = client(true);
+                let viewer = client(false);
+                let mut section = editor.add_section_request();
+                section.get().set_text("Market");
+                let result = section.send().promise.await?;
+                let id = text(result.get()?.get_id())?;
+                let mut add = editor.add_item_request();
+                add.get().set_text("Figs");
+                add.get().set_section_id(&id);
+                add.send().promise.await?;
+                let mut blocked = viewer.add_section_request();
+                blocked.get().set_text("Kitchen");
+                assert!(blocked.send().promise.await.is_err());
+                let snapshot = viewer.snapshot_request().send().promise.await?;
+                let data = snapshot.get()?;
+                assert!(data.get_checklist());
+                let sections = data.get_sections()?;
+                assert_eq!(sections.len(), 1);
+                assert_eq!(text(sections.get(0).get_text())?, "Market");
+                let item = data.get_items()?.get(0);
+                assert_eq!(text(item.get_section_id())?, id);
+                assert_eq!(text(item.get_added_by())?, "agent-1");
+                assert_eq!(text(item.get_added_by_name())?, "TARS");
+                std::fs::remove_file(path)?;
+                Ok(())
+            })
+            .await
     }
 }
