@@ -1,7 +1,7 @@
 # Grist grain
 
 [Grist](https://github.com/gristlabs/grist-core) packaged as a
-**grain-per-doc**: each grain hosts one Grist server pinned to
+**grain-per-doc**: each grain hosts one Grist server that opens on
 one document. The cap is the access; sharing happens at the
 darude layer and lowers into Grist's own user-action log via
 forward-auth.
@@ -20,7 +20,7 @@ forward-auth.
 ```
 
 * **grist** — upstream `grist-core` server, listens on
-  `127.0.0.1:8484`. Single-org, single-doc per grain.
+  `127.0.0.1:8484`. Single-org; opens on one document.
 * **grist-bridge** — capnp ↔ REST. Registers `grist.v1` over the grain's `platform.sock`
   (dial-out; registration = readiness). Per session it freezes the principal handle
   and sets `X-Darude-Username` on every outbound REST call.
@@ -57,12 +57,37 @@ Each grain is one Grist doc. Why:
 
 * Doc state lives in one `.grist` sqlite file inside the grain's
   state dir. Hibernation evicts the whole thing cleanly.
-* Sharing maps onto darude caps: a `read` cap → "viewer" role
-  inside Grist; `write` → "editor"; `schema` → "owner" (column
-  add/modify/remove). No multi-tenancy bug surface in Grist.
+* Sharing is darude's: whoever the grain is shared with can use
+  everything in it. No multi-tenancy bug surface in Grist.
 * Access rules in the doc UI still work — they just refine
   within-grain visibility on top of the cap (e.g. row-level
   filters by `user.Email`).
+
+Grist's own document list still works, and its owner can add more
+documents there. They are shared together, as one grain, and
+`grist.v1` only ever sees the first. Anything that needs its own
+sharing belongs in its own grain.
+
+### Who owns what inside Grist
+
+start.sh sets everything up as `grist.grain`, a constant app-local
+user. On each web request `patches/04-darude-org-role.patch` reads
+the caller's grant from `X-Darude-Permissions` and settles their
+role in the grain's one org, which the documents inherit:
+
+| Grant | Org role |
+|---|---|
+| carries `owner` (the darude owner) | owner |
+| carries `write` | editor |
+| anything else | viewer |
+
+The owner may pick a different role for someone in Grist and it is
+kept, except that only the darude owner can be an org owner. The
+workspace is also open to `everyone@` as an editor (see start.sh),
+so the `viewer` role does not yet make a read-only grant read-only
+in the web UI.
+
+`test-access.py` checks all of this against a built grist-core.
 
 The doc id is created on first launch by start.sh, stashed
 under `/darude/state/.doc-id`, and threaded into the bridge via
@@ -117,5 +142,5 @@ without a type table on this side.
   typed surface for upload/download is deferred.
 * **No access-rule helpers.** Same — `applyActions` lets you
   push them; typed wrappers are TODO.
-* **No multi-doc per grain.** Architectural — if you want
-  another doc, spawn another grain.
+* **No multi-doc `grist.v1`.** The bridge is pinned to the first
+  document; others are for the web UI only.

@@ -1,0 +1,127 @@
+diff --git a/app/gen-server/lib/homedb/UsersManager.ts b/app/gen-server/lib/homedb/UsersManager.ts
+index 1562e41..f7e3e1a 100644
+--- a/app/gen-server/lib/homedb/UsersManager.ts
++++ b/app/gen-server/lib/homedb/UsersManager.ts
+@@ -782,7 +782,9 @@ export class UsersManager {
+ 
+         // Validate email. We only skip this check for removing users, to allow correcting invalid
+         // emails if any were added in a version of Grist that predates this check.
+-        if (!isEmail(email)) {
++        // darude: people are known by handle, which is no email address. Whoever has already
++        // been let in by the proxy is vouched for; only strangers are checked.
++        if (!user && !isEmail(email)) {
+           throw new ApiError("Invalid email address included", 400);
+         }
+ 
+diff --git a/app/server/lib/DarudeOrgRole.ts b/app/server/lib/DarudeOrgRole.ts
+new file mode 100644
+index 0000000..10c1b40
+--- /dev/null
++++ b/app/server/lib/DarudeOrgRole.ts
+@@ -0,0 +1,80 @@
++/**
++ * darude: keep each visitor's role in this grain's one org in step with
++ * the grant they hold in darude.
++ *
++ * platformd stamps X-Darude-Permissions (the comma-joined rights of the
++ * caller's grant; client-supplied copies are stripped) next to the
++ * forward-auth username on every request. `owner` is its unshareable
++ * ownership marker, so:
++ *
++ *   - the darude owner is made an owner of the org, and through
++ *     inheritance of every workspace and document in it;
++ *   - anyone else who has been let in gets the org too, as an editor if
++ *     their grant can write and as a viewer otherwise. Without a role
++ *     here Grist answers its home pages with "Access denied". A role the
++ *     owner has since chosen for them in Grist is left alone, except
++ *     `owners`, which only the darude owner may hold.
++ *
++ * Requests without the header (grist-bridge, start.sh) change nothing.
++ */
++import { normalizeEmail } from "app/common/emails";
++import { UserProfile } from "app/common/LoginSessionAPI";
++import * as roles from "app/common/roles";
++import { HomeDBManager } from "app/gen-server/lib/homedb/HomeDBManager";
++import { getDefaultEmail } from "app/server/lib/InstallAdmin";
++import log from "app/server/lib/log";
++
++import { IncomingMessage } from "http";
++
++const HEADER = "x-darude-permissions";
++
++// The last role settled for each user, so that only the first request
++// after a start, or after a change of grant, touches the database.
++const settled = new Map<string, { want: roles.BasicRole, done: Promise<void> }>();
++
++export async function syncDarudeOrgRole(
++  db: HomeDBManager, req: IncomingMessage, profile: UserProfile | null | undefined,
++): Promise<void> {
++  const org = process.env.GRIST_SINGLE_ORG;
++  const header = req.headers[HEADER];
++  const bootEmail = getDefaultEmail();
++  if (!org || !profile?.email || header === undefined || !bootEmail) { return; }
++  const email = normalizeEmail(profile.email);
++  if (email === normalizeEmail(bootEmail)) { return; }
++
++  const rights = header.toString().split(",").map(r => r.trim());
++  const want: roles.BasicRole = rights.includes("owner") ? roles.OWNER :
++    rights.includes("write") ? roles.EDITOR : roles.VIEWER;
++
++  const entry = settled.get(email);
++  if (entry?.want === want) {
++    await entry.done;
++  } else {
++    // Chain on any earlier change, so two grants can't be applied out of order.
++    const previous = entry?.done ?? Promise.resolve();
++    const next = { want, done: previous.then(() => applyRole(db, org, bootEmail, profile, want)) };
++    settled.set(email, next);
++    // Never lock anyone out over this: they keep the access they had, and
++    // the next request tries again.
++    next.done = next.done.catch((err) => {
++      log.warn(`darude: could not make ${email} ${want} of ${org}: ${err}`);
++      if (settled.get(email) === next) { settled.delete(email); }
++    });
++    await next.done;
++  }
++}
++
++async function applyRole(
++  db: HomeDBManager, org: string, bootEmail: string, profile: UserProfile, want: roles.BasicRole,
++) {
++  const boot = await db.getUserByLoginWithRetry(bootEmail);
++  const user = await db.getUserByLoginWithRetry(profile.email, { profile });
++  const access = db.unwrapQueryResult(await db.getOrgAccess({ userId: boot.id }, org));
++  const current = access.users.find(u => u.id === user.id)?.access ?? null;
++  const keep = want === roles.OWNER ? current === roles.OWNER :
++    current !== null && current !== roles.GUEST && current !== roles.OWNER;
++  if (keep) { return; }
++  db.unwrapQueryResult(await db.updateOrgPermissions(
++    { userId: boot.id }, org, { users: { [profile.email]: want } }));
++  log.info(`darude: made ${profile.email} ${want} of ${org} (was ${current})`);
++}
+diff --git a/app/server/lib/ForwardAuthLogin.ts b/app/server/lib/ForwardAuthLogin.ts
+index 1aae349..cc4140c 100644
+--- a/app/server/lib/ForwardAuthLogin.ts
++++ b/app/server/lib/ForwardAuthLogin.ts
+@@ -8,6 +8,7 @@ import { ApiError } from "app/common/ApiError";
+ import { FORWARD_AUTH_PROVIDER_KEY } from "app/common/loginProviders";
+ import { AppSettings } from "app/server/lib/AppSettings";
+ import { getRequestProfile } from "app/server/lib/Authorizer";
++import { syncDarudeOrgRole } from "app/server/lib/DarudeOrgRole";
+ import { expressWrap } from "app/server/lib/expressWrap";
+ import { GristLoginMiddleware, GristLoginSystem, GristServer, setUserInSession } from "app/server/lib/GristServer";
+ import log from "app/server/lib/log";
+@@ -162,7 +163,12 @@ async function getLoginSystem(settings: AppSettings): Promise<GristLoginSystem>
+       };
+       if (skipSession) {
+         // With GRIST_IGNORE_SESSION, respect the header for all requests.
+-        middleware.overrideProfile = async req => getRequestProfile(req, header);
++        middleware.overrideProfile = async (req) => {
++          const profile = getRequestProfile(req, header);
++          // darude: the grant behind this request decides the org role.
++          await syncDarudeOrgRole(gristServer.getHomeDBManager(), req, profile);
++          return profile;
++        };
+       }
+       return middleware;
+     },
