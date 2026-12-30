@@ -26,8 +26,12 @@ body {
 main { flex: 1; min-width: 0; display: flex; flex-direction: column; overflow: hidden; }
 #tabviews { overflow-y: auto; flex: 1; }
 .page { max-width: 1280px; margin: auto; padding: 36px clamp(24px, 4vw, 64px) 60px; }
-#tab-grain { flex: 1; display: flex; flex-direction: column; min-height: 0; }
-#grain-frame { flex: 1; width: 100%; border: 0; background: var(--card); }
+#tab-grain {
+  flex: 1; display: flex; flex-direction: column; min-height: 0;
+  /* Cross-origin grains may see zero device insets. The topbar handles the top edge. */
+  padding: 0 env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+#grain-frame { flex: 1; min-height: 0; width: 100%; border: 0; background: var(--card); }
 .loading { margin: auto; color: var(--muted); }
 .sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 svg { flex: none; vertical-align: middle; }
