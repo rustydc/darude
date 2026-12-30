@@ -1,29 +1,30 @@
 diff --git a/app/server/lib/FlexServer.ts b/app/server/lib/FlexServer.ts
-index bb1424b..6a431fd 100644
+index bb1424b..af5c958 100644
 --- a/app/server/lib/FlexServer.ts
 +++ b/app/server/lib/FlexServer.ts
-@@ -1257,6 +1257,26 @@ export class FlexServer implements GristServer {
+@@ -1257,6 +1257,27 @@ export class FlexServer implements GristServer {
        expressWrap(async (req, res, next) => {
          const mreq = req as RequestWithLogin;
          const user = getUser(req);
-+        // darude: single-document grain. This Grist instance hosts
-+        // exactly one doc; the home / doc-list page is meaningless here,
-+        // so send every visit to the org root straight to that doc.
-+        // start.sh pins the doc to a stable urlId (DARUDE_GRIST_DOC_URLID,
-+        // e.g. "default") and, once provisioning finishes, writes the
-+        // marker file named by DARUDE_GRIST_DOC_ID_FILE. We gate on that
-+        // marker's existence -- it is written last, after the urlId is
-+        // live -- so /doc/<urlId> never 404s, and we stat rather than
-+        // read per request. Doc pages arrive under /doc/..., never "/",
-+        // so this fires only on the home page and cannot loop. Redirect
-+        // RELATIVELY (same host) rather than via getMergedOrgUrl(), whose
-+        // org-prefixed host (e.g. "docs"+base) the darude proxy can't route
-+        // -- the grain is served on one host and routed by its first label.
++        // darude: opening the grain lands on its default document, not on
++        // the document list. start.sh pins that doc to a stable urlId
++        // (DARUDE_GRIST_DOC_URLID, e.g. "default") and, once provisioning
++        // finishes, writes the marker file named by DARUDE_GRIST_DOC_ID_FILE;
++        // it is written last, so /doc/<urlId> is live once it exists.
++        // Only an arrival from outside is sent on. A visit from Grist's own
++        // pages (Sec-Fetch-Site: same-origin, e.g. the logo) wants the list,
++        // as does anyone who can't open the default doc or has deleted it.
++        // Redirect RELATIVELY (same host) rather than via getMergedOrgUrl(),
++        // whose org-prefixed host the darude proxy can't route -- the grain
++        // is served on one host and routed by its first label.
 +        const darudeDocIdFile = process.env.DARUDE_GRIST_DOC_ID_FILE;
 +        const darudeDocUrlId = process.env.DARUDE_GRIST_DOC_URLID;
 +        if (darudeDocIdFile && darudeDocUrlId &&
-+            (mreq.path === "/" || mreq.path === "") &&
-+            fse.existsSync(darudeDocIdFile)) {
++          (mreq.path === "/" || mreq.path === "") &&
++          req.get("Sec-Fetch-Site") !== "same-origin" &&
++          fse.existsSync(darudeDocIdFile) &&
++          await this._dbManager.getDoc({ ...getScope(req), urlId: darudeDocUrlId })
++            .then(() => true, () => false)) {
 +          return res.redirect(`/doc/${darudeDocUrlId}`);
 +        }
          if (user?.isFirstTimeUser) {
