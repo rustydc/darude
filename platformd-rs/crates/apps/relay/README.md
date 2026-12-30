@@ -50,7 +50,16 @@ offline and keeps the portrait picker for standalone workspaces.
 ## Using Relay
 
 Use **Ctrl/⌘ K** to find channels and search message text and filenames.
-**Threads** shows conversations you've joined. Pins are shared with the
+**Activity** brings together your posts and reactions, incoming DMs and
+group messages, @mentions, replies in threads you've joined, and reactions
+to your messages. The newest items appear first. Select an item to jump
+to its message or thread reply. Muting alerts does not hide activity.
+Messages use their current text. Deleted messages and withdrawn reactions
+disappear. On upgrade, Relay matches past mentions using current handles.
+Reactions made before version 0.9.0 have no recorded time and remain on
+their messages only.
+
+Pins are shared with the
 conversation and bookmarks are personal. Hover, tab to or tap a message
 for actions. On desktop, Enter sends and Shift+Enter adds a line. On a
 phone, tap Send. Drag, paste or attach one file up to 100 MB per message.
@@ -224,7 +233,10 @@ Channels and group DMs support up to six people per call. One-to-one
 DM calls are limited to the pair.
 Participants need edit access. One tab or device can represent a member in
 each call. Joining from a second tab replaces the first. The room list
-shows active call counts to eligible members. Calls do not ring devices.
+shows active call counts to eligible members. Open a conversation to see
+who's in the call and whether a screen is being shared. Expand the banner
+to see all participants, or select **Join** to preview your mic and camera
+settings. Calls do not ring devices.
 
 Once in the call, choose **Share screen** and pick a tab, window or display
 in the browser. You can present even when you're the only person in the

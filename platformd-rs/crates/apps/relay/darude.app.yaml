@@ -1,6 +1,6 @@
 id: relay
 name: Relay Chat
-version: 0.8.2
+version: 0.9.0
 icon: icon.svg
 rights: [edit, view]
 runtime:

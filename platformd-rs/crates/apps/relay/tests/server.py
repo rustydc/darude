@@ -3,6 +3,7 @@ import base64
 import http.client
 import json
 import os
+import sqlite3
 from pathlib import Path
 import socket
 import subprocess
@@ -187,6 +188,7 @@ def custom_emoji(grain):
             png = owner("emoji", id=eid)
             assert int.from_bytes(png[16:20], "big") == 128
             owner("removeEmoji", id=eid)
+            assert [e["kind"] for e in creator("activity")["events"]] == ["sent"]
             owner("emoji", id=eid, status=404)
             old = creator("state")["feed"][0]
             assert old["body"] == "Thanks :big_win:" and not old["reactions"]
@@ -281,6 +283,92 @@ def upload_limit():
         print("100 MB attachment round trip and rejection above limit passed")
 
 
+def activity(grain):
+    with tempfile.TemporaryDirectory() as directory:
+        with serve(directory, grain) as target:
+            a, b, c = [Client(target, name) for name in ("Alex", "Bella", "Chen")]
+            handle = next(p["mentionHandle"] for p in a("state")["people"] if p["id"] == a.me)
+            def events(client=a):
+                return client("activity")["events"]
+            a("alerts", room=1, level="off")
+            assert not events()
+            b.send(1, f"Ordinary chat: name@{handle} @{handle}2")
+            root = a.send(1, "Planning")
+            reply = b.send(1, "Our plan", parent=root)
+            tag = c.send(1, f"@{handle.lower()} @{handle}!", parent=root)
+            dm = a("direct", person=b.me)["room"]
+            incoming = b.send(dm, "Private")
+            group = a("group", members=[b.me,c.me])["room"]
+            group_msg = b.send(group, "", file={"name":"map.txt", "data":"YWJj"})
+            a("react", id=reply, emoji="👍")
+            b("react", id=root, emoji="🌮")
+            stream = events()
+            assert [(e["kind"], e["id"]) for e in stream] == [
+                ("reaction",root),("reaction",reply),("dm",group_msg),("dm",incoming),
+                ("mention",tag),("reply",reply),("sent",root)]
+            assert stream[0]["actor"] == b.me and stream[0]["emoji"] == "🌮"
+            assert stream[1]["actor"] == a.me and stream[1]["parent"] == root
+            assert stream[2]["filename"] == "map.txt"
+            assert events(c)[0]["id"] == group_msg and all(e["room"] != dm for e in events(c))
+            assert [e["kind"] for e in events(b) if e["id"] == tag] == ["reply"]
+            actual = a.me
+            a.me = b.me
+            a("activity", status=409)
+            a.me = actual
+            b("react", id=root, emoji="🌮")
+            assert all(e["emoji"] != "🌮" for e in events()+events(b))
+            b("edit", id=reply, body="New plan")
+            assert events()[0]["body"] == "New plan" and events()[0]["seq"] == stream[1]["seq"]
+            b("delete", id=reply)
+            assert all(e["id"] != reply for e in events())
+            unrelated = c.send(2, "Unrelated")
+            c("edit", id=unrelated, body=f"Hey @{handle}")
+            assert events()[0]["kind"] == "mention" and events()[0]["id"] == unrelated
+            c("edit", id=unrelated, body="Never mind")
+            assert all(e["id"] != unrelated for e in events())
+            private = b("channel", name="plans", topic="", private=True, members=[a.me])["room"]
+            secret = b.send(private, f"@{handle} secret")
+            a("react", id=secret, emoji="👍")
+            assert [e["id"] for e in events()[:2]] == [secret, secret]
+            b("membership", room=private, person=a.me, add=False)
+            assert all(e["room"] != private for e in events())
+            if grain:
+                a.headers["X-Darude-Permissions"] = "view"
+            saved = events()
+        with serve(directory, grain, target) as restarted:
+            a.target = restarted
+            assert events() == saved
+            if grain:
+                a.headers["X-Darude-Permissions"] = "edit"
+            for i in range(55):
+                a.send(1, str(i))
+            first = a("activity")
+            assert first["more"] and len(first["events"]) == 50
+            a.send(1, "New since first page")
+            second = a("activity", before=first["events"][-1]["seq"])
+            assert not second["more"] and second["events"][5:] == saved
+            assert [e["body"] for e in second["events"][:5]] == ["4","3","2","1","0"]
+    print("Activity, reaction removal, membership, restart and pagination passed", grain)
+
+
+def activity_upgrade():
+    with tempfile.TemporaryDirectory() as directory:
+        with serve(directory, True) as target:
+            a, b = Client(target, "Alex"), Client(target, "Bella")
+            msg = b.send(1, "@Alex")
+            a("react", id=msg, emoji="👍")
+        # Recreate a pre-activity workspace. Reactions have no historic timestamp.
+        with sqlite3.connect(Path(directory) / "relay.sqlite3") as db:
+            db.executescript("DROP TRIGGER remove_reaction_activity; DROP TABLE activity; PRAGMA user_version=0;")
+        for _ in range(2):
+            with serve(directory, True) as target:
+                a.target = target
+                events = a("activity")["events"]
+                assert [(e["id"],e["kind"]) for e in events] == [(msg,"mention")]
+                assert a("state")["feed"][0]["reactions"][0]["emoji"] == "👍"
+    print("Activity upgrade passed")
+
+
 def check(grain):
     with tempfile.TemporaryDirectory() as directory:
         with serve(directory, grain) as target:
@@ -360,6 +448,9 @@ def check(grain):
 
 
 if __name__ == "__main__":
+    activity(True)
+    activity(False)
+    activity_upgrade()
     channels(True)
     channels(False)
     custom_emoji(True)

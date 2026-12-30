@@ -81,8 +81,9 @@ pub(crate) const VISIBLE: &str = "(r.public OR r.a=?1 OR r.b=?1 OR EXISTS(
 pub(crate) const PAGE: usize = 60;
 
 pub fn open(path: &Path) -> Result<Connection> {
-    let db = Connection::open(path)?;
+    let mut db = Connection::open(path)?;
     db.execute_batch(include_str!("schema.sql"))?;
+    crate::activity::backfill(&mut db)?;
     Ok(db)
 }
 
@@ -478,14 +479,16 @@ pub fn change(db: &mut Connection, user: User, action: Action) -> Result<Value> 
             if body.is_empty() && file.is_none() {
                 return Err(bad("Add a message or file"));
             }
+            let at = now();
             tx.execute(
                 "INSERT INTO messages(room,author,parent,body,created,nonce) VALUES(?,?,?,?,?,?)",
-                params![room, me, parent, body, now(), nonce],
+                params![room, me, parent, body, at, nonce],
             )?;
             let id = tx.last_insert_rowid();
             if let Some(file) = file {
                 file.attach(&tx, id)?;
             }
+            crate::activity::message(&tx, id, at, false)?;
             result["id"] = id.into();
         }
         Edit { id, ref body } => {
@@ -494,13 +497,15 @@ pub fn change(db: &mut Connection, user: User, action: Action) -> Result<Value> 
             if body.is_empty() {
                 return Err(bad("Message is empty"));
             }
+            let at = now();
             if tx.execute(
                 "UPDATE messages SET body=?,edited=? WHERE id=? AND author=? AND NOT deleted",
-                params![body, now(), id, me],
+                params![body, at, id, me],
             )? == 0
             {
                 return Err(denied());
             }
+            crate::activity::message(&tx, id, at, true)?;
         }
         Delete { id } => {
             channels::active(&tx, message_room(&tx, me, id)?)?;
@@ -510,6 +515,7 @@ pub fn change(db: &mut Connection, user: User, action: Action) -> Result<Value> 
             tx.execute("DELETE FROM agent_requests WHERE message=?", [id])?;
             tx.execute("DELETE FROM files WHERE message=?", [id])?;
             tx.execute("DELETE FROM saved WHERE message=?", [id])?;
+            tx.execute("DELETE FROM activity WHERE message=?", [id])?;
             tx.execute("DELETE FROM reactions WHERE message=?", [id])?;
         }
         React { id, .. } | Save { id } | Pin { id } => {
@@ -538,6 +544,7 @@ pub fn change(db: &mut Connection, user: User, action: Action) -> Result<Value> 
                     )? == 0
                     {
                         tx.execute("INSERT INTO reactions VALUES(?,?,?)", args)?;
+                        crate::activity::reaction(&tx, id, me, &emoji)?;
                     }
                 }
                 Save { .. } => {
@@ -625,6 +632,8 @@ mod tests {
         assert!(change(&mut db, c, send(room, 1)).is_err());
         assert!(find(&db, c.id, "search", 1, "note")?.is_empty());
         assert_eq!(find(&db, b.id, "search", 1, "note")?.len(), 1);
+        assert_eq!(crate::activity::page(&db, c.id, None)?["events"], json!([]));
+        assert_eq!(crate::activity::page(&db, b.id, None)?["events"][0]["kind"], "dm");
         assert!(change(&mut db, b, Delete { id }).is_err());
         Ok(())
     }
