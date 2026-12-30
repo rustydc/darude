@@ -54,7 +54,7 @@ async fn websocket_upgrade_round_trips_through_grain_proxy() {
     let broker = Arc::new(Broker::new(db.clone()).unwrap());
     let salt = "test-salt".to_string();
     let alice = create_user(&db, "alice", "Alice", "hunter2hunter2", true).unwrap();
-    let _session = create_session(&db, &alice.id, None).unwrap();
+    let session = create_session(&db, &alice.id, None).unwrap();
     let snapshot = SupervisorSnapshot::new();
     let instance_id = "fake-grain".to_string();
     let route_host = "wave-test".to_string();
@@ -112,7 +112,8 @@ async fn websocket_upgrade_round_trips_through_grain_proxy() {
     let grain_cookie = handoff::mint_grain_cookie(&salt, &alice.id, &instance_id);
 
     // 4. Stand up the axum router on a random TCP port.
-    let app = build_router(state);
+    let app = build_router(state.clone());
+    let owner_api = app.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let server = tokio::spawn(async move {
@@ -143,6 +144,7 @@ async fn websocket_upgrade_round_trips_through_grain_proxy() {
     // tokio-tungstenite::connect_async accepts a string OR a request;
     // we use the request form so the cookie tags along.
     let stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let mut guest_req = req.clone();
     let (mut ws, resp) = tokio_tungstenite::client_async(req, stream).await.unwrap();
     assert_eq!(resp.status(), StatusCode::SWITCHING_PROTOCOLS);
 
@@ -155,6 +157,54 @@ async fn websocket_upgrade_round_trips_through_grain_proxy() {
     ws.send(Message::Binary(bin.clone())).await.unwrap();
     let echoed = ws.next().await.expect("got bin").unwrap();
     assert_eq!(echoed, Message::Binary(bin));
+
+    // An already-upgraded guest socket can't outlive the owner's disable
+    // action. The owner's socket should still complete the normal close.
+    use darude_platformd_lib::share_links::{
+        create_share_link, redeem_share_token, CreateShareLinkOpts,
+    };
+    use tower::ServiceExt;
+    let guest = darude_platformd_lib::users::create_anonymous_user(&state.db).unwrap();
+    let (token, _) = create_share_link(
+        &state.broker,
+        &CreateShareLinkOpts {
+            creator_user_id: alice.id.clone(),
+            instance_id: instance_id.clone(),
+            permissions: vec!["read".into()],
+            allow_anonymous: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let grant_id = match redeem_share_token(&state.broker, &token, &guest.id).unwrap() {
+        darude_platformd_lib::share_links::RedeemOutcome::Ok { capability_id, .. } => capability_id,
+        _ => panic!("guest link should be usable"),
+    };
+    let cookie = handoff::mint_grain_cookie(&salt, &guest.id, &instance_id);
+    guest_req.headers_mut().insert(
+        "cookie",
+        HeaderValue::from_str(&format!("{}={cookie}", handoff::GRAIN_COOKIE_NAME)).unwrap(),
+    );
+    let stream = tokio::net::TcpStream::connect(&addr).await.unwrap();
+    let (mut guest_ws, _) = tokio_tungstenite::client_async(guest_req, stream).await.unwrap();
+    guest_ws.send(Message::Text("guest".into())).await.unwrap();
+    assert_eq!(guest_ws.next().await.unwrap().unwrap(), Message::Text("guest".into()));
+    let change = serde_json::json!({
+        "rules":{"guests":"disabled","signup":"owner"},
+        "previous":{"guests":"owner","signup":"owner"},
+        "guestGrantIds":[grant_id]
+    });
+    let disable = Request::post(format!("/api/instances/{instance_id}/sharing"))
+        .header(
+            "cookie",
+            format!("{}={}", darude_platformd_lib::auth::SESSION_COOKIE_NAME, session.id),
+        )
+        .header("content-type", "application/json")
+        .body(axum::body::Body::from(change.to_string()))
+        .unwrap();
+    assert_eq!(owner_api.oneshot(disable).await.unwrap().status(), StatusCode::OK);
+    let next = tokio::time::timeout(Duration::from_secs(2), guest_ws.next()).await.unwrap();
+    assert!(matches!(next, None | Some(Err(_)) | Some(Ok(Message::Close(_)))));
 
     // 7. Clean close — the proxy must forward the close frame both
     //    ways. tungstenite handles the handshake; we just wait for

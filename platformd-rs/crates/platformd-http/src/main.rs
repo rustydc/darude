@@ -111,7 +111,11 @@ async fn run() -> Result<()> {
         use darude_broker::BrokerEvent;
         let bus = events_bus.clone();
         broker.on_event(move |e| match e {
-            BrokerEvent::Mint { .. } | BrokerEvent::Sever { .. } | BrokerEvent::Audit { .. } => {
+            BrokerEvent::Sever { .. } => {
+                bus.send(events::BusEvent::Instances);
+                bus.send(events::BusEvent::Membrane);
+            }
+            BrokerEvent::Mint { .. } | BrokerEvent::Audit { .. } => {
                 bus.send(events::BusEvent::Membrane)
             }
             // Ledger movement (new/pending domain, approve/block, mode

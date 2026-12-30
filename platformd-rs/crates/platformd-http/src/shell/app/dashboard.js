@@ -361,7 +361,8 @@ function LinkCard({ link, onChange, showGrain }) {
   async function revoke() {
     setError("");
     try {
-      const r = await del("/api/share-links/" + link.token);
+      const r = await del(link.token ? "/api/share-links/" + link.token
+        : `/api/instances/${link.instance_id}/sharing/${link.capability_id}`);
       if (!r.ok) return setError(r.data.error || "Couldn’t revoke this link.");
       setConfirming(false);
       onChange();
@@ -379,7 +380,7 @@ function LinkCard({ link, onChange, showGrain }) {
         ${rights === "—" ? "Grain access" : rights}
       </div>
       <div class="status">${uses} · ${expiry}</div>
-      ${link.created_at && html`<div class="status">Created ${new Date(link.created_at).toLocaleString()}</div>`}
+      ${link.created_at && html`<div class="status">Created ${link.created_by && "by " + nameFor(link.created_by) + " · "}${new Date(link.created_at).toLocaleString()}</div>`}
       ${cap && html`<${Chain} cap=${cap} />`}
     </div>
     ${link.status !== "revoked" && html`<div class="row-actions">
@@ -388,7 +389,7 @@ function LinkCard({ link, onChange, showGrain }) {
         <button onClick=${() => { setConfirming(false); setError(""); }}>Cancel</button>
         <${AsyncButton} class="danger" onClick=${revoke}>Revoke link<//>
       ` : html`
-        ${active && html`<${CopyLink} url=${location.origin + "/shared/" + link.token} />`}
+        ${active && link.token && html`<${CopyLink} url=${location.origin + "/shared/" + link.token} />`}
         <button class="danger" onClick=${() => setConfirming(true)}>Revoke</button>
       `}
       ${error && html`<p class="err" role="alert">${error}</p>`}
@@ -1207,6 +1208,37 @@ function useDialog(open) {
   return ref;
 }
 
+function SharingRules({ settings, disabled, save }) {
+  const { rules } = settings;
+  const [draft, setDraft] = useState(rules);
+  const dirty = draft.guests !== rules.guests || draft.signup !== rules.signup;
+  const field = (key, title) => html`<label>${title}
+    <select disabled=${disabled} value=${draft[key]}
+      onChange=${e => setDraft({ ...draft, [key]: e.currentTarget.value })}>
+      <option value="disabled">Disabled</option>
+      <option value="owner">Owner only</option>
+      <option value="allowed">Allowed</option>
+    </select>
+  </label>`;
+  return html`<section class="sharing-rules" aria-label="Share link settings">
+    <h2>Who can invite people by link?</h2>
+    <div class="link-limits">
+      ${field("guests", "Guest access")}
+      ${field("signup", "Account creation")}
+    </div>
+    <small>Allowed lets any signed-in collaborator offer that option. Guests can’t invite other guests or offer signups.</small>
+    ${dirty && html`<div>
+      <p class="status">${draft.guests === "disabled" && rules.guests !== "disabled"
+        ? "Guests will lose access. Signed-in members keep their own grants."
+        : "Restrictions apply to existing links. Changing them back won’t restore removed options."}</p>
+      <div class="row">
+        <button disabled=${disabled} onClick=${() => setDraft(rules)}>Cancel</button>
+        <button class="primary" disabled=${disabled} onClick=${() => save(draft)}>Save settings</button>
+      </div>
+    </div>`}
+  </section>`;
+}
+
 // The grain sharing panel: quick share forms plus the live state of
 // everything already shared to or wired through this grain — who has
 // access (direct shares + links), what the grain holds, and what's
@@ -1230,7 +1262,6 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
   });
   const selected = tab === "link" ? linkSel : sel;
   const setSelected = tab === "link" ? setLinkSel : setSel;
-  const permissions = roles.filter(r => selected[r]);
   const [anon, setAnon] = useState(false);
   const [signup, setSignup] = useState(false);
   const [maxUses, setMaxUses] = useState("");
@@ -1244,6 +1275,11 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
   // access + connections data
   const [panel, setPanel] = useState({ caps: [], instances: [], links: [], agents: [], invites: [], pending: [] });
   const pendingPath = `/api/instances/${instanceId}/pending-shares`;
+  const sharingPath = `/api/instances/${instanceId}/sharing`;
+  const { settings } = panel;
+  const canManage = settings?.canManage || me.is_admin;
+  const availableRoles = panel.permissions ? roles.filter(r => panel.permissions.includes(r)) : roles;
+  const permissions = availableRoles.filter(r => selected[r]);
   const [selectedInvite, setSelectedInvite] = useState(null);
   const invited = selectedInvite || panel.invites.find(i => i.handle === recipient.toLowerCase());
   const suggestions = panel.invites.filter(i => i.handle.startsWith(recipient.toLowerCase()));
@@ -1261,16 +1297,26 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
   const panelRequest = useRef(0);
   async function refreshPanel() {
     const request = ++panelRequest.current;
-    const [caps, instances, links, agents, invites, pending] = await Promise.all([
+    const [caps, instances, sharing, agents, invites, pending] = await Promise.all([
       loadCaps().catch(() => []),
       loadInstances().catch(() => []),
-      getJson("/api/share-links").catch(() => null),
+      getJson(sharingPath).catch(() => null),
       loadAgents().catch(() => []),
       me.is_admin ? getJson("/api/invites").catch(() => null) : [],
       getJson(pendingPath).catch(() => null),
     ]);
     if (panelRequest.current === request) {
-      setPanel({ caps, instances, links: links || [], linkError: !links, agents: agents.filter(a => !a.suspended),
+      if (!sharing?.settings.canInviteGuests) setAnon(false);
+      if (!sharing?.settings.canOfferSignup) setSignup(false);
+      if (sharing?.permissions) {
+        const held = roles.filter(r => sharing.permissions.includes(r));
+        const fallback = held.find(r => r === "view" || r === "read") || held[0];
+        const adjust = s => !fallback || !Object.values(s).some(Boolean) || held.some(r => s[r]) ? s : { [fallback]: true };
+        setSel(adjust);
+        setLinkSel(adjust);
+      }
+      setPanel({ caps, instances, links: sharing?.links || [], settings: sharing?.settings, permissions: sharing?.permissions,
+        linkError: !sharing, agents: agents.filter(a => !a.suspended),
         invites: invites || [], inviteError: !invites, pending: pending || [], pendingError: !pending });
     }
   }
@@ -1289,6 +1335,42 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
     changed();
   }
 
+  async function saveRules(rules) {
+    const { guestGrantIds, rules: previous } = settings;
+    if (rules.guests === "disabled" && previous.guests !== "disabled") {
+      const guests = [...new Set(guestGrantIds.map(id => nameFor(caches.capsById.get(id)?.subject_id || id)))];
+      const affected = guests.length ? `Remove access for ${guests.join(", ")}? Any access they shared onward will end too.`
+        : "Guests will no longer be able to open this grain.";
+      if (!confirm(`Disable guest access to ${instanceName}?\n\n${affected}\n\nExisting links will require an account. Re-enabling guests won’t restore removed grants.`)) return;
+    }
+    setSaving(true);
+    setShareError("");
+    setShareMsg("");
+    try {
+      const r = await post(sharingPath, { rules, previous, guestGrantIds });
+      if (r.ok) setShareMsg("Sharing settings saved.");
+      else setShareError(r.data.error || "Couldn’t save sharing settings.");
+    } catch {
+      setShareError("Couldn’t confirm the change. Review the current settings.");
+    } finally {
+      await refreshPanel();
+      setSaving(false);
+      onShared?.();
+    }
+  }
+
+  async function revokeGuest(id, holder) {
+    if (!confirm(`Remove ${holder}’s access through this grant? Any access they shared onward will end. A guest with a valid link can join again.`)) return;
+    setShareError("");
+    try {
+      const r = await del(sharingPath + "/" + id);
+      if (!r.ok) setShareError(r.data.error || "Couldn’t remove this guest.");
+    } catch {
+      setShareError("Couldn’t confirm removal. Check Access before trying again.");
+    }
+    changed();
+  }
+
   async function cancelShare(share) {
     if (!confirm(`Cancel the pending share of ${instanceName} with @${share.handle}? Their invitation will still work.`)) return;
     setShareError("");
@@ -1303,7 +1385,7 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
 
   async function submitShare(e) {
     e.preventDefault();
-    if (saving) return;
+    if (saving || !settings) return;
     setShareError("");
     setSaving(true);
     setShareMsg("");
@@ -1323,7 +1405,10 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
             allowAnonymous: anon, allowSignup: signup,
           })
         : await post(`/api/instances/${instanceId}/share`, { ...body, handle: recipient, inviteId: invited?.id });
-      if (!r.ok) return setShareError(r.data.error || "Couldn’t share this grain.");
+      if (!r.ok) {
+        if (link && r.status === 403) refreshPanel();
+        return setShareError(r.data.error || "Couldn’t share this grain.");
+      }
       if (link) setLinkUrl(location.origin + r.data.url);
       else {
         setShareMsg(r.data.pending
@@ -1353,7 +1438,8 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
       c.object_id === instanceId &&
       !isGrain(c.subject_id) &&
       c.logical !== "user-root" &&
-      !linksByCap.has(c.id),
+      !linksByCap.has(c.id) &&
+      (canManage || linksByCap.has(c.parent_id) || caches.capsById.get(c.parent_id)?.subject_id === me.id),
   );
   const myLinks = panel.links.filter((l) => l.instance_id === instanceId);
   // Grain connections: caps this grain holds (bindings, received
@@ -1392,7 +1478,7 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
   const tabs = [
     ["user", "People & agents"], ["link", "Create link"],
     ["access", `Access (${aliveCount(accessCaps) + liveLinks})`],
-    ["connections", `Connections (${aliveCount(held) + aliveCount(offeredOut)})`],
+    ...(canManage ? [["connections", `Connections (${aliveCount(held) + aliveCount(offeredOut)})`]] : []),
   ];
   return html`<dialog ref=${ref} class="wide share-dialog" aria-labelledby="share-title"
     onCancel=${e => saving && e.preventDefault()} onClose=${onClose}><div class="body">
@@ -1404,7 +1490,7 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
           setShareError("");
           setShareMsg("");
           if (id !== "link") setLinkUrl("");
-          if (id === "access") refreshPanel();
+          if (id === "access" || id === "link") refreshPanel();
         }}>${label}</button>`)}
     </div>
 
@@ -1424,6 +1510,7 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
       </div>
     </div>` : (tab === "user" || tab === "link") && html`
       <form onSubmit=${submitShare}>
+        ${!settings && panel.linkError && html`<p role="alert">Couldn’t load sharing settings. <button type="button" onClick=${refreshPanel}>Retry</button></p>`}
         <fieldset disabled=${saving}>
           ${tab === "user" ? html`
             <label for="share-handle">Person or agent handle</label>
@@ -1452,14 +1539,21 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
                 <label><input type="radio" name="audience" checked=${!anon} onChange=${() => setAnon(false)} />
                   <span><strong>Require an account</strong><small>Everyone signs in first.</small></span>
                 </label>
-                <label><input type="radio" name="audience" checked=${anon} onChange=${() => setAnon(true)} />
-                  <span><strong>Allow guests</strong><small>Anyone with the link can join.</small></span>
+                <label><input type="radio" name="audience" checked=${anon} disabled=${!settings?.canInviteGuests}
+                  onChange=${() => setAnon(true)} />
+                  <span><strong>Allow guests</strong><small>${settings?.canInviteGuests ? "Anyone with the link can join."
+                    : !settings ? "Checking availability…" : me.is_anonymous ? "Guests can’t invite guests."
+                    : settings.rules.guests === "owner" ? "Only the grain owner can invite guests." : "Disabled for this grain."}</small></span>
                 </label>
               </div>
               <div class="perm-row">
-                <label><input type="checkbox" checked=${signup} onChange=${e => setSignup(e.target.checked)} />
+                <label><input type="checkbox" checked=${signup} disabled=${!settings?.canOfferSignup}
+                  onChange=${e => setSignup(e.target.checked)} />
                   Let visitors create a Darude account</label>
               </div>
+              ${settings && !settings.canOfferSignup && html`<small>${me.is_anonymous ? "Guests can’t offer signups."
+                : settings.rules.signup === "owner" ? "Only the grain owner can offer signups." : "Signups are disabled for this grain."}</small>`}
+              ${settings?.canManage && html`<small>Manage guest access and account creation in Access.</small>`}
             </fieldset>
             <div class="link-limits">
               <label>Maximum uses<input type="number" min="1" step="1" placeholder="Unlimited" value=${maxUses}
@@ -1471,10 +1565,11 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
           `}
           <label>Permissions</label>
           <div class="perm-row">
-            ${roles.length ? roles.map(r => html`<label key=${r}>
+            ${!settings ? html`<small>Loading permissions…</small>`
+              : availableRoles.length ? availableRoles.map(r => html`<label key=${r}>
               <input type="checkbox" checked=${!!selected[r]}
                 onChange=${e => setSelected({ ...selected, [r]: e.target.checked })} /> ${r}</label>`)
-              : html`<span class="status">This grain has no individual permissions to adjust.</span>`}
+              : html`<span class="status">No individual permissions to adjust.</span>`}
           </div>
           <label for="share-tag">Activity label (optional)</label>
           <input id="share-tag" value=${tag} onInput=${e => setTag(e.target.value)} placeholder="review" />
@@ -1482,7 +1577,7 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
           ${shareError && html`<p role="alert" class="err">${shareError}</p>`}
           <div class="row">
             <button type="button" onClick=${onClose}>Close</button>
-            <button class="primary" disabled=${saving || (tab === "user" && !recipient)}>
+            <button class="primary" disabled=${saving || !settings || (tab === "user" && !recipient)}>
               ${saving ? "Saving…" : tab === "link" ? "Create link" : "Share"}</button>
           </div>
         </fieldset>
@@ -1490,6 +1585,9 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
 
     ${tab === "access"
       ? html`<div>
+          ${settings?.canManage && html`<${SharingRules} settings=${settings}
+            key=${settings.rules.guests + settings.rules.signup} disabled=${saving} save=${saveRules} />`}
+          ${shareMsg && html`<p role="status" class="ok">${shareMsg}</p>`}
           ${shareError && html`<p role="alert" class="err">${shareError}</p>`}
           ${panel.pendingError && html`<p role="alert">Couldn’t load pending shares. <button onClick=${refreshPanel}>Retry</button></p>`}
           ${panel.pending.length > 0 && html`<section>
@@ -1505,13 +1603,13 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
                 aria-label=${"Cancel share with @" + s.handle}>Cancel share<//>
             </article>`)}
           </section>`}
-          <h2>Share links</h2>
+          <h2>${settings?.canManage ? "Share links" : "Your share links"}</h2>
           ${panel.linkError ? html`<p role="alert">Couldn’t load links. <button onClick=${refreshPanel}>Retry</button></p>`
             : myLinks.length === 0
               ? html`<p class="status">No links for this grain. Use Create link to add one.</p>`
               : html`<small>${linkHelp}</small>
-                ${myLinks.map(l => html`<${LinkCard} key=${l.token} link=${l} onChange=${changed} />`)}`}
-          <h2>People & agents</h2>
+                ${myLinks.map(l => html`<${LinkCard} key=${l.capability_id} link=${l} onChange=${changed} />`)}`}
+          <h2>${canManage ? "People & agents" : "People you shared with"}</h2>
           ${accessCaps.length === 0 && html`<p class="status">No individual grants to show.</p>`}
           ${accessCaps.map(c => {
             const owner = c.logical === "owner";
@@ -1529,7 +1627,9 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
                 ${!owner && html`<div class="status">${via} · ${rightsLabel(c.rights_json)}
                   ${c.display_tag && " · " + c.display_tag}</div>`}
               </div>
-              ${!revoked && (caches.agents.get(c.subject_id)?.grain_grants?.includes(c.id) ? agentLink(c.subject_id)
+              ${!revoked && (settings?.guestGrantIds.includes(c.id)
+                ? html`<${AsyncButton} class="danger" busy="Removing…" onClick=${() => revokeGuest(c.id, holder)}>Remove guest<//>`
+                : caches.agents.get(c.subject_id)?.grain_grants?.includes(c.id) ? agentLink(c.subject_id)
                 : me.is_admin && html`<button class="danger" onClick=${() => sever(c.id,
                     owner ? `Remove ${holder}’s ownership of ${instanceName}? All access they granted will end.`
                       : `Revoke ${holder}’s access to ${instanceName}? All access they granted will end.`

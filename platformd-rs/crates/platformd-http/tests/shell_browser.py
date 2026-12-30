@@ -26,7 +26,7 @@ def check(browser):
         dict(id="chat", name="Assistant", provides=["subagent.v1"], owner_id="me",
              accepts_tools=True, embodied=True, primary_interface="subagent.v1",
              app_id="chat", permissions=["owner", "read", "write"]),
-        dict(id="book", name="Recipes", provides=["recipes.v1"], owner_id="sam", can_notify=True,
+        dict(id="book", name="Recipes", provides=["recipes.v1"], owner_id="sam", can_notify=True, permissions=["write", "read"],
              provides_rights={"recipes.v1": ["read", "write"]}),
     ]
     for grain in grains:
@@ -55,6 +55,10 @@ def check(browser):
                              status="exhausted", uses=1, max_uses=1, allow_anonymous=True)],
         "capabilities": [],
         "instances/chat/pending-shares": [],
+        "instances/book/pending-shares": [],
+        "instances/book/sharing": dict(links=[], permissions=["read"], settings=dict(
+            canManage=False, guestGrantIds=[], canInviteGuests=True, canOfferSignup=False,
+            rules=dict(guests="allowed", signup="owner"))),
         "service-accounts": [],
         "instances/chat/profile": dict(persona="", notes="A pinned note."),
         "instances/chat/release": dict(
@@ -78,6 +82,7 @@ def check(browser):
             version="1.2", digest="sha256:cc", note="Fixes <b>login</b>.", createdAt=1700000000000,
             grains=2, access=["Internet access to example.com"])]),
     }
+    rules = dict(guests="owner", signup="owner")
     actions = []
     alerts = dict(available=True, registered=False, grains=[
         dict(id="chat", name="Assistant", enabled=False),
@@ -109,6 +114,12 @@ def check(browser):
             return route.fulfill(status=204)
         key = path[5:]
         if request.method == "GET":
+            if key == "instances/chat/sharing":
+                guest_ids = [c["id"] for c in api["capabilities"] if c.get("subject_is_anonymous") and not c.get("severed")]
+                settings = dict(rules=rules, canManage=True, guestGrantIds=guest_ids,
+                                canInviteGuests=rules["guests"] != "disabled",
+                                canOfferSignup=rules["signup"] != "disabled")
+                return route.fulfill(json=dict(settings=settings, links=api["share-links"]))
             if key == "events":
                 return route.fulfill(content_type="text/event-stream", body="retry: 60000\n\n")
             if key in api:
@@ -149,6 +160,15 @@ def check(browser):
                 return route.fulfill(json={"ok": True, "pending": True, "pendingShareId": "ps1"})
             elif key == "instances/chat/pending-shares/ps1":
                 api["instances/chat/pending-shares"].clear()
+            elif key == "instances/chat/sharing":
+                rules.update(request.post_data_json["rules"])
+                if rules["guests"] == "disabled":
+                    for c in api["capabilities"]:
+                        if c.get("subject_is_anonymous"):
+                            c.update(severed=True)
+                    api["share-links"][0]["allow_anonymous"] = False
+            elif key == "instances/chat/sharing/foreign":
+                api["share-links"][-1]["status"] = "revoked"
             elif key == "instances/chat/share-link":
                 return route.fulfill(json={"url": "/shared/example"})
             elif key == "share-links/full":
@@ -257,6 +277,17 @@ def check(browser):
     grain_alerts.click()
     expect(grain_alerts).to_have_attribute("aria-checked", "false")
     button("Close").click()
+    button("Manage Family recipes").click()
+    button("Share & access").click()
+    expect(page.get_by_role("checkbox", name="read", exact=True)).to_be_checked()
+    expect(page.get_by_role("checkbox", name="write", exact=True)).to_have_count(0)
+    button("Create link").click()
+    expect(page.get_by_role("radio", name="Allow guests")).to_be_enabled()
+    expect(page.get_by_label("Let visitors create")).to_be_disabled()
+    page.locator(".share-dialog .tab-btn", has_text="Access (").click()
+    expect(page.get_by_role("group", name="Share link settings")).to_have_count(0)
+    expect(page.get_by_role("heading", name="Who can invite people by link?")).to_have_count(0)
+    page.locator(".share-dialog").get_by_role("button", name="Close").click()
     button("Manage Family recipes").click()
     button("Edit personal label").click()
     page.get_by_label("Personal label", exact=True).fill("Cookbook")
@@ -394,6 +425,29 @@ def check(browser):
     expect(page.locator(".recipient")).to_contain_text("Guest @anon-abc")
     expect(page.locator(".recipient")).to_contain_text("Via link")
     expect(button("Copy link")).to_have_count(0)
+    expect(button("Remove guest")).to_be_visible()
+    guest_access = page.get_by_role("combobox", name="Guest access", exact=True)
+    expect(guest_access).to_have_value("owner")
+    guest_access.select_option("disabled")
+    page.get_by_role("combobox", name="Account creation", exact=True).select_option("allowed")
+    previous = len(actions)
+    def decline(d):
+        assert "@anon-abc" in d.message
+        d.dismiss()
+    page.once("dialog", decline)
+    button("Save settings").click()
+    assert len(actions) == previous
+    page.once("dialog", lambda d: d.accept())
+    button("Save settings").click()
+    expect(page.get_by_text("Sharing settings saved.")).to_be_visible()
+    assert actions[-1] == ("POST", "instances/chat/sharing", dict(
+        rules=dict(guests="disabled", signup="allowed"),
+        previous=dict(guests="owner", signup="owner"), guestGrantIds=["guest"]))
+    expect(page.locator(".recipient .pill")).to_have_text("Revoked")
+    button("Create link").click()
+    expect(page.get_by_role("radio", name="Allow guests")).to_be_disabled()
+    expect(page.get_by_label("Let visitors create")).to_be_enabled()
+    page.locator(".share-dialog .tab-btn", has_text="Access (").click()
     button("Revoke").click()
     page.locator(".share-link").get_by_text("Cancel").click()
     button("Revoke").click()
@@ -403,6 +457,16 @@ def check(browser):
     assert page.locator(".share-dialog").evaluate("node => node.scrollWidth <= node.clientWidth")
     api["capabilities"].clear()
     assert actions[-1][:2] == ("DELETE", "share-links/full")
+    api["share-links"].append(dict(instance_id="chat", capability_id="foreign", created_by="sam",
+                                    rights_json='["read"]', status="ok", uses=0, created_at=1700000000000))
+    page.locator(".share-dialog .tab-btn", has_text="Access (").click()
+    expect(page.locator(".share-link").last).to_contain_text("Created by")
+    expect(button("Copy link")).to_have_count(0)
+    button("Revoke").click()
+    button("Revoke link").click()
+    expect(page.locator(".share-link .pill").last).to_have_text("Revoked")
+    assert actions[-1][:2] == ("DELETE", "instances/chat/sharing/foreign")
+    api["share-links"].pop()
     page.keyboard.press("Escape")
     # A partial inbox failure should never look like a count of zero.
     page.route("**/api/egress/pending", lambda route: route.fulfill(status=503), times=1)

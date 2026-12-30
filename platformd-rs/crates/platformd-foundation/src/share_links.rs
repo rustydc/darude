@@ -14,6 +14,8 @@ use rusqlite::{params, OptionalExtension};
 
 use crate::auth::wall_clock_millis;
 
+pub mod policy;
+
 #[derive(Debug, Clone)]
 pub struct ShareTokenRow {
     pub token: String,
@@ -51,6 +53,7 @@ pub enum TokenStatus {
     Revoked,
     Expired,
     Exhausted,
+    Restricted,
     Unknown,
 }
 
@@ -62,6 +65,7 @@ impl TokenStatus {
             TokenStatus::Expired => "expired",
             TokenStatus::Exhausted => "exhausted",
             TokenStatus::Unknown => "unknown",
+            TokenStatus::Restricted => "restricted",
         }
     }
 }
@@ -83,6 +87,13 @@ pub struct CreateShareLinkOpts {
 }
 
 pub fn create_share_link(broker: &Broker, opts: &CreateShareLinkOpts) -> Result<(String, String)> {
+    let _guard = CLAIM.lock().unwrap_or_else(|e| e.into_inner());
+    if opts.allow_anonymous || opts.allow_signup {
+        let (guests, signup) = policy::audience(broker, &opts.instance_id, &opts.creator_user_id)?;
+        if (opts.allow_anonymous && !guests) || (opts.allow_signup && !signup) {
+            return Err(policy::Restricted.into());
+        }
+    }
     let now = wall_clock_millis();
     let expires_at = opts
         .expires_in_ms
@@ -164,11 +175,16 @@ pub fn inspect_share_link(
     token: &str,
     user_id: Option<&str>,
 ) -> Result<Option<ShareLinkSummary>> {
-    let Some(row) = find_share_token(broker, token)? else { return Ok(None) };
+    let Some(mut row) = find_share_token(broker, token)? else { return Ok(None) };
     let cap = broker
         .get_capability(&row.capability_id)?
         .ok_or_else(|| anyhow!("share-link grant missing"))?;
     let mut status = link_status(broker, &row);
+    if status != TokenStatus::Revoked && (row.allow_anonymous || row.allow_signup) {
+        let (guests, signup) = policy::audience(broker, &cap.object_id, &row.created_by)?;
+        row.allow_anonymous &= guests;
+        row.allow_signup &= signup;
+    }
     if status == TokenStatus::Exhausted {
         if let Some(id) = user_id {
             if existing_grant(broker, &row, id)?.is_some() {
@@ -215,7 +231,13 @@ fn existing_grant(broker: &Broker, row: &ShareTokenRow, user_id: &str) -> Result
 static CLAIM: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 pub fn redeem_share_token(broker: &Broker, token: &str, user_id: &str) -> Result<RedeemOutcome> {
-    claim_share_token(broker, token, Some(user_id), || Ok(user_id.to_owned()))
+    claim_share_token(broker, token, Claimant::Existing(user_id), || Ok(user_id.to_owned()))
+}
+
+pub enum Claimant<'a> {
+    Existing(&'a str),
+    NewGuest,
+    Signup,
 }
 
 /// For a new visitor, defer creation until the final check under the lock.
@@ -223,15 +245,31 @@ pub fn redeem_share_token(broker: &Broker, token: &str, user_id: &str) -> Result
 pub fn claim_share_token(
     broker: &Broker,
     token: &str,
-    existing_user: Option<&str>,
+    claimant: Claimant<'_>,
     subject: impl FnOnce() -> Result<String>,
 ) -> Result<RedeemOutcome> {
     let _guard = CLAIM.lock().unwrap_or_else(|e| e.into_inner());
+    let existing_user = match claimant {
+        Claimant::Existing(id) => Some(id),
+        _ => None,
+    };
     let Some(link) = inspect_share_link(broker, token, existing_user)? else {
         return Ok(RedeemOutcome::Refused(TokenStatus::Unknown));
     };
     if link.status != TokenStatus::Ok {
         return Ok(RedeemOutcome::Refused(link.status));
+    }
+    // Recheck after signup password hashing and before creating any
+    // principal. An existing anonymous cookie still requires a guest link.
+    let allowed = match claimant {
+        Claimant::Signup => link.row.allow_signup,
+        Claimant::NewGuest => link.row.allow_anonymous,
+        Claimant::Existing(id) => {
+            link.row.allow_anonymous || !broker.db().with(|c| crate::owners::is_guest(c, id))?
+        }
+    };
+    if !allowed {
+        return Ok(RedeemOutcome::Refused(TokenStatus::Restricted));
     }
     if let Some(user_id) = existing_user {
         if let Some(capability_id) = existing_grant(broker, &link.row, user_id)? {
@@ -240,7 +278,10 @@ pub fn claim_share_token(
     }
     let rights = serde_json::from_str(&link.rights_json)?;
     let capability_id = broker.grant_capability(&GrantParams {
-        subject_id: subject()?,
+        subject_id: match existing_user {
+            Some(id) => id.to_owned(),
+            None => subject()?,
+        },
         object_id: link.instance_id.clone(),
         rights,
         parent_id: Some(link.row.capability_id),
@@ -283,14 +324,31 @@ pub fn list_share_links_by_creator(
     broker: &Broker,
     user_id: &str,
 ) -> Result<Vec<ShareLinkSummary>> {
+    list_links(broker, Some(user_id), None)
+}
+
+pub fn list_links_for_grain(
+    broker: &Broker,
+    grain: &str,
+    creator: Option<&str>,
+) -> Result<Vec<ShareLinkSummary>> {
+    list_links(broker, creator, Some(grain))
+}
+
+fn list_links(
+    broker: &Broker,
+    creator: Option<&str>,
+    grain: Option<&str>,
+) -> Result<Vec<ShareLinkSummary>> {
     let rows =
         broker.db().with(|c| -> Result<Vec<(ShareTokenRow, String, Option<String>, String)>> {
             let mut stmt = c.prepare(
                 "SELECT t.*, c.object_id, c.display_tag, c.rights_json
              FROM share_tokens t JOIN capabilities c ON c.id = t.capability_id
-             WHERE t.created_by = ?1 ORDER BY t.created_at DESC",
+             WHERE (?1 IS NULL OR t.created_by = ?1) AND (?2 IS NULL OR c.object_id = ?2)
+             ORDER BY t.created_at DESC",
             )?;
-            let rows = stmt.query_map(params![user_id], |r| {
+            let rows = stmt.query_map(params![creator, grain], |r| {
                 Ok((
                     ShareTokenRow::from_row(r)?,
                     r.get::<_, String>("object_id")?,
@@ -462,6 +520,28 @@ mod tests {
     }
 
     #[test]
+    fn final_claim_checks_audience_before_creating_any_user() {
+        let b = fresh();
+        seed_user_and_instance(&b);
+        let (token, _) = create_share_link(
+            &b,
+            &CreateShareLinkOpts {
+                creator_user_id: "creator".into(),
+                instance_id: "inst".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let guest = crate::users::create_anonymous_user(&b.db()).unwrap();
+        for claimant in [Claimant::NewGuest, Claimant::Signup, Claimant::Existing(&guest.id)] {
+            let outcome =
+                claim_share_token(&b, &token, claimant, || panic!("created a visitor")).unwrap();
+            assert!(matches!(outcome, RedeemOutcome::Refused(TokenStatus::Restricted)));
+        }
+        assert_eq!(find_share_token(&b, &token).unwrap().unwrap().uses, 0);
+    }
+
+    #[test]
     fn withdrawn_access_invalidates_links_before_visitor_creation() {
         let b = fresh();
         seed_user_and_instance(&b);
@@ -478,7 +558,8 @@ mod tests {
         .unwrap();
         b.sever(&parent, "access withdrawn").unwrap();
         let result =
-            claim_share_token(&b, &token, None, || panic!("must not create a user")).unwrap();
+            claim_share_token(&b, &token, Claimant::NewGuest, || panic!("must not create a user"))
+                .unwrap();
         assert!(matches!(result, RedeemOutcome::Refused(TokenStatus::Revoked)));
         let links = list_share_links_by_creator(&b, "creator").unwrap();
         assert!(links.iter().all(|l| l.status == TokenStatus::Revoked));
