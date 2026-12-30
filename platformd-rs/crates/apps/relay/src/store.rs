@@ -245,7 +245,13 @@ pub fn state(
     room_access(db, me, room)?;
     let rooms = rooms(db, me)?;
     let sidebar = channels::layout(db, me, &rooms)?;
-    let people = people(db, user.local)?;
+    let mut people = people(db, user.local)?;
+    let mut handles = crate::alerts::handles(db)?;
+    for person in &mut people {
+        if let Some(handle) = handles.remove(&person["id"].as_i64().unwrap()) {
+            person["mentionHandle"] = handle.into();
+        }
+    }
     let mut feed = messages(
         db,
         "m.room=?2 AND m.parent IS NULL AND (?3 IS NULL OR m.id<?3)

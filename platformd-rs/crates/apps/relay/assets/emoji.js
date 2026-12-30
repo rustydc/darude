@@ -99,40 +99,12 @@ const customEmoji = (() => {
     else if (box?.isConnected) insert(box,code(item)+' ')
     toast(`Added ${code(item)} to this workspace`)
   }
-  // Keep focus and the insertion point in the original composer.
-  function suggest(input) {
-    const prefix=input.value.slice(0,input.selectionStart)
-    const match=prefix.match(/(?:^|\s):([a-zA-Z0-9_-]{1,30})$/)
-    if (!match || input.selectionStart!==input.selectionEnd || prefix.split('`').length%2===0) {
-      if ($('.emoji-suggest',popup)) closePopup()
-      return
-    }
-    const query=match[1].toLowerCase()
-    const matches=[...library.values()].filter(e=>e.name.includes(query)).sort((a,b)=>Number(b.name.startsWith(query))-Number(a.name.startsWith(query))).slice(0,5)
-    if (!matches.length) return closePopup()
-    pop(input,`<div class="emoji-suggest" role="listbox" aria-label="Custom emoji">${matches.map((item,i)=>
-      `<button role="option" aria-selected="${!i}" class="row" data-act="complete-emoji" data-emoji="${esc(code(item))}" data-start="${input.selectionStart-query.length-1}">
-        ${connected?image(code(item)):''}<span>${esc(code(item))}</span></button>`).join('')}</div>`)
+  function choices(query) {
+    return [...library.values()].filter(e=>e.name.includes(query))
+      .sort((a,b)=>Number(b.name.startsWith(query))-Number(a.name.startsWith(query)))
+      .slice(0,5).map(item=>({
+        token:code(item), html:`${connected?image(code(item)):''}<span>${esc(code(item))}</span>`
+      }))
   }
-  function complete(el) {
-    const input=$('textarea',destination)
-    input.setSelectionRange(Number(el.dataset.start),input.selectionStart)
-    insert(destination,el.dataset.emoji+' ')
-  }
-  function onKey(e) {
-    if (popup.hidden || !destination?.contains(e.target) || !$('.emoji-suggest',popup)) return false
-    const options=$$('button',popup), index=options.findIndex(o=>o.matches('[aria-selected=true]'))
-    if (e.key==='ArrowDown'||e.key==='ArrowUp') {
-      options[index].setAttribute('aria-selected','false')
-      options[(index+(e.key==='ArrowDown'?1:-1)+options.length)%options.length].setAttribute('aria-selected','true')
-    } else if (e.key==='Tab'||(e.key==='Enter'&&!e.shiftKey)) {
-      options[index].click()
-    } else {
-      if (['ArrowLeft','ArrowRight','Home','End','Enter'].includes(e.key)) closePopup()
-      return false
-    }
-    e.preventDefault()
-    return true
-  }
-  return {update, image, expand, jumbo, picker, manage, remove, add, upload, suggest, complete, onKey}
+  return {update, image, expand, jumbo, picker, manage, remove, add, upload, choices}
 })()

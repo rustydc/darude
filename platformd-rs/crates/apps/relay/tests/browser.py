@@ -549,6 +549,96 @@ def custom_emoji(browser, port):
     print("Desktop and mobile custom emoji passed")
 
 
+def mentions(browser, port):
+    mira, sam, sana = [Client(port, name) for name in ("Mira", "Sam", "Sana")]
+    for client, name in [(mira, "Mira Chen"), (sam, "Sam Rivera"), (sana, "Sana Lee")]:
+        client("profile", name=name, avatar=client.me)
+    root = mira.send(1, "Who can review the new layout?")
+    mira("agents", add="model", handle="helper")
+    url = f"http://127.0.0.1:{port}/"
+    errors = []
+    page = browser.new_page(viewport={"width":1150, "height":740})
+    page.on("pageerror", lambda e: errors.append(str(e)))
+    page.goto(url)
+    box = page.locator("#composer textarea")
+    options = page.get_by_role("option")
+    box.fill("@")
+    expect(options).to_have_count(3)  # exclude me and the owner-only channel model
+    box.press_sequentially("SA")
+    expect(options).to_have_count(2)
+    expect(options.first).to_have_attribute("aria-selected", "true")
+    box.press("ArrowDown")
+    expect(options.last).to_have_attribute("aria-selected", "true")
+    expect(box).to_have_attribute("aria-activedescendant", options.last.get_attribute("id"))
+    snapshot(page, "mentions")
+    box.press("Enter")
+    expect(box).to_have_value("@Sana_Lee ")
+    expect(box).to_be_focused()
+    expect(page.locator("#feed article")).to_have_count(1)
+    box.press_sequentially("and @riv")
+    box.press("Tab")
+    expect(box).to_have_value("@Sana_Lee and @Sam_Rivera ")
+    box.press("Enter")
+    expect(page.locator("#feed mark")).to_have_text(["@Sana_Lee", "@Sam_Rivera"])
+    for value in ("sam@example.org", "https://example.org/@sa", "Example `@sa", "@absent"):
+        box.fill(value)
+        expect(page.locator("#popup")).to_be_hidden()
+    box.fill("Ask , please")
+    box.evaluate("el=>el.setSelectionRange(4,4)")
+    box.press_sequentially("@che")
+    options.first.click()
+    expect(box).to_have_value("Ask @Mira_Chen, please")
+    box.fill("Hi @sa")
+    box.press("Escape")
+    expect(page.locator("#popup")).to_be_hidden()
+    expect(box).to_have_value("Hi @sa")
+    box.press("Shift+Enter")
+    expect(box).to_have_value("Hi @sa\n")
+    who = page.evaluate("me")
+    private = mira("channel", name="plans", topic="", private=True, members=[sam.me, who])["room"]
+    page.locator("nav .room", has_text="plans").click()
+    page.get_by_placeholder("Message #plans").fill("@")
+    expect(options).to_have_count(2)
+    expect(options.last).to_contain_text("Sam Rivera")
+    mira("membership", room=private, person=sam.me, add=False)
+    expect(options).to_have_count(1)
+    expect(options.first).to_contain_text("Mira Chen")
+    dm = sana("direct", person=who)["room"]
+    page.goto(url+f"#room/{dm}")
+    page.get_by_placeholder("Message Sana Lee").fill("@")
+    expect(options).to_have_count(1)
+    expect(options.first).to_contain_text("Sana Lee")
+    group = sam("group", members=[who, sana.me])["room"]
+    page.goto(url+f"#room/{group}")
+    page.get_by_placeholder("Message Sam Rivera, Sana Lee").fill("@")
+    expect(options).to_have_count(2)
+    expect(options.first).to_contain_text("Sam Rivera")
+    expect(options.last).to_contain_text("Sana Lee")
+    page.close()
+
+    mira("agents", remove=mira("state")["agents"][0]["bot"])
+    mira("agents", add="model", handle="helper", shared=True)
+    phone = browser.new_page(viewport={"width":390, "height":670}, has_touch=True, is_mobile=True)
+    phone.on("pageerror", lambda e: errors.append(str(e)))
+    phone.goto(url+f"#room/1/{root}")
+    reply = phone.locator("#reply textarea")
+    reply.fill("@hel")
+    expect(phone.get_by_role("option")).to_contain_text("Agent")
+    reply.fill("Thanks @hel")
+    expect(phone.locator("#popup")).to_be_hidden()
+    reply.fill("Thanks @sa")
+    snapshot(phone, "mentions-phone")
+    phone.get_by_role("option", name=re.compile("Sam Rivera")).tap()
+    expect(reply).to_be_focused()
+    expect(reply).to_have_value("Thanks @Sam_Rivera ")
+    expect(phone.locator("#composer textarea")).to_have_value("")
+    phone.locator("#reply .send").tap()
+    expect(phone.locator("#detail mark")).to_have_text("@Sam_Rivera")
+    phone.close()
+    assert not errors, errors
+    print("Mention suggestions, room membership and touch replies passed")
+
+
 def grain_avatars(browser, port):
     # Simulate Darude's state fields and its same-origin avatar endpoint.
     peer = Client(port, "Peer")
@@ -582,6 +672,10 @@ def grain_avatars(browser, port):
     response = page.locator(f"#feed [data-msg='{reply}']")
     expect(response.locator("img.portrait")).to_have_attribute("src", "./_darude/avatar/by-handle/tars.webp")
     expect(response.locator(".agent-badge")).to_have_text("Agent")
+    page.fill("#composer textarea", "Ask @ass")
+    page.press("#composer textarea", "Tab")
+    expect(page.locator("#composer textarea")).to_have_value("Ask @tars ")
+    page.fill("#composer textarea", "")
     page.click("#composer [data-act=mention]")
     page.click(f"#popup [data-act=insert][data-id='{service.me}']")
     expect(page.locator("#composer textarea")).to_have_value("@tars ")
@@ -614,6 +708,9 @@ if __name__=="__main__":
         browser=p.chromium.launch(executable_path=os.environ.get("CHROMIUM","/usr/bin/chromium"),args=["--no-sandbox"])
         checks(browser,port)
         grain_avatars(browser,port)
+        with tempfile.TemporaryDirectory() as tmp, serve(tmp, False, agent_env={
+                "RELAY_AGENT_URL": "http://127.0.0.1:0", "RELAY_AGENT_MODEL": "test"}) as fresh:
+            mentions(browser, fresh)
         with tempfile.TemporaryDirectory() as tmp, serve(tmp, False) as fresh:
             custom_emoji(browser, fresh)
         with tempfile.TemporaryDirectory() as tmp, serve(tmp, False) as fresh:

@@ -5,7 +5,11 @@ use crate::{bad, store, App, Mode, Result};
 use futures::{stream, StreamExt};
 use rusqlite::{params, Connection, OptionalExtension};
 use serde_json::{json, Value};
-use std::{rc::Rc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    rc::Rc,
+    time::Duration,
+};
 
 pub fn settings(app: &App, me: i64, room: i64, body: &Value) -> Result<Value> {
     let db = app.db.borrow();
@@ -81,8 +85,51 @@ struct Notice {
     users: Vec<(i64, String)>,
 }
 
+fn handle_char(c: char) -> bool {
+    c.is_alphanumeric() || matches!(c, '_' | '-')
+}
+
+// The picker and push delivery must agree on the exact text to insert.
+// Allocate across the workspace, even in DMs, so membership and read state
+// can't change the meaning of a mention. Reserve agent handles first.
+pub fn handles(db: &Connection) -> Result<HashMap<i64, String>> {
+    let mut taken = db
+        .prepare_cached("SELECT handle FROM channel_agents")?
+        .query_map([], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<HashSet<_>>>()?;
+    let mut stmt = db.prepare_cached(
+        "SELECT p.id,p.name,a.handle FROM people p LEFT JOIN darude_agents a ON a.person=p.id
+         WHERE p.identity NOT LIKE 'bot:%' ORDER BY a.handle IS NULL,p.id",
+    )?;
+    let mut rows = stmt.query([])?;
+    let mut handles = HashMap::new();
+    while let Some(row) = rows.next()? {
+        let id = row.get::<_, i64>(0)?;
+        let mut handle = match row.get::<_, Option<String>>(2)? {
+            Some(agent) => agent,
+            None => row
+                .get::<_, String>(1)?
+                .split(|c| !handle_char(c))
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+                .join("_"),
+        };
+        if handle.is_empty() {
+            handle = format!("member_{id}");
+        }
+        if !taken.insert(handle.to_lowercase()) {
+            handle.push_str(&format!("_{id}"));
+            while !taken.insert(handle.to_lowercase()) {
+                handle.push('_');
+            }
+        }
+        handles.insert(id, handle);
+    }
+    Ok(handles)
+}
+
 pub fn mentions(text: &str) -> Vec<String> {
-    text.split(|c: char| !c.is_alphanumeric() && !matches!(c, '@' | '_' | '-'))
+    text.split(|c| !handle_char(c) && c != '@')
         .filter_map(|s| s.strip_prefix('@'))
         .map(str::to_lowercase)
         .collect()
@@ -109,7 +156,7 @@ fn audience(db: &Connection, id: i64) -> Result<Option<Notice>> {
         return Ok(None);
     };
     let mut stmt = db.prepare(&format!(
-        "SELECT p.id,p.identity,p.name,coalesce(a.level,'mentions'),
+        "SELECT p.id,p.identity,coalesce(a.level,'mentions'),
         EXISTS(SELECT 1 FROM messages prev WHERE (prev.id=m.parent OR prev.parent=m.parent)
                     AND prev.author=p.id AND NOT prev.deleted AND prev.id<m.id) AS participant
         FROM messages m JOIN conversations r ON m.room=r.id JOIN people p
@@ -122,17 +169,17 @@ fn audience(db: &Connection, id: i64) -> Result<Option<Notice>> {
     let mut rows = stmt.query([id])?;
     let mut users = vec![];
     let mentions = mentions(&text);
+    let handles = if mentions.is_empty() { HashMap::new() } else { handles(db)? };
     while let Some(r) = rows.next()? {
-        let mode: String = r.get(3)?;
-        let handle =
-            r.get::<_, String>(2)?.split_whitespace().collect::<Vec<_>>().join("_").to_lowercase();
+        let id = r.get(0)?;
+        let mode: String = r.get(2)?;
         if mode != "off"
             && (mode == "all"
                 || name.is_none()
-                || r.get::<_, bool>(4)?
-                || mentions.contains(&handle))
+                || r.get::<_, bool>(3)?
+                || handles.get(&id).is_some_and(|h| mentions.contains(&h.to_lowercase())))
         {
-            users.push((r.get(0)?, r.get(1)?));
+            users.push((id, r.get(1)?));
         }
     }
     let title = match name {
@@ -240,6 +287,41 @@ mod tests {
         ] {
             assert!(!provider(url));
         }
+    }
+    #[test]
+    fn autocomplete_handles_notify_just_the_selected_member() -> Result<()> {
+        let db = store::open(std::path::Path::new(":memory:"))?;
+        db.execute_batch(
+            "INSERT INTO people VALUES(1,'darude:a','Alice',0),(2,'darude:b','Sam Lee',1),
+                (3,'darude:c','sam  lee',2),(4,'darude:d','Renée O’Neil',3),
+                (5,'darude:e','Tars',4),(6,'darude:f','Team Assistant',5),
+                (7,'darude:g','🌻',6),(8,'bot:model','Assistant',7);
+             INSERT INTO darude_agents VALUES(6,'tars');
+             INSERT INTO channel_agents VALUES(1,8,'helper',1);
+             INSERT INTO people VALUES(9,'darude:h','Helper',0);",
+        )?;
+        let user = store::User { id: 1, edit: true, local: false };
+        let state = store::state(&db, user, 1, None, None)?;
+        for (id, handle) in [
+            (2, "Sam_Lee"),
+            (3, "sam_lee_3"),
+            (4, "Renée_O_Neil"),
+            (5, "Tars_5"),
+            (6, "tars"),
+            (7, "member_7"),
+            (9, "Helper_9"),
+        ] {
+            let member =
+                state["people"].as_array().unwrap().iter().find(|p| p["id"] == id).unwrap();
+            assert_eq!(member["mentionHandle"], handle);
+            db.execute(
+                "INSERT INTO messages(id,author,room,body,created,nonce) VALUES(?,1,1,?,1,?)",
+                params![id, format!("Hi @{handle}!"), handle],
+            )?;
+            let notice = audience(&db, id)?.unwrap();
+            assert_eq!(notice.users.iter().map(|u| u.0).collect::<Vec<_>>(), vec![id]);
+        }
+        Ok(())
     }
     #[test]
     fn restricted_audience_checks_current_membership() -> Result<()> {
