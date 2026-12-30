@@ -87,7 +87,11 @@ function report(e) {
   else toast(e.message)
 }
 function setConnection(ok) {
-  if (!ok) calls.leave()
+  if (!ok) {
+    calls.leave()
+    paint($('#call-banner'),'')
+    $('#call-banner').hidden=true
+  }
   connected=ok
   document.body.classList.toggle('offline',!ok)
   if (state) account()
@@ -200,6 +204,8 @@ function go(next,parent=null,jump=null,push=true) {
     paint(feed,'')
     paint($('#composer'),'')
     paint($('#bar'),'')
+    paint($('#call-banner'),'')
+    $('#call-banner').hidden=true
   }
   if (changed || jump) {
     pageTrail=[]
@@ -589,6 +595,7 @@ function render() {
   customEmoji.update()
   navigation()
   calls.layout()
+  calls.banner()
   compose($('#composer'),null)
   const typers=state.typing.map(id=>person(id).name)
   clearTimeout(typingTimer)
