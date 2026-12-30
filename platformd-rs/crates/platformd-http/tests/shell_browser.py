@@ -54,6 +54,7 @@ def check(browser):
         "share-links": [dict(instance_id="chat", token="full", capability_id="link", rights_json='["read"]',
                              status="exhausted", uses=1, max_uses=1, allow_anonymous=True)],
         "capabilities": [],
+        "instances/chat/pending-shares": [],
         "service-accounts": [],
         "instances/chat/profile": dict(persona="", notes="A pinned note."),
         "instances/chat/release": dict(
@@ -115,7 +116,7 @@ def check(browser):
         else:
             actions.append((request.method, key, request.post_data_json))
             if key == "invites":
-                invite = dict(handle="riley", id="inv2", expiresAt=2200000000000)
+                invite = dict(handle="riley", id="inv2")
                 api["invites"].append(invite)
                 return route.fulfill(json={"invite": invite, "path": invitation})
             elif key == "invites/inv1":
@@ -142,6 +143,12 @@ def check(browser):
                 requests.clear()
             elif key == "publish/requests/sub1/approve":
                 api["publish/requests"]["requests"].clear()
+            elif key == "instances/chat/share" and request.post_data_json["handle"] == "riley":
+                api["instances/chat/pending-shares"] = [
+                    dict(id="ps1", handle="riley", offerer="alex", permissions=["read"], tag="Trial")]
+                return route.fulfill(json={"ok": True, "pending": True, "pendingShareId": "ps1"})
+            elif key == "instances/chat/pending-shares/ps1":
+                api["instances/chat/pending-shares"].clear()
             elif key == "instances/chat/share-link":
                 return route.fulfill(json={"url": "/shared/example"})
             elif key == "share-links/full":
@@ -483,7 +490,7 @@ def check(browser):
     # profile and password without being able to change that handle.
     api["me"]["is_admin"] = True
     api["users"] = [dict(api["me"], created_at=1700000000000)]
-    api["invites"] = [dict(handle="pat", id="inv1", expiresAt=2200000000000)]
+    api["invites"] = [dict(handle="pat", id="inv1")]
     page.goto(ORIGIN + "/shell/admin")
     page.once("dialog", lambda d: d.accept())
     button("Revoke invitation for @pat").click()
@@ -495,7 +502,28 @@ def check(browser):
     expect(page.get_by_label("Invitation link")).to_have_value(ORIGIN + invitation)
     assert actions[-1] == ("POST", "invites", {"handle": "riley"})
     button("Done").click()
-    expect(page.locator(".pending-invites")).to_contain_text("@riley")
+    expect(page.locator(".pending-invites")).to_contain_text("Valid until accepted or revoked")
+    page.set_viewport_size({"width": 375, "height": 760})
+    page.goto(ORIGIN + "/shell/")
+    button("Manage Assistant").click()
+    button("Share & access").click()
+    button("@riley").click()
+    expect(page.get_by_text("@riley will get access when they accept the invitation.")).to_be_visible()
+    page.get_by_label("Activity label").fill("Trial")
+    button("Share").click()
+    expect(page.get_by_text("Pending share saved.", exact=False)).to_be_visible()
+    assert actions[-1] == ("POST", "instances/chat/share", dict(
+        handle="riley", permissions=["read"], inviteId="inv2", tag="Trial"))
+    page.locator(".share-dialog .tab-btn", has_text="Access (").click()
+    pending = page.locator(".recipient", has_text="@riley")
+    expect(pending).to_contain_text("Invited")
+    expect(pending).to_contain_text("read · Trial")
+    assert page.locator(".share-dialog").evaluate("node => node.scrollWidth <= node.clientWidth")
+    page.once("dialog", lambda d: d.accept())
+    button("Cancel share with @riley").click()
+    expect(pending).to_have_count(0)
+    assert actions[-1][:2] == ("DELETE", "instances/chat/pending-shares/ps1")
+    assert api["invites"][0]["handle"] == "riley"
     recipient = browser.new_page(viewport={"width": 390, "height": 800})
     recipient.route("**/*", serve)
     recipient.on("pageerror", lambda error: errors.append(str(error)))

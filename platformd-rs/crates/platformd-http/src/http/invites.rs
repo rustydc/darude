@@ -19,7 +19,10 @@ fn failed() -> Response {
 }
 
 fn unavailable() -> Response {
-    private(err(StatusCode::GONE, "This invitation is invalid, expired, revoked or already used. Ask your admin for a new link."))
+    private(err(
+        StatusCode::GONE,
+        "This invitation is invalid, revoked or already used. Ask your admin for a new link.",
+    ))
 }
 
 pub(super) async fn list(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -75,6 +78,57 @@ pub(super) async fn revoke(
     match invites::revoke(&state.db, &id) {
         Ok(true) => private(json(StatusCode::OK, json!({"ok": true}))),
         Ok(false) => err(StatusCode::NOT_FOUND, "This invitation is no longer pending."),
+        Err(_) => failed(),
+    }
+}
+
+// Grain owners and admins manage all pending shares on the grain. Other
+// senders can only see or cancel their own. No invite secrets are exposed.
+fn sender_filter(
+    state: &AppState,
+    headers: &HeaderMap,
+    instance: &str,
+) -> Result<Option<String>, Response> {
+    let Some(user) = session_user(state, headers) else {
+        return Err(err(StatusCode::UNAUTHORIZED, "Sign in to continue."));
+    };
+    if user.is_admin
+        || darude_platformd_lib::owners::get_owner(&state.db, instance).ok().flatten().as_deref()
+            == Some(&user.id)
+    {
+        Ok(None)
+    } else {
+        Ok(Some(user.id))
+    }
+}
+
+pub(super) async fn pending_shares(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(instance): Path<String>,
+) -> Response {
+    let sender = match sender_filter(&state, &headers, &instance) {
+        Ok(sender) => sender,
+        Err(response) => return response,
+    };
+    match invites::shares::list(&state.broker, &instance, sender.as_deref()) {
+        Ok(rows) => private(json(StatusCode::OK, json!(rows))),
+        Err(_) => failed(),
+    }
+}
+
+pub(super) async fn cancel_share(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path((instance, id)): Path<(String, String)>,
+) -> Response {
+    let sender = match sender_filter(&state, &headers, &instance) {
+        Ok(sender) => sender,
+        Err(response) => return response,
+    };
+    match invites::shares::cancel(&state.db, &instance, sender.as_deref(), &id) {
+        Ok(true) => private(json(StatusCode::OK, json!({"ok": true}))),
+        Ok(false) => err(StatusCode::NOT_FOUND, "This share is no longer pending. Check Access."),
         Err(_) => failed(),
     }
 }
@@ -136,9 +190,9 @@ pub(super) async fn accept(
             "Use at least 8 characters for your password.",
         ));
     }
-    let db = state.db.clone();
+    let broker = state.broker.clone();
     let user = match tokio::task::spawn_blocking(move || {
-        invites::redeem(&db, &handle, &body.token, &body.display_name, &body.password)
+        invites::redeem(&broker, &handle, &body.token, &body.display_name, &body.password)
     })
     .await
     {

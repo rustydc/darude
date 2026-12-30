@@ -11,14 +11,22 @@ into the platformd binary with `include_str!` (see `http.rs`,
 
 As an admin, open **Administration → Users → Invite user**. Enter the
 username, create the link and copy it before closing the dialog. Send it
-privately. Anyone with the complete link can claim that username once
-within seven days. To replace a lost link, revoke it under **Pending
-invitations** and create a new one.
+privately. Anyone with the complete link can claim the account and its
+pending shares. The link works once and stays valid until accepted or
+manually revoked. Opening it alone leaves the invitation pending.
 
-The recipient chooses a display name and password, then lands in their
-own Darude account. The link reserves the username and grants no admin
-rights or grains. Share a grain with the new account separately. Opening
-the link alone leaves the invitation pending.
+To share before they join, open the grain’s **Share & access → People &
+agents** and enter the invited username. Admins can also select a username
+under **Invited**. Choose permissions and click **Share**. Sharing again
+from the same sender updates the pending permissions and activity label.
+The sender, grain owner or an admin can cancel a pending share under
+**Access** without affecting the invitation.
+
+When the recipient sets a display name and password, Darude creates a
+regular account and activates the shares the sender can still grant
+through the original access path. Revoking an invitation under **Pending
+invitations** cancels all its pending shares and releases the username.
+If you issue another invitation, share the grains again.
 
 ## Sharing a grain
 

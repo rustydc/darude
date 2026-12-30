@@ -175,16 +175,40 @@ pub struct AccessGrant {
     pub cap_id: Option<String>,
 }
 
+impl AccessGrant {
+    /// Shared by immediate and deferred grants. Agents must hold each
+    /// requested right explicitly, even when they hold the owner marker.
+    pub fn can_delegate(&self, permissions: &[String], via_agent: bool) -> bool {
+        let Ok(held) = serde_json::from_str::<Vec<String>>(&self.rights_json) else {
+            return false;
+        };
+        (!via_agent && held.iter().any(|p| p == "owner"))
+            || permissions.iter().all(|p| held.contains(p))
+    }
+}
+
 pub fn check_app_access_full(
     broker: &Broker,
     db: &Db,
     user_id: &str,
     instance_id: &str,
 ) -> Result<Option<AccessGrant>> {
+    db.with(|c| check_app_access_on(broker, c, user_id, instance_id, None))
+}
+
+/// For deferred sharing, evaluate the original delegation path inside the
+/// redemption transaction. A newer access path cannot replace a revoked one.
+pub(crate) fn check_app_access_on(
+    broker: &Broker,
+    c: &rusqlite::Connection,
+    user_id: &str,
+    instance_id: &str,
+    required_cap: Option<&str>,
+) -> Result<Option<AccessGrant>> {
     // A severed root cap is a suspended account: deny everything,
     // including shares granted by *others* (which chain under the
     // granter, not under this user's root).
-    if let Some(root) = crate::users::user_root_cap_id(db, user_id)? {
+    if let Some(root) = crate::users::user_root_cap_id_on(c, user_id)? {
         if broker.is_severed(&root) {
             return Ok(None);
         }
@@ -203,20 +227,8 @@ pub fn check_app_access_full(
     let mut cur = instance_id.to_string();
     let mut seen = std::collections::HashSet::new();
     while seen.insert(cur.clone()) {
-        if let Some((cap_id, rights_json, parent_id, display_tag)) =
-            direct_grant(broker, db, user_id, &cur)?
-        {
-            // If this cap was minted via share-link redeem, parent_id
-            // points at the link's parent token cap which carries the
-            // display_tag.
-            let display_tag = match (display_tag, parent_id) {
-                (Some(t), _) => Some(t),
-                (None, Some(pid)) => {
-                    broker.get_capability(&pid).ok().flatten().and_then(|c| c.display_tag)
-                }
-                (None, None) => None,
-            };
-            return Ok(Some(AccessGrant { rights_json, display_tag, cap_id: Some(cap_id) }));
+        if let Some(grant) = direct_grant(broker, c, user_id, &cur, required_cap)? {
+            return Ok(Some(grant));
         }
         // Shelf leg — the third grant source (docs/shelves.md): a live
         // shelf cap the user holds ∧ a live item for this instance ∧
@@ -229,7 +241,7 @@ pub fn check_app_access_full(
         // shelf cap: onward delegation chains under their shelf
         // access and severs with it.
         if let Some((rights, shelf_cap_id)) =
-            crate::shelves::shelf_mediated_grant(broker, db, user_id, &cur)?
+            crate::shelves::shelf_mediated_grant_on(broker, c, user_id, &cur, required_cap)?
         {
             return Ok(Some(AccessGrant {
                 rights_json: serde_json::to_string(&rights).unwrap_or_else(|_| "[]".into()),
@@ -237,7 +249,7 @@ pub fn check_app_access_full(
                 cap_id: Some(shelf_cap_id),
             }));
         }
-        match instance_parent(db, &cur)? {
+        match instance_parent(c, &cur)? {
             Some(p) => cur = p,
             None => break,
         }
@@ -249,51 +261,50 @@ pub fn check_app_access_full(
 /// cap first. Severed-ancestor checks only exist in the broker's
 /// in-memory chain, so walk candidates until one survives is_severed
 /// (an old severed owner cap must not mask a newer live share).
-/// Returns (cap_id, rights_json, parent_id, display_tag).
-#[allow(clippy::type_complexity)]
 fn direct_grant(
     broker: &Broker,
-    db: &Db,
+    c: &rusqlite::Connection,
     user_id: &str,
     object_id: &str,
-) -> Result<Option<(String, String, Option<String>, Option<String>)>> {
-    let caps: Vec<(String, String, Option<String>, Option<String>)> =
-        db.with(|c| -> Result<Vec<(String, String, Option<String>, Option<String>)>> {
-            // A link's parent capability names its creator as subject. It
-            // delegates access to others and must not replace their own grant.
-            let mut stmt = c.prepare(
-                "SELECT id, rights_json, parent_id, display_tag FROM capabilities
-                 WHERE subject_id = ?1 AND object_id = ?2 AND revoked_at IS NULL
-                 AND NOT EXISTS (SELECT 1 FROM share_tokens WHERE capability_id = capabilities.id)
-                 ORDER BY (logical = 'owner') DESC, created_at DESC",
-            )?;
-            let rows = stmt.query_map(params![user_id, object_id], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, String>(1)?,
-                    r.get::<_, Option<String>>(2)?,
-                    r.get::<_, Option<String>>(3)?,
-                ))
-            })?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })?;
-    Ok(caps.into_iter().find(|(id, _, _, _)| !broker.is_severed(id)))
+    required_cap: Option<&str>,
+) -> Result<Option<AccessGrant>> {
+    // Link token caps delegate to others. A redeemed grant inherits the
+    // link's display tag when it has none of its own.
+    let mut stmt = c.prepare(
+        "SELECT g.id, g.rights_json, COALESCE(g.display_tag, p.display_tag)
+         FROM capabilities g LEFT JOIN capabilities p ON p.id = g.parent_id
+         WHERE g.subject_id = ?1 AND g.object_id = ?2 AND g.revoked_at IS NULL
+           AND (?3 IS NULL OR g.id = ?3)
+           AND NOT EXISTS (SELECT 1 FROM share_tokens WHERE capability_id = g.id)
+         ORDER BY (g.logical = 'owner') DESC, g.created_at DESC",
+    )?;
+    let mut rows = stmt.query(params![user_id, object_id, required_cap])?;
+    while let Some(row) = rows.next()? {
+        let id: String = row.get(0)?;
+        if !broker.is_severed(&id) {
+            return Ok(Some(AccessGrant {
+                cap_id: Some(id),
+                rights_json: row.get(1)?,
+                display_tag: row.get(2)?,
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// The live parent of an instance in the app tree, or None for a
 /// root (or a deleted / unknown instance — a tombstoned link must
 /// not conduct access).
-fn instance_parent(db: &Db, instance_id: &str) -> Result<Option<String>> {
-    db.with(|c| -> Result<Option<String>> {
-        Ok(c.query_row(
-            "SELECT parent_id FROM app_instances
+fn instance_parent(c: &rusqlite::Connection, instance_id: &str) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(c.query_row(
+        "SELECT parent_id FROM app_instances
              WHERE id = ?1 AND deleted_at IS NULL",
-            params![instance_id],
-            |r| r.get::<_, Option<String>>(0),
-        )
-        .ok()
-        .flatten())
-    })
+        params![instance_id],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .optional()?
+    .flatten())
 }
 
 #[cfg(test)]

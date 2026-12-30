@@ -163,16 +163,22 @@ fn insert_root_cap(tx: &rusqlite::Connection, user_id: &str, now: i64) -> Result
 }
 
 pub fn user_root_cap_id(db: &Db, user_id: &str) -> Result<Option<String>> {
-    db.with(|c| -> Result<Option<String>> {
-        Ok(c.query_row(
-            "SELECT id FROM capabilities
+    db.with(|c| user_root_cap_id_on(c, user_id))
+}
+
+pub(crate) fn user_root_cap_id_on(
+    c: &rusqlite::Connection,
+    user_id: &str,
+) -> Result<Option<String>> {
+    use rusqlite::OptionalExtension;
+    Ok(c.query_row(
+        "SELECT id FROM capabilities
              WHERE subject_id = ?1 AND logical = 'user-root'
              ORDER BY created_at ASC LIMIT 1",
-            params![user_id],
-            |r| r.get(0),
-        )
-        .ok())
-    })
+        params![user_id],
+        |r| r.get(0),
+    )
+    .optional()?)
 }
 
 /// Root cap id for `user_id`, minting one if absent (users that predate
@@ -798,8 +804,8 @@ fn handle_taken(db: &Db, handle: &str) -> Result<bool> {
     Ok(db.with(|c| {
         c.query_row(
             "SELECT EXISTS(SELECT 1 FROM users WHERE handle = ?1)
-             OR EXISTS(SELECT 1 FROM account_invites WHERE handle = ?1 AND expires_at > ?2)",
-            params![handle, wall_clock_millis()],
+             OR EXISTS(SELECT 1 FROM account_invites WHERE handle = ?1)",
+            params![handle],
             |r| r.get(0),
         )
     })?)

@@ -688,8 +688,7 @@ function AccountInviteDialog({ close, created }) {
     <div class="body">
       ${result ? html`
         <h3 id="invite-title" role="status">Invite @${result.invite.handle}</h3>
-        <p class="status">Send this link privately. Anyone with it can claim the account until
-          ${new Date(result.invite.expiresAt).toLocaleString()}.</p>
+        <p class="status">Send this link privately. Anyone with it can claim the account and its pending shares. The link works once and never expires.</p>
         <div class="link-copy">
           <input ref=${field} aria-label="Invitation link" readonly value=${url} onClick=${e => e.currentTarget.select()} />
           <${CopyLink} url=${url} field=${field} />
@@ -698,7 +697,7 @@ function AccountInviteDialog({ close, created }) {
         <div class="row"><button class="primary" onClick=${close}>Done</button></div>
       ` : html`<form onSubmit=${issue}>
         <h3 id="invite-title">Invite someone to Darude</h3>
-        <p class="status">Reserve a username for 7 days. They’ll choose their display name and password. You can share grains with them once they join.</p>
+        <p class="status">Reserve a username until they join or you revoke the invite. You can share grains right away. They’ll get access when they choose a display name and password.</p>
         <label for="invite-handle">Username</label>
         <input id="invite-handle" name="handle" required autofocus autocomplete="off" autocapitalize="none"
           spellcheck="false" disabled=${busy} maxlength="32" placeholder="alex" aria-describedby="handle-hint" />
@@ -716,7 +715,7 @@ function AccountInviteDialog({ close, created }) {
 function PendingInvites({ invites, refresh }) {
   const [error, setError] = useState("");
   async function revoke(invite) {
-    if (!confirm(`Revoke the invitation for @${invite.handle}? The link will stop working and the username will be released.`)) return;
+    if (!confirm(`Revoke the invitation for @${invite.handle}? This cancels all pending shares for this invitation, disables the link and releases the username.`)) return;
     setError("");
     try {
       const r = await del("/api/invites/" + invite.id);
@@ -731,7 +730,7 @@ function PendingInvites({ invites, refresh }) {
   return html`<section class="pending-invites">
     <h3>Pending invitations</h3>
     ${invites.data.map(i => html`<div class="heading" key=${i.id}>
-      <div><strong>@${i.handle}</strong><small>Expires ${new Date(i.expiresAt).toLocaleString()}</small></div>
+      <div><strong>@${i.handle}</strong><small>Valid until accepted or revoked</small></div>
       <${AsyncButton} onClick=${() => revoke(i)} busy="Revoking…" aria-label=${"Revoke invitation for @" + i.handle}>Revoke<//>
     </div>`)}
     ${error && html`<p class="err" role="alert">${error}</p>`}
@@ -1243,7 +1242,17 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
   const [shareError, setShareError] = useState("");
   const recipient = handle.trim().replace(/^@/, "");
   // access + connections data
-  const [panel, setPanel] = useState({ caps: [], instances: [], links: [], agents: [] });
+  const [panel, setPanel] = useState({ caps: [], instances: [], links: [], agents: [], invites: [], pending: [] });
+  const pendingPath = `/api/instances/${instanceId}/pending-shares`;
+  const [selectedInvite, setSelectedInvite] = useState(null);
+  const invited = selectedInvite || panel.invites.find(i => i.handle === recipient.toLowerCase());
+  const suggestions = panel.invites.filter(i => i.handle.startsWith(recipient.toLowerCase()));
+  function chooseRecipient(value, invite = null) {
+    setHandle(value);
+    setSelectedInvite(invite);
+    setShareMsg("");
+    setShareError("");
+  }
   // quick-offer state (connections tab)
   const [offerTarget, setOfferTarget] = useState("");
   const [offerSource, setOfferSource] = useState("");
@@ -1252,14 +1261,17 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
   const panelRequest = useRef(0);
   async function refreshPanel() {
     const request = ++panelRequest.current;
-    const [caps, instances, links, agents] = await Promise.all([
+    const [caps, instances, links, agents, invites, pending] = await Promise.all([
       loadCaps().catch(() => []),
       loadInstances().catch(() => []),
       getJson("/api/share-links").catch(() => null),
       loadAgents().catch(() => []),
+      me.is_admin ? getJson("/api/invites").catch(() => null) : [],
+      getJson(pendingPath).catch(() => null),
     ]);
     if (panelRequest.current === request) {
-      setPanel({ caps, instances, links: links || [], linkError: !links, agents: agents.filter(a => !a.suspended) });
+      setPanel({ caps, instances, links: links || [], linkError: !links, agents: agents.filter(a => !a.suspended),
+        invites: invites || [], inviteError: !invites, pending: pending || [], pendingError: !pending });
     }
   }
 
@@ -1274,6 +1286,18 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
     if (!confirm(msg)) return;
     const r = await post(`/api/capabilities/${capId}/sever`);
     if (!r.ok) alert(r.data.error || "error");
+    changed();
+  }
+
+  async function cancelShare(share) {
+    if (!confirm(`Cancel the pending share of ${instanceName} with @${share.handle}? Their invitation will still work.`)) return;
+    setShareError("");
+    try {
+      const r = await del(pendingPath + "/" + share.id);
+      if (!r.ok) setShareError(r.data.error || "Couldn’t cancel the share.");
+    } catch {
+      setShareError("Couldn’t confirm cancellation. Check Access before trying again.");
+    }
     changed();
   }
 
@@ -1298,11 +1322,14 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
             ...body, maxUses: maxUses ? Number(maxUses) : undefined, expiresInMs,
             allowAnonymous: anon, allowSignup: signup,
           })
-        : await post(`/api/instances/${instanceId}/share`, { ...body, handle: recipient });
+        : await post(`/api/instances/${instanceId}/share`, { ...body, handle: recipient, inviteId: invited?.id });
       if (!r.ok) return setShareError(r.data.error || "Couldn’t share this grain.");
       if (link) setLinkUrl(location.origin + r.data.url);
       else {
-        setShareMsg(`Shared with @${recipient}.`);
+        setShareMsg(r.data.pending
+          ? `Pending share saved. @${recipient} will get access when they join.`
+          : `Shared with @${recipient}.`);
+        setSelectedInvite(null);
         if (r.data.deliveryErrors?.length) {
           setShareError("Access was saved, but delivery failed for some grains. " + r.data.deliveryErrors.join(" · "));
         }
@@ -1377,6 +1404,7 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
           setShareError("");
           setShareMsg("");
           if (id !== "link") setLinkUrl("");
+          if (id === "access") refreshPanel();
         }}>${label}</button>`)}
     </div>
 
@@ -1400,15 +1428,22 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
           ${tab === "user" ? html`
             <label for="share-handle">Person or agent handle</label>
             <input id="share-handle" value=${handle} placeholder="@handle" autocomplete="off"
-              autocapitalize="none" spellcheck="false" required onInput=${e => {
-                setHandle(e.currentTarget.value);
-                setShareMsg("");
-              }} />
+              autocapitalize="none" spellcheck="false" required onInput=${e => chooseRecipient(e.currentTarget.value)} />
+            ${panel.inviteError && html`<p role="alert">Couldn’t load invitations. <button type="button" onClick=${refreshPanel}>Retry</button></p>`}
+            ${suggestions.length > 0 && html`<div class="chip-row">
+              <${Pill} kind="pending">Invited<//>
+              ${suggestions.slice(0, 6).map(i => html`<button type="button" key=${i.id}
+                class=${"chip" + (invited?.id === i.id ? " active" : "")} aria-pressed=${invited?.id === i.id}
+                onClick=${() => chooseRecipient(i.handle, i)}>@${i.handle}</button>`)}
+              ${suggestions.length > 6 && html`<small>Type to filter ${suggestions.length} invitations</small>`}
+            </div>`}
+            ${invited && html`<p class="status">@${invited.handle} will get access when they accept the invitation.</p>`}
+            ${!me.is_admin && !me.is_anonymous && html`<small>Enter an invited username to share when they join.</small>`}
             ${panel.agents.length > 0 && html`<div class="chip-row">
               <span class="status">My agents</span>
               ${panel.agents.map(a => html`<button type="button" key=${a.id}
                 class=${"chip" + (recipient === a.handle ? " active" : "")}
-                onClick=${() => { setHandle(a.handle); setShareMsg(""); }}>@${a.handle}</button>`)}
+                onClick=${() => chooseRecipient(a.handle)}>@${a.handle}</button>`)}
             </div>`}
           ` : html`
             <fieldset class="link-audience">
@@ -1455,6 +1490,21 @@ export function ShareDialog({ instanceId, instanceName, roles = [], onClose, onS
 
     ${tab === "access"
       ? html`<div>
+          ${shareError && html`<p role="alert" class="err">${shareError}</p>`}
+          ${panel.pendingError && html`<p role="alert">Couldn’t load pending shares. <button onClick=${refreshPanel}>Retry</button></p>`}
+          ${panel.pending.length > 0 && html`<section>
+            <h2>Pending shares</h2>
+            <small>Access starts when the invitation is accepted.</small>
+            ${panel.pending.map(s => html`<article class="recipient" key=${s.id}>
+              <div>
+                <strong>@${s.handle}</strong><${Pill} kind="pending">Invited<//>
+                <div class="status">Shared by @${s.offerer} · ${s.permissions.join(", ") || "Grain access"}
+                  ${s.tag && " · " + s.tag}</div>
+              </div>
+              <${AsyncButton} class="danger" busy="Canceling…" onClick=${() => cancelShare(s)}
+                aria-label=${"Cancel share with @" + s.handle}>Cancel share<//>
+            </article>`)}
+          </section>`}
           <h2>Share links</h2>
           ${panel.linkError ? html`<p role="alert">Couldn’t load links. <button onClick=${refreshPanel}>Retry</button></p>`
             : myLinks.length === 0

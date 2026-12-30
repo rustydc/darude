@@ -163,6 +163,11 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     (56, "0056_callback_grants.sql", include_str!("../migrations/0056_callback_grants.sql")),
     (57, "0057_udp_ingress.sql", include_str!("../migrations/0057_udp_ingress.sql")),
     (58, "0058_account_invites.sql", include_str!("../migrations/0058_account_invites.sql")),
+    (
+        59,
+        "0059_pending_grain_shares.sql",
+        include_str!("../migrations/0059_pending_grain_shares.sql"),
+    ),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {
@@ -216,6 +221,29 @@ mod tests {
                 .unwrap()
         });
         assert_eq!(version, MIGRATIONS.last().unwrap().0.to_string());
+    }
+
+    #[test]
+    fn pending_shares_migration_keeps_only_unexpired_invitations() {
+        let c = Connection::open_in_memory().unwrap();
+        c.pragma_update(None, "foreign_keys", "ON").unwrap();
+        for (version, _, sql) in MIGRATIONS {
+            if *version > 58 {
+                break;
+            }
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(
+            "INSERT INTO objects(id, type, created_at) VALUES ('u', 'user', 0);
+             INSERT INTO users(id, handle, display_name, is_admin, created_at) VALUES ('u','host','Host',1,0);
+             INSERT INTO account_invites VALUES ('old','past',X'01','u',0,1),
+                 ('new','current',X'02','u',0,unixepoch() * 1000 + 86400000);"
+        ).unwrap();
+        run_migrations(&c).unwrap();
+        let remaining: String = c
+            .query_row("SELECT group_concat(handle) FROM account_invites", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(remaining, "current");
     }
 
     #[test]

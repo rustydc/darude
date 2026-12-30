@@ -175,25 +175,34 @@ pub fn shelf_grant(
     user_id: &str,
     shelf_id: &str,
 ) -> Result<Option<ShelfGrant>> {
-    let caps: Vec<(String, String, Option<String>)> =
-        db.with(|c| -> Result<Vec<(String, String, Option<String>)>> {
-            let mut stmt = c.prepare(
-                "SELECT id, rights_json, logical FROM capabilities
-                 WHERE subject_id = ?1 AND object_id = ?2 AND revoked_at IS NULL
-                 ORDER BY (logical = 'owner') DESC, created_at DESC",
-            )?;
-            let rows = stmt.query_map(params![user_id, shelf_id], |r| {
-                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?))
-            })?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })?;
-    Ok(caps.into_iter().find(|(id, _, _)| !broker.is_severed(id)).map(
-        |(cap_id, rights_json, logical)| ShelfGrant {
-            cap_id,
-            rights: parse_rights(&rights_json),
-            is_owner: logical.as_deref() == Some("owner"),
-        },
-    ))
+    db.with(|c| shelf_grant_on(broker, c, user_id, shelf_id, None))
+}
+
+fn shelf_grant_on(
+    broker: &Broker,
+    c: &rusqlite::Connection,
+    user_id: &str,
+    shelf_id: &str,
+    required_cap: Option<&str>,
+) -> Result<Option<ShelfGrant>> {
+    let mut stmt = c.prepare(
+        "SELECT id, rights_json, logical FROM capabilities
+         WHERE subject_id = ?1 AND object_id = ?2 AND revoked_at IS NULL
+           AND (?3 IS NULL OR id = ?3)
+         ORDER BY (logical = 'owner') DESC, created_at DESC",
+    )?;
+    let mut rows = stmt.query(params![user_id, shelf_id, required_cap])?;
+    while let Some(row) = rows.next()? {
+        let cap_id: String = row.get(0)?;
+        if !broker.is_severed(&cap_id) {
+            return Ok(Some(ShelfGrant {
+                cap_id,
+                rights: parse_rights(&row.get::<_, String>(1)?),
+                is_owner: row.get::<_, Option<String>>(2)?.as_deref() == Some("owner"),
+            }));
+        }
+    }
+    Ok(None)
 }
 
 /// Share the shelf with `target`. Anyone with a live grant can pass it
@@ -611,7 +620,11 @@ pub fn item_effective_rights(broker: &Broker, item: &ShelfItemRow) -> Vec<String
         .flatten()
         .map(|c| parse_rights(&c.rights_json))
         .unwrap_or_default();
-    item.rights
+    effective_rights(&item.rights, &authority)
+}
+
+fn effective_rights(rights: &[String], authority: &[String]) -> Vec<String> {
+    rights
         .iter()
         .filter(|r| r.as_str() != "owner" && authority.iter().any(|a| a == *r))
         .cloned()
@@ -632,37 +645,40 @@ pub fn shelf_mediated_grant(
     user_id: &str,
     instance_id: &str,
 ) -> Result<Option<(Vec<String>, String)>> {
-    let items: Vec<ShelfItemRow> = db.with(|c| -> Result<Vec<ShelfItemRow>> {
-        let mut stmt = c.prepare(
-            "SELECT id, shelf_id, instance_id, label, rights_json, authority_cap, position, added_by
-             FROM shelf_items WHERE instance_id = ?1",
-        )?;
-        let rows = stmt.query_map(params![instance_id], |r| {
-            Ok(ShelfItemRow {
-                id: r.get(0)?,
-                shelf_id: r.get(1)?,
-                instance_id: r.get(2)?,
-                label: r.get(3)?,
-                rights: parse_rights(&r.get::<_, String>(4)?),
-                authority_cap: r.get(5)?,
-                position: r.get(6)?,
-                added_by: r.get(7)?,
-            })
-        })?;
-        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-    })?;
+    db.with(|c| shelf_mediated_grant_on(broker, c, user_id, instance_id, None))
+}
+
+pub(crate) fn shelf_mediated_grant_on(
+    broker: &Broker,
+    c: &rusqlite::Connection,
+    user_id: &str,
+    instance_id: &str,
+    required_cap: Option<&str>,
+) -> Result<Option<(Vec<String>, String)>> {
+    let mut stmt = c.prepare(
+        "SELECT i.shelf_id, i.rights_json, a.id, a.rights_json
+         FROM shelf_items i
+         JOIN capabilities a ON a.id = i.authority_cap AND a.revoked_at IS NULL
+         JOIN app_instances g ON g.id = i.instance_id AND g.deleted_at IS NULL
+         WHERE i.instance_id = ?1",
+    )?;
+    let mut rows = stmt.query([instance_id])?;
     let mut best: Option<(Vec<String>, String)> = None;
-    for item in &items {
-        if !item_is_live(broker, db, item) {
+    while let Some(row) = rows.next()? {
+        if broker.is_severed(&row.get::<_, String>(2)?) {
             continue;
         }
-        let Some(grant) = shelf_grant(broker, db, user_id, &item.shelf_id)? else {
+        let shelf_id: String = row.get(0)?;
+        let Some(grant) = shelf_grant_on(broker, c, user_id, &shelf_id, required_cap)? else {
             continue;
         };
         if !grant.is_owner && !grant.can(RIGHT_VIEW) {
             continue;
         }
-        let rights = item_effective_rights(broker, item);
+        let rights = effective_rights(
+            &parse_rights(&row.get::<_, String>(1)?),
+            &parse_rights(&row.get::<_, String>(3)?),
+        );
         if rights.is_empty() {
             continue;
         }
