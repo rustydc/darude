@@ -108,16 +108,21 @@ impl Calls {
     }
 
     // Project only onto rooms already authorized by the normal state query.
-    pub fn counts(&self, rooms: &Value) -> Value {
+    pub fn counts(&self, rooms: &Value) -> (Value, Value) {
         let mut counts = json!({});
+        let mut screens = json!({});
         for room in rooms.as_array().into_iter().flatten() {
             if let Some(id) = room["id"].as_i64() {
                 if let Some(call) = self.rooms.get(&id) {
                     counts[id.to_string()] = call.len().into();
+                    let sharing = call.values().filter(|peer| peer.presenting).count();
+                    if sharing > 0 {
+                        screens[id.to_string()] = sharing.into();
+                    }
                 }
             }
         }
-        counts
+        (counts, screens)
     }
 }
 
@@ -223,13 +228,14 @@ impl App {
                 peer.leg = None;
             }
         }
-        // Each session publishes its own display independently. Stop
-        // capture when the presenter is the last person in the call.
-        let presenting = req.screen && peers.len() > 1;
+        // Presentation belongs to this session, independent of who is watching.
         let caller = peers.get_mut(&user.id).unwrap();
         caller.seen = at;
-        caller.presenting = presenting;
-        caller.screen_audio = presenting && req.screen_audio;
+        if caller.presenting != req.screen {
+            caller.presenting = req.screen;
+            self.update();
+        }
+        caller.screen_audio = req.screen && req.screen_audio;
         caller.mic = req.mic;
         caller.camera = req.camera;
         caller.queued = 0;
@@ -255,7 +261,7 @@ impl App {
             })
             .collect();
         Ok(json!({"peers":roster,"signals":inbox,"sfu":sfu,"media":public.is_some(),
-            "screen":presenting}))
+            "screen":req.screen}))
     }
 }
 
@@ -286,7 +292,7 @@ mod tests {
         }
         assert!(!calls.expire(TIMEOUT_MS));
         assert!(calls.expire(TIMEOUT_MS + 1));
-        assert_eq!(calls.counts(&json!([{"id":1},{"id":2}])), json!({"2":1}));
+        assert_eq!(calls.counts(&json!([{"id":1},{"id":2}])), (json!({"2":1}), json!({})));
         assert!(calls.expire(TIMEOUT_MS + 2));
         assert!(calls.rooms.is_empty());
     }

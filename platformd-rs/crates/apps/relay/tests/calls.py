@@ -12,7 +12,13 @@ def signaling(port, grain):
     def call(user, action, session="", status=200, **args):
         return user("call", action=action, session=session, room=room, status=status, **args)
     first = call(a, "join")["session"]
+    solo = call(a, "sync", first, screen=True, screenAudio=True)
+    assert solo["screen"] and not solo["peers"]
+    assert b("state")["screenShares"] == {str(room): 1}
+    assert not outsider("state")["screenShares"]
     second = call(b, "join")["session"]
+    presenter = call(b, "sync", second)["peers"][0]
+    assert presenter["screen"] and presenter["screenAudio"]
     assert a("state")["calls"] == {str(room): 2}
     assert not outsider("state")["calls"]
     call(outsider, "join", status=403)
@@ -26,6 +32,7 @@ def signaling(port, grain):
     assert call(a, "sync", first, screen=True, screenAudio=True)["screen"]
     both = call(b, "sync", second, screen=True)
     assert both["screen"] and both["peers"][0]["screen"] and both["peers"][0]["screenAudio"]
+    assert a("state")["screenShares"] == {str(room): 2}
     stopped = call(a, "sync", first)
     assert not stopped["screen"] and stopped["peers"][0]["screen"]
     assert not stopped["peers"][0]["screenAudio"]
@@ -39,13 +46,17 @@ def signaling(port, grain):
     assert moved["screen"] and not moved["peers"][0]["screen"]
     call(a, "leave", first, status=409)
     call(a, "leave", replacement)
-    assert not call(b, "sync", second)["peers"]
-    assert not call(b, "sync", second, screen=True)["screen"]
+    solo = call(b, "sync", second, screen=True)
+    assert solo["screen"] and not solo["peers"]
+    assert a("state")["screenShares"] == {str(room): 1}
+    call(b, "sync", second)
+    assert not a("state")["screenShares"]
     if grain:
         b.headers["X-Darude-Permissions"] = "view"
         call(b, "sync", second, status=403, screen=True)
         call(b, "join", status=403)
-        assert "calls" not in b("state")
+        state = b("state")
+        assert "calls" not in state and "screenShares" not in state
     users = [Client(port, f"participant-{i}") for i in range(7)]
     for user in users[:6]:
         user("call", room=1, action="join")
@@ -109,11 +120,15 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
         page.wait_for_selector("[data-act=call]")
         return page
 
-    def start(page, capture):
+    def start(page, capture, *, watching=False):
         page.click("[data-act=call]")
         expect(page.locator("#call.preview")).to_be_visible()
         expect(page.locator("[data-call=screen]")).to_be_hidden()
         assert page.eval_on_selector(".local video", "v=>!v.srcObject.getTracks().length")
+        if watching:
+            expect(page.locator("[data-call=join]")).to_have_text("Join to watch")
+            expect(page.locator(".shared-screen")).to_have_count(0)
+            expect(page.locator(".call-tile")).to_have_count(1)
         if capture:
             page.click("[data-call=video]")
             page.click("[data-call=audio]")
@@ -164,19 +179,32 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
     b.evaluate("window.secondScreen=true")
     c.evaluate("navigator.mediaDevices.getDisplayMedia=undefined")
     start(a, True)
-    expect(a.locator("[data-call=screen]")).to_be_disabled()
+    expect(a.locator(".call-status")).to_have_text("1 in call")
+    expect(a.locator("[data-call=screen]")).to_be_enabled()
     expect(b.locator(".call-launch.live")).to_have_text("1")
-    start(b, True)
-    wait(a, "document.querySelector('.call-tile:not(.local) video')?.videoWidth>0")
     a.evaluate("window.cancelPicker=true")
     a.click("[data-call=screen]")
     expect(a.locator("[data-call=screen]")).to_be_enabled()
     assert not a.evaluate("!!window.displayTrack")
     assert a.evaluate("pickerOptions.audio===false")
     a.evaluate("window.cancelPicker=false")
+    # A solo presenter can stop capture before anyone joins.
+    a.click("[data-call=screen]")
+    screens_visible(a, "B")
+    expect(b.locator(".call-launch")).to_have_attribute("title", "Join call · 1 in call · Screen available")
+    a.click("[data-call=screen]")
+    assert a.evaluate("displayTrack.readyState==='ended'")
+    expect(b.locator(".call-launch")).to_have_attribute("title", "Join call · 1 in call")
     a.click("[data-call=screenAudio]")
     expect(a.locator(".audio-hint")).to_be_visible()
     a.click("[data-call=screen]")
+    screens_visible(a, "B")
+    expect(a.locator(".call-head strong")).to_have_text("You’re sharing")
+    audible(a, [])
+    if dest := os.environ.get("RELAY_SHOTS"):
+        a.screenshot(path=str(Path(dest) / "share-solo.png"))
+    start(b, True, watching=True)
+    wait(a, "document.querySelector('.call-tile:not(.local) video')?.videoWidth>0")
     screens_visible(b, "B")
     assert a.evaluate("""() => {
         const {audio,windowAudio}=pickerOptions
@@ -198,7 +226,7 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
     audible(b, [440])
     assert b.evaluate("document.querySelector('.call-tile:not(.local) video').videoWidth>0")
     # Both screens should survive a topology change and reach a late joiner.
-    start(c, False)
+    start(c, False, watching=True)
     for page in (a, b, c):
         expect(page.locator(".call-tile")).to_have_count(3)
         wait(page, """Array.from(document.querySelectorAll('.call-tile:not(.local) .call-link'))
@@ -376,15 +404,17 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
     b.click("[data-call=screenAudio]")
     b.click("[data-call=screen]")
     audible(c, [880])
+    # The same capture stays live through an empty audience and a rejoin.
+    b.evaluate("window.presentation=[displayTrack, displaySound]")
     c.click("[data-call=leave]")
-    wait(b, "displayTrack.readyState==='ended' && displaySound.readyState==='ended'")
-    expect(b.locator("[data-call=screen]")).to_be_disabled()
-    start(c, False)
-    expect(b.locator("[data-call=screenAudio]")).to_have_attribute("aria-pressed", "false")
-    b.click("[data-call=screenAudio]")
-    b.click("[data-call=screen]")
+    expect(b.locator(".call-status")).to_have_text("1 in call")
+    screens_visible(b, "R")
+    expect(b.locator("[data-call=screen]")).to_have_attribute("aria-label", "Stop sharing")
+    expect(b.locator("[data-call=screenAudio]")).to_have_attribute("aria-pressed", "true")
+    start(c, False, watching=True)
     screens_visible(c, "R")
     audible(c, [880])
+    assert b.evaluate("presentation[0]===displayTrack && presentation[1]===displaySound")
     b.evaluate("location.hash='#room/2'")
     expect(b.locator("#call-dock")).to_be_visible()
     audible(c, [880])
@@ -398,6 +428,17 @@ def browser_calls(browser, port, *, grain=None, accounts=None):
     expect(c.locator(".call-tile")).to_have_count(1)
     c.click("[data-call=leave]")
     expect(a.locator(".call-launch.live")).to_have_count(0)
+    # Leaving your own solo call releases the capture and its audio.
+    start(b, False)
+    b.click("[data-call=screenAudio]")
+    b.click("[data-call=screen]")
+    screens_visible(b, "R")
+    expect(b.locator(".call-head strong")).to_have_text("You’re sharing")
+    ideas_badge = a.locator('nav .room[data-id="2"] .call-dot')
+    expect(ideas_badge).to_have_attribute("title", "Screen available")
+    b.click("[data-call=leave]")
+    assert b.evaluate("displayTrack.readyState==='ended' && displaySound.readyState==='ended'")
+    expect(ideas_badge).to_have_count(0)
     # A private call stays in the DM while reading a public channel.
     a.locator("nav .room", has_text=peer).click()
     expect(a.locator("#bar .title")).to_contain_text(peer)
