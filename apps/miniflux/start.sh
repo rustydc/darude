@@ -156,6 +156,10 @@ fi
 # disable it rather than risk a load error.
 pg_spawn "$PGBIN/postgres" -D "$PGDATA" -k "$PGSOCK" -c listen_addresses='' -c jit=off
 PG_PID=$PG_LAST_PID
+# Is Postgres still running? Look in /proc instead of using `kill -0`: it runs as
+# another uid and the grain has no CAP_KILL, so `kill -0` always fails and made
+# a slow start look like a crash. bash reaps its children, so a dead one is gone.
+pg_alive() { [ -d "/proc/$PG_PID" ]; }
 
 # Let the postmaster finish its earliest startup before we start polling. A
 # pg_isready/connect storm racing the postmaster's first moments wedges it under
@@ -167,7 +171,7 @@ for _ in $(seq 1 120); do
   if "$PGBIN/pg_isready" -h "$PGSOCK" -U postgres >/dev/null 2>&1; then
     break
   fi
-  if ! kill -0 $PG_PID 2>/dev/null; then
+  if ! pg_alive; then
     echo "miniflux: Postgres exited before becoming ready" >&2
     exit 1
   fi

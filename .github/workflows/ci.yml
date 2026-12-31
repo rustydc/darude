@@ -576,6 +576,10 @@ jobs:
           cmp apps/grist/dist/grist-core/plugins/core/manifest.yml "$tree/plugins/core/manifest.yml"
           python3 apps/grist/test-access.py "$tree"
 
+      - name: Check that a slow database doesn't stop the app from starting
+        if: matrix.app == 'miniflux' || matrix.app == 'outline'
+        run: sudo bash scripts/test-postgres-start.sh ${{ matrix.app }}
+
       - name: Assert ${{ matrix.app }} image archive staged
         run: |
           set -euo pipefail

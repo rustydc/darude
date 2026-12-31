@@ -110,10 +110,14 @@ fi
 # bundled).
 pg_spawn "$PGBIN/postgres" -D "$PGDATA" -k "$PGSOCK" -c listen_addresses='' -c jit=off
 PG_PID=$PG_LAST_PID
+# Is Postgres still running? Look in /proc instead of using `kill -0`: it runs as
+# another uid and the grain has no CAP_KILL, so `kill -0` always fails and made
+# a slow start look like a crash. bash reaps its children, so a dead one is gone.
+pg_alive() { [ -d "/proc/$PG_PID" ]; }
 sleep 2
 for _ in $(seq 1 120); do
   "$PGBIN/pg_isready" -h "$PGSOCK" -U postgres >/dev/null 2>&1 && break
-  kill -0 $PG_PID 2>/dev/null || { echo "outline: Postgres exited before ready" >&2; exit 1; }
+  pg_alive || { echo "outline: Postgres exited before ready" >&2; exit 1; }
   sleep 0.5
 done
 # Create the outline database once (idempotent). Connect as the postgres
