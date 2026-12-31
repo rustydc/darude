@@ -570,6 +570,10 @@ jobs:
         if: matrix.app == 'grist'
         run: python3 apps/grist/test-access.py
 
+      - name: Check that a slow database doesn't stop the app from starting
+        if: matrix.app == 'miniflux' || matrix.app == 'outline'
+        run: sudo bash scripts/test-postgres-start.sh ${{ matrix.app }}
+
       - name: Assert ${{ matrix.app }} image archive staged
         run: |
           set -euo pipefail
