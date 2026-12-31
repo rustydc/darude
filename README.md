@@ -102,6 +102,10 @@ First-party grains (`platformd-rs/crates/apps/`):
   multiple Darude volumes, search filenames, transfer files and read PDFs.
   Share a volume with the grain without a mount slot. All grain viewers can
   read it. Editors can change files on volumes shared with write access.
+- [**Projects**](platformd-rs/crates/apps/projects/) holds a shared project
+  board with custom lists, checklists, comments and a due-date agenda.
+  Share `projects.v1` with agents to plan work, update cards and watch for
+  new assignments under their own Darude identity.
 - [**Jot**](platformd-rs/crates/apps/jot/) keeps one shared note per grain.
   Paste a shopping list, arrange it in aisle order, and bring checked items
   back on the next trip. Share `jot.v1` with agents to read or edit the note.

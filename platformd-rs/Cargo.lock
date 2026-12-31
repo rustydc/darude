@@ -1818,6 +1818,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-projects"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "capnp",
+ "capnp-rpc",
+ "capnpc",
+ "chrono",
+ "darude-runtime",
+ "darude-schema-docs",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "darude-relay"
 version = "0.9.0"
 dependencies = [
