@@ -565,10 +565,16 @@ jobs:
           [ -f "$HOME/.cargo/env" ] && . "$HOME/.cargo/env" || true
           bash apps/${{ matrix.app }}/fetch.sh
 
-      # Needs the built grist-core, which only this leg has.
-      - name: Check who can do what inside Grist
+      # Exercise the shipped tree. The source checkout always has the file
+      # parser manifest, even when the image packer omits it.
+      - name: Check Grist's packaged import plugin and document access
         if: matrix.app == 'grist'
-        run: python3 apps/grist/test-access.py
+        run: |
+          skopeo copy "oci-archive:apps/grist/img.tar" "oci:$RUNNER_TEMP/grist:img"
+          umoci unpack --rootless --image "$RUNNER_TEMP/grist:img" "$RUNNER_TEMP/grist-bundle"
+          tree="$RUNNER_TEMP/grist-bundle/rootfs/app/dist/grist-core"
+          cmp apps/grist/dist/grist-core/plugins/core/manifest.yml "$tree/plugins/core/manifest.yml"
+          python3 apps/grist/test-access.py "$tree"
 
       - name: Assert ${{ matrix.app }} image archive staged
         run: |
