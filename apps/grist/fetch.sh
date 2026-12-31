@@ -139,7 +139,11 @@ cd "$SCRIPT_DIR"
 REPO_ROOT="$(cd ../.. && pwd)"
 ( cd "$REPO_ROOT/platformd-rs" && cargo build --release -p darude-grist-bridge )
 
-GA=( --add "start.sh:/app/start.sh" )
+# Grist discovers its built-in file parsers through this manifest at runtime.
+# The sandbox contains the Python implementations, but without the manifest
+# "Import from file" rejects even CSV and XLSX. Require it on every repack.
+GA=( --add "start.sh:/app/start.sh"
+     --add "$TARGET/plugins/core/manifest.yml:/app/dist/grist-core/plugins/core/manifest.yml" )
 # bower_components: grist's jquery-era vendor assets (jquery, jqueryui,
 # bootstrap-datepicker), checked into grist-core and served by FlexServer
 # as its own static root — omitting it 404s those assets (visible as a
