@@ -717,6 +717,7 @@ fn maybe_seed_defaults(
         "platformd-rs/crates/apps/relay",
         "platformd-rs/crates/apps/jot",
         "platformd-rs/crates/apps/drive",
+        "platformd-rs/crates/apps/projects",
         // cap-echo — hidden test grain exercising the console's
         // cap-param delegation (echo(llm, prompt) calls chat()
         // through the passed cap).

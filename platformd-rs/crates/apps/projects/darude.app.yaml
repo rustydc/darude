@@ -1,0 +1,16 @@
+id: projects
+name: Projects
+version: 0.1.0
+icon: icon.svg
+rights: [edit, view]
+runtime:
+  type: image
+  image: "darude.local/projects"
+  archive: "img.tar"
+  command: ["/projects"]
+routes:
+  - path: /
+    type: http
+api: projects.v1
+requires:
+  self: { interface: self.v1, rights: [read] }
