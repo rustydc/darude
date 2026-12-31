@@ -26,6 +26,7 @@ members = [
     "crates/apps/jot",
     "crates/apps/drive",
     "crates/apps/projects",
+    "crates/apps/calendar",
     "crates/apps/grist-bridge",
     "crates/apps/ha-bridge",
     "crates/apps/rms-bridge",

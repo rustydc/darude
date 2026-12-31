@@ -216,6 +216,7 @@ pub fn instances_payload(state: &AppState, user: &UserRow) -> Vec<serde_json::Va
                 "embodied": mani.as_ref().is_some_and(|m| m.grain.embodied),
                 "accepts_tools": accepts_tools,
                 "can_notify": can_notify,
+                "device_access": mani.as_ref().is_some_and(|m| m.grain.device_access),
                 "provides_rights": provides_rights,
                 "permissions": permissions,
                 "slots": slots,

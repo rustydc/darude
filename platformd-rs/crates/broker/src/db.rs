@@ -173,6 +173,7 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
         "0060_grain_sharing_policy.sql",
         include_str!("../migrations/0060_grain_sharing_policy.sql"),
     ),
+    (61, "0061_device_passwords.sql", include_str!("../migrations/0061_device_passwords.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {

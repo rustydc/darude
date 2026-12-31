@@ -31,6 +31,7 @@ use darude_platformd_lib::users::{
     count_admins, create_user, get_password_hash, get_user_by_handle, list_users, UserRow,
 };
 
+mod devices;
 mod invites;
 mod sharing;
 
@@ -6137,12 +6138,11 @@ async fn route_grain_subdomain(
     headers: HeaderMap,
     req: Request<Body>,
 ) -> Response {
-    // Reserved app-internal namespace; see route_app_proxy for context. The
-    // avatar endpoint is the one exception — let it through to be served by
-    // the platform below, once we've resolved which grain (and thus which
-    // instance id) the request is for.
+    // The client subtree has a separate authentication path. Never fall back
+    // to browser cookies or the anonymous service worker there.
+    let device = req.uri().path().starts_with(devices::PREFIX);
     let avatar_seg = req.uri().path().strip_prefix("/_darude/avatar/").map(|s| s.to_string());
-    if req.uri().path().starts_with("/_darude/") && avatar_seg.is_none() {
+    if req.uri().path().starts_with("/_darude/") && avatar_seg.is_none() && !device {
         return err(StatusCode::NOT_FOUND, "not found");
     }
     let host = req.headers().get("host").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
@@ -6190,7 +6190,8 @@ async fn route_grain_subdomain(
     // exact path exposes nothing instance-private — and every data fetch
     // the page or the installed SW makes still carries the grain cookie.
     // No identity headers are injected; the grain sees an anonymous fetch.
-    if req.method() == axum::http::Method::GET
+    if !device
+        && req.method() == axum::http::Method::GET
         && entry.service_worker.as_deref() == Some(req.uri().path())
     {
         let Some(sock) = entry.http_socket else {
@@ -6219,76 +6220,107 @@ async fn route_grain_subdomain(
             Err(e) => err(StatusCode::BAD_GATEWAY, format!("grain proxy: {e}")),
         };
     }
-    // Read grain cookie.
-    let cookies = parse_cookies(headers.get("cookie").and_then(|v| v.to_str().ok()));
-    let payload = cookies
-        .get(darude_platformd_lib::handoff::GRAIN_COOKIE_NAME)
-        .and_then(|c| darude_platformd_lib::handoff::verify_grain_cookie(&state.server_salt, c))
-        .filter(|p| p.grain_id == entry.instance_id);
-    let Some(payload) = payload else {
-        // No grain cookie → bounce via /_handoff. Caller (curl with
-        // -L + cookie jar) follows the redirect; libcurl downgrades
-        // POST→GET across 302, so the warm_grain pattern is required.
-        let next = format!(
-            "{}{}",
-            req.uri().path(),
-            req.uri().query().map(|q| format!("?{q}")).unwrap_or_default()
-        );
-        let url = format!(
-            "{}://{}/_handoff?grain={}&next={}",
-            state.public_scheme,
-            state.public_host,
-            urlencoding::encode(&slug),
-            urlencoding::encode(&next)
-        );
-        return Response::builder()
-            .status(StatusCode::FOUND)
-            .header("location", url)
-            .body(Body::empty())
-            .unwrap();
+    let (user, rights_json, tag) = if device {
+        if headers.contains_key("origin")
+            || headers.contains_key("sec-fetch-site")
+            || is_websocket_upgrade(&headers)
+        {
+            return err(StatusCode::FORBIDDEN, "Native clients only");
+        }
+        let Some(auth) = devices::authenticate(&state, &entry.instance_id, &headers) else {
+            return Response::builder()
+                .status(StatusCode::UNAUTHORIZED)
+                .header(
+                    "www-authenticate",
+                    r#"Basic realm="Darude device password", charset="UTF-8""#,
+                )
+                .header("cache-control", "no-store")
+                .body(Body::empty())
+                .unwrap();
+        };
+        auth
+    } else {
+        // Read grain cookie.
+        let cookies = parse_cookies(headers.get("cookie").and_then(|v| v.to_str().ok()));
+        let payload = cookies
+            .get(darude_platformd_lib::handoff::GRAIN_COOKIE_NAME)
+            .and_then(|c| darude_platformd_lib::handoff::verify_grain_cookie(&state.server_salt, c))
+            .filter(|p| p.grain_id == entry.instance_id);
+        let Some(payload) = payload else {
+            // No grain cookie → bounce via /_handoff. Caller (curl with
+            // -L + cookie jar) follows the redirect; libcurl downgrades
+            // POST→GET across 302, so the warm_grain pattern is required.
+            let next = format!(
+                "{}{}",
+                req.uri().path(),
+                req.uri().query().map(|q| format!("?{q}")).unwrap_or_default()
+            );
+            let url = format!(
+                "{}://{}/_handoff?grain={}&next={}",
+                state.public_scheme,
+                state.public_host,
+                urlencoding::encode(&slug),
+                urlencoding::encode(&next)
+            );
+            return Response::builder()
+                .status(StatusCode::FOUND)
+                .header("location", url)
+                .body(Body::empty())
+                .unwrap();
+        };
+        // Look up the user from the cookie's payload.
+        let Some(user) =
+            darude_platformd_lib::users::get_user_by_id(&state.db, &payload.user_id).ok().flatten()
+        else {
+            return err(StatusCode::UNAUTHORIZED, "user gone");
+        };
+
+        // Re-verify access on every request — picks up post-sever
+        // revocation even if the grain cookie is still alive.
+        let access = darude_platformd_lib::owners::check_app_access(
+            &state.broker,
+            &state.db,
+            &user.id,
+            &entry.instance_id,
+        )
+        .ok()
+        .flatten();
+        let Some(rights_json) = access else {
+            // Drop the cookie + bounce back through handoff (which will
+            // return 403 to the caller).
+            let next = req.uri().path().to_string();
+            let url = format!(
+                "{}://{}/_handoff?grain={}&next={}",
+                state.public_scheme,
+                state.public_host,
+                urlencoding::encode(&slug),
+                urlencoding::encode(&next)
+            );
+            return Response::builder()
+                .status(StatusCode::FOUND)
+                .header(
+                    "set-cookie",
+                    format!(
+                        "{}=; HttpOnly; {}; Path=/; Max-Age=0",
+                        darude_platformd_lib::handoff::GRAIN_COOKIE_NAME,
+                        grain_cookie_attrs(&state),
+                    ),
+                )
+                .header("location", url)
+                .body(Body::empty())
+                .unwrap();
+        };
+        (user, rights_json, payload.tag)
     };
-    // Look up the user from the cookie's payload.
-    let Some(user) =
-        darude_platformd_lib::users::get_user_by_id(&state.db, &payload.user_id).ok().flatten()
-    else {
-        return err(StatusCode::UNAUTHORIZED, "user gone");
-    };
+    // Convert the broker's rights_json into the comma-joined header
+    // form the grain reads. The owner cap carries the grain's owner
+    // vocabulary (declared rights + `owner`), so an owner's header is
+    // those concrete rights — no bare-`owner` short-circuit.
+    let rights: Vec<String> = serde_json::from_str(&rights_json).unwrap_or_default();
+    if device && !http_route_allows(&rights, &entry.http_require) {
+        return err(StatusCode::FORBIDDEN, "This device lacks HTTP access.");
+    }
     let watch = sharing::GuestWatch::new(&state, &user, &entry.instance_id);
-    // Re-verify access on every request — picks up post-sever
-    // revocation even if the grain cookie is still alive.
-    let access = darude_platformd_lib::owners::check_app_access(
-        &state.broker,
-        &state.db,
-        &user.id,
-        &entry.instance_id,
-    )
-    .ok()
-    .flatten();
-    let Some(rights_json) = access else {
-        // Drop the cookie + bounce back through handoff (which will
-        // return 403 to the caller).
-        let next = req.uri().path().to_string();
-        let url = format!(
-            "{}://{}/_handoff?grain={}&next={}",
-            state.public_scheme,
-            state.public_host,
-            urlencoding::encode(&slug),
-            urlencoding::encode(&next)
-        );
-        return Response::builder()
-            .status(StatusCode::FOUND)
-            .header(
-                "set-cookie",
-                format!(
-                    "{}=; HttpOnly; {}; Path=/; Max-Age=0",
-                    darude_platformd_lib::handoff::GRAIN_COOKIE_NAME,
-                    grain_cookie_attrs(&state),
-                ),
-            )
-            .header("location", url)
-            .body(Body::empty())
-            .unwrap();
-    };
     let Some(sock) = entry.http_socket else {
         return err(StatusCode::SERVICE_UNAVAILABLE, "no http route");
     };
@@ -6307,17 +6339,16 @@ async fn route_grain_subdomain(
     // Build the outbound headers — scrub X-Darude-* and reserved cookies,
     // then inject identity from the authenticated session.
     let mut out_headers = forward_headers(req.headers());
+    if device {
+        out_headers.remove("authorization");
+        out_headers.remove("cookie");
+    }
     out_headers.insert("x-darude-user-id", header_or(&user.id, "0"));
     out_headers.insert("x-darude-username", header_or(&user.handle, "u"));
     out_headers.insert("x-darude-display-name", header_or(&user.display_name, "u"));
-    // Convert the broker's rights_json into the comma-joined header
-    // form the grain reads. The owner cap carries the grain's owner
-    // vocabulary (declared rights + `owner`), so an owner's header is
-    // those concrete rights — no bare-`owner` short-circuit.
-    let rights: Vec<String> = serde_json::from_str(&rights_json).unwrap_or_default();
     let perms = rights.join(",");
     out_headers.insert("x-darude-permissions", header_or(&perms, ""));
-    if let Some(tag) = &payload.tag {
+    if let Some(tag) = &tag {
         if let Ok(v) = tag.parse() {
             out_headers.insert("x-darude-share-tag", v);
         }
@@ -7245,6 +7276,8 @@ pub fn build_router(state: AppState) -> Router {
             "/api/apps/:package_id/download",
             get(darude_platformd_lib::backup::route_api_package_download),
         )
+        .route("/api/instances/:instance_id/devices", get(devices::list).post(devices::create))
+        .route("/api/instances/:instance_id/devices/:key", axum::routing::delete(devices::revoke))
         .route("/api/instances/:instance_id/share", post(route_share_instance))
         .route("/api/instances/:instance_id/pending-shares", get(invites::pending_shares))
         .route(

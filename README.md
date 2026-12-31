@@ -102,6 +102,9 @@ First-party grains (`platformd-rs/crates/apps/`):
   multiple Darude volumes, search filenames, transfer files and read PDFs.
   Share a volume with the grain without a mount slot. All grain viewers can
   read it. Editors can change files on volumes shared with write access.
+- [**Calendar**](platformd-rs/crates/apps/calendar/) shares timed, all-day and
+  recurring events. Import or export ICS, sync with CalDAV, or delegate
+  free/busy, view or edit access through `calendar.v1`.
 - [**Projects**](platformd-rs/crates/apps/projects/) holds a shared project
   board with custom lists, checklists, comments and a due-date agenda.
   Share `projects.v1` with agents to plan work, update cards and watch for

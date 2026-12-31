@@ -103,6 +103,8 @@ pub struct GrainConfig {
     /// across instances, so nothing instance-private is exposed — every
     /// data fetch the page or SW makes still rides the grain cookie.
     pub service_worker: Option<String>,
+    /// Permit grain-scoped device passwords on /_darude/client/ only.
+    pub device_access: bool,
     /// A pre-sealed state-template directory (path relative to the app dir),
     /// or None. When set, instance creation clones this directory into the new
     /// grain's state dir instead of cold-booting (docs/grain-templates.md): the
@@ -363,6 +365,8 @@ struct RawManifest {
     #[serde(default)]
     service_worker: Option<String>,
     #[serde(default)]
+    device_access: bool,
+    #[serde(default)]
     template: Option<String>,
     #[serde(default)]
     caps: Vec<String>,
@@ -517,6 +521,7 @@ pub fn parse(raw: &str) -> Result<Manifest> {
         rights: raw_m.rights.clone(),
         hibernate: raw_m.hibernate.clone(),
         service_worker: validate_service_worker(DEFAULT_GRAIN_ID, raw_m.service_worker.clone())?,
+        device_access: raw_m.device_access,
         template: raw_m.template.clone(),
         caps: raw_m.caps.clone(),
         ready_secs: raw_m.ready_secs,

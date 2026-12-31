@@ -399,10 +399,49 @@ function GrainVersion({ grain, me }) {
       the current one is put back with its data.</p>`}`;
 }
 
+function Devices({ grain }) {
+  const path = "/api/instances/" + grain.id + "/devices";
+  const { data, reload } = useLoader(() => getJson(path), [path]);
+  const [error, setError] = useState("");
+  const [label, setLabel] = useState("");
+  const [issued, setIssued] = useState(null);
+  async function create() {
+    const r = await post(path, { label });
+    if (!r.ok) return setError(r.data.error || "Couldn’t update devices.");
+    setError("");
+    setIssued(r.data);
+    setLabel("");
+    reload();
+  }
+  async function revoke(device) {
+    const r = await send("DELETE", path + "/" + device.id);
+    if (!r.ok) return setError(r.data.error || "Couldn’t update devices.");
+    setError("");
+    if (issued?.id === device.id) setIssued(null);
+    reload();
+  }
+  return html`<section>
+    <h2>Device passwords</h2>
+    <p class="status">Each password grants your current access to this grain. Use a separate password for each device.</p>
+    ${error && html`<p role="alert" class="err">${error}</p>`}
+    ${issued ? html`<p role="status">Copy this password now. It’s only shown once.</p>
+      <label>Server URL<input readonly value=${grain.route_url + "_darude/client/"} onClick=${e => e.target.select()} /></label>
+      <label>Username<input readonly value=${issued.username} /></label>
+      <label>Device password<input readonly value=${issued.password} onClick=${e => e.target.select()} /></label>
+      <button onClick=${() => setIssued(null)}>Done</button>`
+      : html`<div class="row-actions"><input aria-label="Device name" maxlength="64" placeholder="Device name"
+        value=${label} onInput=${e => setLabel(e.target.value)} />
+        <${AsyncButton} disabled=${!label.trim()} onClick=${create}>Create password<//></div>`}
+    ${(data || []).map(d => html`<div class="row-actions" key=${d.id}>${d.label}
+      <${AsyncButton} onClick=${() => revoke(d)}>Revoke<//></div>`)}
+  </section>`;
+}
+
 export function GrainDetails({ grain, close }) {
   const app = useApp();
   const { me, openShare, openGrain, namedShelves, shelf, editName, notify } = app;
   const dialog = useModal();
+  const [devices, setDevices] = useState(false);
   const [logs, setLogs] = useState(false);
   const [error, setError] = useState("");
   const manage = me.is_admin || grain.owner_id === me.id;
@@ -451,12 +490,14 @@ export function GrainDetails({ grain, close }) {
       <div class="row-actions">
         <button class="primary" onClick=${() => { close(); openGrain(grain); }}>${grain.route_url ? "Open" : "View service"}</button>
         ${!me.is_anonymous && grain.route_url && html`<button onClick=${() => { close(); openShare(grain.id, grain.name); }}>Share & access</button>`}
+        ${grain.device_access && grain.route_url && !me.is_anonymous && html`<button aria-expanded=${devices} onClick=${() => setDevices(!devices)}>Device passwords</button>`}
         ${grain.can_notify && html`<button onClick=${() => { close(); app.openNotifications(grain.id); }}>Notifications</button>`}
         ${manage && grain.embodied && html`<button onClick=${() => app.editProfile(grain.id)}>Instructions & notes</button>`}
         ${manage && html`<button onClick=${() => app.promptRename(grain)}>Rename</button>`}
         ${entry && html`<${AsyncButton} onClick=${toggleHidden} busy="Saving…">${entry.hidden ? "Show on home" : "Hide from home"}<//>`}
       </div>
       ${error && html`<p class="err" role="alert">${error}</p>`}
+      ${devices && html`<${Devices} grain=${grain} />`}
       ${addable.length > 0 && html`<h2>Add to shelf</h2><div class="row-actions">
         ${addable.map(s => html`<button key=${s.id} onClick=${() => app.addToShelf(s, grain)}>${s.name}</button>`)}
       </div>`}
