@@ -1,0 +1,15 @@
+id: calendar
+name: Calendar
+version: 0.1.0
+icon: icon.svg
+rights: [edit, view, busy]
+runtime:
+  type: image
+  image: "darude.local/calendar"
+  archive: "img.tar"
+  command: ["/calendar"]
+routes:
+  - path: /
+    type: http
+api: calendar.v1
+device_access: true

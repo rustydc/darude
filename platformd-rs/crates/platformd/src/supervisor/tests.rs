@@ -400,6 +400,7 @@ fn dummy_grain(hibernate: Option<HibernatePolicy>) -> GrainConfig {
         rights: vec![],
         hibernate,
         service_worker: None,
+        device_access: false,
         template: None,
         caps: vec![],
         ready_secs: None,
