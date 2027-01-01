@@ -7,7 +7,23 @@ fn published_schema_lowers_without_a_relay_adapter() {
     let cache = SchemaCache::new();
     cache.load(SCHEMA).unwrap();
     let interface = cache.interface(INTERFACE_ID).unwrap();
-    assert_eq!(interface.methods.len(), 9);
+    assert_eq!(interface.methods.len(), 11);
+    // Boot registration must reproduce the live nested schema mapping.
+    darude_wire::register_schema("relay.v1", INTERFACE_ID, SCHEMA.to_vec());
+    for id in [
+        <relay::room_cap::Client as capnp::traits::HasTypeId>::TYPE_ID,
+        <relay::thread_cap::Client as capnp::traits::HasTypeId>::TYPE_ID,
+        <relay::message_cap::Client as capnp::traits::HasTypeId>::TYPE_ID,
+        <relay::poster::Client as capnp::traits::HasTypeId>::TYPE_ID,
+    ] {
+        let name = darude_wire::interface_name_for_id(id).unwrap();
+        assert_ne!(name, "relay.v1");
+        assert_eq!(darude_wire::schema_for_interface(&name), Some((id, SCHEMA)));
+        for method in &cache.interface(id).unwrap().methods {
+            assert!(method.doc.is_some(), "missing docs for {}", method.name);
+            assert!(darude_agent_core::lower_method("object", method, &cache).unwrap().is_some());
+        }
+    }
     for method in &interface.methods {
         assert!(method.doc.is_some(), "missing docs for {}", method.name);
         let tool = darude_agent_core::lower_method("chat", method, &cache).unwrap().unwrap();
@@ -38,9 +54,12 @@ async fn delegated_access() {
         .run_until(async {
             let app = crate::test_workspace(None);
             let path = std::env::temp_dir().join(uuid::Uuid::new_v4().to_string());
+            std::fs::create_dir_all(&path).unwrap();
+            let keys = Keys::open(&path).unwrap();
             let watches = WatchSet::load("relay.message", path.clone());
             let client = |id: &str, handle: &str, right: &str| -> relay::Client {
                 capnp_rpc::new_client(Api {
+                    keys: keys.clone(),
                     app: app.clone(),
                     watches: watches.clone(),
                     rights: vec![right.into()],
@@ -226,7 +245,80 @@ async fn delegated_access() {
             assert_eq!(result.get_total_bytes(), 3);
             assert_eq!(result.get_next_offset(), 2);
             assert_eq!(result.get_file().unwrap().get_data().unwrap(), b"b");
-            std::fs::remove_dir(path).unwrap();
+            // A thread can only vend messages from itself and a room can
+            // only vend threads it contains. No "0 means everything" escape.
+            let mut req = view.open_room_request();
+            req.get().set_room_id(dm);
+            let room = req.send().promise.await.unwrap().get().unwrap().get_cap().unwrap();
+            assert!(room.poster_request().send().promise.await.is_err());
+            assert!(room.open_thread_request().send().promise.await.is_err());
+            let mut req = room.open_thread_request();
+            req.get().set_thread_id(message);
+            req.get().set_writable(true);
+            assert!(req.send().promise.await.is_err());
+            let mut req = room.open_thread_request();
+            req.get().set_thread_id(message);
+            let t = req.send().promise.await.unwrap().get().unwrap().get_cap().unwrap();
+            let mut req = t.open_message_request();
+            req.get().set_message_id(authored);
+            assert!(req.send().promise.await.is_err());
+            let mut req = t.open_message_request();
+            req.get().set_message_id(message);
+            let m = req.send().promise.await.unwrap().get().unwrap().get_cap().unwrap();
+            let f = m.attachment_request().send().promise.await.unwrap();
+            assert_eq!(f.get().unwrap().get_file().unwrap().get_data().unwrap(), b"abc");
+            let mut req = edit.open_room_request();
+            req.get().set_room_id(peer_dm);
+            assert!(req.send().promise.await.is_err());
+
+            let private = store::change(
+                &mut app.db.borrow_mut(),
+                owner,
+                store::Action::Channel {
+                    name: "members".into(),
+                    topic: String::new(),
+                    private: true,
+                    members: vec![tars],
+                },
+            )
+            .unwrap()["room"]
+                .as_i64()
+                .unwrap();
+            let mut req = edit.open_room_request();
+            req.get().set_room_id(private);
+            req.get().set_writable(true);
+            let channel = req.send().promise.await.unwrap().get().unwrap().get_cap().unwrap();
+            let poster = channel
+                .poster_request()
+                .send()
+                .promise
+                .await
+                .unwrap()
+                .get()
+                .unwrap()
+                .get_cap()
+                .unwrap();
+            let send = || {
+                let mut req = poster.post_request();
+                req.get().set_text("Only here");
+                req.get().set_nonce("members");
+                req.send().promise
+            };
+            let id = send().await.unwrap().get().unwrap().get_message_id();
+            let mut req = channel.open_message_request();
+            req.get().set_message_id(id);
+            let child = req.send().promise.await.unwrap().get().unwrap().get_cap().unwrap();
+            assert!(child.read_request().send().promise.await.is_ok());
+            store::change(
+                &mut app.db.borrow_mut(),
+                owner,
+                store::Action::Membership { room: private, person: tars, add: false },
+            )
+            .unwrap();
+            assert!(child.read_request().send().promise.await.is_err());
+            assert!(send().await.is_err());
+            assert!(channel.history_request().send().promise.await.is_err());
+            std::fs::remove_dir_all(path).unwrap();
         })
         .await;
 }

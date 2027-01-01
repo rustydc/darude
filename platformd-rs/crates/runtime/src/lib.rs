@@ -96,3 +96,4 @@ pub use darude_wire::workspace_v1_capnp::workspace_v1;
 /// Proxied UDP ingress over a private Unix stream.
 pub mod udp;
 pub use udp::UdpSocket;
+pub mod objects;

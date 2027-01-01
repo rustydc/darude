@@ -11,7 +11,7 @@ use std::{
 };
 use tokio::sync::watch;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Actor {
     pub id: String,
     pub name: String,

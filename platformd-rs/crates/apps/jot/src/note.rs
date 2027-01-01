@@ -13,6 +13,10 @@ pub struct Author {
 
 #[derive(Serialize, Deserialize, Clone, PartialEq, Debug)]
 pub struct Section {
+    // Offline clients choose section IDs. Bind grants to this incarnation
+    // even when a client recreates a deleted heading with the same ID.
+    #[serde(default)]
+    pub generation: u64,
     pub id: String,
     pub text: String,
 }
@@ -94,6 +98,11 @@ pub enum Change {
     Unsection {
         id: String,
         was: String,
+    },
+    #[serde(skip)]
+    Append {
+        text: String,
+        section: String,
     },
     Add {
         lines: Vec<String>,
@@ -245,6 +254,7 @@ impl Note {
                 {
                     return Err(Error::Conflict);
                 }
+                section.generation = self.revision + 1;
                 section.text = heading(&section.text)?;
                 // Group exactly the rows the editor saw. A concurrent move
                 // must not silently pull an item out of its new section.
@@ -280,6 +290,15 @@ impl Note {
                 self.sections.remove(i);
                 for item in self.items.iter_mut().filter(|r| r.section == id) {
                     item.section.clear();
+                }
+            }
+            Append { text, section } => {
+                self.check_section(&section)?;
+                let text = item_text(&text)?;
+                let key = text.to_lowercase();
+                if !self.items.iter().any(|i| i.section == section && i.text.to_lowercase() == key)
+                {
+                    return self.apply(Add { lines: vec![text], section }, author, undo);
                 }
             }
             Add { lines, section } => {
@@ -491,7 +510,7 @@ mod tests {
         let id = s.commit(add("Milk"), None, &lee()).unwrap().unwrap();
         let store_id = Uuid::new_v4().to_string();
         let group = |section_id: String| Change::Section {
-            section: super::Section { id: section_id, text: "Market".into() },
+            section: super::Section { generation: 0, id: section_id, text: "Market".into() },
             include: [id.clone()].into(),
         };
         s.commit(group(store_id.clone()), None, &sam).unwrap();

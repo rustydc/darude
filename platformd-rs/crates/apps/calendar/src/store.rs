@@ -8,6 +8,8 @@ use uuid::Uuid;
 
 #[derive(Serialize, Deserialize, Default)]
 struct Disk {
+    #[serde(default)]
+    generations: BTreeMap<String, u64>,
     revision: u64,
     files: BTreeMap<String, String>,
 }
@@ -15,6 +17,9 @@ struct Disk {
 type Files = BTreeMap<String, Rc<Resource>>;
 
 pub struct Store {
+    // Birth revision, independent of ETag. CalDAV clients can reuse a
+    // resource path (and even identical data) after deleting an event.
+    pub generations: BTreeMap<String, u64>,
     path: PathBuf,
     pub files: Files,
     pub revision: u64,
@@ -58,7 +63,17 @@ impl Store {
             files.insert(id, Rc::new(items.remove(0)));
         }
         let revision = disk.revision;
-        Ok(Self { files, path, revision, updates: tokio::sync::watch::channel(revision).0 })
+        let generations = files
+            .keys()
+            .map(|id| (id.clone(), disk.generations.get(id).copied().unwrap_or(0)))
+            .collect();
+        Ok(Self {
+            generations,
+            files,
+            path,
+            revision,
+            updates: tokio::sync::watch::channel(revision).0,
+        })
     }
 
     fn commit(&mut self, files: Files) -> Result<()> {
@@ -73,6 +88,12 @@ impl Store {
             "Calendar is full."
         );
         let disk = Disk {
+            generations: files
+                .keys()
+                .map(|id| {
+                    (id.clone(), self.generations.get(id).copied().unwrap_or(self.revision + 1))
+                })
+                .collect(),
             revision: self.revision + 1,
             files: files.iter().map(|(id, r)| (id.clone(), r.data.clone())).collect(),
         };
@@ -83,6 +104,7 @@ impl Store {
         std::io::Write::flush(&mut writer)?;
         f.sync_all()?;
         fs::rename(tmp, &self.path)?;
+        self.generations = disk.generations;
         self.files = files;
         self.revision = disk.revision;
         self.updates.send_replace(self.revision);

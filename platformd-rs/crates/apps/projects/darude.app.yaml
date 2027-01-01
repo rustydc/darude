@@ -1,6 +1,7 @@
 id: projects
 name: Projects
-version: 0.1.0
+version: 0.2.0
+hooks: { restore: true }
 icon: icon.svg
 rights: [edit, view]
 runtime:

@@ -19,7 +19,55 @@ use std::{rc::Rc, time::Duration};
 
 const SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/projects.schema.bin"));
 
-pub fn register(store: Shared) {
+fn edit_fields(field: &str, value: String) -> capnp::Result<Fields> {
+    let value = Some(value);
+    let mut fields = Fields::default();
+    match field {
+        "title" => fields.title = value,
+        "notes" => fields.notes = value,
+        "due" => fields.due = value,
+        "assignee" => fields.assignee = value,
+        "labels" => fields.labels = value,
+        _ => return Err(fail("Choose title, notes, due, assignee or labels.")),
+    }
+
+    Ok(fields)
+}
+fn write_steps(mut steps: capnp::struct_list::Builder<'_, projects::step::Owned>, c: &board::Card) {
+    for (i, s) in c.steps.iter().enumerate() {
+        let mut step = steps.reborrow().get(i as u32);
+        step.set_id(s.id);
+        step.set_text(&s.text);
+        step.set_checked(s.checked);
+    }
+}
+macro_rules! write_card {
+    ($out:ident, $c:ident, $p:ident) => {{
+        let mut r = $out.get();
+        summary(r.reborrow().init_card(), $c);
+        r.set_notes(&$c.notes);
+        write_steps(r.reborrow().init_steps($c.steps.len() as u32), $c);
+        let end = $c.comments.partition_point(|m| $p.get_before() == 0 || m.id < $p.get_before());
+        let start = end.saturating_sub(20);
+        r.set_more(start > 0);
+        let mut comments = r.init_comments((end - start) as u32);
+        for (i, m) in $c.comments[start..end].iter().enumerate() {
+            let mut row = comments.reborrow().get(i as u32);
+            row.set_id(m.id);
+            row.set_author(&m.author);
+            row.set_text(&m.text);
+            row.set_at_ms(m.at);
+            row.set_via_api(m.via_api);
+        }
+    }};
+}
+mod objects;
+use darude_runtime::{
+    objects::{Hook, Keys},
+    vend_object,
+};
+
+pub fn register(store: Shared, keys: Keys) {
     let watches = WatchSet::load("projects.activity", darude_runtime::watch::default_run_dir());
     let source = store.clone();
     tokio::task::spawn_local(watches.clone().poll_loop(
@@ -32,6 +80,7 @@ pub fn register(store: Shared) {
     let factory: SessionFactory = Rc::new(move |mut ctx| {
         let store = store.clone();
         let watches = watches.clone();
+        let keys = keys.clone();
         Box::pin(async move {
             if ctx.is_platform {
                 if let Some(me) = ctx.requires.take::<darude_runtime::self_::Client>("self") {
@@ -45,9 +94,10 @@ pub fn register(store: Shared) {
                 name: ctx.principal.display().into(),
                 via_api: true,
             };
+            let restore = objects::restorer(&keys, store.clone(), watches.clone());
             let client: projects::Client =
-                capnp_rpc::new_client(Api { store, watches, actor, edit, view });
-            Ok(SessionProvides::new().add_with_schema(
+                capnp_rpc::new_client(Api { keys, store, watches, actor, edit, view });
+            Ok(SessionProvides::new().add("restorable.v1", restore).add_with_schema(
                 "projects.v1",
                 client.into_client_hook(),
                 <projects::Client as capnp::traits::HasTypeId>::TYPE_ID,
@@ -63,6 +113,7 @@ pub fn register(store: Shared) {
 }
 
 struct Api {
+    keys: Keys,
     store: Shared,
     actor: Actor,
     edit: bool,
@@ -114,6 +165,48 @@ fn summary(mut out: projects::summary::Builder<'_>, c: &board::Card) {
 }
 
 impl projects::Server for Api {
+    fn open_list(
+        &mut self,
+        p: projects::OpenListParams,
+        mut out: projects::OpenListResults,
+    ) -> Promise<(), Error> {
+        let p = pry!(p.get());
+        vend_object!(
+            out,
+            projects::list_cap::Client,
+            self.object(objects::Target::List(p.get_list_id()), p.get_writable()),
+            SCHEMA
+        )
+    }
+    fn open_card(
+        &mut self,
+        p: projects::OpenCardParams,
+        mut out: projects::OpenCardResults,
+    ) -> Promise<(), Error> {
+        let p = pry!(p.get());
+        vend_object!(
+            out,
+            projects::card_cap::Client,
+            self.object(
+                objects::Target::Card(objects::Card { id: p.get_id(), list: None }),
+                p.get_writable()
+            ),
+            SCHEMA
+        )
+    }
+    fn card_creator(
+        &mut self,
+        p: projects::CardCreatorParams,
+        mut out: projects::CardCreatorResults,
+    ) -> Promise<(), Error> {
+        vend_object!(
+            out,
+            projects::card_creator::Client,
+            self.object(objects::Target::Create(pry!(p.get()).get_list_id()), true),
+            SCHEMA
+        )
+    }
+
     fn board(
         &mut self,
         _: projects::BoardParams,
@@ -200,28 +293,7 @@ impl projects::Server for Api {
         let Some(c) = store.board().cards.iter().find(|c| c.id == p.get_id()) else {
             return Promise::err(fail("Card not found."));
         };
-        let mut r = out.get();
-        summary(r.reborrow().init_card(), c);
-        r.set_notes(&c.notes);
-        let mut steps = r.reborrow().init_steps(c.steps.len() as u32);
-        for (i, s) in c.steps.iter().enumerate() {
-            let mut step = steps.reborrow().get(i as u32);
-            step.set_id(s.id);
-            step.set_text(&s.text);
-            step.set_checked(s.checked);
-        }
-        let end = c.comments.partition_point(|m| p.get_before() == 0 || m.id < p.get_before());
-        let start = end.saturating_sub(20);
-        r.set_more(start > 0);
-        let mut comments = r.init_comments((end - start) as u32);
-        for (i, m) in c.comments[start..end].iter().enumerate() {
-            let mut row = comments.reborrow().get(i as u32);
-            row.set_id(m.id);
-            row.set_author(&m.author);
-            row.set_text(&m.text);
-            row.set_at_ms(m.at);
-            row.set_via_api(m.via_api);
-        }
+        write_card!(out, c, p);
         Promise::ok(())
     }
 
@@ -282,16 +354,7 @@ impl projects::Server for Api {
         _: projects::EditCardResults,
     ) -> Promise<(), Error> {
         let p = pry!(p.get());
-        let value = Some(pry!(text(p.get_value())));
-        let mut fields = Fields::default();
-        match pry!(text(p.get_field())).as_str() {
-            "title" => fields.title = value,
-            "notes" => fields.notes = value,
-            "due" => fields.due = value,
-            "assignee" => fields.assignee = value,
-            "labels" => fields.labels = value,
-            _ => return Promise::err(fail("Choose title, notes, due, assignee or labels.")),
-        }
+        let fields = pry!(edit_fields(&pry!(text(p.get_field())), pry!(text(p.get_value()))));
         pry!(self.commit(Change::Update { id: p.get_id(), version: p.get_version(), fields }, None));
         Promise::ok(())
     }

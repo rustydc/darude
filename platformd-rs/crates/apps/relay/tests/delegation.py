@@ -66,7 +66,7 @@ def check(request, launched):
         return request(f"/api/grain/{chat}/invoke", run)["result"]["result"]
 
     view = grant("view")
-    assert len(tools()["tools"]) == 9
+    assert len(tools()["tools"]) == 11
     assert "general" in call("conversations")
     assert "edit" in call("post", roomId=1, text="blocked").lower()
     assert not relay("state")["feed"]

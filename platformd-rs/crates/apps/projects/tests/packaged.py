@@ -68,7 +68,7 @@ def check(request, launched):
     print("View-only tool access and revocation passed")
 
     edit = grant("edit")
-    assert len(tools()["tools"]) == 14
+    assert len(tools()["tools"]) == 17
     for _ in range(2):
         response = call("addCard", title="Refinish the front door", labels="Weekend, Outdoor", nonce="door")
     state = request(project+"state")

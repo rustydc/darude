@@ -395,6 +395,33 @@ pub fn platform_seeded(name: &str) -> bool {
     PLATFORM_SEEDED.contains(&name)
 }
 
+/// A saved result cap must retain its own interface after a restart. Only
+/// index interfaces declared directly inside the registered root, never
+/// imported types. These are schema lookups, not provider claims.
+fn index_children(reg: &mut Registry, name: &str, id: u64, bytes: &'static [u8]) {
+    use capnp::schema_capnp::{code_generator_request, node};
+    let Ok(msg) = capnp::serialize::read_message(bytes, Default::default()) else { return };
+    let Ok(nodes) =
+        msg.get_root::<code_generator_request::Reader<'_>>().and_then(|r| r.get_nodes())
+    else {
+        return;
+    };
+    for child in nodes {
+        if child.get_scope_id() != id || !matches!(child.which(), Ok(node::Interface(_))) {
+            continue;
+        }
+        let child_id = child.get_id();
+        let key = format!("{name}#{child_id:016x}");
+        if reg.id_to_name.get(&child_id).is_some_and(|n| n != &key)
+            || reg.by_name.get(&key).is_some_and(|entry| entry.id != child_id)
+        {
+            continue;
+        }
+        reg.by_name.insert(key.clone(), SchemaEntry { id: child_id, bytes });
+        reg.id_to_name.insert(child_id, key);
+    }
+}
+
 /// Register an interface's CGR schema bytes at runtime, keyed by its
 /// capnp type id (with the name as a descriptor). First-wins on EITHER
 /// axis: a grain can't shadow a built-in's name, nor reuse a type id
@@ -422,6 +449,7 @@ pub fn register_schema(name: &str, id: u64, bytes: Vec<u8>) {
     let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
     reg.by_name.insert(name.to_string(), SchemaEntry { id, bytes: leaked });
     reg.id_to_name.insert(id, name.to_string());
+    index_children(&mut reg, name, id, leaked);
 }
 
 /// Re-register an interface whose SCHEMA EVOLVED under the same name
@@ -443,6 +471,7 @@ pub fn reregister_schema(name: &str, id: u64, bytes: Vec<u8>) -> bool {
     let leaked: &'static [u8] = Box::leak(bytes.into_boxed_slice());
     reg.by_name.insert(name.to_string(), SchemaEntry { id, bytes: leaked });
     reg.id_to_name.entry(id).or_insert_with(|| name.to_string());
+    index_children(&mut reg, name, id, leaked);
     true
 }
 
