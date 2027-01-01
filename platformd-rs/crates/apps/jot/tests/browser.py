@@ -1,4 +1,5 @@
 """Exercise Jot over its grain socket with three independent browser sessions."""
+from contextlib import contextmanager
 import http.client
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -28,8 +29,15 @@ class Proxy(BaseHTTPRequestHandler):
         pass
 
     def do_GET(self):
+        if self.headers.get("test-expired") and self.path.startswith(("/state", "/edit", "/wait")):
+            self.send_response(302)
+            self.send_header("location", "/login")
+            self.end_headers()
+            return
         conn = Connection("localhost")
         name = self.headers.get("test-user", "Lee")
+        if self.path == "/worker.js":
+            name = ""  # Darude fetches the declared script without a session.
         headers = {"x-darude-user-id": name, "x-darude-display-name": name,
                    "x-darude-permissions": self.headers.get("test-rights", "edit"),
                    "content-type": self.headers.get("content-type", "")}
@@ -337,7 +345,9 @@ def check(browser, url):
     assert not errors, errors
 
 
-if __name__ == "__main__":
+@contextmanager
+def serve():
+    global sock
     with tempfile.TemporaryDirectory() as d, ThreadingHTTPServer(("127.0.0.1",0), Proxy) as proxy:
         sock = Path(d) / "http.sock"
         env = dict(os.environ, DARUDE_STATE_DIR=d, DARUDE_HTTP_SOCKET=str(sock))
@@ -349,11 +359,15 @@ if __name__ == "__main__":
                         break
                     time.sleep(.05)
                 threading.Thread(target=proxy.serve_forever, daemon=True).start()
-                with sync_playwright() as p:
-                    browser = p.chromium.launch(executable_path=os.environ.get("CHROMIUM",shutil.which("chromium")))
-                    check(browser, f"http://127.0.0.1:{proxy.server_port}/")
-                    browser.close()
-                print("Jot browser checks passed.")
+                yield f"http://127.0.0.1:{proxy.server_port}/"
             finally:
                 grain.terminate()
                 proxy.shutdown()
+
+
+if __name__ == "__main__":
+    with serve() as url, sync_playwright() as p:
+        browser = p.chromium.launch(executable_path=os.environ.get("CHROMIUM",shutil.which("chromium")))
+        check(browser, url)
+        browser.close()
+    print("Jot browser checks passed.")

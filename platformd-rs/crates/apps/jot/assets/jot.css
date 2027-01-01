@@ -194,3 +194,15 @@ h2{overflow-wrap:anywhere;font-size:20px;letter-spacing:-.6px;margin:0 0 12px}
  #cover{--picture:74px;min-height:82px}
 }
 @media(prefers-reduced-motion:reduce){*{transition:none!important}}
+
+#storage-error{display:flex;align-items:center;gap:12px;color:#843b1e;background:#ffeddf;padding:12px 16px;margin-bottom:16px;border-radius:12px}
+#storage-error button{margin-left:auto;background:white}
+#details a{display:block;color:var(--green);font-weight:600}
+@media(max-width:480px){
+ #status.local{font-size:12px;line-height:1.2;min-width:0}
+ #status.local .word{display:block}
+ .bar:has(#status.local) #people{display:none}
+}
+@media(max-width:370px){
+ #status.local svg{display:none}
+}

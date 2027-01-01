@@ -1,3 +1,5 @@
+import * as offline from './offline.js'
+
 const $ = (selector, root = document) => root.querySelector(selector)
 const paths = {
   search: 'M20 20l-4.8-4.8 M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0',
@@ -81,26 +83,198 @@ function ask(heading, contents, confirm, action, cancel='Cancel', danger=false) 
   }, null, danger ? 'solid danger' : 'solid'))
   dialog.showModal()
 }
-function setStatus() {
-  const pending = drafts.size || queue.length
-  const status = $('#status')
-  const [label, symbol] = !online ? [locked ? 'No access' : 'Reconnecting','offline'] :
-    !editable ? ['View only','view'] : pending ? ['Saving…','cloud'] : ['Saved','cloud']
-  status.replaceChildren(icon(symbol),element('span', label,'word'))
-  status.title = label
-  status.classList.toggle('pending', !online || !!pending)
+// Offline storage is opt-in, per grain, account and browser profile.
+let instance, author, copyId, writing, storageError = false, enabling = false
+const writes = [], aliases = new Map()
+const snapshot = () => ({me,instance,author,edit:editable,note:base})
+// Leave subsequent drafts of a disputed field for one explicit decision.
+function pending() {
+  const disputed = new Set()
+  for (const task of queue) {
+    const key = Object.keys(task.change)[0]
+    const field = key+':'+task.change[key].id
+    if (task.error) disputed.add(field)
+    else if (!disputed.has(field)) return task
+  }
 }
 
+function syncStatus(count) {
+  if (locked) return ['No access','offline']
+  if (storageError) return ['Not saved','offline']
+  if (enabling) return ['Preparing…','cloud']
+  if (!online) {
+    if (!copyId) return ['Reconnecting','offline']
+    if (writes.length) return ['Saving locally…','cloud']
+    return [count ? 'Offline · '+count+' pending' : 'Offline','offline']
+  }
+  if (queue.some(t=>t.error)) return ['Review edits','offline']
+  if (!editable) return ['View only','view']
+  return [count || writes.length ? 'Saving…' : 'Saved','cloud']
+}
+
+function setStatus() {
+  const count = queue.length + drafts.size
+  const status = $('#status')
+  const [label,symbol] = syncStatus(count)
+  status.replaceChildren(icon(symbol),element('span', label,'word'))
+  status.title = label
+  status.classList.toggle('pending', !online || !!count || storageError)
+  status.classList.toggle('local', !!copyId && (!online || !!count || storageError))
+  $('#people').hidden = !online || !people.length
+  $('#storage-error').hidden = !storageError || locked
+}
+
+// Items have temporary names only in this browser. Replace references in
+// pending moves, section membership and active text editors as a unit.
+function resolveIds(entries) {
+  for (const [local,id] of entries) {
+    if (aliases.has(local)) continue
+    aliases.set(local,id)
+    const row = rows.get(local)
+    if (row && !rows.has(id)) {
+      rows.delete(local)
+      row.dataset.id = id
+      rows.set(id,row)
+      if (drafts.has(local)) {
+        drafts.set(id,drafts.get(local))
+        drafts.delete(local)
+      }
+    }
+  }
+  for (const task of queue) offline.remap(task.change,aliases)
+  while (aliases.size>2000) aliases.delete(aliases.keys().next().value)
+}
+
+function adopt(copy) {
+  if (locked) return
+  if (!copy || copy.copyId!==copyId || copy.me!==me || copy.instance!==instance) return revoke()
+  if (copy.needsLogin) return revoke(true)
+  if (copy.note.revision>base.revision) base = copy.note
+  resolveIds(copy.aliases)
+  queue.splice(0,queue.length,...copy.queue)
+  render()
+}
+
+function persist(delta={}) {
+  if (!copyId || locked) return
+  writes.push(delta)
+  setStatus()
+  return save()
+}
+
+// Serialize local commits before sending anything. If storage fills up,
+// leave the edits in memory and warn before the user closes this tab.
+function save() {
+  if (writing || !writes.length || !copyId || locked) return writing
+  writing = (async () => {
+    try {
+      while (writes.length && copyId && !locked) {
+        const copy = await offline.update(copyId,snapshot(),writes[0])
+        if (!copy) return revoke()
+        writes.shift()
+        if (!writes.length) adopt(copy)
+      }
+      storageError = false
+    } catch {
+      storageError = true
+    } finally {
+      writing = null
+      setStatus()
+    }
+  })()
+  return writing
+}
+
+$('#retry').onclick = async () => {await save(); drain()}
+offline.updates?.addEventListener('message',async () => {
+  if (!me || locked || enabling) return
+  await writing
+  if (writes.length) return
+  let copy
+  try {copy = await offline.read()} catch {return}
+  if (!copyId || writes.length) return
+  adopt(copy)
+  review()
+  drain()
+})
+
+function offlineSettings() {
+  if (!offline.available) {
+    const link = element('a','Open Jot in a new tab')
+    link.href = './'
+    link.target = '_blank'
+    link.rel = 'noopener'
+    return ask('Offline access',window.top!==window ?
+      ['Open this list directly, then choose Make available offline on this device.', link] :
+      ['Use a secure grain address in a browser with offline storage.'],null,null,'Done')
+  }
+  if (copyId) {
+    if (queue.length || drafts.size || writes.length) {
+      return toast('Sync pending edits before removing this copy.')
+    }
+    return ask('Remove offline copy?',[
+      'This clears the saved list on this device. The shared list stays in Darude.'
+    ],'Remove copy',async () => {
+      if (queue.length || drafts.size || writes.length) return toast('Sync pending edits first.')
+      try {
+        if (!await offline.remove(copyId)) return toast('Sync pending edits before removing this copy.')
+        copyId = null
+        if (!online) {
+          revoke()
+          $('#problem').textContent = 'Offline copy removed. Open Jot online to see this list again.'
+          return
+        }
+        toast('Offline copy removed')
+      } catch {toast('Unable to remove the offline copy. Please try again.')}
+    },'Cancel',true)
+  }
+  if (!online) return toast('Connect to save an offline copy.')
+  if (enabling || busy || queue.length || drafts.size) return toast('Wait for edits to save first.')
+  ask('Make available offline?',[
+    'Save this list in this browser. Changes sync when you reopen Jot online.',
+    'Use a trusted device. Anyone using this browser can read the saved list while offline.'
+  ],'Save offline',async () => {
+    sheet.inert = $('#tools').inert = enabling = true
+    setStatus()
+    try {
+      const copy = await offline.enable(snapshot())
+      if (locked || copy.me!==me || copy.instance!==instance || copy.edit!==editable) {
+        if (copy.me===me && copy.instance===instance) await offline.remove(copy.copyId,true)
+        return revoke()
+      }
+      copyId = copy.copyId
+      adopt(copy)
+      await persist()
+      if (!storageError) toast('Available offline on this device')
+    } catch { toast('Could not save offline. Check your connection and browser storage.') }
+    finally {
+      sheet.inert = $('#tools').inert = enabling = false
+      setStatus()
+      drain()
+    }
+  })
+}
 // Keep the server snapshot and any unsent edits separate. Only one POST is
 // in flight. A retry keeps the same nonce across dropped connections.
 function preview() {
   const next = {...base, items:base.items.map(r => ({...r})), sections:base.sections.map(s => ({...s}))}
-  for (const {change} of queue) {
+  const removed = new Map()
+  for (const {change,nonce,error} of queue) {
+    if (error) continue
     const [key] = Object.keys(change)
     const value = change[key]
     const row = next.items.find(r => r.id === value.id)
     const section = next.sections.find(s => s.id === value.id)
-    if (key === 'section' && !section) {
+    if (key === 'add' && copyId) {
+      const group = value.section || ''
+      if (group && !next.sections.some(s=>s.id===group)) continue
+      value.lines.forEach((text,i) => {
+        const match = next.items.find(r=>r.section===group && r.text.toLowerCase()===text.toLowerCase())
+        if (match) match.checked = false
+        else next.items.push({id:nonce+':'+i,text,section:group,checked:false,added_by:author})
+      })
+    }
+    else if (key === 'section' && !section) {
       next.sections.push({id:value.id,text:value.text})
       const include = new Set(value.include)
       for (const item of next.items) if (include.has(item.id)) item.section = value.id
@@ -114,11 +288,21 @@ function preview() {
     else if (key === 'color') next.color = value
     else if (key === 'rename' && row) row.text = value.text
     else if (key === 'check' && row) row.checked = value.checked
-    else if (key === 'remove') next.items = next.items.filter(r => r !== row)
+    else if (key === 'remove' && row) {
+      removed.set(row.id,{row,at:next.items.indexOf(row)})
+      next.items = next.items.filter(r => r !== row)
+    }
+    else if (key === 'restore' && removed.has(value.id)) {
+      const {at,row} = removed.get(value.id)
+      next.items.splice(at,0,row)
+    }
+    else if (key === 'reset') next.items.forEach(r=>r.checked=false)
+    else if (key === 'clear') next.items = next.items.filter(r=>!r.checked)
     else if (key === 'move' || key === 'reorder') {
       const entry = key === 'move' ? row : section
       if (!entry) continue
       const list = key === 'move' ? next.items : next.sections
+      if (key === 'move' && value.section && !next.sections.some(s=>s.id===value.section)) continue
       if (key === 'move') entry.section = value.section
       list.splice(list.indexOf(entry),1)
       const i = list.findIndex(r => r.id === value.before)
@@ -136,24 +320,29 @@ function randomId() {
 
 function enqueue(change) {
   if (!editable || locked) return
-  queue.push({me,nonce:randomId(),change})
+  offline.remap(change,aliases)
+  const task = {me,instance,nonce:randomId(),change}
+  queue.push(task)
+  persist({append:task})
   render()
   drain()
 }
 
-function accept(data) {
+function accept(data,connected=true) {
   if (locked) return
-  if (me && data.me !== me) return revoke()
-  if (base && data.note.revision < base.revision) return render()
-  if (editable && !data.edit && (queue.length || drafts.size)) return revoke()
+  if (me && (data.me !== me || data.instance !== instance)) return revoke()
+  if (editable && !data.edit && (copyId || queue.length || drafts.size)) return revoke()
+  if (base && data.note.revision < base.revision) data.note = base
   const changed = !base || data.note.revision !== base.revision || editable !== data.edit
   if (!me) {
     me = data.me
+    instance = data.instance
     try {collapsed = localStorage.getItem(collapseKey()) === 'true'} catch {}
   }
   editable = data.edit
   base = data.note
-  online = true
+  online = connected
+  author = data.people.find(p=>p.id===me) || data.author || {id:me,name:'You'}
   if (JSON.stringify(data.people) !== JSON.stringify(people)) {
     people = data.people
     showPeople()
@@ -162,8 +351,15 @@ function accept(data) {
   setStatus()
 }
 
-function revoke() {
+function revoke(signIn=false) {
+  if (locked) return
   locked = true
+  if (copyId) {
+    const clear = signIn ? offline.requireLogin(copyId) : offline.remove(copyId,true)
+    clear.catch(()=>toast('Clear browser storage to remove the local copy.'))
+  }
+  copyId = null
+  writes.length = 0
   editable = online = false
   queue.length = 0
   for (const draft of drafts.values()) clearTimeout(draft.timer)
@@ -173,7 +369,8 @@ function revoke() {
   closeMenu()
   sheet.hidden = $('#tools').hidden = $('#people').hidden = $('#loading').hidden = $('#toast').hidden = true
   $('#problem').hidden = false
-  $('#problem').textContent = 'Your access changed. Reopen this note from Darude.'
+  $('#problem').textContent = signIn ? 'Reopen Jot online to verify your account before syncing.' :
+    'Your access changed. Reopen this note from Darude.'
   setStatus()
 }
 
@@ -182,11 +379,11 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms))
 async function request(path,options={},timeout=25000) {
   const controller = new AbortController()
   if (path.startsWith('wait')) poll = controller
-  const timer = setTimeout(() => controller.abort(),timeout)
+  const timer = setTimeout(() => controller.abort(new Error('Request timed out')),timeout)
   try {
     const r = await fetch('./'+path,{...options,signal:controller.signal,redirect:'manual',cache:'no-store'})
-    if (r.status === 401 || r.status === 403 || r.type === 'opaqueredirect') {
-      revoke()
+    if (r.status === 401 || r.status === 403 || r.status===404 || r.type === 'opaqueredirect') {
+      revoke(r.status===401 || r.type==='opaqueredirect')
       throw new Error('Access lost')
     }
     if (r.status >= 500 || r.status === 0) {
@@ -203,103 +400,173 @@ async function request(path,options={},timeout=25000) {
   }
 }
 
+// Always check a live session first. A cached identity is usable only on a
+// network failure, never in place of an explicit denial or a new account.
 async function follow() {
+  let local = await offline.read().catch(()=>undefined)
+  if (local) copyId = local.copyId
   while (!locked) {
     try {
       if (document.hidden) {
         await new Promise(resolve => document.addEventListener('visibilitychange',resolve,{once:true}))
         continue
       }
-      const {data} = await request(base ? 'state?revision='+base.revision : 'state')
+      const {data} = await request(base ? 'state?revision='+base.revision : 'state',{},local?4500:25000)
+      if (local && (local.me!==data.me || local.instance!==data.instance || (local.edit && !data.edit))) {
+        const old = local.copyId
+        copyId = null
+        local = null
+        await offline.remove(old,true)
+      }
+      const changed = !!data.note || editable!==data.edit
       data.note ??= base
       accept(data)
       if (locked) break
+      if (local) {
+        // Retain the outbox in memory if the first snapshot write fails.
+        local.needsLogin = false
+        adopt(local)
+        local = null
+        await persist({verified:true})
+      } else if (changed) await persist()
+      review()
+      drain()
       await request('wait?revision='+data.note.revision)
     } catch (e) {
-      if (locked || e.name === 'AbortError') continue
+      if (locked) break
+      if (local) {
+        if (local.needsLogin) return revoke(true)
+        accept({...local,people:[]},false)
+        adopt(local)
+        local = null
+        review()
+      } else if (e.name === 'AbortError') continue
       online = false
       setStatus()
       await sleep(2000)
     }
+  }
+}
+
+async function sendNext() {
+  if (copyId) {
+    await writing
+    if (storageError || locked) return
+    const copy = await offline.read()
+    if (writes.length) return
+    adopt(copy)
+  }
+  const task = pending()
+  if (!task || locked || !online) return
+  const {status,data} = await request('edit',{
+    method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(task)
+  },10000)
+  if (locked) return
+  if (status===200) {
+    const index = queue.findIndex(t=>t.nonce===task.nonce)
+    if (index>=0) queue.splice(index,1)
+    const entries = copyId && task.change.add ? data.ids.map((id,i)=>[task.nonce+':'+i,id]) : []
+    resolveIds(entries)
+    accept(data)
+    await persist({remove:[task.nonce],aliases:entries})
+    const entry = task.change.add && groups.get(task.change.add.section)?.querySelector('input')
+    if (entry && entry===document.activeElement) entry.scrollIntoView({block:'nearest'})
+  } else {
+    const latest = await request('state')
+    accept(latest.data)
+    if (locked) return
+    const failure = {nonce:task.nonce,error:data.error || 'Could not apply this edit.'}
+    const current = queue.find(t=>t.nonce===task.nonce)
+    if (current) current.error = failure.error
+    await persist({failure})
+    review()
   }
 }
 
 async function drain() {
-  if (busy) return
+  if (busy || !online || locked || !pending() || storageError) return
   busy = true
-  while (queue.length && !locked) {
-    const task = queue[0]
-    try {
-      const {status,data} = await request('edit',{
-        method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(task)
-      },10000)
-      if (locked) break
-      if (status===200) {
-        queue.shift()
-        accept(data)
-        const entry = task.change.add && groups.get(task.change.add.section)?.querySelector('input')
-        if (entry && entry===document.activeElement) entry.scrollIntoView({block:'nearest'})
-      } else {
-        const latest = await request('state')
-        queue.shift()
-        accept(latest.data)
-        recover(task.change, data.error)
-      }
-    } catch {
-      if (locked) break
-      online = false
-      setStatus()
-      await sleep(2000)
+  try {
+    while (pending() && online && !locked && !storageError) {
+      // Re-read the durable queue under this origin's sender lock so two
+      // tabs don't replay the same batch. Nonces cover lost responses too.
+      if (copyId && navigator.locks) await navigator.locks.request('jot-send',sendNext)
+      else await sendNext()
     }
+  } catch {
+    online = false
+    setStatus()
+    await sleep(1500)
+    poll?.abort()
+  } finally {
+    busy = false
+    setStatus()
   }
-  busy = false
-  setStatus()
 }
 
-// Keep the user's wording available if a second editor changed the same
-// field. A deliberate overwrite still compares against what we just showed.
-function recover(change,reason) {
+// Failed edits stay in the outbox across restarts until the user sees
+// them. Other items still sync while the conflict dialog is open.
+let reviewing = false
+dialog.addEventListener('close',() => {
+  // A close event is posted asynchronously. Do not show the same failure
+  // again between dismissing the dialog and committing its resolution.
+  if (!reviewing) review()
+})
+function review() {
+  if (locked || dialog.open || reviewing) return
+  const task = queue.find(t=>t.error)
+  if (!task) return
+  reviewing = true
+  const {change,error} = task
   const key = Object.keys(change)[0]
   const data = change[key]
-  if (key === 'add') {
-    const input = groups.get(data.section)?.querySelector('input')
-    if (input && !input.value && data.lines.length === 1) {
-      input.value = data.lines[0]
-      suggest(input,data.section)
-    } else {
-      return ask(reason,[element('pre',data.lines.join('\n'))],null,null,'Done')
+  const resolved = [task.nonce]
+  const finish = async () => {
+    if (locked) return
+    for (let i=queue.length-1;i>=0;i--) {
+      if (resolved.includes(queue[i].nonce)) queue.splice(i,1)
     }
+    await persist({remove:resolved})
+    reviewing = false
+    render()
+    review()
+    drain()
   }
-  if (!['title','body','rename','relabel'].includes(key)) return toast(reason)
+  dialog.addEventListener('close',finish,{once:true})
+  if (key==='add') {
+    return ask(error,[element('pre',data.lines.join('\n'))],'Add to list',
+      ()=>enqueue({add:{lines:data.lines,section:''}}),'Discard')
+  }
+  if (!['title','body','rename','relabel'].includes(key)) {
+    const text = data.text || data.was
+    return ask('Edit could not sync',[error,...(text?[element('pre',text)]:[])],null,null,'Done')
+  }
   const heading = key==='relabel'
   const field = heading ? 'section:'+data.id : data.id || key
   const local = drafts.get(field)
-  // A long disconnection can queue multiple drafts of the same field.
-  // Offer the latest one once, preserving unrelated edits.
   let mine = data.text
-  for (let i=0; i<queue.length;) {
-    const next = queue[i].change[key]
-    if (next && next.id===data.id) {
-      mine = next.text
-      queue.splice(i,1)
-    } else i++
+  for (const next of queue) {
+    if (next===task || !next.change[key] || next.change[key].id!==data.id) continue
+    mine = next.change[key].text
+    resolved.push(next.nonce)
   }
-  if (local) mine = local.el.value
+  if (local) {
+    mine = local.el.value
+    clearTimeout(local.timer)
+    drafts.delete(field)
+  }
   const list = heading ? base.sections : base.items
-  const current = data.id ? list.find(i => i.id===data.id)?.text : base[key]
-  if (local) {clearTimeout(local.timer);drafts.delete(field)}
+  const current = data.id ? list.find(i=>i.id===data.id)?.text : base[key]
   render()
   const restore = () => {
     if (current == null && heading) enqueue({section:{id:randomId(),text:mine}})
     else if (current == null) enqueue({add:{lines:[mine]}})
     else enqueue({[key]:{...data,was:current,text:mine}})
   }
-  const show = () => !locked && ask('Another edit arrived',[
+  ask('Another edit arrived',[
     current == null ? (heading?'This section was removed.':'This item was removed.') : 'Current text',
     element('pre', current), 'Your text', element('pre',mine)
   ], current == null ? 'Add again' : 'Use mine', restore, 'Keep current')
-  if (dialog.open) dialog.addEventListener('close',show,{once:true})
-  else show()
 }
 
 document.addEventListener('visibilitychange',() => {
@@ -307,10 +574,11 @@ document.addEventListener('visibilitychange',() => {
   else poll?.abort()
 })
 window.addEventListener('online',() => poll?.abort())
+window.addEventListener('pagehide',() => flush())
 window.addEventListener('offline',() => {online=false;setStatus()})
 window.addEventListener('pageshow',e => {if (e.persisted) poll?.abort()})
 window.addEventListener('beforeunload',e => {
-  if (drafts.size || queue.length) {e.preventDefault();e.returnValue=''}
+  if (drafts.size || writes.length || (!copyId && queue.length)) {e.preventDefault();e.returnValue=''}
 })
 
 function avatar(person) {
@@ -348,6 +616,7 @@ function fit(el) {
 function bind(el,field) {
   const single = field !== 'body'
   el.oninput = e => {
+    field = el.closest('.row')?.dataset.id || field
     fit(el)
     const draft = drafts.get(field) || {el, was:el.initial}
     clearTimeout(draft.timer)
@@ -359,7 +628,7 @@ function bind(el,field) {
     setStatus()
   }
   el.oncompositionend = () => el.oninput({isComposing:false})
-  el.onblur = () => {flush(field); if (note) render()}
+  el.onblur = () => {flush(el.closest('.row')?.dataset.id || field); if (note) render()}
   el.onkeydown = e => {
     if (e.isComposing || !editable) return
     if (e.key === 'Escape') {
@@ -419,19 +688,21 @@ function makeRow(id) {
   const text = $('textarea',row)
   bind(text,id)
   $('.tick',row).onclick = () => {
+    const id = row.dataset.id
     const item = note.items.find(i => i.id===id)
     if (!item) return
     enqueue({check:{id,checked:!item.checked}})
     if (item.checked) toast('Back on the list')
   }
-  $('.options',row).onclick = e => itemMenu(e.currentTarget,id)
+  $('.options',row).onclick = e => itemMenu(e.currentTarget,row.dataset.id)
   const grip = $('.grip',row)
   grip.onpointerdown = e => beginDrag(e,row)
-  grip.onclick = e => {if (!drag) itemMenu(e.currentTarget,id)}
+  grip.onclick = e => {if (!drag) itemMenu(e.currentTarget,row.dataset.id)}
   row.onkeydown = e => {
     if (!e.altKey || !['ArrowUp','ArrowDown'].includes(e.key) || !editable) return
     if (!$('#active').contains(row) || searching) return
     e.preventDefault()
+    const id = row.dataset.id
     flush(id)
     nudge(id,e.key==='ArrowUp'?-1:1)
     e.target.focus()
@@ -537,7 +808,7 @@ function showGroups(checked,items,term) {
     }
     const form = $('form',group), input = $('input',form)
     form.hidden = !editable || searching
-    const waiting = queue.flatMap(({change})=>change.add?.section===id ? change.add.lines : [])
+    const waiting = copyId ? [] : queue.flatMap(({change})=>change.add?.section===id ? change.add.lines : [])
     const pending = $('.pending',form)
     pending.hidden = !waiting.length
     pending.textContent = waiting.length ? 'Adding '+waiting.join(', ')+'…' : ''
@@ -768,6 +1039,7 @@ $('#more').onclick = e => menu(e.currentTarget,[
     fit(body)
     body.focus()
   },'note')] : []),
+  button(copyId?'Remove offline copy':'Make available offline',offlineSettings,copyId?'cloud':'download'),
   button('Copy note',async () => {
     try {await navigator.clipboard.writeText(asText());toast('Copied note')}
     catch {ask('Copy note',[element('pre',asText())],null,null,'Done')}
@@ -781,6 +1053,7 @@ $('#more').onclick = e => menu(e.currentTarget,[
   },'download')
 ])
 $('#bulk').onclick = e => {
+  if (!online || drafts.size || queue.length) return toast('Sync the list before changing all checked items.')
   const revision=note.revision
   menu(e.currentTarget,[
     button('Uncheck all',() => enqueue({reset:{revision}}),'reset'),

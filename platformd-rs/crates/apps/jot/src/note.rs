@@ -229,9 +229,9 @@ impl Note {
         change: Change,
         author: &Author,
         undo: &mut VecDeque<Removed>,
-    ) -> Result<Option<String>> {
+    ) -> Result<Vec<String>> {
         use Change::*;
-        let mut added = None;
+        let mut added = Vec::new();
         match change {
             Title { was, text } => {
                 if text.contains(['\r', '\n']) || text.chars().count() > 160 {
@@ -266,7 +266,7 @@ impl Note {
                 if !include.is_empty() {
                     return Err(Error::Conflict);
                 }
-                added = Some(section.id.clone());
+                added.push(section.id.clone());
                 self.sections.push(section);
             }
             Relabel { id, was, text } => {
@@ -315,7 +315,7 @@ impl Note {
                         .find(|r| r.section == section && r.text.to_lowercase() == key)
                     {
                         existing.checked = false;
-                        added = Some(existing.id.clone());
+                        added.push(existing.id.clone());
                     } else {
                         let id = Uuid::new_v4().to_string();
                         self.items.push(Item {
@@ -325,7 +325,7 @@ impl Note {
                             section: section.clone(),
                             added_by: (!author.id.is_empty()).then(|| author.clone()),
                         });
-                        added = Some(id);
+                        added.push(id);
                     }
                 }
             }
@@ -391,7 +391,25 @@ struct Saved {
     note: Note,
     // A response can get lost as a phone switches networks. A retry must
     // not reopen an item that someone checked after the first request.
-    receipts: VecDeque<String>,
+    receipts: VecDeque<Receipt>,
+}
+
+// Retain the original row IDs on a retried paste, even after collaborators
+// rename or move those rows. Only the grain issues permanent IDs because
+// durable item grants are bound to them. Old string receipts remain valid.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+enum Receipt {
+    Plain(String),
+    Added { nonce: String, ids: Vec<String> },
+}
+
+impl Receipt {
+    fn nonce(&self) -> &str {
+        match self {
+            Self::Plain(nonce) | Self::Added { nonce, .. } => nonce,
+        }
+    }
 }
 
 pub struct Store {
@@ -422,19 +440,26 @@ impl Store {
         nonce: Option<String>,
         author: &Author,
     ) -> Result<Option<String>> {
-        let mut receipts = self.saved.receipts.clone();
-        if let Some(nonce) = nonce {
-            if receipts.contains(&nonce) {
-                return Ok(None);
-            }
-            receipts.push_back(nonce);
-            if receipts.len() > 128 {
-                receipts.pop_front();
+        if let Some(nonce) = nonce.as_deref() {
+            if let Some(ids) = self.receipt(nonce) {
+                return Ok(ids.last().cloned());
             }
         }
         let mut note = self.saved.note.clone();
         let mut undo = self.undo.clone();
-        let id = note.apply(change, author, &mut undo)?;
+        let ids = note.apply(change, author, &mut undo)?;
+        let id = ids.last().cloned();
+        let mut receipts = self.saved.receipts.clone();
+        if let Some(nonce) = nonce {
+            receipts.push_back(if ids.is_empty() {
+                Receipt::Plain(nonce)
+            } else {
+                Receipt::Added { nonce, ids }
+            });
+            if receipts.len() > 128 {
+                receipts.pop_front();
+            }
+        }
         note.revision += 1;
         let next = Saved { note, receipts };
         self.persist(&next).map_err(|err| {
@@ -445,6 +470,13 @@ impl Store {
         self.saved = next;
         self.updates.send_replace(self.saved.note.revision);
         Ok(id)
+    }
+
+    pub fn receipt(&self, nonce: &str) -> Option<&[String]> {
+        self.saved.receipts.iter().rev().find(|r| r.nonce() == nonce).map(|r| match r {
+            Receipt::Plain(_) => &[][..],
+            Receipt::Added { ids, .. } => ids.as_slice(),
+        })
     }
 
     fn persist(&self, next: &Saved) -> std::io::Result<()> {
@@ -555,6 +587,22 @@ mod tests {
         assert_eq!(id, reopened);
         assert_eq!(s.note().items.len(), 1);
         assert!(!s.note().items[0].checked);
+        fs::remove_file(s.path).unwrap();
+    }
+
+    #[test]
+    fn retried_paste_returns_canonical_ids_after_rename_and_restart() {
+        let mut s = store();
+        let old = s.commit(add("Milk"), None, &lee()).unwrap().unwrap();
+        let paste = || Add { lines: vec!["milk".into(), "Eggs".into()], section: String::new() };
+        let last = s.commit(paste(), Some("user/1".into()), &lee()).unwrap().unwrap();
+        let change = Rename { id: last.clone(), was: "Eggs".into(), text: "Large eggs".into() };
+        s.commit(change, None, &lee()).unwrap();
+        let mut s = Store::open(s.path).unwrap();
+        s.commit(paste(), Some("user/1".into()), &lee()).unwrap();
+        assert_eq!(s.receipt("user/1").unwrap(), &[old, last]);
+        assert_eq!(s.note().items.len(), 2);
+        assert_eq!(s.note().revision, 3);
         fs::remove_file(s.path).unwrap();
     }
 
