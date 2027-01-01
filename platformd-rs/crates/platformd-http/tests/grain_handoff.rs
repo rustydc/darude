@@ -175,6 +175,91 @@ mod shared {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn grain_installer_requires_live_grain_access_and_uses_its_origin() {
+        let (state, _, alice) = seed_state();
+        let app = build_router(state.clone());
+        let cookie = handoff::mint_grain_cookie(SALT, &alice, INSTANCE_ID);
+        let request = |path: &str, token: &str| {
+            let req = Request::builder()
+                .uri(path)
+                .header("host", format!("{ROUTE_HOST}.localhost:7777"))
+                .header("cookie", format!("{}={token}", handoff::GRAIN_COOKIE_NAME))
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+        let manifest = "/_darude/manifest.webmanifest";
+        for path in [manifest, "/_darude/install", "/_darude/icon-192.png", "/_darude/icon-512.png"]
+        {
+            assert_eq!(request(path, "").await.unwrap().status(), 302);
+            let r = request(path, &cookie).await.unwrap();
+            assert_eq!(r.status(), 200);
+            assert!(r.headers()["cache-control"].to_str().unwrap().contains("no-store"));
+        }
+        state.snapshot.rename(INSTANCE_ID, "Trip <shop> & list");
+        let r = request(manifest, &cookie).await.unwrap();
+        assert_eq!(r.headers()["content-type"], "application/manifest+json");
+        let v: Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(v["name"], "Trip <shop> & list");
+        for field in ["id", "scope", "start_url"] {
+            assert_eq!(v[field], "/");
+        }
+        let html = text(request("/_darude/install", &cookie).await.unwrap()).await;
+        assert!(html.contains("Trip &lt;shop&gt; &amp; list"));
+        assert!(!html.contains(&cookie));
+        let wrong = handoff::mint_grain_cookie(SALT, &alice, "another");
+        assert_eq!(request(manifest, &wrong).await.unwrap().status(), 302);
+        let stale = handoff::mint_grain_cookie(SALT, "gone", INSTANCE_ID);
+        assert_eq!(request(manifest, &stale).await.unwrap().status(), 401);
+    }
+
+    #[tokio::test]
+    async fn widget_codes_expire_and_exchange_once_without_granting_shell_access() {
+        let (state, session, _) = seed_state();
+        let app = build_router(state.clone());
+        let cookie = format!("{SESSION_COOKIE_NAME}={session}");
+        let shelf: Value = serde_json::from_str(
+            &text(send(&app, "POST", "/api/shelves", &cookie, json!({"name":"Home"})).await).await,
+        )
+        .unwrap();
+        let url = format!("/api/shelves/{}/widgets", shelf["id"].as_str().unwrap());
+        let issue = || send(&app, "POST", &url, &cookie, json!({"label":"Phone"}));
+        let call = |method: &str, path: &str, token: &str| {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+        let pair = |code: &str| call("POST", "/api/widget/pair", code);
+        let feed = |key: &str| call("GET", "/api/widget", key);
+        let first: Value = serde_json::from_str(&text(issue().await).await).unwrap();
+        state.db.with(|c| c.execute("UPDATE shelf_widgets SET pair_until=0", [])).unwrap();
+        assert_eq!(pair(first["code"].as_str().unwrap()).await.unwrap().status(), 401);
+        let fresh: Value = serde_json::from_str(&text(issue().await).await).unwrap();
+        let code = fresh["code"].as_str().unwrap();
+        assert_eq!(feed(code).await.unwrap().status(), 401);
+        let (a, b) = tokio::join!(pair(code), pair(code));
+        let (mut a, mut b) = (a.unwrap(), b.unwrap());
+        if a.status() != 200 {
+            std::mem::swap(&mut a, &mut b);
+        }
+        assert_eq!(a.status(), 200);
+        assert_eq!(b.status(), 401);
+        let exchanged: Value = serde_json::from_str(&text(a).await).unwrap();
+        let token = exchanged["token"].as_str().unwrap();
+        assert_ne!(code, token);
+        assert_eq!(feed(token).await.unwrap().status(), 200);
+        assert_eq!(call("GET", "/api/shelves", token).await.unwrap().status(), 401);
+        let devices = text(send(&app, "GET", &url, &cookie, Value::Null).await).await;
+        assert!(devices.contains("Phone") && !devices.contains(token) && !devices.contains(code));
+        assert_eq!(call("DELETE", "/api/widget", token).await.unwrap().status(), 200);
+        assert_eq!(feed(token).await.unwrap().status(), 401);
+    }
+
     fn check_handoff(url: &str) -> String {
         let token = url
             .strip_prefix("http://wave-test.localhost:7777/_handoff_redeem?token=")

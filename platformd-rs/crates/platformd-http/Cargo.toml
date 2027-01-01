@@ -53,6 +53,8 @@ sha2.workspace = true
 rand.workspace = true
 url = "2"
 urlencoding = "2"
+resvg = { version = "0.45.1", default-features = false }
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "gif", "webp"] }
 
 # The push routes construct darude_platformd_lib::push::PushCtx, whose
 # client field is a reqwest::Client.

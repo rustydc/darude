@@ -562,3 +562,11 @@ tr.log-row > td { padding: 0 8px; background: transparent; }
   .feedback, dialog[open] { animation: appear .14s ease-out; }
   @keyframes appear { from { opacity: 0; translate: 0 4px; } }
 }
+
+.widget-pair { margin: 14px 0; border: 1px solid var(--border); border-radius: 12px; padding: 12px 14px; }
+.widget-pair summary { cursor: pointer; font-size: 14px; font-weight: 600; }
+.widget-pair .status { margin: 8px 0; }
+.widget-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; margin: 10px 0 0; }
+.widget-actions span, .widget-actions input { flex: 1 1 130px; min-width: 0; overflow-wrap: anywhere; }
+.widget-pair input[readonly] { width: 100%; margin-top: 10px; font-size: 13px; }
+.widget-actions a { color: var(--accent); font-weight: 600; font-size: 14px; margin-right: auto; }

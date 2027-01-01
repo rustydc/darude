@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{name}}</title>
+<link rel="manifest" href="/_darude/manifest.webmanifest" crossorigin="use-credentials">
+<link rel="icon" href="/_darude/icon-192.png">
+<link rel="apple-touch-icon" href="/_darude/icon-192.png">
+<meta name="theme-color" content="#2557d6">
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light dark;--ink:#162344;--muted:#59667d;--line:#dce2ee;--sheet:white;--bg:#f2f5fb}
+@media(prefers-color-scheme:dark){:root{--ink:#f0f4ff;--muted:#b4c0db;--line:#3d455d;--sheet:#1b2235;--bg:#101525}}
+body{background:var(--bg);color:var(--ink);margin:0;display:grid;min-height:100svh;place-items:center;font:16px/1.5 system-ui,sans-serif}
+main{width:min(420px,92%);background:var(--sheet);padding:32px 24px 22px;text-align:center;border-radius:28px;border:1px solid var(--line);box-shadow:0 10px 40px #132e6d0b}
+img{border-radius:22%;display:block;margin:auto}
+h1{font-size:26px;line-height:1.2;margin:18px 0 6px;overflow-wrap:anywhere}
+p{color:var(--muted);margin:0 auto 18px;max-width:34ch}
+#help{padding:16px;background:var(--bg);border-radius:16px;font-size:15px;color:var(--ink)}
+a,button{display:block;border:none;color:inherit;border-radius:14px;font:600 16px/1.4 system-ui;width:100%;padding:14px;text-decoration:none;cursor:pointer}
+button{background:#2557d6;color:#fff}
+[hidden]{display:none}
+</style>
+<main>
+<img src="/_darude/icon-192.png" width="88" height="88" alt="">
+<h1>{{name}}</h1>
+<p>Open this grain directly from your home screen.</p>
+<p id="help" aria-live="polite">In your browser menu, choose <strong>Install app</strong> or <strong>Add to Home screen</strong>.</p>
+<button hidden>Install app</button>
+<a href="/">Open now</a>
+</main>
+<script>
+const button = document.querySelector("button");
+const help = document.querySelector("#help");
+if (matchMedia("(display-mode: standalone)").matches || navigator.standalone) location.replace("/");
+if (!isSecureContext) help.textContent = "Open this page over HTTPS to install the app.";
+else if (/iPhone|iPad|iPod/.test(navigator.userAgent)) help.textContent = "Tap Share in Safari, then choose Add to Home Screen.";
+else if (/Android/.test(navigator.userAgent)) help.textContent = "In Chrome, tap ⋮ then Add to Home screen and Install.";
+window.addEventListener("beforeinstallprompt", event => {
+  event.preventDefault();
+  button.hidden = false;
+  help.hidden = true;
+  button.onclick = async () => {
+    button.hidden = true;
+    try {
+      await event.prompt();
+      if ((await event.userChoice).outcome === "accepted") help.textContent = "Installation requested. Look for your icon on the home screen or in your app list.";
+    } finally { help.hidden = false; }
+  };
+});
+window.addEventListener("appinstalled", () => {
+  button.hidden = true;
+  help.hidden = false;
+  help.textContent = "Installed. You can open this app from your home screen.";
+});
+</script>
+</html>

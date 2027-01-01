@@ -178,6 +178,18 @@ pub fn shelf_grant(
     db.with(|c| shelf_grant_on(broker, c, user_id, shelf_id, None))
 }
 
+/// Check a particular grant, even if the user also holds another live
+/// grant for this shelf. Saved delegations must stay under their parent.
+pub fn shelf_grant_by_id(
+    broker: &Broker,
+    db: &Db,
+    user_id: &str,
+    shelf_id: &str,
+    cap_id: &str,
+) -> Result<Option<ShelfGrant>> {
+    db.with(|c| shelf_grant_on(broker, c, user_id, shelf_id, Some(cap_id)))
+}
+
 fn shelf_grant_on(
     broker: &Broker,
     c: &rusqlite::Connection,
