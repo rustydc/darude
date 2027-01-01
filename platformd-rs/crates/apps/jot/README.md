@@ -39,10 +39,41 @@ permissions.
 
 Changes save automatically. Two people can check off different items at
 the same time. If they edit the same text, Jot shows both versions so the
-second editor can choose. On a brief network interruption, **keep the tab
-open** until you see **Saved**. Pending changes live in the tab and retry
-on reconnect. There is no offline cache of the note. The grain stores a
-single atomically replaced file, `jot.json`, in its private state directory.
+second editor can choose. The grain stores the note and recent edit
+receipts in a single atomically replaced file, `jot.json`.
+
+## Take a list offline
+
+1. Open the list online from a shelf shortcut or at its own HTTPS grain
+   address. In the Darude shell, **More options → Make available offline**
+   offers a link to open the grain directly. Use the same browser profile
+   you'll use at the store.
+2. Choose **More options → Make available offline → Save offline** and
+   wait for **Available offline on this device**. This is optional for
+   each list. No Android app install is required.
+3. Open that grain directly even without a signal. The offline copy
+   includes the note, sections, item order and checked items. Editors can
+   add, edit, move, delete and check off items. Viewers can read and
+   search. Bulk actions on checked items require a synced list.
+4. Wait for the **Offline** indicator and pending count before closing
+   Jot. Return to the list online to sync. **Saved** means the grain has
+   accepted the changes. If someone edited the same text, choose **Keep
+   current** or **Use mine**. If asked to verify your account, reopen the
+   list online and sign in with the same account.
+
+Jot caches its interface with a service worker. IndexedDB holds the
+snapshot and pending edits for this grain and account. Reconnection
+replays individual changes with their original request IDs. New items
+have temporary local IDs until the grain returns permanent ones, including
+an existing row's ID when two people add the same item. Without offline
+access, pending edits live in the tab. Keep it open until **Saved**.
+
+Only enable offline access in a trusted browser. Someone using the
+device offline can read the list. A disconnected copy cannot receive a
+revocation. When Jot detects another account or lost permissions, it
+clears the previous copy, including pending edits. Browser cleanup or
+storage eviction can also lose pending work. Sync first, then choose
+**More options → Remove offline copy** before handing over the device.
 
 ## Connect another grain
 
@@ -68,10 +99,14 @@ From `platformd-rs`, with the repository toolchain and Cap’n Proto installed:
 cargo test --locked -p darude-jot
 cargo build --locked -p darude-jot
 python3 crates/apps/jot/tests/browser.py
+python3 crates/apps/jot/tests/offline.py
 ```
 
-The browser test uses Python Playwright and Chromium. It starts a temporary
-Unix socket and a loopback proxy with independent editor and viewer sessions.
+The browser tests use Python Playwright and Chromium, a temporary Unix
+socket and a loopback proxy with independent editor and viewer sessions.
+The offline test restarts Chromium with a persistent profile and the network
+disabled. The packaged test in `scripts/e2e-android-shelves.py` also checks
+service worker registration and sync through Darude's grain proxy.
 Set `JOT_BIN`, `CHROMIUM` or `JOT_SHOTS` to override paths. Jot embeds
 Inter from Whiteboard and serves its license at `./Inter-LICENSE.txt`.
 

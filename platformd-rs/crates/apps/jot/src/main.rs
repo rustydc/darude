@@ -32,6 +32,7 @@ type Shared = Rc<RefCell<Store>>;
 
 struct App {
     store: Shared,
+    instance: String,
     // Presence is intentionally ephemeral and scoped to this note.
     people: RefCell<BTreeMap<String, (String, Instant)>>,
 }
@@ -39,6 +40,7 @@ struct App {
 #[derive(Deserialize)]
 struct Edit {
     me: String,
+    instance: Option<String>,
     nonce: String,
     change: Change,
 }
@@ -62,6 +64,10 @@ fn fail(status: StatusCode, reason: &str) -> Reply {
 
 impl App {
     async fn route(&self, req: Request<Incoming>) -> Reply {
+        // Darude fetches this one declared static asset without a session.
+        if req.method() == Method::GET && req.uri().path() == "/worker.js" {
+            return respond(StatusCode::OK, "text/javascript", include_str!("../assets/worker.js"));
+        }
         let header = |name: &str| {
             req.headers()
                 .get(name)
@@ -86,6 +92,7 @@ impl App {
             .and_then(|q| q.strip_prefix("revision="))
             .and_then(|s| s.parse().ok());
         let mut include_note = true;
+        let mut receipt = None;
         if req.method() == Method::GET {
             if path == "/wait" {
                 let mut updates = self.store.borrow().updates.subscribe();
@@ -103,6 +110,7 @@ impl App {
                     "/" | "/index.html" => {
                         ("text/html; charset=utf-8", include_bytes!("../assets/index.html"))
                     }
+                    "/offline.js" => ("text/javascript", include_bytes!("../assets/offline.js")),
                     "/jot.js" => ("text/javascript", include_bytes!("../assets/jot.js")),
                     "/jot.css" => ("text/css", include_bytes!("../assets/jot.css")),
                     "/icon.svg" => ("image/svg+xml", include_bytes!("../icon.svg")),
@@ -131,13 +139,14 @@ impl App {
             let Ok(body) = serde_json::from_slice::<Edit>(&data.to_bytes()) else {
                 return fail(StatusCode::BAD_REQUEST, "Invalid edit.");
             };
-            if body.me != user {
+            if body.me != user || body.instance.as_ref().is_some_and(|id| id != &self.instance) {
                 return fail(StatusCode::FORBIDDEN, "Your account has changed. Reload the note.");
             }
             if uuid::Uuid::parse_str(&body.nonce).is_err() {
                 return fail(StatusCode::BAD_REQUEST, "Invalid edit identifier.");
             }
             let nonce = format!("{user}/{}", body.nonce);
+            receipt = Some(nonce.clone());
             let author = Author { id: user.clone(), name: name.clone() };
             if let Err(e) = self.store.borrow_mut().commit(body.change, Some(nonce), &author) {
                 return fail(
@@ -160,7 +169,9 @@ impl App {
             people.iter().map(|(id, (name, _))| json!({"id":id,"name":name})).collect();
         let store = self.store.borrow();
         let note = include_note.then_some(store.note());
-        let data = json!({"note":note,"me":user,"edit":edit,"people":people});
+        let ids = receipt.as_deref().and_then(|nonce| store.receipt(nonce));
+        let data = json!({"note":note,"me":user,"edit":edit,"people":people,
+            "instance":self.instance,"ids":ids});
         respond(StatusCode::OK, "application/json", data.to_string())
     }
 }
@@ -174,7 +185,8 @@ async fn run() -> anyhow::Result<()> {
     let dir = PathBuf::from(env::var("DARUDE_STATE_DIR")?);
     std::fs::create_dir_all(&dir)?;
     let store = Rc::new(RefCell::new(Store::open(dir.join("jot.json"))?));
-    let app = Rc::new(App { store: store.clone(), people: Default::default() });
+    let instance = env::var("DARUDE_INSTANCE_ID").unwrap_or_else(|_| "local".into());
+    let app = Rc::new(App { instance, store: store.clone(), people: Default::default() });
     let socket = env::var("DARUDE_HTTP_SOCKET")?;
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(socket)?;

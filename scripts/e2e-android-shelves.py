@@ -77,6 +77,30 @@ def check(request, launched):
         assert not report["installabilityErrors"], report
         page.get_by_text("Open now").click()
         page.wait_for_url(grain)
+        # The widget and the installed PWA open the grain at its own root.
+        # Test a real worker install through Darude's anonymous worker route.
+        expect(page.locator("#status")).to_have_text("Saved")
+        page.locator("#more").click()
+        page.get_by_text("Make available offline", exact=True).click()
+        page.get_by_text("Save offline", exact=True).click()
+        expect(page.locator("#toast")).to_have_text(
+            "Available offline on this device", timeout=18000
+        )
+        page.wait_for_function("!!navigator.serviceWorker.controller")
+        phone.set_offline(True)
+        page.reload()
+        expect(page.locator("#status")).to_have_text("Offline")
+        expect(page.locator("#title")).to_be_visible()
+        page.locator("#add").fill("Pears")
+        page.locator("#add").press("Enter")
+        expect(page.locator("#status")).to_have_text("Offline · 1 pending")
+        phone.set_offline(False)
+        expect(page.locator("#status")).to_have_text("Saved", timeout=15000)
+        assert (
+            page.evaluate("async () => (await (await fetch('/state')).json()).note.items[0].text")
+            == "Pears"
+        )
+        print("Jot opened offline from the shelf and synced a new item")
         page.goto(home + "/shell/grain/" + launched[0])
         page.get_by_role("button", name="Grain actions").click()
         with page.expect_popup() as tab:
