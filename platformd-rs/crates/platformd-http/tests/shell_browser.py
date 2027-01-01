@@ -53,13 +53,15 @@ def check_android_menu(browser, serve):
     page.route("**/android", lambda route: route.fulfill(path=SHELL / "android.html"))
     devices = [dict(id="test", label="My phone", pending=False, created=1234567890)]
 
+    account = dict(account="me", handle="alex", devices=devices)
+
     def launcher(route):
         if route.request.method == "DELETE":
             assert route.request.url.endswith("/devices/test")
             devices.clear()
             return route.fulfill(json={"ok": True})
         assert route.request.method == "GET"
-        return route.fulfill(json=dict(account="me", handle="alex", devices=devices))
+        return route.fulfill(json=account)
 
     page.route("**/api/launcher/devices**", launcher)
     page.goto(ORIGIN + "/shell/")
@@ -70,6 +72,33 @@ def check_android_menu(browser, serve):
     page.get_by_role("button", name="Disconnect", exact=True).click()
     expect(page.locator("#devices")).to_have_text("No connected devices.")
     assert not devices
+    expect(page.locator("#trust")).to_be_hidden()
+
+    fingerprint = ":".join(["AB"] * 32)
+    account["signers"] = []
+
+    def trust(route):
+        if route.request.method == "POST":
+            assert route.request.post_data_json == {"fingerprint": fingerprint}
+            account["signers"].append(fingerprint)
+        else:
+            assert route.request.method == "DELETE"
+            assert route.request.url.endswith("/signers/" + fingerprint.replace(":", "%3A"))
+            account["signers"].remove(fingerprint)
+        return route.fulfill(json={"signers": account["signers"]})
+
+    page.set_viewport_size({"width": 360, "height": 760})
+    page.route("**/api/launcher/signers**", trust)
+    page.reload()
+    page.get_by_text("Trusted Android builds", exact=True).click()
+    page.get_by_label("Certificate fingerprint").fill(fingerprint)
+    page.get_by_role("button", name="Trust signing certificate").click()
+    expect(page.locator("#signers code")).to_have_text(fingerprint)
+    assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    remove = page.get_by_role("button", name="Remove", exact=True)
+    assert remove.bounding_box()["height"] < 50  # Keep the label on one line.
+    remove.click()
+    expect(page.locator("#signers")).to_have_text("No trusted certificates.")
     page.close()
 
 

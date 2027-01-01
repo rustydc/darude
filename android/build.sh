@@ -19,9 +19,13 @@ mkdir -p "$tmp/gen" "$tmp/classes"
 "$bt/aapt2" compile --dir "$src/res" -o "$tmp/res.zip"
 "$bt/aapt2" link -I "$platform" -o "$tmp/unsigned.apk" --manifest "$src/AndroidManifest.xml" \
     --java "$tmp/gen" "$tmp/res.zip"
+"$bt/aidl" --lang=java --min_sdk_version=26 -I"$src/aidl" \
+    -p"$(dirname "$platform")/framework.aidl" -o"$tmp/gen" "$src"/aidl/android/support/customtabs/*.aidl
 "${java}javac" -encoding UTF-8 -source 8 -target 8 -Xlint:-options -bootclasspath "$platform:$bt/core-lambda-stubs.jar" \
-    -d "$tmp/classes" "$src"/java/io/darude/shelves/*.java "$tmp"/gen/io/darude/shelves/R.java
-"$bt/d8" --release --lib "$platform" --min-api 26 --output "$tmp" "$tmp"/classes/io/darude/shelves/*.class
+    -d "$tmp/classes" "$src"/java/io/darude/shelves/*.java "$tmp"/gen/io/darude/shelves/R.java \
+    "$tmp"/gen/android/support/customtabs/*.java
+"$bt/d8" --release --lib "$platform" --min-api 26 --output "$tmp" \
+    "$tmp"/classes/io/darude/shelves/*.class "$tmp"/classes/android/support/customtabs/*.class
 zip -qj "$tmp/unsigned.apk" "$tmp/classes.dex"
 "$bt/zipalign" -f -p 4 "$tmp/unsigned.apk" "$tmp/aligned.apk"
 key=${DARUDE_KEYSTORE:-$HOME/.android/darude-shelves-debug.jks}
@@ -36,4 +40,10 @@ fi
 apk=build/darude-shelves.apk
 "$bt/apksigner" sign --ks "$key" --ks-pass env:DARUDE_KEY_PASSWORD --out "$apk" "$tmp/aligned.apk"
 "$bt/apksigner" verify --verbose "$apk"
+# Extract the certificate of the actual signed APK, independent of key alias.
+digest=$("$bt/apksigner" verify --print-certs "$apk" | awk '/^Signer #1 certificate SHA-256 digest:/ {print $NF}')
+[[ "$digest" =~ ^[A-Fa-f0-9]{64}$ ]] || { echo "Missing signing certificate" >&2; exit 1; }
+printf '%s\n' "$digest" | tr '[:lower:]' '[:upper:]' | sed 's/../&:/g; s/:$//' > build/certificate.txt
 echo "Built android/$apk"
+echo "Darude Shelves signing certificate (SHA-256)"
+cat build/certificate.txt

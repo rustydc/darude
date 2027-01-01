@@ -3,9 +3,14 @@ package io.darude.shelves;
 import android.app.AlertDialog;
 import android.appwidget.AppWidgetManager;
 import android.content.ActivityNotFoundException;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Intent;
 import android.content.SharedPreferences;
+import android.content.pm.PackageManager;
+import android.content.pm.Signature;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.text.InputType;
 import android.view.inputmethod.EditorInfo;
@@ -13,7 +18,10 @@ import android.widget.EditText;
 import android.widget.LinearLayout;
 import org.json.JSONObject;
 
+import java.security.MessageDigest;
+import java.security.NoSuchAlgorithmException;
 import java.util.List;
+import java.util.Locale;
 
 public final class MainActivity extends Screen {
     private int widget = AppWidgetManager.INVALID_APPWIDGET_ID;
@@ -112,7 +120,41 @@ public final class MainActivity extends Screen {
             }
         }
         action(content, "Refresh shelves", false, v -> refresh());
-        if (!configure) action(content, "Sign out", false, v -> disconnect());
+        if (!configure) {
+            action(content, "Browser toolbar", false, v -> toolbarHelp());
+            action(content, "Sign out", false, v -> disconnect());
+        }
+    }
+
+    @SuppressWarnings("deprecation") // Android 8 only exposes GET_SIGNATURES.
+    private void toolbarHelp() {
+        try {
+            PackageManager pm = getPackageManager();
+            Signature[] signers = Build.VERSION.SDK_INT >= 28
+                    ? pm.getPackageInfo(getPackageName(), PackageManager.GET_SIGNING_CERTIFICATES)
+                            .signingInfo.getApkContentsSigners()
+                    : pm.getPackageInfo(getPackageName(), PackageManager.GET_SIGNATURES).signatures;
+            byte[] digest = MessageDigest.getInstance("SHA-256").digest(signers[0].toByteArray());
+            StringBuilder key = new StringBuilder();
+            for (byte b : digest) {
+                if (key.length() > 0) key.append(':');
+                key.append(String.format(Locale.ROOT, "%02X", b));
+            }
+            new AlertDialog.Builder(this).setTitle("Browser toolbar")
+                    .setMessage("Chrome can hide the toolbar for grains opened from a shelf. "
+                            + "Your server administrator can enable this in Darude under Account menu → "
+                            + "Android devices → Trusted Android builds.\n\n"
+                            + "Check this fingerprint against the APK build output before trusting it.\n\n"
+                            + key)
+                    .setNegativeButton("Close", null)
+                    .setPositiveButton("Copy fingerprint", (dialog, i) -> {
+                        getSystemService(ClipboardManager.class).setPrimaryClip(
+                                ClipData.newPlainText("Signing certificate SHA-256", key.toString()));
+                        if (Build.VERSION.SDK_INT < 33) notice("Fingerprint copied.");
+                    }).show();
+        } catch (PackageManager.NameNotFoundException | NoSuchAlgorithmException unavailable) {
+            notice("Unable to read the signing certificate.");
+        }
     }
 
     private void startSignIn(String address) {

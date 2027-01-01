@@ -125,7 +125,14 @@ pub(super) async fn devices(State(state): State<AppState>, headers: HeaderMap) -
         rows.collect()
     });
     match result {
-        Ok(rows) => private(json!({"account": user.id, "handle": user.handle, "devices": rows})),
+        Ok(rows) => {
+            let mut data = json!({"account": user.id, "handle": user.handle, "devices": rows});
+            if user.is_admin {
+                let Ok(keys) = signers(&state) else { return failed() };
+                data["signers"] = json!(keys);
+            }
+            private(data)
+        }
         Err(_) => failed(),
     }
 }
@@ -255,4 +262,98 @@ fn feed_for_device(state: &AppState, hash: Vec<u8>) -> Response {
         }));
     }
     private(json!({"handle": user.handle, "shelves": shelves, "icons": icons}))
+}
+
+// Android verifies the actual APK signature against this statement. Nothing
+// on this path grants a session, and the grain cannot choose the package or
+// supply statements of its own.
+fn signers(state: &AppState) -> rusqlite::Result<Vec<String>> {
+    state.db.with(|c| {
+        let mut stmt = c.prepare("SELECT fingerprint FROM android_signers ORDER BY rowid")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect()
+    })
+}
+
+pub(super) fn asset_links(state: &AppState, method: &axum::http::Method) -> Response {
+    use axum::http::Method;
+    if !matches!(*method, Method::GET | Method::HEAD) {
+        return err(StatusCode::METHOD_NOT_ALLOWED, "GET or HEAD required");
+    }
+    let Ok(keys) = signers(state) else { return failed() };
+    let statements = if keys.is_empty() {
+        json!([])
+    } else {
+        json!([{
+            "relation": ["delegate_permission/common.handle_all_urls"],
+            "target": {
+                "namespace": "android_app",
+                "package_name": "io.darude.shelves",
+                "sha256_cert_fingerprints": keys
+            }
+        }])
+    };
+    let mut response = json(StatusCode::OK, statements);
+    if *method == Method::HEAD {
+        *response.body_mut() = Body::empty();
+    }
+    response.headers_mut().insert("cache-control", HeaderValue::from_static("public, max-age=300"));
+    response
+}
+
+fn format_fingerprint(value: &str) -> Option<String> {
+    let value = value.trim();
+    if value.contains(':') && !value.split(':').all(|pair| pair.len() == 2) {
+        return None;
+    }
+    let hex = value.replace(':', "");
+    if hex.len() != 64 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let hex = hex.to_ascii_uppercase();
+    Some((0..64).step_by(2).map(|i| &hex[i..i + 2]).collect::<Vec<_>>().join(":"))
+}
+
+#[derive(Deserialize)]
+pub(super) struct Signer {
+    fingerprint: String,
+}
+
+pub(super) async fn trust_signer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(body): Json<Signer>,
+) -> Response {
+    change_signer(&state, &headers, &body.fingerprint, true)
+}
+
+pub(super) async fn remove_signer(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(value): Path<String>,
+) -> Response {
+    change_signer(&state, &headers, &value, false)
+}
+
+fn change_signer(state: &AppState, headers: &HeaderMap, value: &str, trust: bool) -> Response {
+    let Some(admin) = browser_user(state, headers) else { return denied() };
+    if !admin.is_admin {
+        return err(StatusCode::FORBIDDEN, "Only administrators can change Android signing keys.");
+    }
+    let Some(key) = format_fingerprint(value) else {
+        return err(StatusCode::BAD_REQUEST, "Enter a SHA-256 certificate fingerprint.");
+    };
+    let sql = if trust {
+        "INSERT OR IGNORE INTO android_signers(fingerprint) VALUES(?)"
+    } else {
+        "DELETE FROM android_signers WHERE fingerprint=?"
+    };
+    if state.db.with(|c| c.execute(sql, [&key])).is_err() {
+        return failed();
+    }
+    tracing::info!(admin = %admin.id, fingerprint = %key, trust, "Android signing certificate trust changed");
+    match signers(state) {
+        Ok(keys) => private(json!({"signers": keys})),
+        Err(_) => failed(),
+    }
 }

@@ -176,6 +176,74 @@ mod shared {
     }
 
     #[tokio::test]
+    async fn only_admins_can_delegate_grain_origins_to_signed_shelves_builds() {
+        const PATH: &str = "/.well-known/assetlinks.json";
+        const SIGNERS: &str = "/api/launcher/signers";
+        async fn fetch(app: &axum::Router, method: &str) -> Response {
+            let request = Request::builder()
+                .method(method)
+                .uri(PATH)
+                .header("host", format!("{ROUTE_HOST}.localhost:7777"))
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(request).await.unwrap()
+        }
+        let (state, session, _) = seed_state();
+        let bob = create_user(&state.db, "bob", "Bob", "hunter2hunter2", false).unwrap();
+        let bob_session = create_session(&state.db, &bob.id, None).unwrap();
+        let admin = format!("{SESSION_COOKIE_NAME}={session}");
+        let member = format!("{SESSION_COOKIE_NAME}={}", bob_session.id);
+        let app = build_router(state);
+
+        let empty = fetch(&app, "GET").await;
+        assert_eq!(empty.status(), StatusCode::OK);
+        assert_eq!(text(empty).await, "[]");
+        let key = ["AB"; 32].join(":");
+        let payload = json!({"fingerprint":"ab".repeat(32)});
+        for (cookie, status) in
+            [("", StatusCode::UNAUTHORIZED), (member.as_str(), StatusCode::FORBIDDEN)]
+        {
+            assert_eq!(send(&app, "POST", SIGNERS, cookie, payload.clone()).await.status(), status);
+        }
+        for bad in ["xyz".to_string(), "ab".repeat(31), format!("a:{}", "b".repeat(63))] {
+            assert_eq!(
+                send(&app, "POST", SIGNERS, &admin, json!({"fingerprint":bad})).await.status(),
+                StatusCode::BAD_REQUEST
+            );
+        }
+        for body in [payload, json!({"fingerprint":key})] {
+            let res = send(&app, "POST", SIGNERS, &admin, body).await;
+            assert_eq!(res.status(), StatusCode::OK);
+            assert_eq!(
+                serde_json::from_str::<Value>(&text(res).await).unwrap(),
+                json!({"signers":[key]})
+            );
+        }
+        let url = format!("{SIGNERS}/{key}");
+        assert_eq!(
+            send(&app, "DELETE", &url, &member, Value::Null).await.status(),
+            StatusCode::FORBIDDEN
+        );
+        let res = fetch(&app, "GET").await;
+        assert_eq!(res.status(), StatusCode::OK);
+        assert_eq!(res.headers()["content-type"], "application/json");
+        assert!(!res.headers().contains_key("set-cookie"));
+        assert_eq!(
+            serde_json::from_str::<Value>(&text(res).await).unwrap(),
+            json!([{
+                "relation":["delegate_permission/common.handle_all_urls"],
+                "target":{"namespace":"android_app","package_name":"io.darude.shelves","sha256_cert_fingerprints":[key]}
+            }])
+        );
+        assert!(text(fetch(&app, "HEAD").await).await.is_empty());
+        assert_eq!(fetch(&app, "POST").await.status(), StatusCode::METHOD_NOT_ALLOWED);
+        let shell = send(&app, "GET", PATH, "", Value::Null).await;
+        assert!(!text(shell).await.contains("handle_all_urls"));
+        assert_eq!(send(&app, "DELETE", &url, &admin, Value::Null).await.status(), StatusCode::OK);
+        assert_eq!(text(fetch(&app, "GET").await).await, "[]");
+    }
+
+    #[tokio::test]
     async fn grain_installer_requires_live_grain_access_and_uses_its_origin() {
         let (state, _, alice) = seed_state();
         let app = build_router(state.clone());
