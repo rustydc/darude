@@ -88,7 +88,7 @@ ANON2_UID=$(curl -s -b "$ANON2" "${ACHAT_URL}api/whoami" | python3 -c "import sy
   || { echo "FAIL: two anon visitors got same opaque id"; exit 1; }
 echo "PASS: two anonymous visitors get distinct opaque ids ($ANON1_UID, $ANON2_UID)"
 
-# Anon visitor is view-only (no edit permission on the link).
+# Anon visitor is view-only (no run permission on the link).
 STATUS=$(curl -s -b "$ANON1" -X POST -H 'content-type: application/json' \
   --data '{"content":"hi"}' -o /dev/null -w "%{http_code}" \
   "${ACHAT_URL}api/conversations/c1/send")
@@ -117,7 +117,12 @@ echo "$DWHO" | grep -q '"username":"dave"' \
   || { echo "FAIL: dave whoami; got $DWHO"; exit 1; }
 echo "$DWHO" | grep -qE '"shareTag":"member"' \
   || { echo "FAIL: dave's share tag; got $DWHO"; exit 1; }
-echo "PASS: dave has access + the link's edit permission"
+echo "$DWHO" | grep -q '"edit"' || { echo "FAIL: missing editor permission"; exit 1; }
+STATUS=$(curl -s -o /dev/null -w '%{http_code}' -b "$DAVECOOK" \
+  -X POST -H 'content-type: application/json' --data '{"content":"hi"}' \
+  "${ACHAT_URL}api/conversations/c1/send")
+[ "$STATUS" = "403" ] || { echo "FAIL: edit without run should be 403 on send, got $STATUS"; exit 1; }
+echo "PASS: dave can edit but cannot run the agent"
 
 # Revoking the anon link blocks existing AND new visitors.
 ANON_PARENT=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/capabilities" | python3 -c "

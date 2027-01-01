@@ -17,6 +17,7 @@ using Blob = import "blob.capnp".Blob;
 using Trigger = import "trigger-v1.capnp".Trigger;
 
 interface SubagentV1 {
+  # Requires run. Continuing an existing conversation also requires view.
   # Run one task to completion through the child's agent loop and
   # return the final text. A loop failure comes back in `error` with
   # empty `result`.
@@ -39,9 +40,10 @@ interface SubagentV1 {
   run @0 (task :Text, model :Text, conversationId :Text, blobs :List(Blob))
       -> (result :Text, error :Text, steps :UInt32, conversationId :Text);
 
-  # The DETACHED sibling of run(): start the task and return
-  # immediately with a `runId` + the conversation it runs in; on
-  # completion the child fires `done` with a
+  # Requires run. Continuing an existing conversation also requires view.
+  # Start a detached task. Return the run and conversation IDs immediately.
+  #
+  # On completion the child fires `done` with a
   # `{runId, conversationId, ok, result|error}` payload.
   #
   # This is the "detachable operation" shape

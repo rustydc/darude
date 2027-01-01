@@ -1,5 +1,5 @@
 //! Controls belong to a single browser-initiated turn. Chat history is
-//! shared, but decisions require the initiating user's current edit right.
+//! shared, but decisions require the initiating user's current run right.
 use super::*;
 use serde_json::{json, Value as Json};
 use tokio::sync::{oneshot, Notify};
@@ -42,8 +42,8 @@ pub enum Control {
 }
 
 impl Task {
-    fn editable(&self, u: &HeaderUser) -> bool {
-        self.owner == u.user_id && u.has_write()
+    fn can_control(&self, u: &HeaderUser) -> bool {
+        self.owner == u.user_id && u.access().run
     }
 
     fn invalidate_reviews(&self) {
@@ -167,17 +167,17 @@ impl AppCtx {
             });
             if let Some(task) = live.get(&chat.id).filter(|t| t.id == row.id) {
                 let reviews = task.reviews.borrow();
-                let editable = task.editable(u) && task.live();
+                let control = task.can_control(u) && task.live();
                 let streaming = self.inflight.borrow().contains_key(&chat.id);
-                value["control"] = json!(editable);
-                value["canSteer"] = json!(editable && task.retry.is_none() && streaming);
+                value["control"] = json!(control);
+                value["canSteer"] = json!(control && task.retry.is_none() && streaming);
                 value["directed"] = json!(task.updated.get());
                 value["queued"] = json!(!task.instructions.borrow().is_empty());
                 if task.stopped.get() {
                     value["status"] = json!("stopping");
                 } else if let Some(first) = reviews.first() {
                     value["status"] = json!("waiting");
-                    if editable {
+                    if control {
                         value["review"] = json!({
                             "id": first.id, "name": first.name, "label": first.label,
                             "args": first.args, "count": reviews.len(), "followUp": first.follow_up,
@@ -195,7 +195,7 @@ impl AppCtx {
         let Some((conversation, task)) = live.iter().find(|(_, t)| t.id == id && t.live()) else {
             return err_resp(StatusCode::CONFLICT, "This task is no longer active.");
         };
-        if !task.editable(u) {
+        if !task.can_control(u) {
             return err_resp(
                 StatusCode::FORBIDDEN,
                 "Only the person who started this task can control it.",
@@ -251,7 +251,7 @@ impl AppCtx {
     }
 
     pub fn can_retry(&self, u: &HeaderUser, id: &str, s: &store::StepRow) -> bool {
-        if !u.has_write() || s.kind != "toolResult" || s.tool_label.is_empty() {
+        if !u.access().run || s.kind != "toolResult" || s.tool_label.is_empty() {
             return false;
         }
         let Ok(v) = serde_json::from_str::<Json>(&s.content) else { return false };
@@ -426,7 +426,7 @@ mod tests {
                 user_id: "user".into(),
                 username: "guest".into(),
                 display_name: "Sam".into(),
-                permissions: vec!["edit".into()],
+                permissions: vec!["view".into(), "run".into()],
                 share_tag: None,
             },
         )
@@ -515,6 +515,7 @@ mod tests {
                 for bystander in [
                     HeaderUser { user_id: "other".into(), ..u.clone() },
                     HeaderUser { permissions: vec!["view".into()], ..u.clone() },
+                    HeaderUser { permissions: vec!["edit".into()], ..u.clone() },
                 ] {
                     assert!(app.list_tasks(&bystander).unwrap()[0].get("review").is_none());
                     assert_eq!(app.control_task(&bystander, &task.id, approve()).status(), 403);

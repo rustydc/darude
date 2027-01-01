@@ -77,9 +77,9 @@ curl -sf -c "$BCOOK" -X POST -H 'content-type: application/json' \
   --data '{"handle":"bob","password":"password456"}' "http://localhost:$PORT/login" > /dev/null
 
 curl -sf -b "$ACOOK" -X POST -H 'content-type: application/json' \
-  --data '{"handle":"bob","permissions":["view","edit"],"displayTag":"agent"}' \
+  --data '{"handle":"bob","permissions":["view","run"],"displayTag":"agent"}' \
   "http://localhost:$PORT/api/instances/$ACHAT_ID/share" > /dev/null
-echo "PASS: alice shared chat with bob (edit, tag='agent')"
+echo "PASS: alice shared chat with bob (run, tag='agent')"
 
 TAG_ON_SHARE=$(curl -s -b "$ACOOK" "http://localhost:$PORT/api/capabilities" | python3 -c "
 import sys,json

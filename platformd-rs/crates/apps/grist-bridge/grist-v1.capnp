@@ -6,7 +6,7 @@
 # state) and forwards every call to that doc. Callers never see
 # the id; the cap *is* the doc.
 #
-# Auth: grist runs with GRIST_FORWARD_AUTH_HEADER=X-Darude-User
+# Auth: grist runs with GRIST_FORWARD_AUTH_HEADER=X-Darude-Username
 # and trusts the header. The bridge sets it to the session
 # principal's username on every outbound REST call; grist
 # auto-creates the user on first sight and stamps every
@@ -22,6 +22,11 @@
 # the same with no extra schema work.
 
 interface GristV1 {
+  # The bridge checks independent read, write and schema rights on every
+  # call, then Grist checks the principal. Reads include SQL and watches.
+  # Record mutations require write. Table and column changes require schema.
+  # The grain owner has all three rights.
+
   # === schema introspection ===
 
   # List the doc's user tables. Internal tables (`_grist_*`) are
@@ -83,10 +88,9 @@ interface GristV1 {
 
   # === escape hatch ===
 
-  # Apply a batch of raw Grist user actions atomically — the
-  # escape hatch for anything the typed methods don't cover:
-  # AddTable, RenameTable, ApplyUndoActions, attachments,
-  # access-rule mutations.
+  # Apply Grist actions atomically. Record changes require write, table
+  # and column changes require schema. Mixed batches need both. Internal
+  # tables, undo and unrecognized actions require owner.
   #
   # Each action is `[name, ...args]` as JSON, matching Grist's
   # own wire format.

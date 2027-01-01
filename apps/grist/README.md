@@ -108,7 +108,22 @@ darude install ./apps/grist
 
 ## `grist.v1` surface
 
-See `platformd-rs/schemas/grist-v1.capnp`. Methods:
+The [bridge](../../platformd-rs/crates/apps/grist-bridge/grist-v1.capnp)
+checks each connection's permissions before contacting Grist. Two grants for
+the same user can have different rights. The bridge still forwards the user's
+identity so Grist can apply document access rules.
+
+| Right | Operations |
+|---|---|
+| `read` | List tables, inspect schema, read records, run SQL and subscribe to changes |
+| `write` | Add, update and remove records |
+| `schema` | Change tables and columns, including formulas that can call connected tools |
+| `owner` | All of the above plus internal table operations, undo and unrecognized raw actions |
+
+The first three rights are independent. These checks apply to `grist.v1`.
+The web UI uses the org and workspace roles described above.
+
+### Methods
 
 * `listTables()` — visible (non-`_grist_*`) tables.
 * `getTable(name)` — column schema + row count.
@@ -118,10 +133,9 @@ See `platformd-rs/schemas/grist-v1.capnp`. Methods:
 * `addColumn / modifyColumn / removeColumn` — schema mutation,
   including formula columns (the agent writes Python formulas
   like `$Foo + 1` or `Tasks.lookupOne(Owner=user)`).
-* `applyActions(actions)` — escape hatch for raw Grist user
-  actions (AddTable, RenameTable, ApplyUndoActions, attachments,
-  access-rule mutations). The typed methods all lower to this
-  under the hood.
+* `applyActions(actions)` checks the entire batch before forwarding it.
+  For example, combining `AddRecord` with `AddColumn` requires both
+  `write` and `schema`. A rejected batch changes nothing.
 * `watch(req)` — durable doc-changed notification
   (`docs/durable-held-caps.md`): pass a persistable Trigger; the
   bridge `save()`s it and fires it when the doc's `updatedAt`

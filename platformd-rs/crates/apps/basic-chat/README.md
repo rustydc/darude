@@ -1,9 +1,23 @@
 # Agent Chat
 
-Open the conversation title to search by title or switch chats. Everyone with
-access to the grain can read its conversations. Editors can start a new chat
-or rename one for everyone. Model choice, personal instructions and tool step
-limits are per user within the grain.
+Open the conversation title to search by title or switch chats.
+
+## Sharing a chat
+
+- **View** opens the shared conversation history, including tool activity.
+- **Run** lets the recipient use this agent's model and connected tools.
+  With just `run`, a caller can submit fresh tasks via `subagent.v1.run`
+  and `start`. Their transcripts are visible to everyone who can view the chat.
+- **View + run** lets someone participate in the browser and continue existing
+  conversations by ID through the API.
+- **Edit** includes view and allows creating and renaming conversations and
+  changing personal settings such as model, instructions and tool step limits.
+  It grants no execution permission on its own.
+
+The owner has every right. When upgrading, add `run` to existing editor shares
+that should still send messages or run tools.
+
+## Using the chat
 
 - Choose a starter or select a tool to draft a request. Review it before sending.
 - Press Enter to send or Shift+Enter for a new line. Attach up to eight images,
@@ -18,7 +32,7 @@ limits are per user within the grain.
 Open **Tasks** to see active requests and the 60 most recent results across
 the conversations in this chat grain. Choose a row to return to the relevant
 thread or reply. Closing the tab leaves work running on the server. Only the
-person who started the task can control it, and they still need edit access.
+person who started the task can control it, and they still need run access.
 
 - **Steer** adds your direction to the shared transcript and clears pending
   approvals. The agent reads the update at its next planning or dispatch

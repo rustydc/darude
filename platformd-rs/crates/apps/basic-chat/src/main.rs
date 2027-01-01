@@ -8,12 +8,12 @@
 //   X-Darude-User-Id   the stable platform user id
 //   X-Darude-Username  short handle
 //   X-Darude-Display-Name  display name
-//   X-Darude-Permissions   comma-separated rights, e.g. "owner,edit,view"
+//   X-Darude-Permissions   comma-separated rights, e.g. "owner,edit,view,run"
 //   X-Darude-Share-Tag     present iff via a tagged share
 //
-// This app does no auth of its own. It is multi-user: every
-// collaborator on a grain shares one conversation space (stored under a
-// single ROOM_KEY), so a thread reads as a group chat. Each user
+// The platform authenticates each caller. The chat checks the grant on
+// each HTTP request or RPC session. Every viewer reads the same conversations
+// under ROOM_KEY, so a thread reads as a group chat. Each user
 // message records the sender's display name for attribution — in the
 // UI, in the model context (the wire Message has no name field, so the
 // name is prefixed into the content), and in compaction summaries. New
@@ -1907,12 +1907,43 @@ async fn on_wiring_changed(app: AppCtx) {
     app.sync_stash_from_self().await;
 }
 
+/// A run-only grant can submit a fresh RPC task without opening any of
+/// the shared chat's existing conversations. Neither editing nor viewing
+/// grants the ability to use the agent's tools.
+#[derive(Clone, Copy)]
+struct ChatAccess {
+    view: bool,
+    run: bool,
+    edit: bool,
+}
+
+impl ChatAccess {
+    fn from_rights(rights: &[String]) -> Self {
+        use darude_runtime::rights::allows;
+        let edit = allows(rights, "edit");
+        Self { view: edit || allows(rights, "view"), run: allows(rights, "run"), edit }
+    }
+
+    fn require_run(self, conversation: &str) -> capnp::Result<()> {
+        if !self.run {
+            return Err(capnp::Error::failed("Agent Chat requires run permission".into()));
+        }
+        if !conversation.is_empty() && !self.view {
+            return Err(capnp::Error::failed(
+                "Continuing a conversation requires view permission".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
 /// subagent.v1 server — the CHILD side of a spawn. The parent holds
 /// the spawn-returned caretaker typed against this interface and
 /// calls run() to assign work; the transcript lands in this grain's
 /// ordinary conversation store (visible in its UI).
 struct SubagentRunImpl {
     app: AppCtx,
+    access: ChatAccess,
 }
 
 impl subagent_v1::Server for SubagentRunImpl {
@@ -1922,9 +1953,10 @@ impl subagent_v1::Server for SubagentRunImpl {
         mut results: subagent_v1::RunResults,
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
+        let continue_conv = pry!(pry!(p.get_conversation_id()).to_str()).to_string();
+        pry!(self.access.require_run(&continue_conv));
         let task = pry!(pry!(p.get_task()).to_str()).to_string();
         let model = pry!(pry!(p.get_model()).to_str()).to_string();
-        let continue_conv = pry!(pry!(p.get_conversation_id()).to_str()).to_string();
         let attachments = pry!(read_blob_attachments(pry!(p.get_blobs())));
         if task.trim().is_empty() {
             return Promise::err(capnp::Error::failed("subagent run: empty task".into()));
@@ -1965,9 +1997,10 @@ impl subagent_v1::Server for SubagentRunImpl {
         mut results: subagent_v1::StartResults,
     ) -> Promise<(), capnp::Error> {
         let p = pry!(params.get());
+        let continue_conv = pry!(pry!(p.get_conversation_id()).to_str()).to_string();
+        pry!(self.access.require_run(&continue_conv));
         let task = pry!(pry!(p.get_task()).to_str()).to_string();
         let model = pry!(pry!(p.get_model()).to_str()).to_string();
-        let continue_conv = pry!(pry!(p.get_conversation_id()).to_str()).to_string();
         let attachments = pry!(read_blob_attachments(pry!(p.get_blobs())));
         let done: darude_wire::trigger_v1_capnp::trigger::Client = pry!(p.get_done());
         if task.trim().is_empty() {
@@ -3496,8 +3529,8 @@ impl HeaderUser {
         }
     }
 
-    fn has_write(&self) -> bool {
-        self.permissions.iter().any(|p| p == "owner" || p == "edit" || p == "admin")
+    fn access(&self) -> ChatAccess {
+        ChatAccess::from_rights(&self.permissions)
     }
 }
 
@@ -3723,6 +3756,11 @@ async fn handle(
         ));
     }
 
+    let access = u.access();
+    if !access.view {
+        return Ok(err_resp(StatusCode::FORBIDDEN, "Viewing shared chat requires view permission"));
+    }
+
     ctx.ensure_room_loaded();
     ctx.ensure_prefs_loaded(&u.user_id);
 
@@ -3734,8 +3772,8 @@ async fn handle(
     }
     if method == Method::POST {
         if let Some(id) = path.strip_prefix("/api/tasks/") {
-            if !u.has_write() {
-                return Ok(err_resp(StatusCode::FORBIDDEN, "Read-only access"));
+            if !access.run {
+                return Ok(err_resp(StatusCode::FORBIDDEN, "Agent Chat requires run permission"));
             }
             if req
                 .headers()
@@ -3768,7 +3806,7 @@ async fn handle(
         ));
     }
     if method == Method::PUT && path == "/api/settings" {
-        if !u.has_write() {
+        if !access.edit {
             return Ok(err_resp(StatusCode::FORBIDDEN, "read-only access"));
         }
         let body_bytes = match req.collect().await {
@@ -3865,7 +3903,7 @@ async fn handle(
         return Ok(json_resp(StatusCode::OK, &serde_json::json!({ "ok": true })));
     }
     if method == Method::PUT && path == "/api/models/select" {
-        if !u.has_write() {
+        if !access.edit {
             return Ok(err_resp(StatusCode::FORBIDDEN, "read-only access"));
         }
         let body_bytes = match req.collect().await {
@@ -3923,7 +3961,7 @@ async fn handle(
         if let Some(id) =
             path.strip_prefix("/api/conversations/").and_then(|p| p.strip_suffix("/title"))
         {
-            if !u.has_write() {
+            if !access.edit {
                 return Ok(err_resp(StatusCode::FORBIDDEN, "read-only access"));
             }
             if ctx.conv_index(id).is_none() {
@@ -4081,8 +4119,11 @@ async fn handle(
     if method == Method::POST {
         if let Some(rest) = path.strip_prefix("/api/conversations/") {
             if let Some(id) = rest.strip_suffix("/send") {
-                if !u.has_write() {
-                    return Ok(err_resp(StatusCode::FORBIDDEN, "read-only access"));
+                if !access.run {
+                    return Ok(err_resp(
+                        StatusCode::FORBIDDEN,
+                        "Agent Chat requires run permission",
+                    ));
                 }
                 // Get the conversation, drop the borrow before awaiting.
                 let conv_idx = room.conversations.iter().position(|c| c.id == id);
@@ -4266,7 +4307,7 @@ async fn handle(
     }
 
     if method == Method::POST && path == "/api/conversations/new" {
-        if !u.has_write() {
+        if !access.edit && !access.run {
             return Ok(err_resp(StatusCode::FORBIDDEN, "read-only access"));
         }
         let id = match room.create(&ctx.store, "new chat") {
@@ -4564,8 +4605,10 @@ fn main() -> Result<()> {
                     // subagent.v1: the capnp drive surface — what makes a
                     // spawned copy of this grain assignable work, and a
                     // shared chat usable as a tool by another agent.
-                    let runner: subagent_v1::Client =
-                        capnp_rpc::new_client(SubagentRunImpl { app: ctx_for_factory.clone() });
+                    let runner: subagent_v1::Client = capnp_rpc::new_client(SubagentRunImpl {
+                        app: ctx_for_factory.clone(),
+                        access: ChatAccess::from_rights(&sctx.rights),
+                    });
                     Ok(SessionProvides::new()
                         .add("restorable.v1", restorer.into_client_hook())
                         .add("subagent.v1", runner.into_client_hook()))
@@ -4646,6 +4689,53 @@ fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn subagent_checks_grants_before_running_or_saving_callbacks() {
+        run(async {
+            let app = AppCtx::new(Rc::new(Store::open(None).unwrap()), 0, 60_000, 6);
+            app.ensure_room_loaded();
+            for (rights, conversation, missing) in [
+                (vec![], "", "run"),
+                (vec!["view"], "", "run"),
+                (vec!["edit"], "c1", "run"),
+                (vec!["run"], "c1", "view"),
+            ] {
+                let rights = rights.into_iter().map(String::from).collect::<Vec<_>>();
+                let client: subagent_v1::Client = capnp_rpc::new_client(SubagentRunImpl {
+                    app: app.clone(),
+                    access: ChatAccess::from_rights(&rights),
+                });
+                let mut sync = client.run_request();
+                sync.get().set_task("test");
+                sync.get().set_conversation_id(conversation);
+                let mut detached = client.start_request();
+                detached.get().set_task("test");
+                detached.get().set_conversation_id(conversation);
+                // Omit done. A denied start must never even read the callback.
+                for error in [sync.send().promise.await.err(), detached.send().promise.await.err()]
+                {
+                    let error = error.expect("unauthorized task accepted");
+                    assert!(
+                        error.to_string().contains(&format!("{missing} permission")),
+                        "{error}"
+                    );
+                }
+            }
+            assert!(app.tasks.borrow().is_empty());
+            assert!(app.room.borrow().conversations.iter().all(|c| c.messages.is_empty()));
+        });
+    }
+
+    #[test]
+    fn run_only_is_for_fresh_tasks() {
+        let runner = ChatAccess::from_rights(&["run".into()]);
+        assert!(!runner.edit && !runner.view);
+        runner.require_run("").unwrap();
+        for rights in [vec!["view".into(), "run".into()], vec!["owner".into()]] {
+            ChatAccess::from_rights(&rights).require_run("c1").unwrap();
+        }
+    }
 
     // A local provider releases the reply only after the test opens
     // a second chat. This exercises the production stream and store.
@@ -4748,7 +4838,7 @@ mod tests {
                 user_id: "user".into(),
                 username: "guest".into(),
                 display_name: "Sam".into(),
-                permissions: vec!["edit".into()],
+                permissions: vec!["edit".into(), "run".into()],
                 share_tag: None,
             };
             let idx = ctx.conv_index("c1").unwrap();

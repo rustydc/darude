@@ -329,8 +329,67 @@ struct WatchScope {
 struct GristBridge {
     inner: Rc<Inner>,
     principal: String,
+    rights: Vec<String>,
     /// Shared durable-subscription registry (process-global).
     watches: Watches,
+}
+
+impl GristBridge {
+    // Grist's org roles are per user. A single user may hold several
+    // different capabilities at once, so never change their org role to
+    // implement attenuation. Check this session before any upstream call.
+    fn require(&self, right: &str) -> capnp::Result<()> {
+        if darude_runtime::rights::allows(&self.rights, right) {
+            Ok(())
+        } else {
+            Err(capnp::Error::failed(format!("Grist requires {right} permission")))
+        }
+    }
+
+    fn check_table(&self, table: &str) -> capnp::Result<()> {
+        // Grist IDs are identifiers, not labels. A table in a REST URL
+        // must be a single literal segment, just as in an /apply action.
+        if table.is_empty() || !table.chars().all(|c| c.is_alphanumeric() || c == '_') {
+            return Err(capnp::Error::failed("Invalid Grist table ID".into()));
+        }
+        // Internal tables include ACLs, column formulas and automations.
+        if table.to_ascii_lowercase().starts_with("_grist_") {
+            self.require("owner")?;
+        }
+        Ok(())
+    }
+
+    fn check_action(&self, name: &str, args: &[Json]) -> capnp::Result<()> {
+        // Only actions with a known shape can be delegated. In particular,
+        // nested/undo actions and future action names are owner-only.
+        let right = match name {
+            "AddRecord"
+            | "BulkAddRecord"
+            | "UpdateRecord"
+            | "BulkUpdateRecord"
+            | "RemoveRecord"
+            | "BulkRemoveRecord"
+            | "AddOrUpdateRecord"
+            | "BulkAddOrUpdateRecord"
+            | "ReplaceTableData" => "write",
+            "AddColumn" | "AddVisibleColumn" | "ModifyColumn" | "RemoveColumn" | "RenameColumn"
+            | "AddTable" | "RemoveTable" | "RenameTable" => "schema",
+            _ => return self.require("owner"),
+        };
+        self.require(right)?;
+        let table = |index: usize| {
+            let id = args
+                .get(index)
+                .and_then(Json::as_str)
+                .ok_or_else(|| capnp::Error::failed(format!("{name} requires a table ID")))?;
+            self.check_table(id)
+        };
+        table(0)?;
+        if name == "RenameTable" {
+            table(1)?;
+        }
+        Ok(())
+    }
 }
 
 impl grist_v1::Server for GristBridge {
@@ -339,6 +398,7 @@ impl grist_v1::Server for GristBridge {
         _params: grist_v1::ListTablesParams,
         mut results: grist_v1::ListTablesResults,
     ) -> Promise<(), capnp::Error> {
+        pry!(self.require("read"));
         let inner = self.inner.clone();
         let email = self.principal.clone();
         Promise::from_future(async move {
@@ -371,7 +431,9 @@ impl grist_v1::Server for GristBridge {
         params: grist_v1::GetTableParams,
         mut results: grist_v1::GetTableResults,
     ) -> Promise<(), capnp::Error> {
+        pry!(self.require("read"));
         let table = pry!(pry!(pry!(params.get()).get_table()).to_str()).to_string();
+        pry!(self.check_table(&table));
         let inner = self.inner.clone();
         let email = self.principal.clone();
         Promise::from_future(async move {
@@ -437,8 +499,10 @@ impl grist_v1::Server for GristBridge {
         params: grist_v1::ListRecordsParams,
         mut results: grist_v1::ListRecordsResults,
     ) -> Promise<(), capnp::Error> {
+        pry!(self.require("read"));
         let req = pry!(pry!(params.get()).get_req());
         let table = pry!(pry!(req.get_table()).to_str()).to_string();
+        pry!(self.check_table(&table));
         let filter = pry!(pry!(req.get_filter()).to_str()).to_string();
         let sort = pry!(pry!(req.get_sort()).to_str()).to_string();
         let limit = req.get_limit();
@@ -502,8 +566,10 @@ impl grist_v1::Server for GristBridge {
         params: grist_v1::AddRecordsParams,
         mut results: grist_v1::AddRecordsResults,
     ) -> Promise<(), capnp::Error> {
+        pry!(self.require("write"));
         let req = pry!(pry!(params.get()).get_req());
         let table = pry!(pry!(req.get_table()).to_str()).to_string();
+        pry!(self.check_table(&table));
         let recs_reader = pry!(req.get_records());
         let mut new_records: Vec<serde_json::Value> =
             Vec::with_capacity(recs_reader.len() as usize);
@@ -557,8 +623,10 @@ impl grist_v1::Server for GristBridge {
         params: grist_v1::UpdateRecordsParams,
         _results: grist_v1::UpdateRecordsResults,
     ) -> Promise<(), capnp::Error> {
+        pry!(self.require("write"));
         let req = pry!(pry!(params.get()).get_req());
         let table = pry!(pry!(req.get_table()).to_str()).to_string();
+        pry!(self.check_table(&table));
         let recs_reader = pry!(req.get_records());
         let mut records: Vec<serde_json::Value> = Vec::with_capacity(recs_reader.len() as usize);
         for i in 0..recs_reader.len() {
@@ -607,8 +675,10 @@ impl grist_v1::Server for GristBridge {
         params: grist_v1::RemoveRecordsParams,
         _results: grist_v1::RemoveRecordsResults,
     ) -> Promise<(), capnp::Error> {
+        pry!(self.require("write"));
         let p = pry!(params.get());
         let table = pry!(pry!(p.get_table()).to_str()).to_string();
+        pry!(self.check_table(&table));
         let ids_reader = pry!(p.get_ids());
         let mut ids: Vec<u32> = Vec::with_capacity(ids_reader.len() as usize);
         for i in 0..ids_reader.len() {
@@ -639,6 +709,7 @@ impl grist_v1::Server for GristBridge {
         params: grist_v1::SqlParams,
         mut results: grist_v1::SqlResults,
     ) -> Promise<(), capnp::Error> {
+        pry!(self.require("read"));
         let req = pry!(pry!(params.get()).get_req());
         let query = pry!(pry!(req.get_query()).to_str()).to_string();
         let args_reader = pry!(req.get_args());
@@ -697,8 +768,10 @@ impl grist_v1::Server for GristBridge {
         params: grist_v1::AddColumnParams,
         _results: grist_v1::AddColumnResults,
     ) -> Promise<(), capnp::Error> {
+        pry!(self.require("schema"));
         let req = pry!(pry!(params.get()).get_req());
         let table = pry!(pry!(req.get_table()).to_str()).to_string();
+        pry!(self.check_table(&table));
         let id = pry!(pry!(req.get_id()).to_str()).to_string();
         let label = pry!(pry!(req.get_label()).to_str()).to_string();
         let typ = pry!(pry!(req.get_type()).to_str()).to_string();
@@ -741,8 +814,10 @@ impl grist_v1::Server for GristBridge {
         params: grist_v1::ModifyColumnParams,
         _results: grist_v1::ModifyColumnResults,
     ) -> Promise<(), capnp::Error> {
+        pry!(self.require("schema"));
         let req = pry!(pry!(params.get()).get_req());
         let table = pry!(pry!(req.get_table()).to_str()).to_string();
+        pry!(self.check_table(&table));
         let column = pry!(pry!(req.get_column()).to_str()).to_string();
         let new_id = pry!(pry!(req.get_new_id()).to_str()).to_string();
         let new_label = pry!(pry!(req.get_new_label()).to_str()).to_string();
@@ -798,8 +873,10 @@ impl grist_v1::Server for GristBridge {
         params: grist_v1::RemoveColumnParams,
         _results: grist_v1::RemoveColumnResults,
     ) -> Promise<(), capnp::Error> {
+        pry!(self.require("schema"));
         let p = pry!(params.get());
         let table = pry!(pry!(p.get_table()).to_str()).to_string();
+        pry!(self.check_table(&table));
         let column = pry!(pry!(p.get_column()).to_str()).to_string();
         let inner = self.inner.clone();
         let email = self.principal.clone();
@@ -826,6 +903,9 @@ impl grist_v1::Server for GristBridge {
         _results: grist_v1::ApplyActionsResults,
     ) -> Promise<(), capnp::Error> {
         let actions_reader = pry!(pry!(params.get()).get_actions());
+        if actions_reader.is_empty() {
+            return Promise::err(capnp::Error::failed("Provide at least one Grist action".into()));
+        }
         let mut actions: Vec<serde_json::Value> = Vec::with_capacity(actions_reader.len() as usize);
         for i in 0..actions_reader.len() {
             let a = actions_reader.get(i);
@@ -847,6 +927,8 @@ impl grist_v1::Server for GristBridge {
                     )))
                 }
             };
+            // Validate the entire batch before sending any of it.
+            pry!(self.check_action(&name, &arr));
             let mut action: Vec<serde_json::Value> = Vec::with_capacity(arr.len() + 1);
             action.push(name.into());
             action.extend(arr);
@@ -874,6 +956,7 @@ impl grist_v1::Server for GristBridge {
         params: grist_v1::WatchParams,
         mut results: grist_v1::WatchResults,
     ) -> Promise<(), capnp::Error> {
+        pry!(self.require("read"));
         let notify_hook = pry!((|| {
             Ok::<_, capnp::Error>(
                 params
@@ -1315,8 +1398,12 @@ fn main() -> Result<()> {
                         sync_tools_from_self(&inner, &sc).await;
                     }
 
-                    let bridge =
-                        GristBridge { inner: inner.clone(), principal, watches: watches.clone() };
+                    let bridge = GristBridge {
+                        inner: inner.clone(),
+                        principal,
+                        rights: ctx.rights,
+                        watches: watches.clone(),
+                    };
                     let grist: grist_v1::Client = capnp_rpc::new_client(bridge);
                     Ok(SessionProvides::new().add_with_schema(
                         "grist.v1",
@@ -1368,6 +1455,88 @@ mod tests {
     use darude_wire::web_fetch_v1_capnp::web_fetch_v1;
     use std::time::Duration;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+    fn session(rights: &[&str]) -> GristBridge {
+        GristBridge {
+            inner: Rc::new(Inner::new("doc".into()).unwrap()),
+            principal: "alice".into(),
+            rights: rights.iter().map(|r| r.to_string()).collect(),
+            watches: WatchSet::load(
+                "grist.changed",
+                std::env::temp_dir().join(format!("grist-test-{}", std::process::id())),
+            ),
+        }
+    }
+
+    #[test]
+    fn grist_checks_each_method_before_contacting_the_document() {
+        block_on(async {
+            let client: grist_v1::Client = capnp_rpc::new_client(session(&[]));
+            macro_rules! denied {
+                ($right:literal, $($method:ident),+) => {
+                    $(
+                        let error = client.$method().send().promise.await.err().expect(stringify!($method));
+                        assert!(error.to_string().contains(concat!($right," permission")), "{error}");
+                    )+
+                };
+            }
+            denied!(
+                "read",
+                list_tables_request,
+                get_table_request,
+                list_records_request,
+                sql_request,
+                watch_request
+            );
+            denied!("write", add_records_request, update_records_request, remove_records_request);
+            denied!("schema", add_column_request, modify_column_request, remove_column_request);
+        });
+    }
+
+    #[test]
+    fn grist_checks_every_action_in_a_batch_before_dispatch() {
+        block_on(async {
+            let client: grist_v1::Client = capnp_rpc::new_client(session(&["write"]));
+            let mut request = client.apply_actions_request();
+            let mut actions = request.get().init_actions(2);
+            let mut first = actions.reborrow().get(0);
+            first.set_name("AddRecord");
+            first.set_args_json(r#"["Table1",null,{"A":"x"}]"#);
+            let mut second = actions.get(1);
+            second.set_name("RemoveColumn");
+            second.set_args_json(r#"["Table1","A"]"#);
+            let error = request.send().promise.await.err().expect("accepted a mixed batch");
+            assert!(error.to_string().contains("schema permission"), "{error}");
+        });
+    }
+
+    #[test]
+    fn grist_action_rights_are_independent_and_default_to_owner_only() {
+        block_on(async {
+            let table = [Json::from("Table1")];
+            let read = session(&["read"]);
+            let write = session(&["write"]);
+            let schema = session(&["schema"]);
+            for name in ["AddRecord", "BulkRemoveRecord", "UpdateRecord"] {
+                write.check_action(name, &table).unwrap();
+                assert!(read.check_action(name, &table).is_err());
+                assert!(schema.check_action(name, &table).is_err());
+            }
+            schema.check_action("AddColumn", &table).unwrap();
+            assert!(write.check_action("AddColumn", &table).is_err());
+            let all = session(&["read", "write", "schema"]);
+            let owner = session(&["owner"]);
+            for name in ["ApplyUndoActions", "Unknown"] {
+                assert!(all.check_action(name, &table).is_err());
+                owner.check_action(name, &table).unwrap();
+            }
+            assert!(all.check_action("AddRecord", &[]).is_err());
+            let metadata = Json::from("_grist_Tables");
+            assert!(all.check_action("UpdateRecord", std::slice::from_ref(&metadata)).is_err());
+            assert!(all.check_action("RenameTable", &[table[0].clone(), metadata]).is_err());
+            assert!(all.check_table("Table1/records").is_err());
+        });
+    }
 
     // A real web.fetch.v1 cap: echoes the url + maxBytes it received so
     // the test can prove args marshalled in and results marshalled back.

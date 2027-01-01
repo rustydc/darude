@@ -1,6 +1,6 @@
 id: grist
 name: Grist
-version: 1.7.14
+version: 1.7.14+darude.1
 # Catalog icon (shell app list / launch & powerbox UI, and the
 # grain-tab favicon fallback). The same square grain-leaf mark the
 # grain itself serves as its favicon — NOT static/img/grist.png,
@@ -15,7 +15,7 @@ rights: [read, write, schema]
 # refine within-grain visibility (e.g. a `viewer` cap holder can
 # still be denied a specific row via formula access).
 #
-# Auth: grist runs with GRIST_FORWARD_AUTH_HEADER=X-Darude-User
+# Auth: grist runs with GRIST_FORWARD_AUTH_HEADER=X-Darude-Username
 # and trusts the header set by the bridge (capnp side) and by
 # platformd's proxy (HTTP UI side). No API keys, no cookies.
 #
