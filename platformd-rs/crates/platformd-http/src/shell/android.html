@@ -23,6 +23,11 @@ button:disabled{opacity:.55}
 .device div{min-width:0}
 small{display:block}
 footer{text-align:center;margin-top:14px}
+details{border-top:1px solid var(--line);margin-top:20px;padding-top:16px}
+summary{cursor:pointer;font-weight:650}
+details p{font-size:14px}
+#signers code{font-size:12px;line-height:1.45;display:block}
+#signer-form .primary{margin-bottom:0}
 [hidden],#status:empty{display:none}
 </style>
 <main>
@@ -44,6 +49,17 @@ footer{text-align:center;margin-top:14px}
 <h1>Android devices</h1>
 <p>Sign in from the Darude Shelves app to add a phone. Disconnecting stops updates for every widget on that phone. Saved labels and icons clear when it reconnects.</p>
 <div id="devices"></div>
+<details id="trust" hidden>
+<summary>Trusted Android builds</summary>
+<p>Let supported browsers hide the toolbar when Darude Shelves opens a grain. This applies to every grain on this server. Sign-in pages keep their browser controls.</p>
+<div id="signers"></div>
+<p>Only trust a build you control. Check the SHA-256 signing certificate fingerprint against the APK build output. Anyone with the signing key can produce an app that opens your grains without a visible address bar.</p>
+<form id="signer-form">
+<label>Certificate fingerprint<input id="fingerprint" spellcheck="false" autocomplete="off" autocapitalize="off" placeholder="SHA-256 · 64 hex digits" maxlength="95" required></label>
+<button class="primary">Trust signing certificate</button>
+</form>
+<p id="trust-status" role="status"></p>
+</details>
 </div>
 <p role="status" id="status">Loading your account…</p>
 <footer><a href="/shell/" id="back">Back to Darude</a></footer>
@@ -87,6 +103,37 @@ function render(devices) {
     el("devices").append(row);
   }
 }
+function showSigners(keys) {
+  const list = el("signers");
+  list.replaceChildren();
+  if (!keys.length) list.textContent = "No trusted certificates.";
+  for (const key of keys) {
+    const row = document.createElement("div");
+    row.className = "device";
+    const value = document.createElement("code");
+    value.textContent = key;
+    const button = document.createElement("button");
+    button.textContent = "Remove";
+    button.onclick = () => updateTrust(key, false, button);
+    row.append(value, button);
+    list.append(row);
+  }
+}
+async function updateTrust(key, add, button) {
+  const status = el("trust-status");
+  const url = "/api/launcher/signers";
+  button.disabled = true;
+  try {
+    const data = add
+      ? await api(url, {method:"POST", headers:{"Content-Type":"application/json"}, body:JSON.stringify({fingerprint:key})})
+      : await api(url + "/" + encodeURIComponent(key), {method:"DELETE"});
+    showSigners(data.signers);
+    if (add) el("fingerprint").value = "";
+    status.textContent = (add ? "Certificate trusted. " : "Certificate removed. ") +
+      "Browsers can cache verification results. Close and reopen the grain to retry.";
+  } catch (error) { status.textContent = error.message; }
+  finally { button.disabled = false; }
+}
 async function load() {
   const data = await api(endpoint);
   el("account").textContent = "@" + data.handle + " · " + location.host;
@@ -94,6 +141,14 @@ async function load() {
   if (!params.has("challenge") && !params.has("state")) {
     el("manage").hidden = false;
     render(data.devices);
+    if (data.signers) {
+      el("trust").hidden = false;
+      showSigners(data.signers);
+      el("signer-form").onsubmit = event => {
+        event.preventDefault();
+        updateTrust(el("fingerprint").value.trim(), true, event.target.querySelector("button"));
+      };
+    }
     return;
   }
   if (!token(challenge) || !token(state)) throw new Error("Start sign-in again from Darude Shelves.");

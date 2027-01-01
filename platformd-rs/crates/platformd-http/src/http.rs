@@ -6175,6 +6175,11 @@ async fn route_grain_subdomain(
         );
         return err(StatusCode::NOT_FOUND, "no such grain");
     };
+    // Browser verification is a public request with no cookies. Reserve this
+    // exact path even with an empty trust list, ahead of workers and wake-up.
+    if req.uri().path() == "/.well-known/assetlinks.json" {
+        return launcher::asset_links(&state, req.method());
+    }
     // Avatar served by the platform; the grain process never receives the
     // request. It is keyed on the global user id or login handle (the old
     // per-instance opaque id is gone), so it is gated on the same grain
@@ -7190,6 +7195,8 @@ pub fn build_router(state: AppState) -> Router {
         .route("/android", get(launcher::page))
         .route("/api/launcher/devices", get(launcher::devices).post(launcher::authorize))
         .route("/api/launcher/devices/:id", axum::routing::delete(launcher::revoke))
+        .route("/api/launcher/signers", post(launcher::trust_signer))
+        .route("/api/launcher/signers/:fingerprint", axum::routing::delete(launcher::remove_signer))
         .route("/api/launcher/token", post(launcher::exchange))
         .route("/api/launcher", get(launcher::feed).delete(launcher::disconnect))
         .route("/api/shelves/:shelf_id/reorder", post(route_api_shelf_items_reorder))

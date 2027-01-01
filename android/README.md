@@ -47,6 +47,36 @@ contents, and access removals. A removed shelf's widgets prompt you to
 choose a shelf. Other widgets keep working. While offline the widget
 keeps its last successful copy.
 
+## Hide the browser toolbar for shelf launches
+
+Grains opened from a folder, expanded widget or pinned shortcut can run
+as Trusted Web Activities. Choose a compatible default browser such as
+Chrome. It uses your existing browser session and checks each grain's
+HTTPS origin before hiding its toolbar. The grain's own controls and the
+Android system bars stay visible. Login and other origins keep browser
+controls. An unsupported browser, failed verification or a session that
+takes too long to start falls back to an ordinary browser tab or Custom Tab.
+
+To enable this for a server, an administrator needs to approve the
+signing certificate once for all its grain origins.
+
+1. Use **Browser toolbar → Copy fingerprint** in the signed-in Shelves app.
+   Check it against the SHA-256 fingerprint in the trusted build's
+   `certificate.txt`. Use the signing certificate fingerprint, not the
+   APK file checksum. Only trust signing keys you control or trust to
+   distribute updates.
+2. In the Darude shell open **Account menu → Android devices → Trusted
+   Android builds**. Paste the fingerprint and tap **Trust signing certificate**.
+3. Open a grain from the shelf. To troubleshoot, check that
+   `https://<grain-host>/.well-known/assetlinks.json` returns HTTP 200
+   without a login or redirect, with package `io.darude.shelves` and
+   that fingerprint. A reverse proxy must pass this path to Darude.
+
+The list starts empty. Add a new certificate before changing signing keys
+and use **Remove** to withdraw trust. Browsers can cache previous results.
+The public file only identifies the approved app builds. Trust changes
+neither login requirements nor grain permissions.
+
 ## What sign-in grants
 
 One signed-in account per app installation. Each phone gets read access
@@ -93,7 +123,29 @@ The script verifies the APK and signs with a local test key in
 Android requires a matching key for in-place updates. Disconnect and
 uninstall first if switching test keys. For repeatable distribution, set
 `DARUDE_KEYSTORE` and `DARUDE_KEY_PASSWORD` to your own single-key
-keystore path and password. Keep the key private.
+keystore path and password. Keep the signing key private and backed up.
+The build writes the public SHA-256 signing fingerprint next to the APK
+in `android/build/certificate.txt`.
+
+For a stable distribution build, generate a key once with a private
+password and use the same password for the keystore and key.
+
+```sh
+keytool -genkeypair -keystore "$HOME/darude-shelves.p12" -storetype PKCS12 \
+  -alias shelves -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=Darude Shelves"
+export DARUDE_KEYSTORE="$HOME/darude-shelves.p12"
+read -rsp "Keystore password " DARUDE_KEY_PASSWORD
+export DARUDE_KEY_PASSWORD
+android/build.sh
+unset DARUDE_KEY_PASSWORD
+```
+
+Optionally set the Actions secrets `DARUDE_KEYSTORE_BASE64` (the base64
+encoded keystore) and `DARUDE_KEY_PASSWORD` in a trusted repository.
+The **Darude Shelves** workflow will then also publish a
+**darude-shelves-release** artifact for builds of `main`. Pull request
+builds only produce disposable debug artifacts. Avoid registering a new
+debug certificate on your server for every CI run.
 
 The shell browser suite covers device management. The platform HTTP tests
 exercise the manifest and credential lifecycle. The packaged Chromium

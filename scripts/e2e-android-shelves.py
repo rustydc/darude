@@ -160,6 +160,39 @@ def check(request, launched):
         assert not feed()["Household"]["owned"]
         assert [i["id"] for i in household()] == items
         assert household()[0]["url"] == grain and household()[1]["url"] != grain
+        # Android probes each grain without credentials. Even a valid shelf
+        # token does not allow its holder to change which builds are trusted.
+        path = "/api/launcher/signers"
+        certificate = Path(__file__).resolve().parents[1] / "android/build/certificate.txt"
+        key = certificate.read_text().strip() if certificate.exists() else ":".join(["AB"] * 32)
+        body = {"fingerprint": key}
+        assert not sync.post(path, headers=auth, data=body).ok
+        assert api.post(home + path, data=body).status == 403
+        assert request(path, body)["signers"] == [key]
+
+        def anonymous(url, route):
+            # Node's HTTP client may not resolve *.localhost like Chromium does.
+            return sync.get(route, headers={"Host": urlsplit(url).netloc}, max_redirects=0)
+
+        for item in household():
+            url = item["url"]
+            links = anonymous(url, "/.well-known/assetlinks.json")
+            assert links.status == 200
+            assert links.json() == [
+                {
+                    "relation": ["delegate_permission/common.handle_all_urls"],
+                    "target": {
+                        "namespace": "android_app",
+                        "package_name": "io.darude.shelves",
+                        "sha256_cert_fingerprints": [key],
+                    },
+                }
+            ]
+            assert anonymous(url, "/").status in (302, 303, 307)
+        assert request(path + "/" + key, None, "DELETE")["signers"] == []
+        assert anonymous(grain, "/.well-known/assetlinks.json").json() == []
+        print("Verified public Digital Asset Links, grain authentication and trust removal")
+
         request(shelf + "/items/" + items[0], {"label": "Market"}, "PATCH")
         request(shelf + "/reorder", {"itemIds": items[::-1]})
         assert [i["label"] for i in household()] == ["Weekend", "Market"]

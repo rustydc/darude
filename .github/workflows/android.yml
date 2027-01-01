@@ -28,5 +28,35 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: darude-shelves-debug
-          path: android/build/darude-shelves.apk
+          path: |
+            android/build/darude-shelves.apk
+            android/build/certificate.txt
+          if-no-files-found: error
+
+      # Only main can produce an update signed with the distribution key.
+      - name: Build signed APK when a release key is configured
+        if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+        id: release
+        env:
+          DARUDE_KEYSTORE_BASE64: ${{ secrets.DARUDE_KEYSTORE_BASE64 }}
+          DARUDE_KEY_PASSWORD: ${{ secrets.DARUDE_KEY_PASSWORD }}
+        run: |
+          if [[ -z "$DARUDE_KEYSTORE_BASE64" && -z "$DARUDE_KEY_PASSWORD" ]]; then
+            exit 0
+          fi
+          : "${DARUDE_KEYSTORE_BASE64:?Missing keystore}" "${DARUDE_KEY_PASSWORD:?Missing keystore password}"
+          umask 077
+          export DARUDE_KEYSTORE="$RUNNER_TEMP/darude-shelves.jks"
+          trap 'rm -f "$DARUDE_KEYSTORE"' EXIT
+          printf '%s' "$DARUDE_KEYSTORE_BASE64" | base64 --decode > "$DARUDE_KEYSTORE"
+          unset DARUDE_KEYSTORE_BASE64
+          android/build.sh
+          echo "signed=true" >> "$GITHUB_OUTPUT"
+      - uses: actions/upload-artifact@v4
+        if: steps.release.outputs.signed == 'true'
+        with:
+          name: darude-shelves-release
+          path: |
+            android/build/darude-shelves.apk
+            android/build/certificate.txt
           if-no-files-found: error

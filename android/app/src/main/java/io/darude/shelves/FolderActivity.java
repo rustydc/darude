@@ -1,7 +1,5 @@
 package io.darude.shelves;
 
-import android.content.ActivityNotFoundException;
-import android.content.Intent;
 import android.graphics.Bitmap;
 import android.net.Uri;
 import android.os.Bundle;
@@ -16,6 +14,7 @@ import org.json.JSONObject;
 
 public final class FolderActivity extends Screen {
     private String key;
+    private GrainLauncher opening;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
@@ -24,6 +23,8 @@ public final class FolderActivity extends Screen {
         key = uri.getLastPathSegment();
         String item = uri.getQueryParameter("item");
         if (item != null && !item.isEmpty()) {
+            page(false);
+            text(content, "Opening grain…", 16, INK);
             launch(item);
             return;
         }
@@ -33,24 +34,39 @@ public final class FolderActivity extends Screen {
     }
 
     private void launch(String id) {
-        JSONObject shelf = Shelves.read(this, key);
-        JSONObject item = Shelves.item(shelf, id);
-        if (item == null) {
+        if (opening != null) return;
+        JSONObject item = Shelves.item(Shelves.row(this, key), id);
+        String url = item == null ? "" : item.optString("url");
+        String origin = Shelves.store(this).getString("origin", "");
+        if (!Shelves.signedIn(this) || !SignIn.grain(origin, url)) {
             notice("This grain is no longer on the shelf.");
-        } else try {
-            startActivity(new Intent(Intent.ACTION_VIEW, Uri.parse(item.optString("url")))
-                    .addCategory(Intent.CATEGORY_BROWSABLE).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK));
-        } catch (ActivityNotFoundException unavailable) {
-            notice("Install a browser to open this grain.");
+            finish();
+            return;
         }
-        finish();
+        opening = new GrainLauncher(this, Uri.parse(url));
+        opening.start();
+    }
+
+    @Override protected void onStop() {
+        // Hold the browser session through launch. Never open a second
+        // window if the user left before a slow browser finished binding.
+        if (opening != null) {
+            opening.close();
+            finish();
+        }
+        super.onStop();
+    }
+
+    @Override protected void onDestroy() {
+        if (opening != null) opening.close();
+        super.onDestroy();
     }
 
     private void refresh() {
         Shelves.IO.execute(() -> {
             boolean synced = Shelves.refresh(getApplicationContext());
             runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed()) return;
+                if (isFinishing() || isDestroyed() || opening != null) return;
                 render();
                 if (!synced) notice("Offline. Showing the last saved shelf.");
             });
