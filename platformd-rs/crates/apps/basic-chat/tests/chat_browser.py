@@ -38,7 +38,7 @@ def check(browser, capture=lambda page, name: None):
         capture(page, name)
 
     page.on("pageerror", lambda error: failures.append(str(error)))
-    me = dict(displayName="Alex Morgan", username="alex", userId="alex", permissions=["edit", "view"],
+    me = dict(displayName="Alex Morgan", username="alex", userId="alex", permissions=["edit", "view", "run"],
               actsAs="tars", actsAsName="TARS")
     models = dict(models=[dict(id="a", displayName="Sonnet", provider="Anthropic"),
                           dict(id="b", displayName="GPT-4.1", provider="OpenAI")],
@@ -518,6 +518,23 @@ def check(browser, capture=lambda page, name: None):
     expect(page.locator(".failed")).to_contain_text("Connection lost")
     snapshot("unconfirmed")
     open_chat(long["title"])
+    me["permissions"] = ["run"]
+    page.reload()
+    expect(page.locator("#banner")).to_contain_text("view permission")
+    expect(field).not_to_be_visible()
+    me["permissions"] = ["view", "run"]
+    page.reload()
+    expect(field).to_be_editable()
+    expect(button("New chat")).to_be_enabled()
+    button("Chat settings").click()
+    expect(page.get_by_label("Personal instructions")).to_be_disabled()
+    me["permissions"] = ["edit"]
+    page.reload()
+    expect(page.locator("#readonly")).to_contain_text("run permission")
+    expect(button("New chat")).to_be_enabled()
+    expect(field).not_to_be_visible()
+    button("Chat settings").click()
+    expect(page.get_by_label("Personal instructions")).to_be_editable()
     me["permissions"] = ["view"]
     page.reload()
     expect(page.locator("#readonly")).to_be_visible()

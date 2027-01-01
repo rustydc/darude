@@ -88,7 +88,7 @@ function errorWithRetry(el, message, retry) {
 
 const directory = "/api/conversations";
 const api = id => directory + "/" + encodeURIComponent(id);
-let me, canEdit = false, connected = true, selecting = false;
+let me, canEdit = false, canRun = false, connected = true, selecting = false;
 let actsAs, actsAsName;
 let summaries = [], compacting = false, loadedStart = 0;
 let current = null, chats = [], events;
@@ -104,8 +104,8 @@ function setTitle(title) {
 }
 function updateWelcome() {
   $("welcome").hidden = !current?.loaded || !!log.querySelector(".msg");
-  $("starters").hidden = !canEdit;
-  $("intro").textContent = !canEdit ? "This conversation has no messages yet."
+  $("starters").hidden = !canRun;
+  $("intro").textContent = !canRun ? "This conversation has no messages yet."
     : "Ask a question, share a file or get started with a suggestion.";
 }
 function avatar(agent, id, label) {
@@ -127,14 +127,20 @@ async function start() {
     me = await json("/api/whoami");
     actsAs = me.actsAs;
     actsAsName = me.actsAsName || actsAs || "Assistant";
-    canEdit = me.permissions.some(p => ["owner", "edit", "admin"].includes(p));
+    canEdit = me.permissions.some(p => p === "owner" || p === "edit");
+    if (!canEdit && !me.permissions.includes("view")) {
+      banner("You need view permission to open the shared chat.", null);
+      return;
+    }
+    canRun = me.permissions.some(p => p === "owner" || p === "run");
     $("who").textContent = `${me.displayName || me.username} · Shared chat`;
     $("portrait").replaceChildren(avatar(true, actsAs, actsAsName));
     $("greeting").textContent = actsAs ? `Chat with ${actsAsName}` : "What can I help with?";
     input.placeholder = actsAs ? `Message ${actsAsName}` : "Message the agent";
-    $("composer").hidden = $("footnote").hidden = !canEdit;
-    $("readonly").hidden = canEdit;
-    $("tools").querySelector(".hint").textContent = canEdit
+    $("composer").hidden = $("footnote").hidden = !canRun;
+    $("readonly").hidden = canRun;
+    if (canEdit && !canRun) $("readonly").textContent = "You can edit settings. Sending messages requires run permission.";
+    $("tools").querySelector(".hint").textContent = canRun
       ? "Connected services for this chat. Select a tool to draft a request."
       : "Connected services for this chat.";
     loadModels();
@@ -256,13 +262,13 @@ function renameChat(chat) {
   };
 }
 $("newChat").onclick = async () => {
-  if (!canEdit || $("newChat").disabled) return;
+  if ((!canEdit && !canRun) || $("newChat").disabled) return;
   $("newChat").disabled = true;
   try {
     const chat = await json(directory + "/new", "POST");
     openChat(chat);
   } catch { report("Couldn’t start a conversation. Try again."); }
-  finally { $("newChat").disabled = !canEdit; }
+  finally { $("newChat").disabled = !canEdit && !canRun; }
 };
 
 function escapeHtml(s) {
@@ -339,7 +345,7 @@ function renderRow(m, absIdx, stepsByMsg) {
     if (s.kind === "toolResult") {
       const badge = addTool(div, s, ++toolIndex);
       finishTool(badge, s.content, s.blobs, s.durationMs);
-      if (canEdit && s.canRetry && badge.classList.contains("err")) {
+      if (canRun && s.canRetry && badge.classList.contains("err")) {
         const again = taskButton("Retry this call", "refresh", () =>
           send({message:absIdx, step:s.stepIdx, name:s.toolName}), "retry-call");
         badge._body.append(again, element("small", "retry-hint", "Review the original inputs again before it runs."));
@@ -1015,10 +1021,10 @@ function updateComposer() {
   if (!current) return;
   const { loaded, sending, inFlight, locked, files } = current;
   const reading = files.some(a => a.data == null);
-  input.disabled = !canEdit || !loaded;
+  input.disabled = !canRun || !loaded;
   input.readOnly = !!locked;
-  $("newChat").disabled = !canEdit || !loaded;
-  $("attachBtn").disabled = !canEdit || !loaded || !!locked || files.length >= 8;
+  $("newChat").disabled = (!canEdit && !canRun) || !loaded;
+  $("attachBtn").disabled = !canRun || !loaded || !!locked || files.length >= 8;
   $("busy").textContent = reading ? "Reading files…" : "";
   const active = currentTask();
   const pending = log.querySelector(".msg[data-inflight]");
@@ -1026,11 +1032,11 @@ function updateComposer() {
   for (const button of log.querySelectorAll(".retry-call")) {
     button.disabled = !!active || sending || inFlight || !connected || selecting;
   }
-  sendBtn.disabled = !canEdit || !connected || !loaded || sending || inFlight || active || reading || selecting
+  sendBtn.disabled = !canRun || !connected || !loaded || sending || inFlight || active || reading || selecting
     || (!input.value.trim() && !files.length);
 }
 function writeDraft(text) {
-  if (!current || !canEdit || current.locked || !current.loaded) return;
+  if (!current || !canRun || current.locked || !current.loaded) return;
   input.value = current.text = text;
   input.focus();
   autoGrowInput();
@@ -1125,7 +1131,7 @@ function renderPending() {
 // file order even if thumbnailing finishes after a conversation switch.
 function addFiles(files) {
   const chat = current;
-  if (!canEdit || !chat?.loaded || chat.locked) return;
+  if (!canRun || !chat?.loaded || chat.locked) return;
   report("");
   for (const file of files) {
     if (chat.files.length >= 8) { report("You can attach up to 8 files per message."); break; }
@@ -1224,7 +1230,7 @@ async function consumeSse(stream, assistantEl) {
 // Keep the draft until the server accepts the send. After that, allow
 // typing the next message without starting a second turn on Enter.
 async function send(retry = null) {
-  if ((!retry && sendBtn.disabled) || !canEdit || currentTask() || current.sending || current.inFlight) return;
+  if ((!retry && sendBtn.disabled) || !canRun || currentTask() || current.sending || current.inFlight) return;
   const chat = current;
   const content = input.value.trim(), attachments = chat.files;
   chat.sendView = view;
@@ -1395,10 +1401,10 @@ function renderTools() {
     if (cap.interface !== label) heading.append(element("small", "", cap.interface));
     list.append(heading);
     for (const t of matches) {
-      const item = element(canEdit ? "button" : "div", "tool");
+      const item = element(canRun ? "button" : "div", "tool");
       item.append(element("strong", "", t.name));
       if (t.description) item.append(element("small", "", t.description));
-      if (canEdit) {
+      if (canRun) {
         item.disabled = !current?.loaded || !!current.locked;
         item.onclick = () => {
           $("tools").close();
@@ -1440,7 +1446,7 @@ $("settingsBtn").onclick = async () => {
     maxStepsInput.value = settings.maxSteps || 0;
     preferencesLoaded = true;
     setPrefsEnabled(canEdit);
-    $("settingsMsg").textContent = canEdit ? "" : "View only";
+    $("settingsMsg").textContent = canEdit ? "" : "Settings are read-only";
   } catch { $("settingsMsg").textContent = "Couldn’t load settings. Reopen to retry."; }
 };
 $("preferences").onsubmit = async e => {

@@ -1102,29 +1102,17 @@ async fn do_spawn(
     //    `interface` provider and return it. mint_caretaker
     //    wraps in the GenericCaretaker — same audit, sever,
     //    save() machinery as every other cap.
-    let cap_row = darude_broker::CapabilityRow {
-        id: new_cap_id,
-        subject_id: spawner_id.clone(),
-        object_id: inst.instance_id.clone(),
-        rights_json: "[]".into(),
-        parent_id: None,
-        logical: None,
-        display_tag: None,
-        offerer_username: None,
-        offer_label: None,
-        offer_interface: None,
-        created_at: 0,
-        expires_at: None,
-        restore_key: None,
-        revoked_at: None,
-    };
+    // Use the actual grant for both the live session and future delegations.
+    // The boot channel above is separate and cannot supply caller authority.
+    let cap_row = broker.get_capability(&new_cap_id)?.context("spawn grant disappeared")?;
+    let rights = serde_json::from_str(&cap_row.rights_json)?;
     let lp = LazyProvider::direct(
         inst.instance_id.clone(),
         interface.clone(),
         starter.clone(),
         sessions.clone(),
         PrincipalKey { username: spawner_id.clone(), ..Default::default() },
-        Vec::new(),
+        rights,
     );
     let hook = mint_caretaker(&broker, &cap_row, &interface, &spawner_id, &session_id, lp)
         .ok_or_else(|| anyhow::anyhow!("mint_caretaker returned None"))?;
