@@ -9,23 +9,28 @@ import android.content.Context;
 import java.util.concurrent.Future;
 
 public final class RefreshJob extends JobService {
+    private static final int JOB_ID = 1;
+    private static final long PERIOD_MS = 15 * 60 * 1000L;
     private Future<?> work;
 
     static void schedule(Context context) {
         JobScheduler scheduler = context.getSystemService(JobScheduler.class);
         if (!Shelves.signedIn(context)) {
-            scheduler.cancel(1);
-        } else if (scheduler.getPendingJob(1) == null) {
-            scheduler.schedule(new JobInfo.Builder(1, new ComponentName(context, RefreshJob.class))
+            scheduler.cancel(JOB_ID);
+            return;
+        }
+        JobInfo job = scheduler.getPendingJob(JOB_ID);
+        if (job == null || job.getIntervalMillis() != PERIOD_MS) {
+            scheduler.schedule(new JobInfo.Builder(JOB_ID, new ComponentName(context, RefreshJob.class))
                     .setRequiredNetworkType(JobInfo.NETWORK_TYPE_ANY)
-                    .setPeriodic(30 * 60 * 1000L).setPersisted(true).build());
+                    .setPeriodic(PERIOD_MS).setPersisted(true).build());
         }
     }
 
     @Override public boolean onStartJob(JobParameters params) {
         work = Shelves.IO.submit(() -> {
-            Shelves.refresh(this);
-            if (!Thread.currentThread().isInterrupted()) jobFinished(params, false);
+            boolean synced = Shelves.refresh(this);
+            if (!Thread.currentThread().isInterrupted()) jobFinished(params, !synced);
         });
         return true;
     }

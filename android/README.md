@@ -13,25 +13,33 @@ to the grain and use your browser session. Sign in again if needed.
 Installing adds no permissions. Offline behavior still depends on each
 grain's own service worker. The platform leaves app HTML and workers alone.
 
-## Keep a named shelf on the home screen
+## Keep a shelf on the home screen
 
-Darude Shelves is an optional companion app for Android 8.0 and later.
+The Darude app is an optional companion for Android 8.0 and later.
 It works with a Darude server over HTTPS and a launcher that supports
 widgets. It requires no Google account or Play Services.
 
 1. Install the APK. For a test build, download and extract the
-   **darude-shelves-debug** artifact from the **Darude Shelves** GitHub
+   **darude-shelves-debug** artifact from the **Darude for Android** GitHub
    Actions run for the revision you're testing. See signing notes below.
-2. Open Darude Shelves, enter your Darude server address, and tap
+2. Open Darude, enter your Darude server address, and tap
    **Sign in to Darude**. The app opens your browser. If you're already
    signed in there, you can use that session.
 3. Check the server and account, optionally name your phone, and tap
-   **Allow and open Darude Shelves**. Use Chrome on Android for the
+   **Allow and open Darude**. Use Chrome on Android for the
    return to the app.
-4. Choose any shelf marked **Yours** or **Shared with you**. Tap
+4. Choose **My grains**, one of your named shelves, or a shared shelf. Tap
    **Add to home screen** and confirm placement. Repeat for as many
    widgets as you want. You can also long-press the home screen, select
-   **Widgets → Darude Shelves** and choose the shelf for that widget.
+   **Widgets → Darude** and choose the shelf for that widget.
+
+**My grains** follows the default list in the web shell, including your
+order, renamed entries, and shared grains. Hidden entries and grains
+without an accessible web route are omitted. This is a personal view and
+cannot be shared as a group. Existing device logins keep their original
+scope. Check **Include My grains** under **Account menu → Android devices**
+for that phone. It appears on the next automatic sync. New sign-ins
+include it by default.
 
 The small widget opens a folder. Resize it to see a grid with direct
 grain links. Tap the title for the whole shelf. Long-press a grain in
@@ -39,13 +47,65 @@ the folder to pin an individual shortcut on supported launchers. Android
 controls placement and confirmation. Apps can't manage the contents
 of an arbitrary launcher folder.
 
-Opening the app or a folder, or tapping **Refresh**, requests one
-snapshot for all your widgets. Android also schedules a background sync
-roughly every 30 minutes, subject to network access and battery management.
+Opening the app or a folder syncs all shelves, widgets and pinned shortcuts.
+While the screen stays open, the app checks again every 30 seconds.
+In the background, Darude requests a sync every 15 minutes when connected.
+Android can delay jobs to save battery. Shelf sync works independently of
+incoming calls and needs no notification permission.
 The next sync picks up newly created or shared shelves, changes to their
 contents, and access removals. A removed shelf's widgets prompt you to
 choose a shelf. Other widgets keep working. While offline the widget
 keeps its last successful copy.
+
+## Receive incoming calls
+
+1. In Darude, tap **Turn on incoming calls** and allow notifications.
+2. In the browser, check the grains that may ring this device under
+   **Allow incoming calls**. To change them later, tap **Choose grains and
+   manage access** or open **Account menu → Android devices** in Darude.
+3. An incoming call shows a high-priority Android call notification.
+   **Answer** opens the grain in your browser. In Relay, choose your mic
+   and camera settings and tap **Join**. **Decline** dismisses the
+   invitation on your devices. Other participants can continue their call.
+
+The listener is optional. It runs a foreground service with a visible
+**Listening for calls** notification and a **Stop** action. The service
+holds a long poll open directly to your server, retries outages with
+backoff, and requests a restart after reboot or an app update. No external
+push provider is involved. This uses battery. Doze, force-stop, restricted
+background activity, network loss, Do Not Disturb and notification channel
+settings can delay or silence alerts. Android controls heads-up and lock
+screen presentation. The app requests no full-screen, microphone, camera
+or phone account permissions. Play distribution would require review of
+the special-use foreground service.
+
+Call permissions are separate from Web Push. Stopping the listener pauses
+this app. Uncheck the grain in the browser to revoke the phone's permission
+to see and dismiss its calls. Disconnecting the phone revokes all its
+permissions.
+
+### Grain API
+
+A grain with the [user-notify.v1](../platformd-rs/schemas/user-notify-v1.capnp)
+capability can call `incomingCall(callId, caller, recipients, requiredRight)`.
+Choose a new random canonical UUID for each live call. Supply a short caller
+label, 1–64 explicit Darude user IDs, and the participation right (empty for
+ordinary grain access). Check the grain's own conversation membership and
+mute settings before sending. Rings have a separate budget of six requests
+per minute per capability. No delivery count or recipient response is
+returned. Use `endCall(callId, recipient)` when a recipient joins on another
+device or `endCall(callId, "")` on hangup. Retractions do not consume the
+ring budget. Invitations expire after 30 seconds or a platform restart.
+
+The launcher polls `GET /api/launcher/calls`, passing `?after=none` or the last
+event ID to wait for a change. It gets the current caller, grain label and
+remaining lifetime. Both notification actions use
+`POST /api/launcher/calls/{event}` to claim the event once for that user.
+Only Answer opens the returned grain URL. Darude fixes the origin and path
+and appends `#call/<callId>`. A call ID is a routing hint, never a credential.
+Grains must authenticate the browser and verify that the user is eligible
+and the exact call is still running before joining. The platform and launcher
+are independent of the signaling and media protocols.
 
 ## Hide the browser toolbar for shelf launches
 
@@ -80,8 +140,8 @@ neither login requirements nor grain permissions.
 ## What sign-in grants
 
 One signed-in account per app installation. Each phone gets read access
-to launcher metadata for all the account's current and future named
-shelves, including those shared with it. That includes names, order,
+to launcher metadata for the account's current and future named shelves,
+including shared shelves, and optionally **My grains**. That includes names, order,
 labels, icons and ordinary grain URLs. A phone cannot read grain contents,
 edit shelves, or manage shares using this credential. Opening a grain
 uses the current browser account, which Darude checks separately.
@@ -91,8 +151,9 @@ Only the browser handles your password. After approval, the browser
 returns a short-lived authorization code to the fixed Android package.
 The app verifies the state and exchanges the code and its private verifier
 at `POST /api/launcher/token`. Codes work once and expire after five
-minutes. The phone sends its new bearer key only to `GET /api/launcher`
-and `DELETE /api/launcher` over HTTPS, without following redirects.
+minutes. The phone sends its bearer key only to the launcher feed,
+call endpoints and sign-out endpoint over HTTPS without following redirects.
+Only your browser session can enable new permissions.
 The server stores token digests. The phone keeps its key and cached
 metadata in private app storage with Android backup disabled.
 
@@ -132,7 +193,7 @@ password and use the same password for the keystore and key.
 
 ```sh
 keytool -genkeypair -keystore "$HOME/darude-shelves.p12" -storetype PKCS12 \
-  -alias shelves -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=Darude Shelves"
+  -alias shelves -keyalg RSA -keysize 3072 -validity 10000 -dname "CN=Darude"
 export DARUDE_KEYSTORE="$HOME/darude-shelves.p12"
 read -rsp "Keystore password " DARUDE_KEY_PASSWORD
 export DARUDE_KEY_PASSWORD
@@ -142,7 +203,7 @@ unset DARUDE_KEY_PASSWORD
 
 Optionally set the Actions secrets `DARUDE_KEYSTORE_BASE64` (the base64
 encoded keystore) and `DARUDE_KEY_PASSWORD` in a trusted repository.
-The **Darude Shelves** workflow will then also publish a
+The **Darude for Android** workflow will then also publish a
 **darude-shelves-release** artifact for builds of `main`. Pull request
 builds only produce disposable debug artifacts. Avoid registering a new
 debug certificate on your server for every CI run.
@@ -150,4 +211,4 @@ debug certificate on your server for every CI run.
 The shell browser suite covers device management. The platform HTTP tests
 exercise the manifest and credential lifecycle. The packaged Chromium
 test in `scripts/e2e-android-shelves.py` uses the Relay test harness,
-a Jot package and a local platformd binary.
+the packaged Jot and Relay images and a local platformd binary.

@@ -1,6 +1,6 @@
 id: relay
 name: Relay Chat
-version: 0.10.0
+version: 0.11.0
 hooks: { restore: true }
 icon: icon.svg
 rights: [edit, view]

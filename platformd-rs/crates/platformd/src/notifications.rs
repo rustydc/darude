@@ -16,7 +16,7 @@ pub struct Preference {
 }
 
 // UserNotify is a platform-issued self-cap. Its slot name is app-defined.
-fn senders(broker: &Broker, instance: Option<&str>) -> Result<Vec<(String, String)>> {
+pub(crate) fn senders(broker: &Broker, instance: Option<&str>) -> Result<Vec<(String, String)>> {
     let db = broker.db();
     let rows = db.with(|c| {
         let mut stmt = c.prepare(
@@ -41,7 +41,7 @@ fn senders(broker: &Broker, instance: Option<&str>) -> Result<Vec<(String, Strin
     Ok(active)
 }
 
-fn access(broker: &Broker, user: &str, instance: &str) -> Result<Option<String>> {
+pub(crate) fn access(broker: &Broker, user: &str, instance: &str) -> Result<Option<String>> {
     Ok(owners::check_app_access_full(broker, &broker.db(), user, instance)?.and_then(|a| a.cap_id))
 }
 

@@ -289,6 +289,7 @@ impl App {
                 if user.edit {
                     let calls = self.calls.borrow();
                     let (counts, screens) = calls.counts(&value["rooms"]);
+                    value["callIds"] = calls.ids(&counts, me);
                     value["calls"] = counts;
                     value["screenShares"] = screens;
                     value["callParticipants"] = json!(calls.participants(room));
@@ -558,6 +559,15 @@ async fn run() -> anyhow::Result<()> {
         changed: watch::channel(Uuid::new_v4().to_string()).0,
     });
     calls::media::start(app.clone()).await;
+    // Cancel ringing even if the caller disappears and no tab is polling.
+    let timer = Rc::downgrade(&app);
+    tokio::task::spawn_local(async move {
+        loop {
+            tokio::time::sleep(Duration::from_secs(2)).await;
+            let Some(app) = timer.upgrade() else { break };
+            app.expire_calls();
+        }
+    });
     if let Some(socket) = socket {
         let _ = std::fs::remove_file(&socket);
         let listener = tokio::net::UnixListener::bind(socket)?;

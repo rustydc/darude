@@ -146,11 +146,84 @@ impl NotifyImpl {
     }
 }
 
+fn valid_call_id(id: &str) -> bool {
+    uuid::Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
+}
+
 fn delivery_error(e: anyhow::Error) -> capnp::Error {
     capnp::Error::failed(format!("notify: {e:#}"))
 }
 
 impl user_notify_v1::Server for NotifyImpl {
+    fn incoming_call(
+        &mut self,
+        params: user_notify_v1::IncomingCallParams,
+        _: user_notify_v1::IncomingCallResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let call = pry!(pry!(p.get_call_id()).to_str());
+        let caller = pry!(pry!(p.get_caller()).to_str()).trim();
+        let required = pry!(pry!(p.get_required_right()).to_str());
+        let ids = pry!(p.get_recipients());
+        if !valid_call_id(call)
+            || caller.is_empty()
+            || caller.len() > 512
+            || caller.chars().any(char::is_control)
+            || required.len() > 64
+            || ids.is_empty()
+            || ids.len() > 64
+        {
+            return Promise::err(capnp::Error::failed("invalid call invitation".into()));
+        }
+        let mut users = std::collections::BTreeSet::new();
+        for id in ids {
+            let id = pry!(pry!(id).to_str()).trim();
+            if id.is_empty() || id == "*" || id.len() > 256 {
+                return Promise::err(capnp::Error::failed(
+                    "expected explicit recipient IDs".into(),
+                ));
+            }
+            users.insert(id.to_owned());
+        }
+        if self.broker.is_severed(&self.authority_cap_id) {
+            return Promise::err(capnp::Error::failed("capability revoked".into()));
+        }
+        if !self.limiter.try_acquire(&format!("calls:{}", self.authority_cap_id), Instant::now()) {
+            return Promise::err(capnp::Error::overloaded("call rate limited".into()));
+        }
+        pry!(crate::incoming::ring(
+            &self.db,
+            &self.instance_id,
+            &self.authority_cap_id,
+            call,
+            &clip(caller, TITLE_CLIP),
+            required,
+            &users
+        )
+        .map_err(delivery_error));
+        Promise::ok(())
+    }
+
+    fn end_call(
+        &mut self,
+        params: user_notify_v1::EndCallParams,
+        _: user_notify_v1::EndCallResults,
+    ) -> Promise<(), capnp::Error> {
+        let p = pry!(params.get());
+        let call = pry!(pry!(p.get_call_id()).to_str());
+        let recipient = pry!(pry!(p.get_recipient()).to_str());
+        if !valid_call_id(call)
+            || recipient.len() > 256
+            || self.broker.is_severed(&self.authority_cap_id)
+        {
+            return Promise::err(capnp::Error::failed("invalid or revoked call".into()));
+        }
+        // Retractions must still work when the send budget is exhausted.
+        pry!(crate::incoming::end(&self.db, &self.instance_id, call, recipient)
+            .map_err(delivery_error));
+        Promise::ok(())
+    }
+
     fn notify(
         &mut self,
         params: user_notify_v1::NotifyParams,
@@ -309,6 +382,52 @@ mod tests {
         (broker, alice, cap_id)
     }
 
+    #[tokio::test]
+    async fn call_invitations_follow_live_grants_and_cannot_be_replayed() {
+        use crate::incoming::{configure, consume, current, end, ring};
+        let (broker, owner, cap) = fixture();
+        let db = broker.db();
+        let grain = "inst-owned";
+        db.with(|c| {
+            c.execute(
+                "INSERT INTO launcher_devices(id,user_id,label,digest)
+            VALUES('phone',?1,'Phone',X'01'),('tablet',?1,'Tablet',X'02')",
+                [&owner.id],
+            )
+        })
+        .unwrap();
+        let users = std::collections::BTreeSet::from([owner.id.clone()]);
+        let send = || {
+            let id = uuid::Uuid::new_v4().to_string();
+            ring(&db, grain, &cap, &id, "Bob", "edit", &users).unwrap();
+            id
+        };
+        let read = |device| current(&broker, device, &owner.id, None).unwrap();
+        send();
+        assert!(configure(&broker, &owner.id, "phone", grain, true).unwrap());
+        assert!(read("phone").is_none(), "no retroactive invitation");
+        let call = send();
+        let first = read("phone").unwrap();
+        assert!(read("tablet").is_none());
+        assert!(!consume(&db, "tablet", &owner.id, &first.event).unwrap());
+        end(&db, "inst-orphan", &call, "").unwrap();
+        assert_eq!(read("phone").unwrap().call, call);
+        end(&db, grain, &call, &owner.id).unwrap();
+        assert!(read("phone").is_none());
+        send();
+        assert!(configure(&broker, &owner.id, "phone", grain, false).unwrap());
+        assert!(configure(&broker, &owner.id, "phone", grain, true).unwrap());
+        assert!(read("phone").is_none());
+        send();
+        let expired = read("phone").unwrap();
+        db.with(|c| c.execute("UPDATE ringing SET expires=0", [])).unwrap();
+        assert!(read("phone").is_none());
+        assert!(!consume(&db, "phone", &owner.id, &expired.event).unwrap());
+        send();
+        broker.sever(&cap, "stop calls").unwrap();
+        assert!(read("phone").is_none());
+    }
+
     #[test]
     fn private_multicast_and_guest_expiry_follow_current_access() {
         use crate::notifications::{candidates, eligible, set_enabled};
@@ -443,6 +562,25 @@ mod tests {
                 assert!(multi("*").await.is_err());
                 let r = multi("missing-user").await.unwrap();
                 assert_eq!(r.get().unwrap().get_delivered(), 0);
+
+                let ring = |call: &str, user: &str| {
+                    let mut req = cap.incoming_call_request();
+                    req.get().set_caller("Bob");
+                    req.get().set_call_id(call);
+                    req.get().init_recipients(1).set(0, user);
+                    req.send().promise
+                };
+                let id = uuid::Uuid::new_v4().to_string();
+                assert!(ring(&id, "*").await.is_err());
+                assert!(ring("https://example.com", "alice").await.is_err());
+                // Ordinary messages cannot use up the call budget.
+                for _ in 0..RATE_MAX {
+                    ring(&id, "alice").await.unwrap();
+                }
+                assert!(ring(&id, "alice").await.is_err());
+                let mut cancel = cap.end_call_request();
+                cancel.get().set_call_id(&id);
+                cancel.send().promise.await.unwrap();
 
                 // ...and severing beats everything, dismiss included.
                 broker.sever(&cap_id, "test mute").unwrap();

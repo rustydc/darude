@@ -14,12 +14,19 @@ import org.json.JSONObject;
 
 public final class FolderActivity extends Screen {
     private String key;
+    private boolean folder;
     private GrainLauncher opening;
 
     @Override protected void onCreate(Bundle state) {
         super.onCreate(state);
         Uri uri = getIntent().getData();
         if (uri == null || uri.getPathSegments().isEmpty()) { finish(); return; }
+        if (CallService.ANSWER.equals(getIntent().getAction())) {
+            page(false);
+            text(content, "Opening call…", 16, INK);
+            CallService.answer(this, getIntent());
+            return;
+        }
         key = uri.getLastPathSegment();
         String item = uri.getQueryParameter("item");
         if (item != null && !item.isEmpty()) {
@@ -28,9 +35,8 @@ public final class FolderActivity extends Screen {
             launch(item);
             return;
         }
-        render();
+        folder = true;
         getWindow().setLayout(Math.min(dp(440), (int) (getResources().getDisplayMetrics().widthPixels * .92)), -2);
-        refresh();
     }
 
     private void launch(String id) {
@@ -43,6 +49,10 @@ public final class FolderActivity extends Screen {
             finish();
             return;
         }
+        openBrowser(url);
+    }
+
+    void openBrowser(String url) {
         opening = new GrainLauncher(this, Uri.parse(url));
         opening.start();
     }
@@ -50,6 +60,7 @@ public final class FolderActivity extends Screen {
     @Override protected void onStop() {
         // Hold the browser session through launch. Never open a second
         // window if the user left before a slow browser finished binding.
+        if (key == null) finish();
         if (opening != null) {
             opening.close();
             finish();
@@ -62,18 +73,9 @@ public final class FolderActivity extends Screen {
         super.onDestroy();
     }
 
-    private void refresh() {
-        Shelves.IO.execute(() -> {
-            boolean synced = Shelves.refresh(getApplicationContext());
-            runOnUiThread(() -> {
-                if (isFinishing() || isDestroyed() || opening != null) return;
-                render();
-                if (!synced) notice("Offline. Showing the last saved shelf.");
-            });
-        });
-    }
+    @Override boolean showsShelves() { return folder && opening == null; }
 
-    private void render() {
+    @Override void render() {
         JSONObject shelf = Shelves.read(this, key);
         if (!shelf.has("id")) {
             notice("This shelf is no longer available.");
@@ -82,6 +84,7 @@ public final class FolderActivity extends Screen {
         }
         page(false);
         text(content, shelf.optString("name"), 22, INK);
+        if (offline) text(content, "Offline · Showing saved shelf", 13, GRAY);
         JSONArray items = Shelves.items(shelf);
         text(content, items.length() == 0 ? "No grains to show yet." :
                 "Press and hold a grain to pin its shortcut.", 13, GRAY);
@@ -115,6 +118,5 @@ public final class FolderActivity extends Screen {
             params.width = 0;
             grid.addView(tile, params);
         }
-        action(content, "Refresh", false, v -> refresh());
     }
 }

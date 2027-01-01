@@ -144,7 +144,7 @@ const calls = (() => {
     }
   }
 
-  function open() {
+  function open(expectedCall) {
     if (!connected || !state.edit) return
     if (active) {
       if (active.room===room) return resize()
@@ -155,7 +155,7 @@ const calls = (() => {
     if (!window.isSecureContext || !window.RTCPeerConnection) {
       return toast('Video calls require HTTPS or localhost and a browser with WebRTC.')
     }
-    const c=active={room, peers:new Map(), pending:new Set(), out:[], localStream:new MediaStream(),
+    const c=active={room, expectedCall, peers:new Map(), pending:new Set(), out:[], localStream:new MediaStream(),
       audio:null,video:null,screen:null,sharing:false,session:null,joining:false,
       screenAudio:null,includeAudio:false,presenters:[],focus:null,views:new Map()}
     stage.hidden=false
@@ -692,7 +692,7 @@ const calls = (() => {
     c.joining=true
     controls(c)
     try {
-      const data=await exchange(c,'join')
+      const data=await exchange(c,'join',{expectedCall:c.expectedCall})
       c.session=data.session
       if (active!==c) return depart(c)
       c.iceServers=data.iceServers

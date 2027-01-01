@@ -15,8 +15,79 @@ const MAX_DATA: usize = 32 * 1024;
 #[derive(Default)]
 pub struct Calls {
     rooms: HashMap<i64, HashMap<i64, Peer>>,
+    invites: HashMap<i64, Invitation>,
     ice: Vec<Value>,
     public: Option<std::net::SocketAddr>,
+}
+
+// One invitation per live DM call, independent of the private WebRTC
+// session IDs. Channels are drop-in. Muted DMs and bots never ring.
+struct Invitation {
+    id: String,
+    starter: i64,
+    recipients: HashMap<i64, String>,
+    notify: darude_wire::user_notify_v1_capnp::user_notify_v1::Client,
+}
+
+fn audience(
+    db: &rusqlite::Connection,
+    room: i64,
+    starter: i64,
+) -> rusqlite::Result<HashMap<i64, String>> {
+    let mut stmt = db.prepare(&format!(
+        "SELECT p.id,p.identity FROM conversations r JOIN people p
+         LEFT JOIN alerts a ON a.person=p.id AND a.room=r.id
+         WHERE r.id=? AND p.id!=? AND r.name IS NULL AND coalesce(a.level,'mentions')!='off'
+           AND {}",
+        crate::store::VISIBLE.replace("?1", "p.id")
+    ))?;
+    let mut rows = stmt.query([room, starter])?;
+    let mut recipients = HashMap::new();
+    while let Some(row) = rows.next()? {
+        if let Some(id) = row.get::<_, String>(1)?.strip_prefix("darude:") {
+            recipients.insert(row.get(0)?, id.to_owned());
+        }
+    }
+    Ok(recipients)
+}
+
+impl Invitation {
+    fn start(app: &App, room: i64, starter: i64) -> Option<Self> {
+        let notify = app.notify.borrow().clone()?;
+        let db = app.db.borrow();
+        let recipients = audience(&db, room, starter).ok()?;
+        if recipients.is_empty() {
+            return None;
+        }
+        let name: String =
+            db.query_row("SELECT name FROM people WHERE id=?", [starter], |r| r.get(0)).ok()?;
+        let id = Uuid::new_v4().to_string();
+        let mut req = notify.incoming_call_request();
+        let mut p = req.get();
+        p.set_call_id(&id);
+        p.set_caller(&name);
+        p.set_required_right("edit");
+        let mut users = p.init_recipients(recipients.len() as u32);
+        for (i, user) in recipients.values().enumerate() {
+            users.set(i as u32, user.as_str());
+        }
+        // Send in order, but don't block joining on notification delivery.
+        let sent = req.send().promise;
+        tokio::task::spawn_local(async move {
+            let _ = sent.await;
+        });
+        Some(Self { id, starter, recipients, notify })
+    }
+
+    fn dismiss(&self, recipient: &str) {
+        let mut req = self.notify.end_call_request();
+        req.get().set_call_id(&self.id);
+        req.get().set_recipient(recipient);
+        let sent = req.send().promise;
+        tokio::task::spawn_local(async move {
+            let _ = sent.await;
+        });
+    }
 }
 
 struct Peer {
@@ -45,6 +116,8 @@ struct Signal {
 #[serde(rename_all = "camelCase")]
 struct Request {
     action: String,
+    #[serde(default)]
+    expected_call: Option<String>,
     room: i64,
     #[serde(default)]
     session: String,
@@ -89,14 +162,51 @@ impl Calls {
             changed |= before != room.len();
             !room.is_empty()
         });
+        self.invites.retain(|room, invite| {
+            let live =
+                self.rooms.get(room).is_some_and(|peers| peers.contains_key(&invite.starter));
+            if !live {
+                invite.dismiss("");
+            }
+            live
+        });
         changed
     }
 
+    fn cancel(&mut self, room: i64) {
+        if let Some(invite) = self.invites.remove(&room) {
+            invite.dismiss("");
+        }
+    }
+
+    pub fn silence(&mut self, room: i64, person: i64) {
+        if let Some(invite) = self.invites.get_mut(&room) {
+            if let Some(recipient) = invite.recipients.remove(&person) {
+                invite.dismiss(&recipient);
+            }
+        }
+    }
+
+    // Don't reveal which other participants mute a conversation.
+    pub fn ids(&self, counts: &Value, person: i64) -> Value {
+        let mut ids = json!({});
+        for (room, invite) in &self.invites {
+            if invite.recipients.contains_key(&person) && counts.get(room.to_string()).is_some() {
+                ids[room.to_string()] = json!(invite.id);
+            }
+        }
+        ids
+    }
+
     pub fn close_room(&mut self, room: i64) {
+        self.cancel(room);
         self.rooms.remove(&room);
     }
 
     pub fn remove(&mut self, room: i64, person: i64) {
+        if self.invites.get(&room).is_some_and(|invite| invite.starter == person) {
+            self.cancel(room);
+        }
         let Some(peers) = self.rooms.get_mut(&room) else { return };
         let Some(removed) = peers.remove(&person) else { return };
         for peer in peers.values_mut() {
@@ -159,8 +269,24 @@ impl App {
         let at = now();
         let public = calls.public;
         if req.action == "join" {
+            if let Some(expected) = &req.expected_call {
+                if calls
+                    .invites
+                    .get(&req.room)
+                    .is_none_or(|i| &i.id != expected || !i.recipients.contains_key(&user.id))
+                {
+                    return Err(Error(StatusCode::CONFLICT, "This call has ended"));
+                }
+            }
             if calls.full(req.room, user.id) {
                 return Err(Error(StatusCode::CONFLICT, "This call is full"));
+            }
+            if !calls.rooms.contains_key(&req.room) {
+                if let Some(invite) = Invitation::start(self, req.room, user.id) {
+                    calls.invites.insert(req.room, invite);
+                }
+            } else {
+                calls.silence(req.room, user.id);
             }
             let peers = calls.rooms.entry(req.room).or_default();
             let id = Uuid::new_v4().to_string();
@@ -283,6 +409,27 @@ impl App {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_unmuted_dm_members_ring() {
+        let db = crate::store::open(Path::new(":memory:")).unwrap();
+        db.execute_batch(
+            "INSERT INTO people VALUES
+             (1,'darude:a','Alice',0),(2,'darude:b','Bob',1),(3,'darude:c','Cathy',2),
+             (4,'darude:d','Dan',3),(5,'bot:service','Helper',1);
+             INSERT INTO rooms(id,a,b) VALUES(12,1,2);
+             INSERT INTO rooms(id,name) VALUES(13,'family'),(14,'group:1,2,3,5');
+             INSERT INTO restricted_rooms VALUES(13,1,NULL),(14,NULL,'1,2,3,5');
+             INSERT INTO room_members VALUES(13,1),(13,2),(14,1),(14,2),(14,3),(14,5);
+             INSERT INTO alerts VALUES(3,14,'off'),(4,14,'all'),(2,1,'all');",
+        )
+        .unwrap();
+        assert!(audience(&db, 1, 1).unwrap().is_empty());
+        assert!(audience(&db, 13, 1).unwrap().is_empty());
+        for room in [12, 14] {
+            assert_eq!(audience(&db, room, 1).unwrap(), HashMap::from([(2, "b".to_owned())]));
+        }
+    }
 
     #[test]
     fn missed_heartbeats_remove_only_stale_endpoints() {

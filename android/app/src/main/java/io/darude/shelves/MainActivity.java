@@ -1,6 +1,7 @@
 package io.darude.shelves;
 
 import android.app.AlertDialog;
+import android.app.NotificationManager;
 import android.appwidget.AppWidgetManager;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
@@ -43,14 +44,13 @@ public final class MainActivity extends Screen {
 
     @Override protected void onStart() {
         super.onStart();
-        render();
-        if (busy) return;
-        if (Shelves.signedIn(this)) refresh();
-        else if (!Shelves.store(this).getAll().isEmpty())
+        if (!busy && !Shelves.signedIn(this) && !Shelves.store(this).getAll().isEmpty())
             Shelves.IO.execute(() -> Shelves.refresh(getApplicationContext()));
     }
 
-    private void render() {
+    @Override boolean showsShelves() { return true; }
+
+    @Override void render() {
         page(true);
         content.setFocusableInTouchMode(true);
         content.requestFocus();
@@ -84,10 +84,31 @@ public final class MainActivity extends Screen {
         SharedPreferences prefs = Shelves.store(this);
         text(content, configure ? "Choose a shelf" : "Your shelves", 30, INK);
         text(content, "@" + prefs.getString("handle", "") + " · " + prefs.getString("origin", ""), 14, GRAY);
+        if (offline) text(content, prefs.contains("order")
+                ? "Offline · Showing saved shelves" : "Can’t load shelves. Retrying automatically.", 14, GRAY);
         List<String> keys = Shelves.ids(this);
+        if (!configure) {
+            boolean enabled = prefs.getBoolean("listen", false);
+            LinearLayout panel = new LinearLayout(this);
+            panel.setOrientation(LinearLayout.VERTICAL);
+            panel.setPadding(dp(16), dp(12), dp(16), dp(16));
+            panel.setBackground(rounded(0xFFFFFFFF, 20));
+            LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
+            layout.setMargins(0, dp(16), 0, dp(16));
+            content.addView(panel, layout);
+            text(panel, "Incoming calls", 20, INK);
+            text(panel, enabled ? "Listening for calls from grains you allow on this phone."
+                    : "Keep a connection to Darude while the app is closed. This uses battery and shows a notification.", 14, GRAY);
+            action(panel, enabled ? "Stop listening" : "Turn on incoming calls", !enabled, v -> {
+                if (enabled) CallService.disable(this);
+                else enableCalls();
+            });
+            action(panel, "Choose grains and manage access", false, v -> manage());
+        }
         if (keys.isEmpty()) {
-            text(content, prefs.contains("order") ? "Create a named shelf in Darude or ask someone to share one with you."
-                    : "Refresh to load your shelves.", 16, GRAY);
+            if (prefs.contains("order"))
+                text(content, "Enable My grains in Android devices or create a shelf in Darude.", 16, GRAY);
+            else if (!offline) text(content, "Loading shelves…", 16, GRAY);
         } else {
             text(content, "Use a small widget as a folder, or resize it to open grains with one tap.", 16, GRAY);
         }
@@ -114,15 +135,55 @@ public final class MainActivity extends Screen {
             } else {
                 action(card, "Add to home screen", true, v -> {
                     if (!ShelfWidget.pin(this, key))
-                        notice("Press and hold your home screen, choose Widgets, then Darude Shelves.");
+                        notice("Press and hold your home screen, choose Widgets, then Darude.");
                 });
                 action(card, "Open shelf", false, v -> startActivity(ShelfWidget.open(this, key, "")));
             }
         }
-        action(content, "Refresh shelves", false, v -> refresh());
         if (!configure) {
             action(content, "Browser toolbar", false, v -> toolbarHelp());
             action(content, "Sign out", false, v -> disconnect());
+        }
+    }
+
+    private void manage() {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW,
+                    Uri.parse(Shelves.store(this).getString("origin", "") + "/android")));
+        } catch (ActivityNotFoundException unavailable) {
+            notice("Open Android devices from your Darude account menu.");
+        }
+    }
+
+    private void enableCalls() {
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 1);
+            return;
+        }
+        if (!getSystemService(NotificationManager.class).areNotificationsEnabled()) {
+            notice("Enable notifications for Darude in Android settings.");
+            return;
+        }
+        Shelves.store(this).edit().putBoolean("listen", true).apply();
+        if (!CallService.start(this)) {
+            CallService.disable(this);
+            notice("Allow incoming call notifications and background activity in Android settings.");
+        } else manage();
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] grants) {
+        super.onRequestPermissionsResult(request, permissions, grants);
+        if (request != 1 || !Shelves.signedIn(this)) return;
+        if (grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) enableCalls();
+        else notice("Incoming calls need notification permission.");
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (Shelves.store(this).getBoolean("listen", false) && !CallService.start(this)) {
+            CallService.disable(this);
+            notice("Incoming calls paused. Check your Android notification settings.");
         }
     }
 
@@ -178,7 +239,7 @@ public final class MainActivity extends Screen {
         SharedPreferences request = getSharedPreferences("login", MODE_PRIVATE);
         if (Shelves.signedIn(this) || request.getLong("until", 0) < System.currentTimeMillis()
                 || !SignIn.accepts(callback.toString(), request.getString("state", null))) {
-            notice("Sign-in expired or canceled. Start again from Darude Shelves.");
+            notice("Sign-in expired or canceled. Start again from Darude.");
             return;
         }
         String origin = request.getString("origin", "");
@@ -190,8 +251,7 @@ public final class MainActivity extends Screen {
         Shelves.IO.execute(() -> {
             String error = null;
             try {
-                if (!Shelves.connect(getApplicationContext(), origin, verifier, code))
-                    error = "Couldn’t load your shelves. Tap Refresh shelves to try again.";
+                Shelves.connect(getApplicationContext(), origin, verifier, code);
             } catch (Shelves.Revoked expired) {
                 error = "Sign-in expired. Please sign in again.";
             } catch (Exception unavailable) {
@@ -201,16 +261,13 @@ public final class MainActivity extends Screen {
         });
     }
 
-    private void refresh() {
-        Shelves.IO.execute(() -> finishUpdate(Shelves.refresh(getApplicationContext())
-                ? null : "Offline. Showing the last saved shelves."));
-    }
-
     private void finishUpdate(String message) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
             busy = false;
+            offline = false;
             render();
+            syncShelves();
             if (message != null) notice(message);
         });
     }

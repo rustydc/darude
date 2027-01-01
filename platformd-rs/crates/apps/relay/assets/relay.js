@@ -151,10 +151,20 @@ async function follow(id,signal) {
         savedView=[]
         paint(detail,'')
       }
+      // Resolve invitations only against a fresh, membership-filtered
+      // snapshot. A cached or expired invitation cannot start a new call.
+      const incoming=location.hash.match(/^#call\/([0-9a-f-]{36})$/)?.[1]
+      if (incoming) {
+        const destination=Number(Object.keys(next.callIds||{}).find(k=>next.callIds[k]===incoming))
+        if (destination && destination!==room) {go(destination,null,null,false);return}
+        history.replaceState(null,'',`#room/${room}`)
+        if (!destination) toast('This call is no longer available.')
+      }
       state=next
       lookup=Object.fromEntries(state.people.map(p=>[p.id,p]))
       setConnection(true)
       render()
+      if (incoming && next.callIds?.[room]===incoming) calls.open(incoming)
       if (deviceOptIn) {
         await remember(next,room,thread,before)
         if (outbox.length) drain()

@@ -22,4 +22,15 @@ interface UserNotifyV1 {
   # owner default. Older servers reject the new method, so confidential
   # messages can never be misrouted to a legacy owner-only receiver.
   notifyUsers @2 (title :Text, body :Text, tag :Text, recipients :List(Text)) -> (delivered :UInt32);
+
+  # Ring only explicitly enrolled devices. Supply a fresh canonical UUID
+  # per call and explicit user IDs.
+  #
+  # A phone opens /#call/<callId> on this
+  # grain with normal browser authentication. Never use a session secret.
+  # Invitations expire after 30 seconds. No delivery or answer oracle.
+  incomingCall @3 (callId :Text, caller :Text, recipients :List(Text), requiredRight :Text) -> ();
+
+  # Stop ringing one user (answered elsewhere) or everyone (empty recipient).
+  endCall @4 (callId :Text, recipient :Text) -> ();
 }

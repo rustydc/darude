@@ -1,12 +1,13 @@
 //! The shell authorizes a phone once. Only this module accepts a launcher
-//! credential. It conveys current home-screen metadata, never a grain session.
+//! credential. It conveys shelf metadata and authorized incoming call alerts.
+//! Opening the grain always requires a separate browser session.
 use super::*;
 use axum::extract::Path;
 use base64::{
     engine::general_purpose::{STANDARD, URL_SAFE_NO_PAD},
     Engine,
 };
-use darude_platformd_lib::users;
+use darude_platformd_lib::{incoming, notifications, owners, shelf, users};
 use rusqlite::{params, OptionalExtension};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
@@ -25,11 +26,11 @@ fn bearer(headers: &HeaderMap) -> Option<Vec<u8>> {
 }
 
 fn failed() -> Response {
-    err(StatusCode::INTERNAL_SERVER_ERROR, "Could not load Darude Shelves.")
+    err(StatusCode::INTERNAL_SERVER_ERROR, "Could not load your shelves.")
 }
 
 fn denied() -> Response {
-    err(StatusCode::UNAUTHORIZED, "Sign in to Darude Shelves again.")
+    err(StatusCode::UNAUTHORIZED, "Sign in to the Darude app again.")
 }
 
 fn allowed(state: &AppState, user: &UserRow) -> bool {
@@ -72,6 +73,8 @@ pub(super) struct Approval {
     account: String,
     label: String,
     challenge: String,
+    #[serde(default, rename = "includeHome")]
+    home: bool,
 }
 
 pub(super) async fn authorize(
@@ -83,7 +86,7 @@ pub(super) async fn authorize(
     if state.public_scheme != "https"
         && !matches!(state.public_host.split(':').next(), Some("localhost" | "127.0.0.1"))
     {
-        return err(StatusCode::BAD_REQUEST, "Darude Shelves requires HTTPS.");
+        return err(StatusCode::BAD_REQUEST, "Darude requires HTTPS.");
     }
     if body.account != user.id {
         return err(StatusCode::CONFLICT, "Account changed. Sign in from your phone again.");
@@ -97,9 +100,9 @@ pub(super) async fn authorize(
     let result = state.db.with(|c| -> rusqlite::Result<_> {
         c.execute("DELETE FROM launcher_devices WHERE expires_at <= unixepoch()", [])?;
         c.execute(
-            "INSERT INTO launcher_devices(id,user_id,label,digest,challenge,expires_at)
-             VALUES(?,?,?,?,?,unixepoch()+300)",
-            params![uuid::Uuid::new_v4().to_string(), user.id, label, hash, body.challenge],
+            "INSERT INTO launcher_devices(id,user_id,label,digest,challenge,expires_at,include_home)
+             VALUES(?,?,?,?,?,unixepoch()+300,?)",
+            params![uuid::Uuid::new_v4().to_string(), user.id, label, hash, body.challenge, body.home],
         )
     });
     if result.is_err() {
@@ -112,21 +115,46 @@ pub(super) async fn devices(State(state): State<AppState>, headers: HeaderMap) -
     let Some(user) = browser_user(&state, &headers) else { return denied() };
     let result = state.db.with(|c| -> rusqlite::Result<Vec<_>> {
         let mut stmt = c.prepare(
-            "SELECT id, label, created_at, expires_at IS NOT NULL FROM launcher_devices
+            "SELECT id, label, created_at, expires_at IS NOT NULL, include_home FROM launcher_devices
              WHERE user_id = ? AND (expires_at IS NULL OR expires_at > unixepoch())
              ORDER BY rowid DESC",
         )?;
         let rows = stmt.query_map([&user.id], |r| {
             Ok(json!({
                 "id": r.get::<_, String>(0)?, "label": r.get::<_, String>(1)?,
-                "created": r.get::<_, i64>(2)?, "pending": r.get::<_, bool>(3)?,
+                "includeHome": r.get::<_,bool>(4)?, "created": r.get::<_, i64>(2)?, "pending": r.get::<_, bool>(3)?,
             }))
         })?;
         rows.collect()
     });
     match result {
-        Ok(rows) => {
-            let mut data = json!({"account": user.id, "handle": user.handle, "devices": rows});
+        Ok(mut rows) => {
+            let Ok(sources) = notifications::preferences(&state.broker, &user.id) else {
+                return failed();
+            };
+            for device in &mut rows {
+                let Ok(grants) = state.db.with(|c| {
+                    let mut stmt = c.prepare(
+                        "SELECT instance_id, grant_id FROM launcher_call_grants WHERE device_id=?",
+                    )?;
+                    let items = stmt.query_map([device["id"].as_str().unwrap()], |r| {
+                        Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                    })?;
+                    items.collect::<rusqlite::Result<Vec<_>>>()
+                }) else {
+                    return failed();
+                };
+                device["calls"] = json!(grants
+                    .into_iter()
+                    .filter_map(|(id, cap)| (!state.broker.is_severed(&cap)).then_some(id))
+                    .collect::<Vec<_>>());
+            }
+            let call_sources: Vec<_> =
+                sources.iter().map(|p| json!({"id":p.id, "name":p.name})).collect();
+            let mut data = json!({
+                "account": user.id, "handle": user.handle, "devices": rows,
+                "callSources": call_sources
+            });
             if user.is_admin {
                 let Ok(keys) = signers(&state) else { return failed() };
                 data["signers"] = json!(keys);
@@ -146,7 +174,10 @@ pub(super) async fn revoke(
     match state.db.with(|c| {
         c.execute("DELETE FROM launcher_devices WHERE user_id=? AND id=?", params![user.id, id])
     }) {
-        Ok(1) => private(json!({"ok":true})),
+        Ok(1) => {
+            incoming::wake();
+            private(json!({"ok":true}))
+        }
         Ok(_) => err(StatusCode::NOT_FOUND, "No such device."),
         Err(_) => failed(),
     }
@@ -198,39 +229,183 @@ pub(super) async fn disconnect(State(state): State<AppState>, headers: HeaderMap
     match state.db.with(|c| {
         c.execute("DELETE FROM launcher_devices WHERE digest=? AND challenge IS NULL", [hash])
     }) {
-        Ok(_) => private(json!({"ok":true})),
+        Ok(_) => {
+            incoming::wake();
+            private(json!({"ok":true}))
+        }
         Err(_) => failed(),
     }
 }
 
 pub(super) async fn feed(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(hash) = bearer(&headers) else { return denied() };
-    tokio::task::spawn_blocking(move || feed_for_device(&state, hash))
+    tokio::task::spawn_blocking(move || feed_for_device(&state, hash, headers.get("if-none-match")))
         .await
         .unwrap_or_else(|_| failed())
 }
 
-fn feed_for_device(state: &AppState, hash: Vec<u8>) -> Response {
-    let lookup = state.db.with(|c| {
-        c.query_row(
-            "SELECT user_id FROM launcher_devices WHERE digest=? AND challenge IS NULL",
-            [hash],
-            |r| r.get::<_, String>(0),
-        )
-        .optional()
-    });
-    let id = match lookup {
-        Ok(Some(id)) => id,
-        Ok(None) => return denied(),
-        Err(_) => return failed(),
+#[derive(Deserialize)]
+#[serde(tag = "setting", rename_all = "camelCase")]
+pub(super) enum Setting {
+    Home { enabled: bool },
+    Calls { instance: String, enabled: bool },
+}
+
+pub(super) async fn settings(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+    Json(setting): Json<Setting>,
+) -> Response {
+    let Some(user) = browser_user(&state, &headers) else { return denied() };
+    let ok = match setting {
+        Setting::Home { enabled } => state
+            .db
+            .with(|c| {
+                c.execute(
+                    "UPDATE launcher_devices SET include_home=?
+                 WHERE id=? AND user_id=? AND challenge IS NULL",
+                    params![enabled, id, user.id],
+                )
+            })
+            .map(|n| n == 1)
+            .map_err(anyhow::Error::from),
+        Setting::Calls { instance, enabled } => {
+            incoming::configure(&state.broker, &user.id, &id, &instance, enabled)
+        }
     };
-    let Ok(Some(user)) = users::get_user_by_id(&state.db, &id) else { return denied() };
-    if !allowed(state, &user) {
-        return denied();
+    match ok {
+        Ok(true) => private(json!({"ok":true})),
+        Ok(false) => err(StatusCode::NOT_FOUND, "Device or grain unavailable."),
+        Err(_) => failed(),
     }
+}
+
+struct Device {
+    id: String,
+    user: UserRow,
+    home: bool,
+}
+
+fn authenticate(state: &AppState, hash: &[u8]) -> Option<Device> {
+    let (id, user, home) = state
+        .db
+        .with(|c| {
+            c.query_row(
+                "SELECT id,user_id,include_home FROM launcher_devices
+             WHERE digest=? AND challenge IS NULL",
+                [hash],
+                |r| Ok((r.get(0)?, r.get::<_, String>(1)?, r.get(2)?)),
+            )
+        })
+        .ok()?;
+    let user = users::get_user_by_id(&state.db, &user).ok()??;
+    allowed(state, &user).then_some(Device { id, user, home })
+}
+
+#[derive(Deserialize)]
+pub(super) struct Poll {
+    after: Option<String>,
+}
+
+// A snapshot, never a queue of missed calls. Subscribe before reading to
+// avoid a lost wakeup, and never hold a database lock while waiting.
+pub(super) async fn calls(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    axum::extract::Query(query): axum::extract::Query<Poll>,
+) -> Response {
+    use tokio::time::{timeout_at, Duration, Instant};
+    let Some(hash) = bearer(&headers) else { return denied() };
+    let mut changed = incoming::subscribe();
+    let deadline = Instant::now()
+        + Duration::from_secs(if query.after.as_deref() == Some("none") { 20 } else { 2 });
+    loop {
+        let Some(device) = authenticate(&state, &hash) else { return denied() };
+        let Ok(call) = invitation(&state, &device, None) else { return failed() };
+        let id = call["id"].as_str().unwrap_or("none");
+        if query.after.as_deref() != Some(id) || Instant::now() >= deadline {
+            return private(json!({"call":call}));
+        }
+        let _ = timeout_at(deadline, changed.changed()).await;
+    }
+}
+
+fn invitation(state: &AppState, device: &Device, event: Option<&str>) -> anyhow::Result<Value> {
+    let Some(invite) = incoming::current(&state.broker, &device.id, &device.user.id, event)? else {
+        return Ok(Value::Null);
+    };
+    let Some(entry) = state.snapshot.get(&invite.instance) else { return Ok(Value::Null) };
+    let Some(host) = entry.route_host else { return Ok(Value::Null) };
+    if !http_route_allows(&invite.rights, &entry.http_require) {
+        return Ok(Value::Null);
+    }
+    let mut data = json!({
+        "id": invite.event, "grain": entry.name, "caller": invite.caller,
+        "remainingMs": invite.remaining_ms,
+    });
+    if event.is_some() {
+        data["url"] = json!(format!(
+            "{}://{}.{}/#call/{}",
+            state.public_scheme, host, state.public_host, invite.call
+        ));
+    }
+    Ok(data)
+}
+
+pub(super) async fn respond(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(event): Path<String>,
+) -> Response {
+    let Some(hash) = bearer(&headers) else { return denied() };
+    let Some(device) = authenticate(&state, &hash) else { return denied() };
+    let Ok(invite) = invitation(&state, &device, Some(&event)) else { return failed() };
+    if !invite.is_null() {
+        match incoming::consume(&state.db, &device.id, &device.user.id, &event) {
+            Ok(true) => return private(invite),
+            Err(_) => return failed(),
+            Ok(false) => {}
+        }
+    }
+    err(StatusCode::GONE, "Call no longer ringing.")
+}
+
+fn feed_for_device(state: &AppState, hash: Vec<u8>, previous: Option<&HeaderValue>) -> Response {
+    let Some(Device { user, home, .. }) = authenticate(state, &hash) else { return denied() };
     let Ok(rows) = user_shelves(state, &user) else { return failed() };
-    let mut icons = HashMap::new();
+    let mut icons = std::collections::BTreeMap::new();
     let mut shelves = Vec::new();
+    if home {
+        let Ok(entries) = shelf::list_shelf(&state.db, &state.broker, &user) else {
+            return failed();
+        };
+        let mut items = Vec::new();
+        for item in entries {
+            if item.hidden || item.kind != shelf::EntryKind::Grain {
+                continue;
+            }
+            let Some(entry) = state.snapshot.get(&item.ref_id) else { continue };
+            let Some(host) = entry.route_host else { continue };
+            let Ok(Some(rights)) =
+                owners::check_app_access(&state.broker, &state.db, &user.id, &item.ref_id)
+            else {
+                continue;
+            };
+            let Ok(rights) = serde_json::from_str::<Vec<String>>(&rights) else { continue };
+            if rights.is_empty() || !http_route_allows(&rights, &entry.http_require) {
+                continue;
+            }
+            icons
+                .entry(item.app_id.clone())
+                .or_insert_with(|| STANDARD.encode(install::icon(state, &item.app_id, 96)));
+            items.push(json!({
+                "id": item.ref_id, "label": item.label, "icon": item.app_id,
+                "url": format!("{}://{}.{}/", state.public_scheme, host, state.public_host),
+            }));
+        }
+        shelves.push(json!({"id":"home","name":"My grains","owned":true,"items":items}));
+    }
     for (shelf, grant) in rows {
         if !grant.can(shelves::RIGHT_VIEW) {
             continue;
@@ -261,7 +436,18 @@ fn feed_for_device(state: &AppState, hash: Vec<u8>) -> Response {
             "id": shelf.id, "name": shelf.name, "owned": grant.is_owner, "items": items,
         }));
     }
-    private(json!({"handle": user.handle, "shelves": shelves, "icons": icons}))
+    // Always re-evaluate device consent and live grants before considering a
+    // cached snapshot. Keep icon ordering stable across successive polls.
+    let data = json!({"handle": user.handle, "shelves": shelves, "icons": icons});
+    let Ok(body) = serde_json::to_vec(&data) else { return failed() };
+    let tag = format!("\"{}\"", URL_SAFE_NO_PAD.encode(Sha256::digest(&body)));
+    let mut response = if previous.is_some_and(|value| value == tag.as_str()) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        ([("content-type", "application/json")], body).into_response()
+    };
+    response.headers_mut().insert("etag", HeaderValue::from_str(&tag).expect("base64url tag"));
+    sharing::private(response)
 }
 
 // Android verifies the actual APK signature against this statement. Nothing

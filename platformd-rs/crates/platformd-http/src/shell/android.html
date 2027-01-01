@@ -23,6 +23,12 @@ button:disabled{opacity:.55}
 .device div{min-width:0}
 .device button{flex:none;white-space:nowrap}
 small{display:block}
+.options{padding:0 0 16px}
+.options label{display:flex;align-items:center;gap:10px;min-height:44px;cursor:pointer}
+.options input{flex:none;width:20px;height:20px;margin:0;accent-color:#2557d6}
+.options h2{font-size:16px;margin:14px 0 4px}
+.options small{margin-bottom:6px}
+.options .source{display:block;font-size:13px;color:var(--muted)}
 footer{text-align:center;margin-top:14px}
 details{border-top:1px solid var(--line);margin-top:20px;padding-top:16px}
 summary{cursor:pointer;font-weight:650}
@@ -34,26 +40,26 @@ details p{font-size:14px}
 </style>
 <main>
 <header><svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="11" fill="#2557d6"/><path fill="#fff" d="M5 16l15-8 15 8-15 8z"/><path fill="#bcd1ff" d="M5 21l15 8 15-8v5l-15 8-15-8z"/></svg>
-<div>Darude Shelves<small id="account"></small></div></header>
+<div>Darude<small id="account"></small></div></header>
 <div id="approval" hidden>
 <h1>Sign in on this phone?</h1>
-<p>Darude Shelves can read the names, labels, icons and links on all your shelves, including shared shelves and future additions. It saves these on the phone.</p>
+<p>Darude can read the names, labels, icons and links on all your shelves, including My grains, shared shelves and future additions. It saves these on the phone.</p>
 <p>Opening a grain still requires browser access. You can disconnect this phone in your account menu under <b>Android devices</b>.</p>
 <form><label>Device name<input maxlength="50" value="Android phone" required></label>
-<button class="primary">Allow and open Darude Shelves</button></form>
+<button class="primary">Allow and open Darude</button></form>
 </div>
 <div id="ready" hidden>
 <h1>Continue on your phone</h1>
 <p>Return to the app to choose a shelf for your home screen. If the app didn’t open, tap below in Chrome.</p>
-<a class="primary" id="open">Open Darude Shelves</a>
+<a class="primary" id="open">Open Darude</a>
 </div>
 <div id="manage" hidden>
 <h1>Android devices</h1>
-<p>Sign in from the Darude Shelves app to add a phone. Disconnecting stops updates for every widget on that phone. Saved labels and icons clear when it reconnects.</p>
+<p>Sign in from the Darude app to add a phone. Disconnecting stops updates for every widget on that phone. Saved labels and icons clear when it reconnects.</p>
 <div id="devices"></div>
 <details id="trust" hidden>
 <summary>Trusted Android builds</summary>
-<p>Let supported browsers hide the toolbar when Darude Shelves opens a grain. This applies to every grain on this server. Sign-in pages keep their browser controls.</p>
+<p>Let supported browsers hide the toolbar when Darude opens a grain. This applies to every grain on this server. Sign-in pages keep their browser controls.</p>
 <div id="signers"></div>
 <p>Only trust a build you control. Check the SHA-256 signing certificate fingerprint against the APK build output. Anyone with the signing key can produce an app that opens your grains without a visible address bar.</p>
 <form id="signer-form">
@@ -80,7 +86,51 @@ async function api(path, options) {
   if (!response.ok) throw new Error(data.error || "Couldn’t update Android devices.");
   return data;
 }
-function render(devices) {
+function choices(device, sources) {
+  const box = document.createElement("div");
+  box.className = "options";
+  function option(title, checked, setting, hint) {
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = checked;
+    const text = document.createElement("span");
+    text.textContent = title;
+    if (hint) {
+      const detail = document.createElement("span");
+      detail.className = "source";
+      detail.textContent = hint;
+      text.append(detail);
+    }
+    input.onchange = async () => {
+      input.disabled = true;
+      try {
+        await api(endpoint + "/" + encodeURIComponent(device.id), {
+          method:"POST", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({...setting, enabled:input.checked})
+        });
+        message("");
+      } catch (error) { input.checked = !input.checked; message(error.message); }
+      finally { input.disabled = false; }
+    };
+    label.append(input,text);
+    box.append(label);
+  }
+  option("Include My grains", device.includeHome, {setting:"home"}, "Sync visible grains with this phone");
+  if (sources.length) {
+    const title = document.createElement("h2");
+    title.textContent = "Allow incoming calls";
+    const description = document.createElement("small");
+    description.textContent = "Selected grains can show caller names on this phone. Turn on incoming calls in Darude to ring.";
+    box.append(title,description);
+    for (const source of sources) {
+      option(source.name, device.calls.includes(source.id), {setting:"calls",instance:source.id},
+        sources.some(s => s.name === source.name && s.id !== source.id) ? source.id.slice(0,8) : "");
+    }
+  }
+  return box;
+}
+function render(devices,sources) {
   el("devices").replaceChildren();
   if (!devices.length) el("devices").textContent = "No connected devices.";
   for (const device of devices) {
@@ -97,12 +147,16 @@ function render(devices) {
       button.disabled = true;
       try {
         await api(endpoint + "/" + encodeURIComponent(device.id), {method:"DELETE"});
-        render(devices.filter(d => d.id !== device.id));
+        row.remove();
+        options?.remove();
+        if (!el("devices").childElementCount) render([],sources);
         message(device.pending ? "Sign-in canceled." : "Device disconnected.");
       } catch (error) { message(error.message); button.disabled = false; }
     };
     row.append(label, button);
+    const options = device.pending ? null : choices(device,sources);
     el("devices").append(row);
+    if (options) el("devices").append(options);
   }
 }
 function showSigners(keys) {
@@ -142,7 +196,7 @@ async function load() {
   message("");
   if (!params.has("challenge") && !params.has("state")) {
     el("manage").hidden = false;
-    render(data.devices);
+    render(data.devices,data.callSources);
     if (data.signers) {
       el("trust").hidden = false;
       showSigners(data.signers);
@@ -153,7 +207,7 @@ async function load() {
     }
     return;
   }
-  if (!token(challenge) || !token(state)) throw new Error("Start sign-in again from Darude Shelves.");
+  if (!token(challenge) || !token(state)) throw new Error("Start sign-in again from Darude.");
   el("approval").hidden = false;
   el("back").textContent = "Cancel";
   const form = document.querySelector("form");
@@ -166,9 +220,9 @@ async function load() {
     try {
       const result = await api(endpoint, {
         method:"POST", headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({account:data.account, label, challenge})
+        body:JSON.stringify({account:data.account, label, challenge, includeHome:true})
       });
-      if (!token(result.code)) throw new Error("Start sign-in again from Darude Shelves.");
+      if (!token(result.code)) throw new Error("Start sign-in again from Darude.");
       // Only the fixed app package can receive this short-lived authorization code.
       el("open").href = "intent://login?code=" + result.code + "&state=" + state +
         "#Intent;scheme=darudeshelves;package=io.darude.shelves;end";

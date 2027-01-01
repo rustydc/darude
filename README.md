@@ -613,7 +613,7 @@ a design proposal; each proposal says so in its first line.
 - [`shelf.md`](docs/shelf.md) — the user's home as a projection of the
   lattice; factories; spawn-through-a-cap.
 - [`shelves.md`](docs/shelves.md) — named, shareable collections of grains.
-- [Darude on Android](android/README.md) — install one grain or sync a shelf to a home-screen widget.
+- [Darude on Android](android/README.md) — install grains, sync home-screen widgets and receive incoming calls.
 - [`spawn-policy.md`](docs/spawn-policy.md) — the owner's catalog,
   derived live.
 - [`subagents.md`](docs/subagents.md) — attenuated subagents: spawn-time
