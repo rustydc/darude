@@ -21,7 +21,9 @@ jobs:
           distribution: temurin
           java-version: '21'
       - run: android/test.sh
-      - run: sdkmanager 'platforms;android-35' 'build-tools;35.0.0'
+      - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platforms;android-35 build-tools;35.0.0'
       - run: android/build.sh
       - uses: actions/upload-artifact@v4
         with:
