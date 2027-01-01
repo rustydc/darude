@@ -48,7 +48,7 @@ public final class FolderActivity extends Screen {
 
     private void refresh() {
         Shelves.IO.execute(() -> {
-            boolean synced = Shelves.refresh(getApplicationContext(), key);
+            boolean synced = Shelves.refresh(getApplicationContext());
             runOnUiThread(() -> {
                 if (isFinishing() || isDestroyed()) return;
                 render();
@@ -59,8 +59,8 @@ public final class FolderActivity extends Screen {
 
     private void render() {
         JSONObject shelf = Shelves.read(this, key);
-        if (!shelf.has("token")) {
-            notice("This shelf is disconnected.");
+        if (!shelf.has("id")) {
+            notice("This shelf is no longer available.");
             finish();
             return;
         }

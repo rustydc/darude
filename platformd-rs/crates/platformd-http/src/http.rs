@@ -34,8 +34,8 @@ use darude_platformd_lib::users::{
 mod devices;
 mod install;
 mod invites;
+mod launcher;
 mod sharing;
-mod widgets;
 
 // --- Shell asset bundling ---------------------------------------------------
 
@@ -1926,35 +1926,43 @@ fn shelf_view(
     })
 }
 
+// Use the same live grant check for the shell and the Android launcher.
+// The launcher serializes a smaller view without share or capability records.
+fn user_shelves(
+    state: &AppState,
+    user: &UserRow,
+) -> Result<Vec<(shelves::ShelfRow, shelves::ShelfGrant)>> {
+    let shelf_ids: Vec<String> = state.db.with(|c| -> anyhow::Result<Vec<String>> {
+        let mut stmt = c.prepare(
+            "SELECT DISTINCT s.id FROM shelves s
+                   JOIN capabilities cap ON cap.object_id = s.id
+                  WHERE cap.subject_id = ?1 AND cap.revoked_at IS NULL
+                  ORDER BY s.created_at ASC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![user.id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    let mut out = Vec::new();
+    for id in shelf_ids {
+        let Some(shelf) = shelves::get_shelf(&state.db, &id)? else { continue };
+        if let Some(grant) = shelves::shelf_grant(&state.broker, &state.db, &user.id, &id)? {
+            out.push((shelf, grant));
+        }
+    }
+    Ok(out)
+}
+
 /// GET /api/shelves — every named shelf the caller holds a live cap on
 /// (owned and shared alike; the owner cap is a cap like any other).
 async fn route_api_shelves_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    let shelf_ids: Vec<String> = state
-        .db
-        .with(|c| -> anyhow::Result<Vec<String>> {
-            let mut stmt = c.prepare(
-                "SELECT DISTINCT s.id FROM shelves s
-                   JOIN capabilities cap ON cap.object_id = s.id
-                  WHERE cap.subject_id = ?1 AND cap.revoked_at IS NULL
-                  ORDER BY s.created_at ASC",
-            )?;
-            let rows = stmt.query_map(rusqlite::params![user.id], |r| r.get::<_, String>(0))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })
-        .unwrap_or_default();
-    let mut out = Vec::new();
-    for id in shelf_ids {
-        let Some(shelf) = shelves::get_shelf(&state.db, &id).ok().flatten() else { continue };
-        let Some(grant) =
-            shelves::shelf_grant(&state.broker, &state.db, &user.id, &id).ok().flatten()
-        else {
-            continue; // rows exist but every cap is severed
-        };
-        out.push(shelf_view(&state, &user, &shelf, Some(&grant)));
-    }
+    let Ok(rows) = user_shelves(&state, &user) else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Could not list shelves.");
+    };
+    let out: Vec<_> =
+        rows.iter().map(|(shelf, grant)| shelf_view(&state, &user, shelf, Some(grant))).collect();
     json(StatusCode::OK, serde_json::json!({ "shelves": out }))
 }
 
@@ -7179,10 +7187,11 @@ pub fn build_router(state: AppState) -> Router {
             "/api/shelves/:shelf_id/items/:item_id",
             axum::routing::patch(route_api_shelf_item_patch).delete(route_api_shelf_item_delete),
         )
-        .route("/api/shelves/:shelf_id/widgets", get(widgets::list).post(widgets::create))
-        .route("/api/shelves/:shelf_id/widgets/:id", axum::routing::delete(widgets::revoke))
-        .route("/api/widget/pair", post(widgets::pair))
-        .route("/api/widget", get(widgets::feed).delete(widgets::disconnect))
+        .route("/android", get(launcher::page))
+        .route("/api/launcher/devices", get(launcher::devices).post(launcher::authorize))
+        .route("/api/launcher/devices/:id", axum::routing::delete(launcher::revoke))
+        .route("/api/launcher/token", post(launcher::exchange))
+        .route("/api/launcher", get(launcher::feed).delete(launcher::disconnect))
         .route("/api/shelves/:shelf_id/reorder", post(route_api_shelf_items_reorder))
         .route("/api/shelves/:shelf_id/share", post(route_api_shelf_share_post))
         .route(

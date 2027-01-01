@@ -806,81 +806,6 @@ function installGrain(grain) {
   window.open(new URL("/_darude/install", grain.route_url).href, "_blank", "noopener");
 }
 
-function ShelfWidgets({ shelf }) {
-  const url = `/api/shelves/${shelf.id}/widgets`;
-  const [devices, setDevices] = useState([]);
-  const [label, setLabel] = useState("Android phone");
-  const [pair, setPair] = useState(null);
-  const [busy, setBusy] = useState(false);
-  const [message, setMessage] = useState("");
-  const [expanded, setExpanded] = useState(false);
-  const pairingLink = pair && location.origin + "/#widget=" + pair.code;
-
-  useEffect(() => {
-    if (!expanded) return;
-    let active = true;
-    async function reload() {
-      try {
-        const list = await getJson(url);
-        if (!active) return;
-        setDevices(list);
-        if (pair) {
-          const row = list.find(d => d.id === pair.id);
-          if (!row?.pending) {
-            setPair(null);
-            setMessage(row ? "Connected. Add a Darude widget from your Android home screen." : "Pairing ended. Create a new link to try again.");
-          }
-        }
-      } catch {
-        if (active) setMessage("Couldn’t refresh Android devices.");
-      }
-    }
-    reload();
-    const timer = pair && setInterval(reload, 4000);
-    return () => { active = false; clearInterval(timer); };
-  }, [url, expanded, pair]);
-
-  async function change(id) {
-    setBusy(true);
-    setMessage("");
-    try {
-      const r = id ? await del(url + "/" + id) : await post(url, { label });
-      if (!r.ok) return setMessage(r.data.error || "Couldn’t update this widget.");
-      if (id) {
-        setDevices(rows => rows.filter(d => d.id !== id));
-        if (pair?.id === id) setPair(null);
-      } else setPair(r.data);
-    } catch { setMessage("Couldn’t reach Darude. Try again."); }
-    finally { setBusy(false); }
-  }
-
-  async function copy() {
-    try { await navigator.clipboard.writeText(pairingLink); setMessage("Copied. Paste the link into Darude Shelves."); }
-    catch { setMessage("Select the link below and copy it."); }
-  }
-
-  return html`<details class="widget-pair" onToggle=${e => setExpanded(e.currentTarget.open)}>
-    <summary>Android home screen</summary>
-    <p class="status">Connect the Darude Shelves app to sync this shelf’s name, labels, icons and links. Opening a grain still requires access in your browser.</p>
-    ${location.protocol !== "https:" ? html`<p class="status">Use HTTPS to pair an Android device.</p>` : pair ? html`
-      <p class="status">This link works once and expires in five minutes. Keep it private.</p>
-      <div class="widget-actions">
-        <a href=${"intent://pair?link=" + encodeURIComponent(pairingLink) + "#Intent;scheme=darudeshelves;package=io.darude.shelves;end"}>Open Darude Shelves</a>
-        <button onClick=${copy}>Copy pairing link</button>
-      </div>
-      <input readonly aria-label="One-time pairing link" value=${pairingLink} onClick=${e => e.target.select()} />
-    ` : html`<div class="widget-actions">
-      <input aria-label="Device name" maxlength="50" value=${label} onInput=${e => setLabel(e.currentTarget.value)} />
-      <button class="primary" disabled=${busy || !label.trim()} onClick=${() => change()}>Pair device</button>
-    </div>`}
-    ${message && html`<p role="status" class="status">${message}</p>`}
-    ${devices.map(d => html`<div key=${d.id} class="widget-actions">
-      <span>${d.label} ${d.pending && html`<small>Pending</small>`}</span>
-      <button disabled=${busy} onClick=${() => change(d.id)}>${d.pending ? "Cancel link" : "Disconnect"}</button>
-    </div>`)}
-  </details>`;
-}
-
 // Right-click menu for a sidebar grain row — the topbar hamburger's
 // actions, reachable without framing the grain first. Fixed-position
 // at the pointer, clamped to the viewport; dismissed by outside
@@ -1139,7 +1064,6 @@ function ShelfDialog({ shelf, grains, onClose, onChanged }) {
                   canEdit ? "open, add and remove grains" : "open its grains"
                 }.`}
           </p>
-          <${ShelfWidgets} key=${shelf.id} shelf=${shelf} />
           <h4>grains</h4>
           ${(shelf.items || []).length === 0
             ? html`<p class="status">Empty. Open a grain and use its ☰ menu → “add to shelf”.</p>`
@@ -1955,6 +1879,7 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
                 setAcctOpen(false);
                 openNotifications(grain?.can_notify ? grain.id : "");
               }}>Notifications</button>
+              ${!me.is_anonymous && html`<button onClick=${() => location.assign("/android")}>Android devices</button>`}
               <button onClick=${logout}>Sign out</button>
             </div>`
           : null}

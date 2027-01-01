@@ -34,7 +34,7 @@ public final class ShelfWidget extends AppWidgetProvider {
     static boolean bind(Context c, int id, String key) {
         AppWidgetManager manager = AppWidgetManager.getInstance(c);
         for (int owned : manager.getAppWidgetIds(new ComponentName(c, ShelfWidget.class))) {
-            if (owned == id && Shelves.read(c, key).has("token")) {
+            if (owned == id && Shelves.read(c, key).has("id")) {
                 Shelves.store(c).edit().putString("widget:" + id, key).apply();
                 draw(c, manager, id);
                 return true;
@@ -61,7 +61,7 @@ public final class ShelfWidget extends AppWidgetProvider {
         } else if (REFRESH.equals(request.getAction())) {
             PendingResult pending = goAsync();
             Shelves.IO.execute(() -> {
-                try { Shelves.refresh(c, key); }
+                try { Shelves.refresh(c); }
                 finally { pending.finish(); }
             });
         } else super.onReceive(c, request);
@@ -159,7 +159,7 @@ public final class ShelfWidget extends AppWidgetProvider {
         if (width < 150 || height < 106 || items.length() == 0) {
             RemoteViews view = new RemoteViews(pkg, R.layout.compact);
             view.setTextViewText(R.id.title, title);
-            if (shelf.has("token")) {
+            if (shelf.has("id")) {
                 view.setImageViewBitmap(R.id.icon, preview(shelf, items));
                 view.setOnClickPendingIntent(R.id.panel, tap(c, key, ""));
             } else {

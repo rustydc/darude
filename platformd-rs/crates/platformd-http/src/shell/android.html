@@ -1,0 +1,128 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Android devices · Darude</title>
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light dark;--ink:#162344;--muted:#59667d;--line:#dce2ee;--sheet:white;--bg:#f2f5fb;--accent:#2557d6}
+@media(prefers-color-scheme:dark){:root{--ink:#f0f4ff;--muted:#b4c0db;--line:#3d455d;--sheet:#1b2235;--bg:#101525;--accent:#a4bffe}}
+body{background:var(--bg);color:var(--ink);margin:0;display:grid;min-height:100svh;place-items:center;font:16px/1.5 system-ui,sans-serif}
+main{width:min(480px,94%);background:var(--sheet);padding:26px;margin:20px 0;border-radius:24px;border:1px solid var(--line);box-shadow:0 10px 40px #132e6d0b;overflow-wrap:anywhere}
+header{display:flex;align-items:center;gap:12px;font-weight:650}
+svg{flex:none;width:36px;height:36px}
+small,p{color:var(--muted)}
+h1{font-size:24px;line-height:1.25;margin:24px 0 12px}
+p{margin:10px 0 18px}
+a,button{color:var(--accent);font:600 15px/1.4 system-ui;text-decoration:none;cursor:pointer}
+button,input{background:none;border:1px solid var(--line);border-radius:12px;padding:10px}
+input{display:block;width:100%;font:inherit;color:inherit;margin-top:6px}
+.primary{display:block;background:#2557d6;color:white;border:0;border-radius:13px;width:100%;text-align:center;padding:14px;margin:20px 0}
+button:disabled{opacity:.55}
+.device{display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid var(--line);padding:14px 0}
+.device div{min-width:0}
+small{display:block}
+footer{text-align:center;margin-top:14px}
+[hidden],#status:empty{display:none}
+</style>
+<main>
+<header><svg viewBox="0 0 40 40" aria-hidden="true"><rect width="40" height="40" rx="11" fill="#2557d6"/><path fill="#fff" d="M5 16l15-8 15 8-15 8z"/><path fill="#bcd1ff" d="M5 21l15 8 15-8v5l-15 8-15-8z"/></svg>
+<div>Darude Shelves<small id="account"></small></div></header>
+<div id="approval" hidden>
+<h1>Sign in on this phone?</h1>
+<p>Darude Shelves can read the names, labels, icons and links on all your shelves, including shared shelves and future additions. It saves these on the phone.</p>
+<p>Opening a grain still requires browser access. You can disconnect this phone in your account menu under <b>Android devices</b>.</p>
+<form><label>Device name<input maxlength="50" value="Android phone" required></label>
+<button class="primary">Allow and open Darude Shelves</button></form>
+</div>
+<div id="ready" hidden>
+<h1>Continue on your phone</h1>
+<p>Return to the app to choose a shelf for your home screen. If the app didn’t open, tap below in Chrome.</p>
+<a class="primary" id="open">Open Darude Shelves</a>
+</div>
+<div id="manage" hidden>
+<h1>Android devices</h1>
+<p>Sign in from the Darude Shelves app to add a phone. Disconnecting stops updates for every widget on that phone. Saved labels and icons clear when it reconnects.</p>
+<div id="devices"></div>
+</div>
+<p role="status" id="status">Loading your account…</p>
+<footer><a href="/shell/" id="back">Back to Darude</a></footer>
+</main>
+<script>
+const el = id => document.getElementById(id);
+const params = new URLSearchParams(location.search);
+const challenge = params.get("challenge");
+const state = params.get("state");
+const token = s => !!s && /^[A-Za-z0-9_-]{43}$/.test(s);
+const endpoint = "/api/launcher/devices";
+const message = text => { el("status").textContent = text; };
+async function api(path, options) {
+  const response = await fetch(path, options);
+  const data = await response.json();
+  if (!response.ok) throw new Error(data.error || "Couldn’t update Android devices.");
+  return data;
+}
+function render(devices) {
+  el("devices").replaceChildren();
+  if (!devices.length) el("devices").textContent = "No connected devices.";
+  for (const device of devices) {
+    const row = document.createElement("div");
+    row.className = "device";
+    const label = document.createElement("div");
+    label.textContent = device.label;
+    const detail = document.createElement("small");
+    detail.textContent = (device.pending ? "Pending · " : "Connected · ") + new Date(device.created * 1000).toLocaleString();
+    label.append(detail);
+    const button = document.createElement("button");
+    button.textContent = device.pending ? "Cancel" : "Disconnect";
+    button.onclick = async () => {
+      button.disabled = true;
+      try {
+        await api(endpoint + "/" + encodeURIComponent(device.id), {method:"DELETE"});
+        render(devices.filter(d => d.id !== device.id));
+        message(device.pending ? "Sign-in canceled." : "Device disconnected.");
+      } catch (error) { message(error.message); button.disabled = false; }
+    };
+    row.append(label, button);
+    el("devices").append(row);
+  }
+}
+async function load() {
+  const data = await api(endpoint);
+  el("account").textContent = "@" + data.handle + " · " + location.host;
+  message("");
+  if (!params.has("challenge") && !params.has("state")) {
+    el("manage").hidden = false;
+    render(data.devices);
+    return;
+  }
+  if (!token(challenge) || !token(state)) throw new Error("Start sign-in again from Darude Shelves.");
+  el("approval").hidden = false;
+  el("back").textContent = "Cancel";
+  const form = document.querySelector("form");
+  form.onsubmit = async event => {
+    event.preventDefault();
+    const label = form.querySelector("input").value.trim();
+    if (!label) return message("Enter a device name.");
+    const button = form.querySelector("button");
+    button.disabled = true;
+    try {
+      const result = await api(endpoint, {
+        method:"POST", headers:{"Content-Type":"application/json"},
+        body:JSON.stringify({account:data.account, label, challenge})
+      });
+      if (!token(result.code)) throw new Error("Start sign-in again from Darude Shelves.");
+      // Only the fixed app package can receive this short-lived authorization code.
+      el("open").href = "intent://login?code=" + result.code + "&state=" + state +
+        "#Intent;scheme=darudeshelves;package=io.darude.shelves;end";
+      el("approval").hidden = true;
+      el("ready").hidden = false;
+      el("back").textContent = "Back to Darude";
+      message("");
+      el("open").click();
+    } catch (error) { message(error.message); button.disabled = false; }
+  };
+}
+load().catch(error => message(error.message));
+</script>
+</html>

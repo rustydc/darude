@@ -5,5 +5,5 @@ cd "$(dirname "$0")"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 java=${JAVA_HOME:+$JAVA_HOME/bin/}
-"${java}javac" -d "$tmp" app/src/main/java/io/darude/shelves/PairLink.java tests/PairLinkTest.java
-"${java}java" -cp "$tmp" io.darude.shelves.PairLinkTest
+"${java}javac" -d "$tmp" app/src/main/java/io/darude/shelves/SignIn.java tests/SignInTest.java
+"${java}java" -cp "$tmp" io.darude.shelves.SignInTest

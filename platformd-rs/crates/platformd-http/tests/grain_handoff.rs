@@ -215,16 +215,21 @@ mod shared {
     }
 
     #[tokio::test]
-    async fn widget_codes_expire_and_exchange_once_without_granting_shell_access() {
-        let (state, session, _) = seed_state();
+    async fn launcher_code_requires_the_initiating_phone_and_only_exchanges_once() {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        let (state, session, user) = seed_state();
         let app = build_router(state.clone());
         let cookie = format!("{SESSION_COOKIE_NAME}={session}");
-        let shelf: Value = serde_json::from_str(
-            &text(send(&app, "POST", "/api/shelves", &cookie, json!({"name":"Home"})).await).await,
-        )
-        .unwrap();
-        let url = format!("/api/shelves/{}/widgets", shelf["id"].as_str().unwrap());
-        let issue = || send(&app, "POST", &url, &cookie, json!({"label":"Phone"}));
+        let devices = "/api/launcher/devices";
+        let encode = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let verifier = encode.encode([42_u8; 32]);
+        let challenge = encode.encode(Sha256::digest(verifier.as_bytes()));
+        let approval = json!({"account":user,"label":"Phone","challenge":challenge});
+        let issue = || send(&app, "POST", devices, &cookie, approval.clone());
+        let exchange = |code: &str, proof: &str| {
+            send(&app, "POST", "/api/launcher/token", "", json!({"code":code,"verifier":proof}))
+        };
         let call = |method: &str, path: &str, token: &str| {
             let req = Request::builder()
                 .method(method)
@@ -234,16 +239,19 @@ mod shared {
                 .unwrap();
             app.clone().oneshot(req)
         };
-        let pair = |code: &str| call("POST", "/api/widget/pair", code);
-        let feed = |key: &str| call("GET", "/api/widget", key);
+        let feed = |key: &str| call("GET", "/api/launcher", key);
+        assert_eq!(send(&app, "POST", devices, "", approval.clone()).await.status(), 401);
+        let mut other = approval.clone();
+        other["account"] = json!("someone else");
+        assert_eq!(send(&app, "POST", devices, &cookie, other).await.status(), 409);
         let first: Value = serde_json::from_str(&text(issue().await).await).unwrap();
-        state.db.with(|c| c.execute("UPDATE shelf_widgets SET pair_until=0", [])).unwrap();
-        assert_eq!(pair(first["code"].as_str().unwrap()).await.unwrap().status(), 401);
+        state.db.with(|c| c.execute("UPDATE launcher_devices SET expires_at=0", [])).unwrap();
+        assert_eq!(exchange(first["code"].as_str().unwrap(), &verifier).await.status(), 401);
         let fresh: Value = serde_json::from_str(&text(issue().await).await).unwrap();
         let code = fresh["code"].as_str().unwrap();
         assert_eq!(feed(code).await.unwrap().status(), 401);
-        let (a, b) = tokio::join!(pair(code), pair(code));
-        let (mut a, mut b) = (a.unwrap(), b.unwrap());
+        assert_eq!(exchange(code, &encode.encode([4_u8; 32])).await.status(), 401);
+        let (mut a, mut b) = tokio::join!(exchange(code, &verifier), exchange(code, &verifier));
         if a.status() != 200 {
             std::mem::swap(&mut a, &mut b);
         }
@@ -253,11 +261,24 @@ mod shared {
         let token = exchanged["token"].as_str().unwrap();
         assert_ne!(code, token);
         assert_eq!(feed(token).await.unwrap().status(), 200);
-        assert_eq!(call("GET", "/api/shelves", token).await.unwrap().status(), 401);
-        let devices = text(send(&app, "GET", &url, &cookie, Value::Null).await).await;
-        assert!(devices.contains("Phone") && !devices.contains(token) && !devices.contains(code));
-        assert_eq!(call("DELETE", "/api/widget", token).await.unwrap().status(), 200);
+        for path in ["/api/shelves", "/api/me", devices] {
+            assert_eq!(call("GET", path, token).await.unwrap().status(), 401);
+        }
+        let list = text(send(&app, "GET", devices, &cookie, Value::Null).await).await;
+        assert!(list.contains("Phone") && !list.contains(token) && !list.contains(code));
+        assert_eq!(call("DELETE", "/api/launcher", token).await.unwrap().status(), 200);
         assert_eq!(feed(token).await.unwrap().status(), 401);
+
+        let fresh: Value = serde_json::from_str(&text(issue().await).await).unwrap();
+        let signed_in: Value = serde_json::from_str(
+            &text(exchange(fresh["code"].as_str().unwrap(), &verifier).await).await,
+        )
+        .unwrap();
+        let phone = signed_in["token"].as_str().unwrap();
+        assert_eq!(feed(phone).await.unwrap().status(), 200);
+        darude_platformd_lib::users::suspend_user(&state.broker, &state.db, &user).unwrap();
+        assert_eq!(feed(phone).await.unwrap().status(), 401);
+        assert_eq!(issue().await.status(), 401);
     }
 
     fn check_handoff(url: &str) -> String {

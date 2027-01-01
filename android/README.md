@@ -22,51 +22,59 @@ widgets. It requires no Google account or Play Services.
 1. Install the APK. For a test build, download and extract the
    **darude-shelves-debug** artifact from the **Darude Shelves** GitHub
    Actions run for the revision you're testing. See signing notes below.
-2. On the server with the matching platform changes, open **Manage shelf →
-   Android home screen**. Give this device a recognizable name and select
-   **Pair device**.
-3. Tap **Open Darude Shelves** on the phone. Alternatively, choose **Copy
-   pairing link** and paste it into Darude Shelves. Confirm the server
-   address before connecting. Keep this one-use link private. It expires in
-   five minutes.
-4. Tap **Add to home screen** and confirm placement. If needed, long-press
-   the home screen, select **Widgets → Darude Shelves** and pick the
-   connected shelf.
+2. Open Darude Shelves, enter your Darude server address, and tap
+   **Sign in to Darude**. The app opens your browser. If you're already
+   signed in there, you can use that session.
+3. Check the server and account, optionally name your phone, and tap
+   **Allow and open Darude Shelves**. Use Chrome on Android for the
+   return to the app.
+4. Choose any shelf marked **Yours** or **Shared with you**. Tap
+   **Add to home screen** and confirm placement. Repeat for as many
+   widgets as you want. You can also long-press the home screen, select
+   **Widgets → Darude Shelves** and choose the shelf for that widget.
 
 The small widget opens a folder. Resize it to see a grid with direct
-grain links. Tap the title for the whole shelf. Long-press a grain in the
-folder to pin an individual shortcut on supported launchers. Android
+grain links. Tap the title for the whole shelf. Long-press a grain in
+the folder to pin an individual shortcut on supported launchers. Android
 controls placement and confirmation. Apps can't manage the contents
 of an arbitrary launcher folder.
 
-Opening the folder or tapping **Refresh** requests the current order,
-labels, icons and links. Android also schedules a background sync roughly
-every 30 minutes, subject to network access and battery management. While
-offline, the widget keeps its last successful copy. Removing a widget
-leaves its connection available to other widgets on that phone.
+Opening the app or a folder, or tapping **Refresh**, requests one
+snapshot for all your widgets. Android also schedules a background sync
+roughly every 30 minutes, subject to network access and battery management.
+The next sync picks up newly created or shared shelves, changes to their
+contents, and access removals. A removed shelf's widgets prompt you to
+choose a shelf. Other widgets keep working. While offline the widget
+keeps its last successful copy.
 
-## What pairing grants
+## What sign-in grants
 
-A device gets read access to launcher metadata on **one named shelf**,
-including future additions. Opening any grain still requires browser
-authorization. The companion has no browser cookie, grain data access,
-ability to edit the shelf, or right to list other shelves.
+One signed-in account per app installation. Each phone gets read access
+to launcher metadata for all the account's current and future named
+shelves, including those shared with it. That includes names, order,
+labels, icons and ordinary grain URLs. A phone cannot read grain contents,
+edit shelves, or manage shares using this credential. Opening a grain
+uses the current browser account, which Darude checks separately.
 
-The signed-in browser creates a pairing code under
-`/api/shelves/:id/widgets`. The link carries the code in its fragment.
-The app exchanges it at `POST /api/widget/pair` for an opaque key.
-The exchange and subsequent `GET /api/widget` and `DELETE /api/widget`
-requests send bearer credentials over HTTPS and disallow redirects.
-The server stores only token digests. The phone stores its key and
-cached metadata in private app storage with Android backup disabled.
+The app opens `/android` with a random state and a PKCE S256 challenge.
+Only the browser handles your password. After approval, the browser
+returns a short-lived authorization code to the fixed Android package.
+The app verifies the state and exchanges the code and its private verifier
+at `POST /api/launcher/token`. Codes work once and expire after five
+minutes. The phone sends its new bearer key only to `GET /api/launcher`
+and `DELETE /api/launcher` over HTTPS, without following redirects.
+The server stores token digests. The phone keeps its key and cached
+metadata in private app storage with Android backup disabled.
 
-Use **Disconnect** on the shelf's Android panel to revoke a device,
-including a lost phone. The server checks the original grant and current
-item rights when serving the feed. Revoked devices lose sync immediately.
-The next successful contact clears stale metadata and disables pinned
-shortcuts. A disconnected device can still display previously saved
-labels and icons until it reconnects. If you disconnect locally while
-offline, also revoke the device in the shell.
+Use **Sign out** in the app to clear all its shelves, or open **Account
+menu → Android devices** in Darude and disconnect a phone remotely.
+This revokes one device without affecting any other phone or browser.
+Cached labels and icons can remain visible until the phone reconnects.
+If you sign out offline, also disconnect the phone in Darude.
+Removing a single widget leaves the device signed in.
+
+Anyone who tested the earlier per-shelf build should sign in once after
+upgrading. Its old credentials are invalidated.
 
 ## Build and test
 
@@ -87,7 +95,7 @@ uninstall first if switching test keys. For repeatable distribution, set
 `DARUDE_KEYSTORE` and `DARUDE_KEY_PASSWORD` to your own single-key
 keystore path and password. Keep the key private.
 
-The shell browser suite covers the pairing UI. The platform HTTP tests
+The shell browser suite covers device management. The platform HTTP tests
 exercise the manifest and credential lifecycle. The packaged Chromium
 test in `scripts/e2e-android-shelves.py` uses the Relay test harness,
 a Jot package and a local platformd binary.

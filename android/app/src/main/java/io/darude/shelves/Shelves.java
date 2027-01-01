@@ -16,7 +16,9 @@ import java.io.InputStream;
 import java.net.URL;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.List;
+import java.util.Set;
 import java.util.UUID;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -31,19 +33,34 @@ final class Shelves {
         return c.getSharedPreferences("shelves", Context.MODE_PRIVATE);
     }
 
+    static boolean signedIn(Context c) {
+        return store(c).contains("token");
+    }
+
     static List<String> ids(Context c) {
         List<String> result = new ArrayList<>();
-        for (String key : store(c).getAll().keySet())
-            if (key.startsWith("shelf:")) result.add(key.substring(6));
+        try {
+            JSONArray index = new JSONArray(store(c).getString("order", "[]"));
+            for (int i = 0; i < index.length(); i++) result.add(index.getString(i));
+        } catch (JSONException ignored) {}
         return result;
     }
 
-    static JSONObject read(Context c, String key) {
+    static JSONObject row(Context c, String key) {
         try {
             return new JSONObject(store(c).getString("shelf:" + key, "{}"));
         } catch (JSONException e) {
             return new JSONObject();
         }
+    }
+
+    static JSONObject read(Context c, String key) {
+        if (!signedIn(c)) return new JSONObject();
+        JSONObject shelf = row(c, key);
+        try {
+            shelf.put("icons", new JSONObject(store(c).getString("icons", "{}")));
+        } catch (JSONException ignored) {}
+        return shelf;
     }
 
     static JSONArray items(JSONObject shelf) {
@@ -81,17 +98,24 @@ final class Shelves {
 
     static final class Revoked extends IOException {}
 
-    private static JSONObject request(String origin, String method, String token)
+    private static JSONObject request(String origin, String method, String token, JSONObject body)
             throws IOException, JSONException {
-        String path = method.equals("POST") ? "/api/widget/pair" : "/api/widget";
+        String path = body == null ? "/api/launcher" : "/api/launcher/token";
         HttpsURLConnection conn = (HttpsURLConnection) new URL(origin + path).openConnection();
         conn.setInstanceFollowRedirects(false);
         conn.setConnectTimeout(8000);
         conn.setReadTimeout(12000);
         conn.setUseCaches(false);
         conn.setRequestMethod(method);
-        conn.setRequestProperty("Authorization", "Bearer " + token);
+        if (token != null) conn.setRequestProperty("Authorization", "Bearer " + token);
         try {
+            if (body != null) {
+                conn.setDoOutput(true);
+                conn.setRequestProperty("Content-Type", "application/json");
+                try (java.io.OutputStream stream = conn.getOutputStream()) {
+                    stream.write(body.toString().getBytes(StandardCharsets.UTF_8));
+                }
+            }
             int status = conn.getResponseCode();
             if (status == 401 || status == 403) throw new Revoked();
             if (status < 200 || status >= 300) throw new IOException("Sync failed");
@@ -99,7 +123,7 @@ final class Shelves {
                 ByteArrayOutputStream data = new ByteArrayOutputStream();
                 byte[] buffer = new byte[8192];
                 for (int n; (n = stream.read(buffer)) != -1;) {
-                    if (data.size() + n > 4 * 1024 * 1024) throw new IOException("Shelf too large");
+                    if (data.size() + n > 4 * 1024 * 1024) throw new IOException("Shelves too large");
                     data.write(buffer, 0, n);
                 }
                 return new JSONObject(data.toString(StandardCharsets.UTF_8.name()));
@@ -109,62 +133,100 @@ final class Shelves {
         }
     }
 
-    static String connect(Context c, PairLink link) throws IOException, JSONException {
-        JSONObject response = request(link.origin, "POST", link.code);
+    static boolean connect(Context c, String origin, String verifier, String code)
+            throws IOException, JSONException {
+        JSONObject body = new JSONObject().put("code", code).put("verifier", verifier);
+        JSONObject response = request(origin, "POST", null, body);
         String token = response.getString("token");
         if (!token.matches("[a-zA-Z0-9_-]{43}")) throw new IOException("Invalid token");
-        String key = UUID.randomUUID().toString();
-        JSONObject entry = new JSONObject().put("origin", link.origin).put("token", token)
-                .put("id", response.getString("id")).put("name", response.getString("name"));
-        store(c).edit().putString("shelf:" + key, entry.toString()).commit();
+        store(c).edit().putString("origin", origin).putString("token", token)
+                .putString("handle", response.getString("handle"))
+                .putString("namespace", UUID.randomUUID().toString()).commit();
         RefreshJob.schedule(c);
-        refresh(c, key);
-        return key;
+        return refresh(c);
     }
 
-    static void forget(Context c, String key) {
-        store(c).edit().remove("shelf:" + key).commit();
-        ShelfWidget.changed(c, key);
+    // An account switch must never point a previous widget or pinned shortcut
+    // at a different server's data. Keep widget IDs so they can be reconfigured.
+    static void forget(Context c) {
+        List<String> keys = new ArrayList<>();
+        // Also clear any cached rows from the single-shelf preview.
+        for (String key : store(c).getAll().keySet())
+            if (key.startsWith("shelf:")) keys.add(key.substring(6));
+        SharedPreferences.Editor edit = store(c).edit().remove("origin").remove("token")
+                .remove("namespace").remove("handle").remove("icons").remove("order");
+        for (String key : keys) edit.remove("shelf:" + key);
+        edit.commit();
+        for (String key : keys) ShelfWidget.changed(c, key);
         RefreshJob.schedule(c);
     }
 
-    static boolean disconnect(Context c, String key) {
-        JSONObject entry = read(c, key);
+    static boolean disconnect(Context c) {
+        SharedPreferences prefs = store(c);
         try {
-            request(entry.getString("origin"), "DELETE", entry.getString("token"));
+            if (signedIn(c)) request(prefs.getString("origin", ""), "DELETE", prefs.getString("token", ""), null);
             return true;
         } catch (Revoked gone) {
             return true;
         } catch (IOException | JSONException e) {
             return false;
         } finally {
-            forget(c, key);
+            forget(c);
         }
     }
 
-    static boolean refresh(Context c, String key) {
-        JSONObject entry = read(c, key);
-        if (!entry.has("token")) return true;
+    // Fetch and publish one consistent snapshot for every widget. Access
+    // losses remove only the affected shelves. Network errors keep the cache.
+    static boolean refresh(Context c) {
+        SharedPreferences prefs = store(c);
+        if (!signedIn(c)) {
+            forget(c);
+            return true;
+        }
         try {
-            String origin = entry.getString("origin");
-            JSONObject result = request(origin, "GET", entry.getString("token"));
-            if (!entry.getString("id").equals(result.getString("id"))) throw new Revoked();
-            JSONArray items = result.getJSONArray("items");
-            for (int i = 0; i < items.length(); i++) {
-                JSONObject item = items.getJSONObject(i);
-                if (!PairLink.grain(origin, item.getString("url")) || item.getString("label").isEmpty()
-                        || item.getString("id").isEmpty()) throw new IOException("Invalid item");
+            String origin = prefs.getString("origin", "");
+            JSONObject result = request(origin, "GET", prefs.getString("token", ""), null);
+            JSONArray shelves = result.getJSONArray("shelves");
+            String icons = result.getJSONObject("icons").toString();
+            boolean newIcons = !icons.equals(prefs.getString("icons", ""));
+            JSONArray order = new JSONArray();
+            Set<String> seen = new HashSet<>();
+            Set<String> removed = new HashSet<>(ids(c));
+            Set<String> changed = new HashSet<>();
+            SharedPreferences.Editor edit = prefs.edit();
+            for (int n = 0; n < shelves.length(); n++) {
+                JSONObject shelf = shelves.getJSONObject(n);
+                String id = shelf.getString("id");
+                if (!id.matches("[a-zA-Z0-9_-]{1,100}") || shelf.getString("name").isEmpty())
+                    throw new IOException("Invalid shelf");
+                String key = prefs.getString("namespace", "") + ":" + id;
+                if (!seen.add(key)) throw new IOException("Duplicate shelf");
+                JSONArray items = shelf.getJSONArray("items");
+                for (int i = 0; i < items.length(); i++) {
+                    JSONObject item = items.getJSONObject(i);
+                    if (!SignIn.grain(origin, item.getString("url")) || item.getString("label").isEmpty()
+                            || !item.getString("id").matches("[a-zA-Z0-9_-]{1,100}"))
+                        throw new IOException("Invalid item");
+                }
+                removed.remove(key);
+                order.put(key);
+                String data = shelf.toString();
+                if (newIcons || !data.equals(prefs.getString("shelf:" + key, ""))) {
+                    edit.putString("shelf:" + key, data);
+                    changed.add(key);
+                }
             }
-            entry.put("items", items).put("icons", result.getJSONObject("icons"))
-                    .put("name", result.getString("name")).put("updated", System.currentTimeMillis());
-            store(c).edit().putString("shelf:" + key, entry.toString()).commit();
-            ShelfWidget.changed(c, key);
+            for (String key : removed) edit.remove("shelf:" + key);
+            edit.putString("handle", result.getString("handle"))
+                    .putString("icons", icons).putString("order", order.toString()).commit();
+            changed.addAll(removed);
+            for (String key : changed) ShelfWidget.changed(c, key);
             return true;
         } catch (Revoked revoked) {
-            forget(c, key);
+            forget(c);
             return true;
         } catch (IOException | JSONException unavailable) {
-            return false; // Keep the last successful projection during transient network failures.
+            return false;
         }
     }
 }

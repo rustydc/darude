@@ -1,9 +1,10 @@
-"""Check launcher installation and Android pairing against platformd and two Jot grains.
+"""Check launcher installation and Android sign-in against platformd and two Jot grains.
 
 Uses Playwright Chromium, the Jot image and the same local harness as Relay.
 """
 
 import base64
+import hashlib
 import os
 from pathlib import Path
 import secrets
@@ -11,6 +12,8 @@ import shutil
 import sys
 import tempfile
 import time
+from urllib.error import HTTPError
+from urllib.parse import parse_qs, urlsplit
 from playwright.sync_api import sync_playwright, expect
 
 sys.path.insert(
@@ -87,49 +90,98 @@ def check(request, launched):
         api = phone.request
         sync = pw.request.new_context(base_url=home)
 
-        def device():
-            result = api.post(home + shelf + "/widgets", data={"label": "Pixel"})
-            assert result.status == 201, result.text()
-            code = result.json()["code"]
-            headers = {"Authorization": "Bearer " + code}
-            assert sync.get("/api/widget", headers=headers).status == 401
-            pair = sync.post("/api/widget/pair", headers=headers)
-            assert pair.ok, pair.text()
-            assert sync.post("/api/widget/pair", headers=headers).status == 401
-            return {"Authorization": "Bearer " + pair.json()["token"]}, result.json()["id"]
+        def sign_in():
+            verifier = secrets.token_urlsafe(32)
+            challenge = (
+                base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
+                .rstrip(b"=")
+                .decode()
+            )
+            state = secrets.token_urlsafe(32)
+            page.goto(home + "/android?challenge=" + challenge + "&state=" + state)
+            if page.url.startswith(home + "/login"):
+                page.locator("#handle").fill("mobile")
+                page.locator("#password").fill(password)
+                page.get_by_role("button", name="Sign in").click()
+            expect(page.locator("#account")).to_contain_text("@mobile")
+            # Desktop Chromium has no Android intent resolver. Inspect the
+            # exact package and parameters that Chrome hands to the app.
+            page.locator("#open").evaluate(
+                "a => a.addEventListener('click', e => e.preventDefault())"
+            )
+            page.get_by_label("Device name").fill("Pixel")
+            page.get_by_role("button", name="Allow and open Darude Shelves").click()
+            link = page.locator("#open")
+            expect(link).to_be_visible()
+            callback = urlsplit(link.get_attribute("href"))
+            assert callback.scheme == "intent" and callback.netloc == "login"
+            assert callback.fragment == "Intent;scheme=darudeshelves;package=io.darude.shelves;end"
+            params = parse_qs(callback.query)
+            assert params["state"] == [state] and verifier not in callback.query
+            payload = {"code": params["code"][0], "verifier": verifier}
+            exchange = sync.post("/api/launcher/token", data=payload)
+            assert exchange.ok, exchange.text()
+            assert sync.post("/api/launcher/token", data=payload).status == 401
+            return {"Authorization": "Bearer " + exchange.json()["token"]}
 
-        auth, key = device()
-        assert api.get(home + "/api/widget").status == 401
+        phone.clear_cookies()
+        auth = sign_in()
+        second = sign_in()
+        # Even the admin's browser cannot manage another account's devices.
+        assert request("/api/launcher/devices")["devices"] == []
+        devices = api.get(home + "/api/launcher/devices").json()["devices"]
+        assert len(devices) == 2
+        try:
+            request("/api/launcher/devices/" + devices[0]["id"], None, "DELETE")
+            raise AssertionError("Another user disconnected our phone")
+        except HTTPError as denied:
+            assert denied.code == 404
+        assert api.get(home + "/api/launcher").status == 401
         assert not sync.get("/api/shelves", headers=auth).ok
+        assert not sync.get("/api/launcher/devices", headers=auth).ok
+        assert not sync.post("/api/shelves", headers=auth, data={"name": "No"}).ok
 
         def feed():
-            r = sync.get("/api/widget", headers=auth)
+            r = sync.get("/api/launcher", headers=auth)
             assert r.ok, r.text()
             data = r.json()
-            assert set(data) == {"name", "id", "items", "icons"}
-            assert all(set(i) == {"label", "url", "id", "icon"} for i in data["items"])
-            assert all(
-                base64.b64decode(data["icons"][i["icon"]]).startswith(b"\x89PNG")
-                for i in data["items"]
-            )
-            return data["items"]
+            assert set(data) == {"handle", "shelves", "icons"}
+            assert data["handle"] == "mobile"
+            for row in data["shelves"]:
+                assert set(row) == {"id", "name", "owned", "items"}
+                for item in row["items"]:
+                    assert set(item) == {"label", "url", "id", "icon"}
+                    assert base64.b64decode(data["icons"][item["icon"]]).startswith(b"\x89PNG")
+            return {s["name"]: s for s in data["shelves"]}
 
-        assert [i["id"] for i in feed()] == items
-        assert feed()[0]["url"] == grain and feed()[1]["url"] != grain
+        def household():
+            return feed()["Household"]["items"]
+
+        assert not feed()["Household"]["owned"]
+        assert [i["id"] for i in household()] == items
+        assert household()[0]["url"] == grain and household()[1]["url"] != grain
         request(shelf + "/items/" + items[0], {"label": "Market"}, "PATCH")
         request(shelf + "/reorder", {"itemIds": items[::-1]})
-        assert [i["label"] for i in feed()] == ["Weekend", "Market"]
+        assert [i["label"] for i in household()] == ["Weekend", "Market"]
         request(shelf + "/items/" + items[1], None, "DELETE")
-        assert [i["id"] for i in feed()] == items[:1]
-        assert api.delete(home + shelf + "/widgets/" + key).ok
-        assert sync.get("/api/widget", headers=auth).status == 401
-        auth, _ = device()
+        assert [i["id"] for i in household()] == items[:1]
+
+        personal = api.post(home + "/api/shelves", data={"name": "Personal"})
+        assert personal.ok, personal.text()
+        assert feed()["Personal"]["owned"]
         request(shelf + "/shares/" + cap, None, "DELETE")
-        assert sync.get("/api/widget", headers=auth).status == 401
+        assert set(feed()) == {"Personal"}
         request(shelf + "/share", share)
-        assert sync.get("/api/widget", headers=auth).status == 401
+        assert set(feed()) == {"Personal", "Household"}
+        assert sync.delete("/api/launcher", headers=second).ok
+        assert sync.get("/api/launcher", headers=second).status == 401
+        assert feed()["Personal"]["owned"]
+        page.goto(home + "/android")
+        page.get_by_role("button", name="Disconnect", exact=True).click()
+        expect(page.locator("#devices")).to_have_text("No connected devices.")
+        assert sync.get("/api/launcher", headers=auth).status == 401
         print(
-            "One-time exchange, shelf-only feed, labels, order, removal, disconnect and re-share passed"
+            "Browser sign-in, PKCE, multiple devices, live owned/shared shelves, sign-out and revocation passed"
         )
         phone.close()
 

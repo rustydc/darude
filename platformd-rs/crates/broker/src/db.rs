@@ -174,7 +174,8 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
         include_str!("../migrations/0060_grain_sharing_policy.sql"),
     ),
     (61, "0061_device_passwords.sql", include_str!("../migrations/0061_device_passwords.sql")),
-    (62, "0062_shelf_widgets.sql", include_str!("../migrations/0062_shelf_widgets.sql")),
+    // 62 was a preview of per-shelf widgets. 63 also handles those test installs.
+    (63, "0063_launcher_devices.sql", include_str!("../migrations/0063_launcher_devices.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {
@@ -294,6 +295,30 @@ mod tests {
                 |r| r.get::<_, bool>(0)
             )
             .unwrap());
+    }
+
+    #[test]
+    fn launcher_upgrade_never_widens_single_shelf_credentials() {
+        let c = Connection::open_in_memory().unwrap();
+        for (version, _, sql) in MIGRATIONS {
+            if *version > 61 {
+                break;
+            }
+            c.execute_batch(sql).unwrap();
+        }
+        c.execute_batch(
+            "CREATE TABLE shelf_widgets (id TEXT PRIMARY KEY, digest BLOB NOT NULL);
+             INSERT INTO shelf_widgets VALUES ('phone', X'1234');
+             UPDATE schema_meta SET value='62' WHERE key='version';",
+        )
+        .unwrap();
+        run_migrations(&c).unwrap();
+        assert!(!c.table_exists(None, "shelf_widgets").unwrap());
+        assert_eq!(
+            c.query_row("SELECT count(*) FROM launcher_devices", [], |r| r.get::<_, i64>(0))
+                .unwrap(),
+            0
+        );
     }
 
     #[test]

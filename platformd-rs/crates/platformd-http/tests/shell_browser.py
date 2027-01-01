@@ -46,42 +46,29 @@ def check_mobile_grain(browser, serve):
     page.close()
 
 
-def check_shelf_widget(browser, serve):
+def check_android_menu(browser, serve):
     page = browser.new_page(service_workers="block")
     page.set_default_timeout(7500)
     page.route("**/*", serve)
-    page.route("**/api/shelves", lambda route: route.fulfill(json={
-        "shelves": [dict(id="home", name="Household", role="view", items=[])]
-    }))
-    devices = []
-    code = "a" * 43
+    page.route("**/android", lambda route: route.fulfill(path=SHELL / "android.html"))
+    devices = [dict(id="test", label="My phone", pending=False, created=1234567890)]
 
-    def widgets(route):
-        if route.request.method == "POST":
-            assert route.request.post_data_json == {"label": "My phone"}
-            devices.append(dict(id="test", label="My phone", pending=True))
-            return route.fulfill(status=201, json=dict(id="test", code=code))
+    def launcher(route):
         if route.request.method == "DELETE":
-            assert route.request.url.endswith("/widgets/test")
+            assert route.request.url.endswith("/devices/test")
             devices.clear()
             return route.fulfill(json={"ok": True})
-        return route.fulfill(json=devices)
+        assert route.request.method == "GET"
+        return route.fulfill(json=dict(account="me", handle="alex", devices=devices))
 
-    page.route("**/api/shelves/home/widgets**", widgets)
+    page.route("**/api/launcher/devices**", launcher)
     page.goto(ORIGIN + "/shell/")
-    page.get_by_role("button", name="Manage Household").click()
-    page.get_by_text("Android home screen", exact=True).click()
-    page.get_by_label("Device name").fill("My phone")
-    page.get_by_role("button", name="Pair device").click()
-    expect(page.get_by_label("One-time pairing link")).to_have_value(ORIGIN + "/#widget=" + code)
-    intent = page.get_by_role("link", name="Open Darude Shelves").get_attribute("href")
-    assert unquote(intent) == ("intent://pair?link=" + ORIGIN + "/#widget=" + code +
-                               "#Intent;scheme=darudeshelves;package=io.darude.shelves;end")
-    expect(page.get_by_role("button", name="Cancel link")).to_be_visible()
-    devices[0]["pending"] = False
+    page.get_by_role("button", name="Account menu").click()
+    page.get_by_role("button", name="Android devices").click()
+    expect(page.locator("#account")).to_contain_text("@alex")
+    expect(page.locator("#devices")).to_contain_text("My phone")
     page.get_by_role("button", name="Disconnect", exact=True).click()
-    expect(page.get_by_label("One-time pairing link")).to_have_count(0)
-    expect(page.get_by_text("My phone", exact=True)).to_have_count(0)
+    expect(page.locator("#devices")).to_have_text("No connected devices.")
     assert not devices
     page.close()
 
@@ -292,7 +279,7 @@ def check(browser):
         return page.get_by_role("link", name=name, exact=True)
 
     check_mobile_grain(browser, serve)
-    check_shelf_widget(browser, serve)
+    check_android_menu(browser, serve)
     page.route("**/*", serve)
     page.goto(ORIGIN + "/shell/admin")
     expect(page).to_have_url(ORIGIN + "/shell/")
