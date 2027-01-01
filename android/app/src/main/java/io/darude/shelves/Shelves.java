@@ -106,13 +106,7 @@ final class Shelves {
 
     static JSONObject request(String origin, String method, String token, JSONObject body,
                               String path, int timeout) throws IOException, JSONException {
-        HttpsURLConnection conn = (HttpsURLConnection) new URL(origin + path).openConnection();
-        conn.setInstanceFollowRedirects(false);
-        conn.setConnectTimeout(8000);
-        conn.setReadTimeout(timeout);
-        conn.setUseCaches(false);
-        conn.setRequestMethod(method);
-        if (token != null) conn.setRequestProperty("Authorization", "Bearer " + token);
+        HttpsURLConnection conn = open(origin, method, token, path, timeout);
         try {
             if (body != null) {
                 conn.setDoOutput(true);
@@ -121,24 +115,40 @@ final class Shelves {
                     stream.write(body.toString().getBytes(StandardCharsets.UTF_8));
                 }
             }
-            int status = conn.getResponseCode();
-            if (status == 401 || status == 403) throw new Revoked();
-            if (status < 200 || status >= 300) throw new IOException("Sync failed");
-            try (InputStream stream = conn.getInputStream()) {
-                ByteArrayOutputStream data = new ByteArrayOutputStream();
-                byte[] buffer = new byte[8192];
-                for (int n; (n = stream.read(buffer)) != -1;) {
-                    if (data.size() + n > 4 * 1024 * 1024) throw new IOException("Shelves too large");
-                    data.write(buffer, 0, n);
-                }
-                return new JSONObject(data.toString(StandardCharsets.UTF_8.name()));
-            }
+            return response(conn);
         } finally {
             conn.disconnect();
         }
     }
 
-    static boolean connect(Context c, String origin, String verifier, String code)
+    private static HttpsURLConnection open(String origin, String method, String token, String path,
+                                            int timeout) throws IOException {
+        HttpsURLConnection conn = (HttpsURLConnection) new URL(origin + path).openConnection();
+        conn.setInstanceFollowRedirects(false);
+        conn.setConnectTimeout(8000);
+        conn.setReadTimeout(timeout);
+        conn.setUseCaches(false);
+        conn.setRequestMethod(method);
+        if (token != null) conn.setRequestProperty("Authorization", "Bearer " + token);
+        return conn;
+    }
+
+    private static JSONObject response(HttpsURLConnection conn) throws IOException, JSONException {
+        int status = conn.getResponseCode();
+        if (status == 401 || status == 403) throw new Revoked();
+        if (status < 200 || status >= 300) throw new IOException("Sync failed");
+        try (InputStream stream = conn.getInputStream()) {
+            ByteArrayOutputStream data = new ByteArrayOutputStream();
+            byte[] buffer = new byte[8192];
+            for (int n; (n = stream.read(buffer)) != -1;) {
+                if (data.size() + n > 4 * 1024 * 1024) throw new IOException("Shelves too large");
+                data.write(buffer, 0, n);
+            }
+            return new JSONObject(data.toString(StandardCharsets.UTF_8.name()));
+        }
+    }
+
+    static void connect(Context c, String origin, String verifier, String code)
             throws IOException, JSONException {
         JSONObject body = new JSONObject().put("code", code).put("verifier", verifier);
         JSONObject response = request(origin, "POST", null, body);
@@ -149,7 +159,6 @@ final class Shelves {
                 .putString("handle", response.getString("handle"))
                 .putString("namespace", UUID.randomUUID().toString()).commit();
         RefreshJob.schedule(c);
-        return refresh(c);
     }
 
     // An account switch must never point a previous widget or pinned shortcut
@@ -161,7 +170,7 @@ final class Shelves {
         for (String key : store(c).getAll().keySet())
             if (key.startsWith("shelf:")) keys.add(key.substring(6));
         SharedPreferences.Editor edit = store(c).edit().remove("origin").remove("token")
-                .remove("namespace").remove("handle").remove("icons").remove("order");
+                .remove("namespace").remove("handle").remove("icons").remove("order").remove("etag");
         for (String key : keys) edit.remove("shelf:" + key);
         edit.commit();
         for (String key : keys) ShelfWidget.changed(c, key);
@@ -192,7 +201,20 @@ final class Shelves {
         }
         try {
             String origin = prefs.getString("origin", "");
-            JSONObject result = request(origin, "GET", prefs.getString("token", ""), null);
+            HttpsURLConnection conn = open(origin, "GET", prefs.getString("token", ""), "/api/launcher", 12000);
+            JSONObject result;
+            String tag;
+            try {
+                String previous = prefs.getString("etag", null);
+                if (previous != null && prefs.contains("order")) {
+                    conn.setRequestProperty("If-None-Match", previous);
+                    if (conn.getResponseCode() == HttpsURLConnection.HTTP_NOT_MODIFIED) return true;
+                }
+                result = response(conn);
+                tag = conn.getHeaderField("ETag");
+            } finally {
+                conn.disconnect();
+            }
             JSONArray shelves = result.getJSONArray("shelves");
             String icons = result.getJSONObject("icons").toString();
             boolean newIcons = !icons.equals(prefs.getString("icons", ""));
@@ -224,7 +246,8 @@ final class Shelves {
                 }
             }
             for (String key : removed) edit.remove("shelf:" + key);
-            edit.putString("handle", result.getString("handle"))
+            // Only acknowledge a validator after the entire snapshot has passed validation.
+            edit.putString("etag", tag).putString("handle", result.getString("handle"))
                     .putString("icons", icons).putString("order", order.toString()).commit();
             changed.addAll(removed);
             for (String key : changed) ShelfWidget.changed(c, key);

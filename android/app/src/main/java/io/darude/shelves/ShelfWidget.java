@@ -25,7 +25,7 @@ import java.util.List;
 import java.util.UUID;
 
 public final class ShelfWidget extends AppWidgetProvider {
-    private static final String PIN = "io.darude.PIN", REFRESH = "io.darude.REFRESH";
+    private static final String PIN = "io.darude.PIN";
 
     static String binding(Context c, int id) {
         return Shelves.store(c).getString("widget:" + id, "");
@@ -58,12 +58,11 @@ public final class ShelfWidget extends AppWidgetProvider {
         String key = request.getStringExtra("key");
         if (PIN.equals(request.getAction())) {
             bind(c, request.getIntExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, -1), key);
-        } else if (REFRESH.equals(request.getAction())) {
-            PendingResult pending = goAsync();
-            Shelves.IO.execute(() -> {
-                try { Shelves.refresh(c); }
-                finally { pending.finish(); }
-            });
+        } else if (Intent.ACTION_MY_PACKAGE_REPLACED.equals(request.getAction())) {
+            // Replace any cached RemoteViews from the previous APK, even if the
+            // shelf itself hasn't changed, and update the persisted schedule.
+            AppWidgetManager manager = AppWidgetManager.getInstance(c);
+            onUpdate(c, manager, manager.getAppWidgetIds(new ComponentName(c, ShelfWidget.class)));
         } else super.onReceive(c, request);
     }
 
@@ -178,9 +177,6 @@ public final class ShelfWidget extends AppWidgetProvider {
         int extra = items.length() - shown;
         view.setTextViewText(R.id.title, title + (extra > 0 ? "   +" + extra : "") + "  ›");
         view.setOnClickPendingIntent(R.id.title, tap(c, key, ""));
-        Intent refresh = new Intent(c, ShelfWidget.class).setAction(REFRESH).putExtra("key", key);
-        view.setOnClickPendingIntent(R.id.refresh, PendingIntent.getBroadcast(c, id, refresh,
-                PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE));
         view.removeAllViews(R.id.rows);
         for (int offset = 0; offset < shown; offset += cols) {
             RemoteViews row = new RemoteViews(pkg, R.layout.row);

@@ -26,11 +26,11 @@ fn bearer(headers: &HeaderMap) -> Option<Vec<u8>> {
 }
 
 fn failed() -> Response {
-    err(StatusCode::INTERNAL_SERVER_ERROR, "Could not load Darude Shelves.")
+    err(StatusCode::INTERNAL_SERVER_ERROR, "Could not load your shelves.")
 }
 
 fn denied() -> Response {
-    err(StatusCode::UNAUTHORIZED, "Sign in to Darude Shelves again.")
+    err(StatusCode::UNAUTHORIZED, "Sign in to the Darude app again.")
 }
 
 fn allowed(state: &AppState, user: &UserRow) -> bool {
@@ -86,7 +86,7 @@ pub(super) async fn authorize(
     if state.public_scheme != "https"
         && !matches!(state.public_host.split(':').next(), Some("localhost" | "127.0.0.1"))
     {
-        return err(StatusCode::BAD_REQUEST, "Darude Shelves requires HTTPS.");
+        return err(StatusCode::BAD_REQUEST, "Darude requires HTTPS.");
     }
     if body.account != user.id {
         return err(StatusCode::CONFLICT, "Account changed. Sign in from your phone again.");
@@ -239,7 +239,7 @@ pub(super) async fn disconnect(State(state): State<AppState>, headers: HeaderMap
 
 pub(super) async fn feed(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(hash) = bearer(&headers) else { return denied() };
-    tokio::task::spawn_blocking(move || feed_for_device(&state, hash))
+    tokio::task::spawn_blocking(move || feed_for_device(&state, hash, headers.get("if-none-match")))
         .await
         .unwrap_or_else(|_| failed())
 }
@@ -371,10 +371,10 @@ pub(super) async fn respond(
     err(StatusCode::GONE, "Call no longer ringing.")
 }
 
-fn feed_for_device(state: &AppState, hash: Vec<u8>) -> Response {
+fn feed_for_device(state: &AppState, hash: Vec<u8>, previous: Option<&HeaderValue>) -> Response {
     let Some(Device { user, home, .. }) = authenticate(state, &hash) else { return denied() };
     let Ok(rows) = user_shelves(state, &user) else { return failed() };
-    let mut icons = HashMap::new();
+    let mut icons = std::collections::BTreeMap::new();
     let mut shelves = Vec::new();
     if home {
         let Ok(entries) = shelf::list_shelf(&state.db, &state.broker, &user) else {
@@ -436,7 +436,18 @@ fn feed_for_device(state: &AppState, hash: Vec<u8>) -> Response {
             "id": shelf.id, "name": shelf.name, "owned": grant.is_owner, "items": items,
         }));
     }
-    private(json!({"handle": user.handle, "shelves": shelves, "icons": icons}))
+    // Always re-evaluate device consent and live grants before considering a
+    // cached snapshot. Keep icon ordering stable across successive polls.
+    let data = json!({"handle": user.handle, "shelves": shelves, "icons": icons});
+    let Ok(body) = serde_json::to_vec(&data) else { return failed() };
+    let tag = format!("\"{}\"", URL_SAFE_NO_PAD.encode(Sha256::digest(&body)));
+    let mut response = if previous.is_some_and(|value| value == tag.as_str()) {
+        StatusCode::NOT_MODIFIED.into_response()
+    } else {
+        ([("content-type", "application/json")], body).into_response()
+    };
+    response.headers_mut().insert("etag", HeaderValue::from_str(&tag).expect("base64url tag"));
+    sharing::private(response)
 }
 
 // Android verifies the actual APK signature against this statement. Nothing

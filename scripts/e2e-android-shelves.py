@@ -135,7 +135,7 @@ def check(request, launched):
                 "a => a.addEventListener('click', e => e.preventDefault())"
             )
             page.get_by_label("Device name").fill(label)
-            page.get_by_role("button", name="Allow and open Darude Shelves").click()
+            page.get_by_role("button", name="Allow and open Darude").click()
             link = page.locator("#open")
             expect(link).to_be_visible()
             callback = urlsplit(link.get_attribute("href"))
@@ -182,11 +182,17 @@ def check(request, launched):
         def household():
             return feed()["Household"]["items"]
 
+        tag = sync.get("/api/launcher", headers=auth).headers["etag"]
+        conditional = {**auth, "If-None-Match": tag}
+        unchanged = sync.get("/api/launcher", headers=conditional)
+        assert unchanged.status == 304 and not unchanged.body()
         personal_grains = feed()["My grains"]
         assert personal_grains["id"] == "home" and personal_grains["owned"]
         assert {i["url"] for i in personal_grains["items"]} == {i["url"] for i in household()}
         entry = home + "/api/shelf/g:" + personal_grains["items"][0]["id"]
         assert api.patch(entry, data={"hidden": True}).ok
+        changed = sync.get("/api/launcher", headers=conditional)
+        assert changed.status == 200 and changed.headers["etag"] != tag
         assert len(feed()["My grains"]["items"]) == 1 and len(household()) == 2
         assert api.patch(entry, data={"hidden": False, "label": "Errands"}).ok
         assert feed()["My grains"]["items"][0]["label"] == "Errands"
@@ -244,8 +250,10 @@ def check(request, launched):
         assert sync.delete("/api/launcher", headers=second).ok
         assert sync.get("/api/launcher", headers=second).status == 401
         assert feed()["Personal"]["owned"]
+        last = sync.get("/api/launcher", headers=auth).headers["etag"]
         page.goto(home + "/android")
         page.get_by_role("button", name="Disconnect", exact=True).click()
+        assert sync.get("/api/launcher", headers={**auth, "If-None-Match": last}).status == 401
         expect(page.locator("#devices")).to_have_text("No connected devices.")
         assert sync.get("/api/launcher", headers=auth).status == 401
         print(

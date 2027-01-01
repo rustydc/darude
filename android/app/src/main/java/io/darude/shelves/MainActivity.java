@@ -44,14 +44,13 @@ public final class MainActivity extends Screen {
 
     @Override protected void onStart() {
         super.onStart();
-        render();
-        if (busy) return;
-        if (Shelves.signedIn(this)) refresh();
-        else if (!Shelves.store(this).getAll().isEmpty())
+        if (!busy && !Shelves.signedIn(this) && !Shelves.store(this).getAll().isEmpty())
             Shelves.IO.execute(() -> Shelves.refresh(getApplicationContext()));
     }
 
-    private void render() {
+    @Override boolean showsShelves() { return true; }
+
+    @Override void render() {
         page(true);
         content.setFocusableInTouchMode(true);
         content.requestFocus();
@@ -85,6 +84,8 @@ public final class MainActivity extends Screen {
         SharedPreferences prefs = Shelves.store(this);
         text(content, configure ? "Choose a shelf" : "Your shelves", 30, INK);
         text(content, "@" + prefs.getString("handle", "") + " · " + prefs.getString("origin", ""), 14, GRAY);
+        if (offline) text(content, prefs.contains("order")
+                ? "Offline · Showing saved shelves" : "Can’t load shelves. Retrying automatically.", 14, GRAY);
         List<String> keys = Shelves.ids(this);
         if (!configure) {
             boolean enabled = prefs.getBoolean("listen", false);
@@ -99,14 +100,15 @@ public final class MainActivity extends Screen {
             text(panel, enabled ? "Listening for calls from grains you allow on this phone."
                     : "Keep a connection to Darude while the app is closed. This uses battery and shows a notification.", 14, GRAY);
             action(panel, enabled ? "Stop listening" : "Turn on incoming calls", !enabled, v -> {
-                if (enabled) { CallService.disable(this); render(); }
+                if (enabled) CallService.disable(this);
                 else enableCalls();
             });
             action(panel, "Choose grains and manage access", false, v -> manage());
         }
         if (keys.isEmpty()) {
-            text(content, prefs.contains("order") ? "Enable My grains in Android devices or create a shelf in Darude."
-                    : "Refresh to load your shelves.", 16, GRAY);
+            if (prefs.contains("order"))
+                text(content, "Enable My grains in Android devices or create a shelf in Darude.", 16, GRAY);
+            else if (!offline) text(content, "Loading shelves…", 16, GRAY);
         } else {
             text(content, "Use a small widget as a folder, or resize it to open grains with one tap.", 16, GRAY);
         }
@@ -133,12 +135,11 @@ public final class MainActivity extends Screen {
             } else {
                 action(card, "Add to home screen", true, v -> {
                     if (!ShelfWidget.pin(this, key))
-                        notice("Press and hold your home screen, choose Widgets, then Darude Shelves.");
+                        notice("Press and hold your home screen, choose Widgets, then Darude.");
                 });
                 action(card, "Open shelf", false, v -> startActivity(ShelfWidget.open(this, key, "")));
             }
         }
-        action(content, "Refresh shelves", false, v -> refresh());
         if (!configure) {
             action(content, "Browser toolbar", false, v -> toolbarHelp());
             action(content, "Sign out", false, v -> disconnect());
@@ -161,7 +162,7 @@ public final class MainActivity extends Screen {
             return;
         }
         if (!getSystemService(NotificationManager.class).areNotificationsEnabled()) {
-            notice("Enable notifications for Darude Shelves in Android settings.");
+            notice("Enable notifications for Darude in Android settings.");
             return;
         }
         Shelves.store(this).edit().putBoolean("listen", true).apply();
@@ -169,7 +170,6 @@ public final class MainActivity extends Screen {
             CallService.disable(this);
             notice("Allow incoming call notifications and background activity in Android settings.");
         } else manage();
-        render();
     }
 
     @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] grants) {
@@ -185,7 +185,6 @@ public final class MainActivity extends Screen {
             CallService.disable(this);
             notice("Incoming calls paused. Check your Android notification settings.");
         }
-        if (!busy && Shelves.signedIn(this)) render();
     }
 
     @SuppressWarnings("deprecation") // Android 8 only exposes GET_SIGNATURES.
@@ -240,7 +239,7 @@ public final class MainActivity extends Screen {
         SharedPreferences request = getSharedPreferences("login", MODE_PRIVATE);
         if (Shelves.signedIn(this) || request.getLong("until", 0) < System.currentTimeMillis()
                 || !SignIn.accepts(callback.toString(), request.getString("state", null))) {
-            notice("Sign-in expired or canceled. Start again from Darude Shelves.");
+            notice("Sign-in expired or canceled. Start again from Darude.");
             return;
         }
         String origin = request.getString("origin", "");
@@ -252,8 +251,7 @@ public final class MainActivity extends Screen {
         Shelves.IO.execute(() -> {
             String error = null;
             try {
-                if (!Shelves.connect(getApplicationContext(), origin, verifier, code))
-                    error = "Couldn’t load your shelves. Tap Refresh shelves to try again.";
+                Shelves.connect(getApplicationContext(), origin, verifier, code);
             } catch (Shelves.Revoked expired) {
                 error = "Sign-in expired. Please sign in again.";
             } catch (Exception unavailable) {
@@ -263,16 +261,13 @@ public final class MainActivity extends Screen {
         });
     }
 
-    private void refresh() {
-        Shelves.IO.execute(() -> finishUpdate(Shelves.refresh(getApplicationContext())
-                ? null : "Offline. Showing the last saved shelves."));
-    }
-
     private void finishUpdate(String message) {
         runOnUiThread(() -> {
             if (isFinishing() || isDestroyed()) return;
             busy = false;
+            offline = false;
             render();
+            syncShelves();
             if (message != null) notice(message);
         });
     }

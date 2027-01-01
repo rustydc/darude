@@ -45,5 +45,5 @@ digest=$("$bt/apksigner" verify --print-certs "$apk" | awk '/^Signer #1 certific
 [[ "$digest" =~ ^[A-Fa-f0-9]{64}$ ]] || { echo "Missing signing certificate" >&2; exit 1; }
 printf '%s\n' "$digest" | tr '[:lower:]' '[:upper:]' | sed 's/../&:/g; s/:$//' > build/certificate.txt
 echo "Built android/$apk"
-echo "Darude Shelves signing certificate (SHA-256)"
+echo "Darude signing certificate (SHA-256)"
 cat build/certificate.txt
