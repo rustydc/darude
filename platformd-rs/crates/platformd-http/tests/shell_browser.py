@@ -46,6 +46,33 @@ def check_mobile_grain(browser, serve):
     page.close()
 
 
+def check_android_menu(browser, serve):
+    page = browser.new_page(service_workers="block")
+    page.set_default_timeout(7500)
+    page.route("**/*", serve)
+    page.route("**/android", lambda route: route.fulfill(path=SHELL / "android.html"))
+    devices = [dict(id="test", label="My phone", pending=False, created=1234567890)]
+
+    def launcher(route):
+        if route.request.method == "DELETE":
+            assert route.request.url.endswith("/devices/test")
+            devices.clear()
+            return route.fulfill(json={"ok": True})
+        assert route.request.method == "GET"
+        return route.fulfill(json=dict(account="me", handle="alex", devices=devices))
+
+    page.route("**/api/launcher/devices**", launcher)
+    page.goto(ORIGIN + "/shell/")
+    page.get_by_role("button", name="Account menu").click()
+    page.get_by_role("button", name="Android devices").click()
+    expect(page.locator("#account")).to_contain_text("@alex")
+    expect(page.locator("#devices")).to_contain_text("My phone")
+    page.get_by_role("button", name="Disconnect", exact=True).click()
+    expect(page.locator("#devices")).to_have_text("No connected devices.")
+    assert not devices
+    page.close()
+
+
 def check(browser):
     page = browser.new_page(service_workers="block")
     page.set_default_timeout(6000)
@@ -252,6 +279,7 @@ def check(browser):
         return page.get_by_role("link", name=name, exact=True)
 
     check_mobile_grain(browser, serve)
+    check_android_menu(browser, serve)
     page.route("**/*", serve)
     page.goto(ORIGIN + "/shell/admin")
     expect(page).to_have_url(ORIGIN + "/shell/")

@@ -32,7 +32,9 @@ use darude_platformd_lib::users::{
 };
 
 mod devices;
+mod install;
 mod invites;
+mod launcher;
 mod sharing;
 
 // --- Shell asset bundling ---------------------------------------------------
@@ -1048,37 +1050,30 @@ fn icon_response_for_package(state: &AppState, package_id: &str) -> Response {
     let manifest =
         darude_platformd_lib::rpc::offer::read_manifest_for_package(&state.db, package_id).ok();
     let name = manifest.as_ref().map(|m| m.name.clone()).unwrap_or_else(|| "?".into());
-    if let Some(m) = &manifest {
-        if let Some(rel) = &m.icon {
-            let relp = std::path::Path::new(rel);
-            // Stay inside the app dir: relative, no parent traversal.
-            let sane = !relp.is_absolute()
-                && !relp.components().any(|c| matches!(c, std::path::Component::ParentDir));
-            if sane {
-                if let Ok(Some(app_dir)) = state.db.with(|c| -> anyhow::Result<Option<String>> {
-                    let url: Option<String> = c
-                        .query_row(
-                            "SELECT source_url FROM app_packages WHERE id = ?1",
-                            rusqlite::params![package_id],
-                            |r| r.get(0),
-                        )
-                        .ok();
-                    Ok(url.and_then(|u| u.strip_prefix("file://").map(|s| s.to_string())))
-                }) {
-                    let path = std::path::Path::new(&app_dir).join(relp);
-                    let small = std::fs::metadata(&path)
-                        .map(|md| md.is_file() && md.len() <= ICON_MAX_BYTES)
-                        .unwrap_or(false);
-                    if small {
-                        if let Ok(bytes) = std::fs::read(&path) {
-                            return avatar_bytes_response(icon_content_type(rel), bytes);
-                        }
-                    }
-                }
-            }
-        }
+    if let Some((mime, bytes)) =
+        manifest.and_then(|m| m.icon).and_then(|rel| package_icon(state, package_id, &rel))
+    {
+        return avatar_bytes_response(mime, bytes);
     }
     avatar_svg_response(initials_avatar_svg(&name, package_id))
+}
+
+fn package_icon(state: &AppState, package_id: &str, rel: &str) -> Option<(&'static str, Vec<u8>)> {
+    let source: String = state
+        .db
+        .with(|c| {
+            c.query_row("SELECT source_url FROM app_packages WHERE id=?1", [package_id], |r| {
+                r.get(0)
+            })
+        })
+        .ok()?;
+    let dir = std::fs::canonicalize(source.strip_prefix("file://")?).ok()?;
+    let file = dir.join(rel).canonicalize().ok()?;
+    let metadata = file.metadata().ok()?;
+    if !file.starts_with(&dir) || !metadata.is_file() || metadata.len() > ICON_MAX_BYTES {
+        return None;
+    }
+    Some((icon_content_type(rel), std::fs::read(file).ok()?))
 }
 
 /// The shell's own favicon: an inline dune-crest mark on the accent
@@ -1931,35 +1926,43 @@ fn shelf_view(
     })
 }
 
+// Use the same live grant check for the shell and the Android launcher.
+// The launcher serializes a smaller view without share or capability records.
+fn user_shelves(
+    state: &AppState,
+    user: &UserRow,
+) -> Result<Vec<(shelves::ShelfRow, shelves::ShelfGrant)>> {
+    let shelf_ids: Vec<String> = state.db.with(|c| -> anyhow::Result<Vec<String>> {
+        let mut stmt = c.prepare(
+            "SELECT DISTINCT s.id FROM shelves s
+                   JOIN capabilities cap ON cap.object_id = s.id
+                  WHERE cap.subject_id = ?1 AND cap.revoked_at IS NULL
+                  ORDER BY s.created_at ASC",
+        )?;
+        let rows = stmt.query_map(rusqlite::params![user.id], |r| r.get::<_, String>(0))?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    })?;
+    let mut out = Vec::new();
+    for id in shelf_ids {
+        let Some(shelf) = shelves::get_shelf(&state.db, &id)? else { continue };
+        if let Some(grant) = shelves::shelf_grant(&state.broker, &state.db, &user.id, &id)? {
+            out.push((shelf, grant));
+        }
+    }
+    Ok(out)
+}
+
 /// GET /api/shelves — every named shelf the caller holds a live cap on
 /// (owned and shared alike; the owner cap is a cap like any other).
 async fn route_api_shelves_get(State(state): State<AppState>, headers: HeaderMap) -> Response {
     let Some(user) = session_user(&state, &headers) else {
         return err(StatusCode::UNAUTHORIZED, "not logged in");
     };
-    let shelf_ids: Vec<String> = state
-        .db
-        .with(|c| -> anyhow::Result<Vec<String>> {
-            let mut stmt = c.prepare(
-                "SELECT DISTINCT s.id FROM shelves s
-                   JOIN capabilities cap ON cap.object_id = s.id
-                  WHERE cap.subject_id = ?1 AND cap.revoked_at IS NULL
-                  ORDER BY s.created_at ASC",
-            )?;
-            let rows = stmt.query_map(rusqlite::params![user.id], |r| r.get::<_, String>(0))?;
-            Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
-        })
-        .unwrap_or_default();
-    let mut out = Vec::new();
-    for id in shelf_ids {
-        let Some(shelf) = shelves::get_shelf(&state.db, &id).ok().flatten() else { continue };
-        let Some(grant) =
-            shelves::shelf_grant(&state.broker, &state.db, &user.id, &id).ok().flatten()
-        else {
-            continue; // rows exist but every cap is severed
-        };
-        out.push(shelf_view(&state, &user, &shelf, Some(&grant)));
-    }
+    let Ok(rows) = user_shelves(&state, &user) else {
+        return err(StatusCode::INTERNAL_SERVER_ERROR, "Could not list shelves.");
+    };
+    let out: Vec<_> =
+        rows.iter().map(|(shelf, grant)| shelf_view(&state, &user, shelf, Some(grant))).collect();
     json(StatusCode::OK, serde_json::json!({ "shelves": out }))
 }
 
@@ -6014,15 +6017,21 @@ async fn route_handoff_issue(
     headers: HeaderMap,
     Query(q): Query<HashMap<String, String>>,
 ) -> Response {
-    let Some(user) = session_user(&state, &headers) else {
-        let target = format!("/login?next={}", urlencoding::encode("/_handoff"));
-        return redirect(&target);
-    };
     let Some(slug) = q.get("grain") else {
         return err(StatusCode::BAD_REQUEST, "missing grain");
     };
     let next =
         q.get("next").and_then(|s| sanitize_next_path(Some(s))).unwrap_or_else(|| "/".to_string());
+    // A launcher tap can arrive after the browser session timed out.
+    // Resume the same grain and local path after login, never a bearer URL.
+    let Some(user) = session_user(&state, &headers) else {
+        let resume = format!(
+            "/_handoff?grain={}&next={}",
+            urlencoding::encode(slug),
+            urlencoding::encode(&next)
+        );
+        return redirect(&format!("/login?next={}", urlencoding::encode(&resume)));
+    };
     match build_handoff_url(&state, &user.id, slug, q.get("tag").map(|s| s.as_str()), &next) {
         Ok(url) => {
             // Browsers get an interstitial instead of a 302 chain. A PWA
@@ -6046,7 +6055,10 @@ async fn route_handoff_issue(
                 .and_then(|v| v.to_str().ok())
                 .map(|a| a.contains("text/html"))
                 .unwrap_or(false);
-            if !wants_html {
+            // On localhost a fetch from the shell sets a cookie in the
+            // shell's partition. Redeem as a navigation so top-level grain
+            // windows get their own partition after opening from a launcher.
+            if !wants_html || grain_cookie_attrs(&state).contains("Partitioned") {
                 return redirect(&url);
             }
             let dest = format!("{}://{}.{}{}", state.public_scheme, slug, state.public_host, next);
@@ -6059,7 +6071,7 @@ async fn route_handoff_issue(
                     ".then(function(){{location.replace({d});}});</script>"
                 ),
                 u = serde_json::to_string(&url).unwrap(),
-                d = serde_json::to_string(&dest).unwrap(),
+                d = serde_json::to_string(&dest).unwrap().replace('<', r"\u003c"),
             );
             Response::builder()
                 .status(StatusCode::OK)
@@ -6142,7 +6154,8 @@ async fn route_grain_subdomain(
     // to browser cookies or the anonymous service worker there.
     let device = req.uri().path().starts_with(devices::PREFIX);
     let avatar_seg = req.uri().path().strip_prefix("/_darude/avatar/").map(|s| s.to_string());
-    if req.uri().path().starts_with("/_darude/") && avatar_seg.is_none() && !device {
+    let install = install::reserved(req.uri().path());
+    if req.uri().path().starts_with("/_darude/") && avatar_seg.is_none() && !device && !install {
         return err(StatusCode::NOT_FOUND, "not found");
     }
     let host = req.headers().get("host").and_then(|v| v.to_str().ok()).unwrap_or("").to_string();
@@ -6191,6 +6204,7 @@ async fn route_grain_subdomain(
     // the page or the installed SW makes still carries the grain cookie.
     // No identity headers are injected; the grain sees an anonymous fetch.
     if !device
+        && !install
         && req.method() == axum::http::Method::GET
         && entry.service_worker.as_deref() == Some(req.uri().path())
     {
@@ -6317,6 +6331,14 @@ async fn route_grain_subdomain(
     // vocabulary (declared rights + `owner`), so an owner's header is
     // those concrete rights — no bare-`owner` short-circuit.
     let rights: Vec<String> = serde_json::from_str(&rights_json).unwrap_or_default();
+    if install {
+        if req.method() != axum::http::Method::GET
+            || !http_route_allows(&rights, &entry.http_require)
+        {
+            return err(StatusCode::FORBIDDEN, "No install access");
+        }
+        return install::serve(&state, &entry, req.uri().path()).await;
+    }
     if device && !http_route_allows(&rights, &entry.http_require) {
         return err(StatusCode::FORBIDDEN, "This device lacks HTTP access.");
     }
@@ -6382,22 +6404,23 @@ async fn route_grain_subdomain(
     }
 }
 
+fn instance_package(state: &AppState, instance_id: &str) -> Option<String> {
+    state
+        .db
+        .with(|c| {
+            c.query_row(
+                "SELECT package_id FROM app_instances WHERE id = ?1 AND deleted_at IS NULL",
+                [instance_id],
+                |r| r.get(0),
+            )
+        })
+        .ok()
+}
+
 /// The app icon for an instance (via its package) — the grain-favicon
 /// fallback and the /api/instances/:id/icon body.
 fn icon_response_for_package_of_instance(state: &AppState, instance_id: &str) -> Response {
-    let pkg: Option<String> = state
-        .db
-        .with(|c| -> anyhow::Result<Option<String>> {
-            Ok(c.query_row(
-                "SELECT package_id FROM app_instances WHERE id = ?1",
-                rusqlite::params![instance_id],
-                |r| r.get(0),
-            )
-            .ok())
-        })
-        .ok()
-        .flatten();
-    match pkg {
+    match instance_package(state, instance_id) {
         Some(p) => icon_response_for_package(state, &p),
         None => err(StatusCode::NOT_FOUND, "no such instance"),
     }
@@ -7164,6 +7187,11 @@ pub fn build_router(state: AppState) -> Router {
             "/api/shelves/:shelf_id/items/:item_id",
             axum::routing::patch(route_api_shelf_item_patch).delete(route_api_shelf_item_delete),
         )
+        .route("/android", get(launcher::page))
+        .route("/api/launcher/devices", get(launcher::devices).post(launcher::authorize))
+        .route("/api/launcher/devices/:id", axum::routing::delete(launcher::revoke))
+        .route("/api/launcher/token", post(launcher::exchange))
+        .route("/api/launcher", get(launcher::feed).delete(launcher::disconnect))
         .route("/api/shelves/:shelf_id/reorder", post(route_api_shelf_items_reorder))
         .route("/api/shelves/:shelf_id/share", post(route_api_shelf_share_post))
         .route(

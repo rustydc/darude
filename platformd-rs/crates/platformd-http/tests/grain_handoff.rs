@@ -175,6 +175,112 @@ mod shared {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn grain_installer_requires_live_grain_access_and_uses_its_origin() {
+        let (state, _, alice) = seed_state();
+        let app = build_router(state.clone());
+        let cookie = handoff::mint_grain_cookie(SALT, &alice, INSTANCE_ID);
+        let request = |path: &str, token: &str| {
+            let req = Request::builder()
+                .uri(path)
+                .header("host", format!("{ROUTE_HOST}.localhost:7777"))
+                .header("cookie", format!("{}={token}", handoff::GRAIN_COOKIE_NAME))
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+        let manifest = "/_darude/manifest.webmanifest";
+        for path in [manifest, "/_darude/install", "/_darude/icon-192.png", "/_darude/icon-512.png"]
+        {
+            assert_eq!(request(path, "").await.unwrap().status(), 302);
+            let r = request(path, &cookie).await.unwrap();
+            assert_eq!(r.status(), 200);
+            assert!(r.headers()["cache-control"].to_str().unwrap().contains("no-store"));
+        }
+        state.snapshot.rename(INSTANCE_ID, "Trip <shop> & list");
+        let r = request(manifest, &cookie).await.unwrap();
+        assert_eq!(r.headers()["content-type"], "application/manifest+json");
+        let v: Value = serde_json::from_str(&text(r).await).unwrap();
+        assert_eq!(v["name"], "Trip <shop> & list");
+        for field in ["id", "scope", "start_url"] {
+            assert_eq!(v[field], "/");
+        }
+        let html = text(request("/_darude/install", &cookie).await.unwrap()).await;
+        assert!(html.contains("Trip &lt;shop&gt; &amp; list"));
+        assert!(!html.contains(&cookie));
+        let wrong = handoff::mint_grain_cookie(SALT, &alice, "another");
+        assert_eq!(request(manifest, &wrong).await.unwrap().status(), 302);
+        let stale = handoff::mint_grain_cookie(SALT, "gone", INSTANCE_ID);
+        assert_eq!(request(manifest, &stale).await.unwrap().status(), 401);
+    }
+
+    #[tokio::test]
+    async fn launcher_code_requires_the_initiating_phone_and_only_exchanges_once() {
+        use base64::Engine;
+        use sha2::{Digest, Sha256};
+        let (state, session, user) = seed_state();
+        let app = build_router(state.clone());
+        let cookie = format!("{SESSION_COOKIE_NAME}={session}");
+        let devices = "/api/launcher/devices";
+        let encode = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+        let verifier = encode.encode([42_u8; 32]);
+        let challenge = encode.encode(Sha256::digest(verifier.as_bytes()));
+        let approval = json!({"account":user,"label":"Phone","challenge":challenge});
+        let issue = || send(&app, "POST", devices, &cookie, approval.clone());
+        let exchange = |code: &str, proof: &str| {
+            send(&app, "POST", "/api/launcher/token", "", json!({"code":code,"verifier":proof}))
+        };
+        let call = |method: &str, path: &str, token: &str| {
+            let req = Request::builder()
+                .method(method)
+                .uri(path)
+                .header("authorization", format!("Bearer {token}"))
+                .body(Body::empty())
+                .unwrap();
+            app.clone().oneshot(req)
+        };
+        let feed = |key: &str| call("GET", "/api/launcher", key);
+        assert_eq!(send(&app, "POST", devices, "", approval.clone()).await.status(), 401);
+        let mut other = approval.clone();
+        other["account"] = json!("someone else");
+        assert_eq!(send(&app, "POST", devices, &cookie, other).await.status(), 409);
+        let first: Value = serde_json::from_str(&text(issue().await).await).unwrap();
+        state.db.with(|c| c.execute("UPDATE launcher_devices SET expires_at=0", [])).unwrap();
+        assert_eq!(exchange(first["code"].as_str().unwrap(), &verifier).await.status(), 401);
+        let fresh: Value = serde_json::from_str(&text(issue().await).await).unwrap();
+        let code = fresh["code"].as_str().unwrap();
+        assert_eq!(feed(code).await.unwrap().status(), 401);
+        assert_eq!(exchange(code, &encode.encode([4_u8; 32])).await.status(), 401);
+        let (mut a, mut b) = tokio::join!(exchange(code, &verifier), exchange(code, &verifier));
+        if a.status() != 200 {
+            std::mem::swap(&mut a, &mut b);
+        }
+        assert_eq!(a.status(), 200);
+        assert_eq!(b.status(), 401);
+        let exchanged: Value = serde_json::from_str(&text(a).await).unwrap();
+        let token = exchanged["token"].as_str().unwrap();
+        assert_ne!(code, token);
+        assert_eq!(feed(token).await.unwrap().status(), 200);
+        for path in ["/api/shelves", "/api/me", devices] {
+            assert_eq!(call("GET", path, token).await.unwrap().status(), 401);
+        }
+        let list = text(send(&app, "GET", devices, &cookie, Value::Null).await).await;
+        assert!(list.contains("Phone") && !list.contains(token) && !list.contains(code));
+        assert_eq!(call("DELETE", "/api/launcher", token).await.unwrap().status(), 200);
+        assert_eq!(feed(token).await.unwrap().status(), 401);
+
+        let fresh: Value = serde_json::from_str(&text(issue().await).await).unwrap();
+        let signed_in: Value = serde_json::from_str(
+            &text(exchange(fresh["code"].as_str().unwrap(), &verifier).await).await,
+        )
+        .unwrap();
+        let phone = signed_in["token"].as_str().unwrap();
+        assert_eq!(feed(phone).await.unwrap().status(), 200);
+        darude_platformd_lib::users::suspend_user(&state.broker, &state.db, &user).unwrap();
+        assert_eq!(feed(phone).await.unwrap().status(), 401);
+        assert_eq!(issue().await.status(), 401);
+    }
+
     fn check_handoff(url: &str) -> String {
         let token = url
             .strip_prefix("http://wave-test.localhost:7777/_handoff_redeem?token=")

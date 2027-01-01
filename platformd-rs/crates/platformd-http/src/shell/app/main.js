@@ -800,6 +800,12 @@ function Sidebar({ me, open, grains, launching, namedShelves, currentId, onOpen,
   </aside>`;
 }
 
+// A subdomain is one install identity. The native browser prompt must be
+// triggered there, at top level, never on the shell that embeds the frame.
+function installGrain(grain) {
+  window.open(new URL("/_darude/install", grain.route_url).href, "_blank", "noopener");
+}
+
 // Right-click menu for a sidebar grain row — the topbar hamburger's
 // actions, reachable without framing the grain first. Fixed-position
 // at the pointer, clamped to the viewport; dismissed by outside
@@ -848,6 +854,7 @@ function GrainMenu({ menu, inspect, me, shelves, onClose, onOpen, onShare, onAdd
           open in new tab ↗
         </button>`
       : null}
+    ${routed && html`<button onClick=${() => run(() => installGrain(inst))}>Install on device</button>`}
     ${!me.is_anonymous && routed
       ? html`<button onClick=${() => run(() => onShare(inst))}>Share</button>`
       : null}
@@ -1814,13 +1821,14 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
       ${routed
         ? html`<a class="grain-popout" href=${grain.route_url} target="_blank" rel="noopener" title="Open in new tab" aria-label="Open in new tab"><${Icon} name="external" /></a>`
         : null}
-      ${!canManage && routed && !me.is_anonymous && html`<button onClick=${onShare}>Share</button>`}
-      ${canManage
+      ${canManage || routed
         ? html`<div class="grain-menu-wrap" ref=${menuWrap}>
             <button class="icon-btn" title="Grain actions" aria-label="Grain actions" aria-haspopup="true" onClick=${toggleMenu}><${Icon} name="more" /></button>
             ${menuOpen
               ? html`<div class="grain-menu">
-                  ${routed ? html`<button onClick=${() => runMenu(onShare)}>Share</button>` : null}
+                  ${routed && !me.is_anonymous && html`<button onClick=${() => runMenu(onShare)}>Share</button>`}
+                  ${routed && html`<button onClick=${() => runMenu(() => installGrain(grain))}>Install on device</button>`}
+                  ${canManage && html`
                   <button onClick=${() => runMenu(() => inspect(grain.id))}>Details & logs</button>
                   ${(shelves || [])
                     .filter((s) => (s.role === "owner" || s.role === "edit")
@@ -1833,6 +1841,7 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
                   <button onClick=${() => runMenu(onRestart)}>Restart</button>
                   <button onClick=${() => runMenu(onStop)}>Stop</button>
                   <button class="danger" onClick=${() => runMenu(onDelete)}>Delete</button>
+                  `}
                 </div>`
               : null}
           </div>`
@@ -1870,6 +1879,7 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
                 setAcctOpen(false);
                 openNotifications(grain?.can_notify ? grain.id : "");
               }}>Notifications</button>
+              ${!me.is_anonymous && html`<button onClick=${() => location.assign("/android")}>Android devices</button>`}
               <button onClick=${logout}>Sign out</button>
             </div>`
           : null}
