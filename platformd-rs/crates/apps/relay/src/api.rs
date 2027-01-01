@@ -19,7 +19,41 @@ use std::{cell::Cell, rc::Rc, time::Duration};
 const SCHEMA: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/relay.schema.bin"));
 const INTERFACE_ID: u64 = <relay::Client as capnp::traits::HasTypeId>::TYPE_ID;
 
-pub fn register(app: Rc<App>) {
+macro_rules! attachment {
+    ($app:ident,$me:ident,$id:ident,$p:ident,$results:ident) => {{
+        let db = $app.db.borrow();
+        let info = pry!(crate::files::info(&db, $me, $id).map_err(failure));
+        let offset = $p.get_offset() as usize;
+        let count = match $p.get_limit() {
+            0 if info.size > 8 * 1024 * 1024 => {
+                return Promise::err(failure(bad(
+                    "Set offset and limit to read this file in chunks up to 4 MiB",
+                )))
+            }
+            0 => info.size,
+            n => (n as usize).min(4 * 1024 * 1024),
+        };
+        let data = pry!(crate::files::read(&db, $me, $id, offset, count).map_err(failure));
+        $results.get().set_total_bytes(info.size as u32);
+        $results.get().set_next_offset((offset + data.len()) as u32);
+        let mut file = $results.get().init_file();
+        // Partial images must travel as binary chunks, not model input.
+        file.set_mime_type(if data.len() == info.size {
+            &info.mime
+        } else {
+            "application/octet-stream"
+        });
+        file.set_file_name(&info.name);
+        file.set_data(&data);
+    }};
+}
+mod objects;
+use darude_runtime::{
+    objects::{Hook, Keys},
+    vend_object,
+};
+
+pub fn register(app: Rc<App>, keys: Keys) {
     let watches = WatchSet::load("relay.message", darude_runtime::watch::default_run_dir());
     let source = app.clone();
     tokio::task::spawn_local(watches.clone().poll_loop(
@@ -32,6 +66,7 @@ pub fn register(app: Rc<App>) {
     let factory: SessionFactory = Rc::new(move |mut ctx| {
         let app = app.clone();
         let watches = watches.clone();
+        let keys = keys.clone();
         Box::pin(async move {
             if ctx.is_platform {
                 app.notify.replace(ctx.requires.take("notify"));
@@ -39,13 +74,15 @@ pub fn register(app: Rc<App>) {
                     watches.rearm_from_self(&me).await;
                 }
             }
+            let restore = objects::restorer(&keys, app.clone());
             let client: relay::Client = capnp_rpc::new_client(Api {
+                keys,
                 app,
                 watches,
                 rights: ctx.rights,
                 principal: ctx.principal,
             });
-            Ok(SessionProvides::new().add_with_schema(
+            Ok(SessionProvides::new().add("restorable.v1", restore).add_with_schema(
                 "relay.v1",
                 client.into_client_hook(),
                 INTERFACE_ID,
@@ -61,6 +98,7 @@ pub fn register(app: Rc<App>) {
 }
 
 struct Api {
+    keys: Keys,
     app: Rc<App>,
     watches: WatchSet<Scope>,
     rights: Vec<String>,
@@ -99,6 +137,41 @@ impl Api {
 }
 
 impl relay::Server for Api {
+    fn open_room(
+        &mut self,
+        p: relay::OpenRoomParams,
+        mut out: relay::OpenRoomResults,
+    ) -> Promise<(), Error> {
+        let p = pry!(p.get());
+        let user = pry!(self.caller(p.get_writable()));
+        vend_object!(
+            out,
+            relay::room_cap::Client,
+            objects::open(self, user.id, p.get_room_id(), objects::Target::Room, p.get_writable()),
+            SCHEMA
+        )
+    }
+    fn poster(
+        &mut self,
+        p: relay::PosterParams,
+        mut out: relay::PosterResults,
+    ) -> Promise<(), Error> {
+        let p = pry!(p.get());
+        let user = pry!(self.caller(true));
+        vend_object!(
+            out,
+            relay::poster::Client,
+            objects::open(
+                self,
+                user.id,
+                p.get_room_id(),
+                objects::Target::Post(p.get_thread_id()),
+                true
+            ),
+            SCHEMA
+        )
+    }
+
     fn conversations(
         &mut self,
         _: relay::ConversationsParams,
@@ -160,20 +233,10 @@ impl relay::Server for Api {
         let me = pry!(self.caller(false)).id;
         let p = pry!(params.get());
         let room = p.get_room_id();
-        let db = self.app.db.borrow();
-        pry!(store::room_access(&db, me, room).map_err(failure));
-        let limit = page_size(p.get_limit());
-        let mut rows = pry!(store::messages(
-            &db,
-            "m.room=?2 AND (?3=0 OR m.id=?3 OR m.parent=?3) AND (?4=0 OR m.id<?4)
-             ORDER BY m.id DESC LIMIT ?5",
-            params![me, room, p.get_thread_id(), p.get_before_id(), (limit + 1) as i64],
-        )
-        .map_err(failure));
+        let (rows, more) =
+            pry!(history(&self.app, me, room, p.get_thread_id(), p.get_before_id(), p.get_limit()));
         let mut out = results.get();
-        out.set_more(rows.len() > limit);
-        rows.truncate(limit);
-        rows.reverse();
+        out.set_more(more);
         write_messages(out.init_messages(rows.len() as u32), &rows);
         Promise::ok(())
     }
@@ -263,30 +326,8 @@ impl relay::Server for Api {
         let me = pry!(self.caller(false)).id;
         let p = pry!(params.get());
         let id = p.get_message_id();
-        let db = self.app.db.borrow();
-        let info = pry!(crate::files::info(&db, me, id).map_err(failure));
-        let offset = p.get_offset() as usize;
-        let count = match p.get_limit() {
-            0 if info.size > 8 * 1024 * 1024 => {
-                return Promise::err(failure(bad(
-                    "Set offset and limit to read this file in chunks up to 4 MiB",
-                )))
-            }
-            0 => info.size,
-            n => (n as usize).min(4 * 1024 * 1024),
-        };
-        let data = pry!(crate::files::read(&db, me, id, offset, count).map_err(failure));
-        results.get().set_total_bytes(info.size as u32);
-        results.get().set_next_offset((offset + data.len()) as u32);
-        let mut file = results.get().init_file();
-        // Partial images must travel as binary chunks, not model input.
-        file.set_mime_type(if data.len() == info.size {
-            &info.mime
-        } else {
-            "application/octet-stream"
-        });
-        file.set_file_name(&info.name);
-        file.set_data(&data);
+        let app = &self.app;
+        attachment!(app, me, id, p, results);
         Promise::ok(())
     }
 
@@ -321,6 +362,30 @@ impl relay::Server for Api {
     }
 }
 
+fn history(
+    app: &App,
+    me: i64,
+    room: i64,
+    thread: i64,
+    before: i64,
+    count: u32,
+) -> capnp::Result<(Vec<Value>, bool)> {
+    let db = app.db.borrow();
+    store::room_access(&db, me, room).map_err(failure)?;
+    let limit = page_size(count);
+    let mut rows = store::messages(
+        &db,
+        "m.room=?2 AND (?3=0 OR m.id=?3 OR m.parent=?3) AND (?4=0 OR m.id<?4)
+             ORDER BY m.id DESC LIMIT ?5",
+        params![me, room, thread, before, (limit + 1) as i64],
+    )
+    .map_err(failure)?;
+
+    let more = rows.len() > limit;
+    rows.truncate(limit);
+    rows.reverse();
+    Ok((rows, more))
+}
 fn page_size(limit: u32) -> usize {
     if limit == 0 {
         30
@@ -334,24 +399,26 @@ fn write_messages(
     rows: &[Value],
 ) {
     for (i, m) in rows.iter().enumerate() {
-        let mut item = list.reborrow().get(i as u32);
-        item.set_message_id(m["id"].as_i64().unwrap());
-        item.set_room_id(m["room"].as_i64().unwrap());
-        item.set_parent_id(m["parent"].as_i64().unwrap_or_default());
-        item.set_author_id(m["author"].as_i64().unwrap());
-        item.set_author(m["authorName"].as_str().unwrap());
-        if let Some(handle) = m["apiHandle"].as_str() {
-            item.set_api_handle(handle);
-        }
-        item.set_text(m["body"].as_str().unwrap());
-        item.set_created_millis(m["created"].as_i64().unwrap());
-        item.set_edited_millis(m["edited"].as_i64().unwrap_or_default());
-        item.set_deleted(m["deleted"] == 1);
-        item.set_pinned(m["pinned"] == 1);
-        item.set_file_name(m["filename"].as_str().unwrap_or_default());
-        item.set_file_bytes(m["size"].as_u64().unwrap_or_default() as u32);
-        item.set_replies(m["replies"].as_u64().unwrap() as u32);
+        write_message(list.reborrow().get(i as u32), m);
     }
+}
+fn write_message(mut item: relay::message::Builder<'_>, m: &Value) {
+    item.set_message_id(m["id"].as_i64().unwrap());
+    item.set_room_id(m["room"].as_i64().unwrap());
+    item.set_parent_id(m["parent"].as_i64().unwrap_or_default());
+    item.set_author_id(m["author"].as_i64().unwrap());
+    item.set_author(m["authorName"].as_str().unwrap());
+    if let Some(handle) = m["apiHandle"].as_str() {
+        item.set_api_handle(handle);
+    }
+    item.set_text(m["body"].as_str().unwrap());
+    item.set_created_millis(m["created"].as_i64().unwrap());
+    item.set_edited_millis(m["edited"].as_i64().unwrap_or_default());
+    item.set_deleted(m["deleted"] == 1);
+    item.set_pinned(m["pinned"] == 1);
+    item.set_file_name(m["filename"].as_str().unwrap_or_default());
+    item.set_file_bytes(m["size"].as_u64().unwrap_or_default() as u32);
+    item.set_replies(m["replies"].as_u64().unwrap() as u32);
 }
 
 #[derive(Clone, Serialize, Deserialize)]

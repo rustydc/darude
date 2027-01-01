@@ -91,4 +91,42 @@ interface ProjectsV1 {
     assignedTo @6 :Text;
     viaApi @7 :Bool;
   }
+
+  # Open one list by ID. Writable requires edit.
+  openList @14 (listId :UInt64, writable :Bool) -> (cap :ListCap, interfaceId :UInt64, schema :Data);
+  # Open one card, including after it moves. Writable requires edit.
+  openCard @15 (id :UInt64, writable :Bool) -> (cap :CardCap, interfaceId :UInt64, schema :Data);
+  # Delegate card creation only in a specific list. Requires edit.
+  cardCreator @16 (listId :UInt64) -> (cap :CardCreator, interfaceId :UInt64, schema :Data);
+
+  interface ListCap {
+    # Read up to 50 active cards in this list, in board order.
+    cards @0 (offset :UInt32) -> (title :Text, cards :List(Summary), more :Bool);
+    # Open a card while active in this list. Writable requires edit.
+    openCard @1 (id :UInt64, writable :Bool) -> (cap :CardCap, interfaceId :UInt64, schema :Data);
+    # Delegate card creation only in this list. Requires write access.
+    cardCreator @2 () -> (cap :CardCreator, interfaceId :UInt64, schema :Data);
+  }
+  interface CardCap {
+    # Read this card and up to 20 comments before the given ID (zero for latest).
+    read @0 (before :UInt64) -> (card :Summary, notes :Text, steps :List(Step), comments :List(Comment), more :Bool);
+    # Set title, notes, due, labels or assignee using the current version.
+    edit @1 (version :UInt64, field :Text, value :Text) -> ();
+    # Add a comment. Use a unique nonce and reuse it only for retries.
+    comment @2 (text :Text, nonce :Text) -> (commentId :UInt64);
+    # Delegate just the checklist. Writable requires write access.
+    checklist @3 (writable :Bool) -> (cap :Checklist, interfaceId :UInt64, schema :Data);
+  }
+  interface Checklist {
+    # Read just the checklist steps.
+    read @0 () -> (steps :List(Step));
+    # Add a step. Use a unique nonce and reuse it only for retries.
+    add @1 (text :Text, nonce :Text) -> (stepId :UInt64);
+    # Check or uncheck a step.
+    set @2 (stepId :UInt64, checked :Bool) -> ();
+  }
+  interface CardCreator {
+    # Add a card to the fixed list. Supply a unique nonce for retries. Due is YYYY-MM-DD.
+    create @0 (title :Text, notes :Text, due :Text, labels :Text, nonce :Text) -> (id :UInt64);
+  }
 }

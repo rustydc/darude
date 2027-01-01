@@ -48,4 +48,32 @@ interface JotV1 {
   # Move an item to the end of a section. Use an empty sectionId for
   # ungrouped items. Requires edit.
   moveItem @8 (id :Text, sectionId :Text) -> ();
+
+  # Open one section (empty ID for ungrouped). Writable requires edit.
+  openSection @9 (sectionId :Text, writable :Bool) -> (cap :SectionCap, interfaceId :UInt64, schema :Data);
+  # Open one item, including after it moves. Writable requires edit.
+  openItem @10 (id :Text, writable :Bool) -> (cap :ItemCap, interfaceId :UInt64, schema :Data);
+  # Delegate add-only access to one section without exposing its contents.
+  appender @11 (sectionId :Text) -> (cap :Appender, interfaceId :UInt64, schema :Data);
+
+  interface SectionCap {
+    # Read the heading and items in this section only.
+    read @0 () -> (text :Text, items :List(Item));
+    # Open an item while it belongs to this section. Writable requires edit.
+    openItem @1 (id :Text, writable :Bool) -> (cap :ItemCap, interfaceId :UInt64, schema :Data);
+    # Delegate add-only access. Requires a writable section.
+    appender @2 () -> (cap :Appender, interfaceId :UInt64, schema :Data);
+  }
+  interface ItemCap {
+    # Read this item.
+    read @0 () -> (item :Item);
+    # Check or uncheck this item.
+    setChecked @1 (checked :Bool) -> ();
+    # Rename using the text from read for conflict detection.
+    rename @2 (currentText :Text, text :Text) -> ();
+  }
+  interface Appender {
+    # Add one item. An existing match, even if checked, is left untouched.
+    append @0 (text :Text) -> ();
+  }
 }

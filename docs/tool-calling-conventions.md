@@ -12,6 +12,10 @@ This doc is the cross-surface reference. For the Grist-specific design and
 status, see `grist-tool-surface.md`; for the agent→cap path, see
 `agent-call-flow.md`.
 
+The [grain API review](grain-api-audit.md) lists the available providers
+and shows how to delegate individual objects from Relay, Projects,
+Calendar and Jot in CapsScript.
+
 ## The canonical cap
 
 Every example below calls this one interface (`schemas/web-fetch-v1.capnp`):

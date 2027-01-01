@@ -562,7 +562,7 @@ async fn run() -> anyhow::Result<()> {
         let _ = std::fs::remove_file(&socket);
         let listener = tokio::net::UnixListener::bind(socket)?;
         if env::var_os("DARUDE_PLATFORM_SOCKET").is_some() {
-            api::register(app.clone());
+            api::register(app.clone(), darude_runtime::objects::Keys::open(&dir)?);
         }
         loop {
             serve(listener.accept().await?.0, app.clone());

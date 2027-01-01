@@ -87,4 +87,38 @@ interface RelayV1 {
     apiHandle @12 :Text;
     fileBytes @13 :UInt32;
   }
+
+  # Open one channel or DM as the caller. Writable requires edit.
+  openRoom @9 (roomId :Int64, writable :Bool) -> (cap :RoomCap, interfaceId :UInt64, schema :Data);
+  # Delegate post-only access to one room or thread (zero for top-level). Requires edit.
+  poster @10 (roomId :Int64, threadId :Int64) -> (cap :Poster, interfaceId :UInt64, schema :Data);
+
+  interface RoomCap {
+    # Read recent messages. Use beforeId zero for latest, limit at most 60.
+    history @0 (beforeId :Int64, limit :UInt32) -> (messages :List(Message), more :Bool);
+    # Open one thread by its top-level message ID. Writable requires edit.
+    openThread @1 (threadId :Int64, writable :Bool) -> (cap :ThreadCap, interfaceId :UInt64, schema :Data);
+    # Read just one message and its attachment.
+    openMessage @2 (messageId :Int64) -> (cap :MessageCap, interfaceId :UInt64, schema :Data);
+    # Delegate top-level posts only. Requires write access.
+    poster @3 () -> (cap :Poster, interfaceId :UInt64, schema :Data);
+  }
+  interface ThreadCap {
+    # Read the root and its replies. Use beforeId zero for latest, limit at most 60.
+    history @0 (beforeId :Int64, limit :UInt32) -> (messages :List(Message), more :Bool);
+    # Read just one message and its attachment in this thread.
+    openMessage @1 (messageId :Int64) -> (cap :MessageCap, interfaceId :UInt64, schema :Data);
+    # Delegate replies to this thread only. Requires write access.
+    poster @2 () -> (cap :Poster, interfaceId :UInt64, schema :Data);
+  }
+  interface MessageCap {
+    # Read this message only.
+    read @0 () -> (message :Message);
+    # Read its file. Use ranges up to 4 MiB and continue at nextOffset.
+    attachment @1 (offset :UInt32, limit :UInt32) -> (file :Blob, totalBytes :UInt32, nextOffset :UInt32);
+  }
+  interface Poster {
+    # Post to the fixed room or thread. Supply a unique nonce and reuse it only for retries.
+    post @0 (text :Text, nonce :Text) -> (messageId :Int64);
+  }
 }

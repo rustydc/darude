@@ -179,7 +179,7 @@ async fn run() -> anyhow::Result<()> {
     let _ = std::fs::remove_file(&socket);
     let listener = UnixListener::bind(socket)?;
     if env::var_os("DARUDE_PLATFORM_SOCKET").is_some() {
-        api::register(store);
+        api::register(store, darude_runtime::objects::Keys::open(&dir)?);
     }
     loop {
         let (stream, _) = listener.accept().await?;
