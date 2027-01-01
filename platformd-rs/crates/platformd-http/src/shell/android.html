@@ -21,12 +21,14 @@ input{display:block;width:100%;font:inherit;color:inherit;margin-top:6px}
 button:disabled{opacity:.55}
 .device{display:flex;align-items:center;justify-content:space-between;gap:12px;border-top:1px solid var(--line);padding:14px 0}
 .device div{min-width:0}
+.device button{flex:none;white-space:nowrap}
 small{display:block}
 footer{text-align:center;margin-top:14px}
 details{border-top:1px solid var(--line);margin-top:20px;padding-top:16px}
 summary{cursor:pointer;font-weight:650}
 details p{font-size:14px}
-#signers code{font-size:12px;line-height:1.45;display:block}
+#signers .device{flex-wrap:wrap}
+#signers code{font-size:12px;line-height:1.45;max-width:24ch}
 #signer-form .primary{margin-bottom:0}
 [hidden],#status:empty{display:none}
 </style>

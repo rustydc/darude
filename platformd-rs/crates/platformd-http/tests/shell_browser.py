@@ -95,7 +95,9 @@ def check_android_menu(browser, serve):
     page.get_by_role("button", name="Trust signing certificate").click()
     expect(page.locator("#signers code")).to_have_text(fingerprint)
     assert page.evaluate("document.documentElement.scrollWidth <= innerWidth")
-    page.get_by_role("button", name="Remove", exact=True).click()
+    remove = page.get_by_role("button", name="Remove", exact=True)
+    assert remove.bounding_box()["height"] < 50  # Keep the label on one line.
+    remove.click()
     expect(page.locator("#signers")).to_have_text("No trusted certificates.")
     page.close()
 
