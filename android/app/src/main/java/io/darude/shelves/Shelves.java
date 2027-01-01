@@ -101,10 +101,15 @@ final class Shelves {
     private static JSONObject request(String origin, String method, String token, JSONObject body)
             throws IOException, JSONException {
         String path = body == null ? "/api/launcher" : "/api/launcher/token";
+        return request(origin, method, token, body, path, 12000);
+    }
+
+    static JSONObject request(String origin, String method, String token, JSONObject body,
+                              String path, int timeout) throws IOException, JSONException {
         HttpsURLConnection conn = (HttpsURLConnection) new URL(origin + path).openConnection();
         conn.setInstanceFollowRedirects(false);
         conn.setConnectTimeout(8000);
-        conn.setReadTimeout(12000);
+        conn.setReadTimeout(timeout);
         conn.setUseCaches(false);
         conn.setRequestMethod(method);
         if (token != null) conn.setRequestProperty("Authorization", "Bearer " + token);
@@ -139,6 +144,7 @@ final class Shelves {
         JSONObject response = request(origin, "POST", null, body);
         String token = response.getString("token");
         if (!token.matches("[a-zA-Z0-9_-]{43}")) throw new IOException("Invalid token");
+        CallService.disable(c);
         store(c).edit().putString("origin", origin).putString("token", token)
                 .putString("handle", response.getString("handle"))
                 .putString("namespace", UUID.randomUUID().toString()).commit();
@@ -149,6 +155,7 @@ final class Shelves {
     // An account switch must never point a previous widget or pinned shortcut
     // at a different server's data. Keep widget IDs so they can be reconfigured.
     static void forget(Context c) {
+        CallService.disable(c);
         List<String> keys = new ArrayList<>();
         // Also clear any cached rows from the single-shelf preview.
         for (String key : store(c).getAll().keySet())

@@ -56,6 +56,16 @@ final class SignIn {
                 && u.getPort() <= 65535 && !u.getRawAuthority().endsWith(":");
     }
 
+    static boolean callId(String id) {
+        return id != null && id.matches("[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}");
+    }
+
+    static boolean call(String origin, String url) {
+        int fragment = url.indexOf("#call/");
+        return fragment > 0 && grain(origin, url.substring(0, fragment))
+                && callId(url.substring(fragment + 6));
+    }
+
     static boolean grain(String origin, String url) {
         try {
             URI server = URI.create(origin);

@@ -177,6 +177,7 @@ const MIGRATIONS: &[(u32, &str, &str)] = &[
     // 62 was a preview of per-shelf widgets. 63 also handles those test installs.
     (63, "0063_launcher_devices.sql", include_str!("../migrations/0063_launcher_devices.sql")),
     (64, "0064_android_signers.sql", include_str!("../migrations/0064_android_signers.sql")),
+    (65, "0065_launcher_calls.sql", include_str!("../migrations/0065_launcher_calls.sql")),
 ];
 
 fn run_migrations(conn: &Connection) -> Result<()> {

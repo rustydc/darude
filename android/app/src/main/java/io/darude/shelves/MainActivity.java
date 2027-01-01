@@ -1,6 +1,7 @@
 package io.darude.shelves;
 
 import android.app.AlertDialog;
+import android.app.NotificationManager;
 import android.appwidget.AppWidgetManager;
 import android.content.ActivityNotFoundException;
 import android.content.ClipData;
@@ -85,8 +86,26 @@ public final class MainActivity extends Screen {
         text(content, configure ? "Choose a shelf" : "Your shelves", 30, INK);
         text(content, "@" + prefs.getString("handle", "") + " · " + prefs.getString("origin", ""), 14, GRAY);
         List<String> keys = Shelves.ids(this);
+        if (!configure) {
+            boolean enabled = prefs.getBoolean("listen", false);
+            LinearLayout panel = new LinearLayout(this);
+            panel.setOrientation(LinearLayout.VERTICAL);
+            panel.setPadding(dp(16), dp(12), dp(16), dp(16));
+            panel.setBackground(rounded(0xFFFFFFFF, 20));
+            LinearLayout.LayoutParams layout = new LinearLayout.LayoutParams(-1, -2);
+            layout.setMargins(0, dp(16), 0, dp(16));
+            content.addView(panel, layout);
+            text(panel, "Incoming calls", 20, INK);
+            text(panel, enabled ? "Listening for calls from grains you allow on this phone."
+                    : "Keep a connection to Darude while the app is closed. This uses battery and shows a notification.", 14, GRAY);
+            action(panel, enabled ? "Stop listening" : "Turn on incoming calls", !enabled, v -> {
+                if (enabled) { CallService.disable(this); render(); }
+                else enableCalls();
+            });
+            action(panel, "Choose grains and manage access", false, v -> manage());
+        }
         if (keys.isEmpty()) {
-            text(content, prefs.contains("order") ? "Create a named shelf in Darude or ask someone to share one with you."
+            text(content, prefs.contains("order") ? "Enable My grains in Android devices or create a shelf in Darude."
                     : "Refresh to load your shelves.", 16, GRAY);
         } else {
             text(content, "Use a small widget as a folder, or resize it to open grains with one tap.", 16, GRAY);
@@ -124,6 +143,49 @@ public final class MainActivity extends Screen {
             action(content, "Browser toolbar", false, v -> toolbarHelp());
             action(content, "Sign out", false, v -> disconnect());
         }
+    }
+
+    private void manage() {
+        try {
+            startActivity(new Intent(Intent.ACTION_VIEW,
+                    Uri.parse(Shelves.store(this).getString("origin", "") + "/android")));
+        } catch (ActivityNotFoundException unavailable) {
+            notice("Open Android devices from your Darude account menu.");
+        }
+    }
+
+    private void enableCalls() {
+        if (Build.VERSION.SDK_INT >= 33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)
+                != PackageManager.PERMISSION_GRANTED) {
+            requestPermissions(new String[]{android.Manifest.permission.POST_NOTIFICATIONS}, 1);
+            return;
+        }
+        if (!getSystemService(NotificationManager.class).areNotificationsEnabled()) {
+            notice("Enable notifications for Darude Shelves in Android settings.");
+            return;
+        }
+        Shelves.store(this).edit().putBoolean("listen", true).apply();
+        if (!CallService.start(this)) {
+            CallService.disable(this);
+            notice("Allow incoming call notifications and background activity in Android settings.");
+        } else manage();
+        render();
+    }
+
+    @Override public void onRequestPermissionsResult(int request, String[] permissions, int[] grants) {
+        super.onRequestPermissionsResult(request, permissions, grants);
+        if (request != 1 || !Shelves.signedIn(this)) return;
+        if (grants.length > 0 && grants[0] == PackageManager.PERMISSION_GRANTED) enableCalls();
+        else notice("Incoming calls need notification permission.");
+    }
+
+    @Override protected void onResume() {
+        super.onResume();
+        if (Shelves.store(this).getBoolean("listen", false) && !CallService.start(this)) {
+            CallService.disable(this);
+            notice("Incoming calls paused. Check your Android notification settings.");
+        }
+        if (!busy && Shelves.signedIn(this)) render();
     }
 
     @SuppressWarnings("deprecation") // Android 8 only exposes GET_SIGNATURES.

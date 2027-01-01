@@ -17,6 +17,7 @@ pub mod backup;
 pub mod events;
 pub mod grain;
 pub mod grain_log;
+pub mod incoming;
 pub mod install;
 pub mod notifications;
 pub mod oci_archive;

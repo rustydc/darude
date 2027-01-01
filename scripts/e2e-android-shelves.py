@@ -1,9 +1,10 @@
-"""Check launcher installation and Android sign-in against platformd and two Jot grains.
+"""Check launcher installation and Android sign-in against platformd, Jot and Relay.
 
-Uses Playwright Chromium, the Jot image and the same local harness as Relay.
+Uses Playwright Chromium, the Jot and Relay images and the same local harness as Relay.
 """
 
 import base64
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import os
 from pathlib import Path
@@ -114,7 +115,7 @@ def check(request, launched):
         api = phone.request
         sync = pw.request.new_context(base_url=home)
 
-        def sign_in():
+        def sign_in(label):
             verifier = secrets.token_urlsafe(32)
             challenge = (
                 base64.urlsafe_b64encode(hashlib.sha256(verifier.encode()).digest())
@@ -133,7 +134,7 @@ def check(request, launched):
             page.locator("#open").evaluate(
                 "a => a.addEventListener('click', e => e.preventDefault())"
             )
-            page.get_by_label("Device name").fill("Pixel")
+            page.get_by_label("Device name").fill(label)
             page.get_by_role("button", name="Allow and open Darude Shelves").click()
             link = page.locator("#open")
             expect(link).to_be_visible()
@@ -149,8 +150,8 @@ def check(request, launched):
             return {"Authorization": "Bearer " + exchange.json()["token"]}
 
         phone.clear_cookies()
-        auth = sign_in()
-        second = sign_in()
+        auth = sign_in("Pixel")
+        second = sign_in("Tablet")
         # Even the admin's browser cannot manage another account's devices.
         assert request("/api/launcher/devices")["devices"] == []
         devices = api.get(home + "/api/launcher/devices").json()["devices"]
@@ -181,6 +182,14 @@ def check(request, launched):
         def household():
             return feed()["Household"]["items"]
 
+        personal_grains = feed()["My grains"]
+        assert personal_grains["id"] == "home" and personal_grains["owned"]
+        assert {i["url"] for i in personal_grains["items"]} == {i["url"] for i in household()}
+        entry = home + "/api/shelf/g:" + personal_grains["items"][0]["id"]
+        assert api.patch(entry, data={"hidden": True}).ok
+        assert len(feed()["My grains"]["items"]) == 1 and len(household()) == 2
+        assert api.patch(entry, data={"hidden": False, "label": "Errands"}).ok
+        assert feed()["My grains"]["items"][0]["label"] == "Errands"
         assert not feed()["Household"]["owned"]
         assert [i["id"] for i in household()] == items
         assert household()[0]["url"] == grain and household()[1]["url"] != grain
@@ -227,9 +236,11 @@ def check(request, launched):
         assert personal.ok, personal.text()
         assert feed()["Personal"]["owned"]
         request(shelf + "/shares/" + cap, None, "DELETE")
-        assert set(feed()) == {"Personal"}
+        assert set(feed()) == {"Personal", "My grains"}
+        assert not feed()["My grains"]["items"]
         request(shelf + "/share", share)
-        assert set(feed()) == {"Personal", "Household"}
+        assert set(feed()) == {"Personal", "Household", "My grains"}
+        calls(request, launched, home, page, api, sync, auth, second, devices, feed)
         assert sync.delete("/api/launcher", headers=second).ok
         assert sync.get("/api/launcher", headers=second).status == 401
         assert feed()["Personal"]["owned"]
@@ -241,6 +252,148 @@ def check(request, launched):
             "Browser sign-in, PKCE, multiple devices, live owned/shared shelves, sign-out and revocation passed"
         )
         phone.close()
+
+
+def calls(request, launched, home, page, api, sync, auth, second, devices, feed):
+    pkg = next(p["id"] for p in request("/api/apps") if p["app_id"] == "relay")
+    gid = request(f"/api/apps/{pkg}/launch", {"name": "Family chat"})["instanceId"]
+    launched.append(gid)
+    for _ in range(100):
+        if any(i["id"] == gid and i["status"] == "ready" for i in request("/api/instances")):
+            break
+        time.sleep(0.2)
+
+    def share(permissions):
+        return request(
+            f"/api/instances/{gid}/share", dict(handle="mobile", permissions=permissions)
+        )["capabilityId"]
+
+    grant = share(["view", "edit"])
+    endpoint = f"/app/{gid}/api"
+    caller = request(endpoint, dict(op="join"))["me"]
+    other = api.post(home + endpoint, data=dict(op="join"))
+    assert other.ok, other.text()
+    mobile = other.json()["me"]
+    room = request(endpoint, dict(op="direct", me=caller, person=mobile))["room"]
+
+    def relay(action, **args):
+        return request(endpoint, dict(op="call", me=caller, room=room, action=action, **args))
+
+    def recipient(op, **args):
+        return api.post(home + endpoint, data=dict(op=op, me=mobile, room=room, **args))
+
+    path = "/api/launcher/calls"
+
+    def current(key=auth):
+        r = sync.get(path, headers=key)
+        assert r.ok, r.text()
+        return r.json()["call"]
+
+    def await_call():
+        for _ in range(40):
+            call = current()
+            if call:
+                return call
+            time.sleep(0.1)
+        raise AssertionError("No incoming call")
+
+    def ended():
+        for _ in range(30):
+            if current() is None:
+                return
+            time.sleep(0.1)
+        raise AssertionError("Call still ringing")
+
+    def respond(event, key=auth):
+        return sync.post(path + "/" + event["id"], headers=key)
+
+    settings = "/api/launcher/devices/" + devices[1]["id"]
+    enable = dict(setting="calls", instance=gid, enabled=True)
+    assert not sync.post(settings, headers=auth, data=enable).ok
+    assert api.get(home + path).status == 401
+    call = relay("join")
+    time.sleep(0.25)
+    assert current() is None
+    relay("leave", session=call["session"])
+    page.goto(home + "/android")
+    checks = page.get_by_role("checkbox", name="Family chat")
+    expect(checks).to_have_count(2)
+    include_home = page.get_by_role("checkbox", name="Include My grains").last
+    include_home.uncheck()
+    expect(include_home).to_be_enabled()
+    assert "My grains" not in feed()
+    include_home.check()
+    expect(include_home).to_be_enabled()
+    checks.last.check()
+    expect(checks.last).to_be_enabled()
+    if os.getenv("ANDROID_SETTINGS_SCREENSHOT"):
+        page.screenshot(path=os.environ["ANDROID_SETTINGS_SCREENSHOT"], full_page=True)
+
+    def dial():
+        time.sleep(0.3)
+        return relay("join")
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(dial)
+        event = sync.get(path + "?after=none", headers=auth, timeout=6000).json()["call"]
+        call = pending.result()
+    assert event["grain"] == "Family chat" and event["caller"] == "Tester", event
+    assert 0 < event["remainingMs"] <= 30000 and "url" not in event
+    assert not current(second) and respond(event, second).status == 410
+    assert not request(endpoint, dict(op="state", room=room, me=caller))["callIds"]
+    relay("leave", session=call["session"])
+    ended()
+    assert respond(event).status == 410
+    checks.first.check()
+    expect(checks.first).to_be_enabled()
+    call = relay("join")
+    event = await_call()
+    assert current(second)["id"] == event["id"]
+    answer = respond(event)
+    assert answer.ok, answer.text()
+    url = answer.json()["url"]
+    grain = next(i["url"] for i in feed()["My grains"]["items"] if i["id"] == gid)
+    assert url.startswith(grain + "#call/") and not current(second)
+    assert respond(event, second).status == 410
+    page.goto(url)
+    expect(page.locator('[data-call="join"]')).to_be_visible()
+    assert page.url == grain + "#room/" + str(room), page.url
+    relay("leave", session=call["session"])
+    stale = recipient("call", action="join", expectedCall=url.split("/")[-1])
+    assert stale.status == 409
+    call = relay("join")
+    await_call()
+    joined = recipient("call", action="join").json()
+    ended()
+    assert recipient("call", action="leave", session=joined["session"]).ok
+    relay("leave", session=call["session"])
+    call = relay("join")
+    await_call()
+    assert recipient("alerts", level="off").ok
+    ended()
+    relay("leave", session=call["session"])
+    call = relay("join")
+    time.sleep(0.2)
+    assert current() is None
+    relay("leave", session=call["session"])
+    assert recipient("alerts", level="mentions").ok
+    call = relay("join")
+    event = await_call()
+    request(f"/api/capabilities/{grant}/sever", {})
+    ended()
+    assert respond(event).status == 410
+    share(["view"])
+    assert current() is None
+    relay("leave", session=call["session"])
+    # Explicitly opting in again doesn't bypass a grain's participation right.
+    assert api.post(home + settings, data=enable).ok
+    call = relay("join")
+    time.sleep(0.2)
+    assert current() is None
+    relay("leave", session=call["session"])
+    print(
+        "Per-device consent, browser handoff, stale calls, hangup, multi-device dismissal, mutes and revocation passed"
+    )
 
 
 if __name__ == "__main__":

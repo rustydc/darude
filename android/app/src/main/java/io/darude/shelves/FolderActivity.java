@@ -20,6 +20,12 @@ public final class FolderActivity extends Screen {
         super.onCreate(state);
         Uri uri = getIntent().getData();
         if (uri == null || uri.getPathSegments().isEmpty()) { finish(); return; }
+        if (CallService.ANSWER.equals(getIntent().getAction())) {
+            page(false);
+            text(content, "Opening call…", 16, INK);
+            CallService.answer(this, getIntent());
+            return;
+        }
         key = uri.getLastPathSegment();
         String item = uri.getQueryParameter("item");
         if (item != null && !item.isEmpty()) {
@@ -43,6 +49,10 @@ public final class FolderActivity extends Screen {
             finish();
             return;
         }
+        openBrowser(url);
+    }
+
+    void openBrowser(String url) {
         opening = new GrainLauncher(this, Uri.parse(url));
         opening.start();
     }
@@ -50,6 +60,7 @@ public final class FolderActivity extends Screen {
     @Override protected void onStop() {
         // Hold the browser session through launch. Never open a second
         // window if the user left before a slow browser finished binding.
+        if (key == null) finish();
         if (opening != null) {
             opening.close();
             finish();

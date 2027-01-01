@@ -51,11 +51,21 @@ def check_android_menu(browser, serve):
     page.set_default_timeout(7500)
     page.route("**/*", serve)
     page.route("**/android", lambda route: route.fulfill(path=SHELL / "android.html"))
-    devices = [dict(id="test", label="My phone", pending=False, created=1234567890)]
+    devices = [
+        dict(id="test", label="My phone", pending=False, created=1234567890, includeHome=False, calls=[])
+    ]
 
-    account = dict(account="me", handle="alex", devices=devices)
+    account = dict(
+        account="me", handle="alex", devices=devices,
+        callSources=[dict(id="family", name="Family chat")],
+    )
+    saved = []
 
     def launcher(route):
+        if route.request.method == "POST":
+            assert route.request.url.endswith("/devices/test")
+            saved.append(route.request.post_data_json)
+            return route.fulfill(json={"ok": True})
         if route.request.method == "DELETE":
             assert route.request.url.endswith("/devices/test")
             devices.clear()
@@ -69,6 +79,15 @@ def check_android_menu(browser, serve):
     page.get_by_role("button", name="Android devices").click()
     expect(page.locator("#account")).to_contain_text("@alex")
     expect(page.locator("#devices")).to_contain_text("My phone")
+    for name in ("Include My grains", "Family chat"):
+        option = page.get_by_role("checkbox", name=name)
+        expect(option).not_to_be_checked()
+        option.check()
+        expect(option).to_be_enabled()
+    assert saved == [
+        dict(setting="home", enabled=True),
+        dict(setting="calls", instance="family", enabled=True),
+    ]
     page.get_by_role("button", name="Disconnect", exact=True).click()
     expect(page.locator("#devices")).to_have_text("No connected devices.")
     assert not devices

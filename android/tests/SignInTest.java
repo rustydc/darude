@@ -32,6 +32,17 @@ public final class SignInTest {
                 throw new AssertionError("Accepted invalid server " + candidate);
             } catch (IllegalArgumentException expected) {}
         }
+        String id = "5337e3db-fa5d-47a8-a906-ff32514be670";
+        String target = "https://chat.darude.example:8443/#call/" + id;
+        check(SignIn.call(origin, target), "call URL");
+        check(!SignIn.grain(origin, target), "ordinary shelf URL cannot invoke a call");
+        for (String invalid : new String[] {
+                target.replace("chat.darude.example", "chat.attacker.example"),
+                target.replace("https:", "http:"), target.replace("/#", "/other#"),
+                target.replace("#call", "?token=1#call"), target + "#extra",
+                target.replace(id, "../other"), target + "/other", target.replace("#call", "#room"),
+                target.replace("#call", "#foo#call"), target.replace(":8443", "")
+        }) check(!SignIn.call(origin, invalid), "invalid call URL " + invalid);
         check(SignIn.grain(origin, "https://jot-4.darude.example:8443/"), "custom port");
         check(SignIn.grain("https://darude.example", "https://abc.darude.example/"), "standard port");
         for (String candidate : new String[] {

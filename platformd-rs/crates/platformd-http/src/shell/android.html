@@ -23,6 +23,12 @@ button:disabled{opacity:.55}
 .device div{min-width:0}
 .device button{flex:none;white-space:nowrap}
 small{display:block}
+.options{padding:0 0 16px}
+.options label{display:flex;align-items:center;gap:10px;min-height:44px;cursor:pointer}
+.options input{flex:none;width:20px;height:20px;margin:0;accent-color:#2557d6}
+.options h2{font-size:16px;margin:14px 0 4px}
+.options small{margin-bottom:6px}
+.options .source{display:block;font-size:13px;color:var(--muted)}
 footer{text-align:center;margin-top:14px}
 details{border-top:1px solid var(--line);margin-top:20px;padding-top:16px}
 summary{cursor:pointer;font-weight:650}
@@ -37,7 +43,7 @@ details p{font-size:14px}
 <div>Darude Shelves<small id="account"></small></div></header>
 <div id="approval" hidden>
 <h1>Sign in on this phone?</h1>
-<p>Darude Shelves can read the names, labels, icons and links on all your shelves, including shared shelves and future additions. It saves these on the phone.</p>
+<p>Darude Shelves can read the names, labels, icons and links on all your shelves, including My grains, shared shelves and future additions. It saves these on the phone.</p>
 <p>Opening a grain still requires browser access. You can disconnect this phone in your account menu under <b>Android devices</b>.</p>
 <form><label>Device name<input maxlength="50" value="Android phone" required></label>
 <button class="primary">Allow and open Darude Shelves</button></form>
@@ -80,7 +86,51 @@ async function api(path, options) {
   if (!response.ok) throw new Error(data.error || "Couldn’t update Android devices.");
   return data;
 }
-function render(devices) {
+function choices(device, sources) {
+  const box = document.createElement("div");
+  box.className = "options";
+  function option(title, checked, setting, hint) {
+    const label = document.createElement("label");
+    const input = document.createElement("input");
+    input.type = "checkbox";
+    input.checked = checked;
+    const text = document.createElement("span");
+    text.textContent = title;
+    if (hint) {
+      const detail = document.createElement("span");
+      detail.className = "source";
+      detail.textContent = hint;
+      text.append(detail);
+    }
+    input.onchange = async () => {
+      input.disabled = true;
+      try {
+        await api(endpoint + "/" + encodeURIComponent(device.id), {
+          method:"POST", headers:{"Content-Type":"application/json"},
+          body:JSON.stringify({...setting, enabled:input.checked})
+        });
+        message("");
+      } catch (error) { input.checked = !input.checked; message(error.message); }
+      finally { input.disabled = false; }
+    };
+    label.append(input,text);
+    box.append(label);
+  }
+  option("Include My grains", device.includeHome, {setting:"home"}, "Sync visible grains with this phone");
+  if (sources.length) {
+    const title = document.createElement("h2");
+    title.textContent = "Allow incoming calls";
+    const description = document.createElement("small");
+    description.textContent = "Selected grains can show caller names on this phone. Turn on incoming calls in Darude Shelves to ring.";
+    box.append(title,description);
+    for (const source of sources) {
+      option(source.name, device.calls.includes(source.id), {setting:"calls",instance:source.id},
+        sources.some(s => s.name === source.name && s.id !== source.id) ? source.id.slice(0,8) : "");
+    }
+  }
+  return box;
+}
+function render(devices,sources) {
   el("devices").replaceChildren();
   if (!devices.length) el("devices").textContent = "No connected devices.";
   for (const device of devices) {
@@ -97,12 +147,16 @@ function render(devices) {
       button.disabled = true;
       try {
         await api(endpoint + "/" + encodeURIComponent(device.id), {method:"DELETE"});
-        render(devices.filter(d => d.id !== device.id));
+        row.remove();
+        options?.remove();
+        if (!el("devices").childElementCount) render([],sources);
         message(device.pending ? "Sign-in canceled." : "Device disconnected.");
       } catch (error) { message(error.message); button.disabled = false; }
     };
     row.append(label, button);
+    const options = device.pending ? null : choices(device,sources);
     el("devices").append(row);
+    if (options) el("devices").append(options);
   }
 }
 function showSigners(keys) {
@@ -142,7 +196,7 @@ async function load() {
   message("");
   if (!params.has("challenge") && !params.has("state")) {
     el("manage").hidden = false;
-    render(data.devices);
+    render(data.devices,data.callSources);
     if (data.signers) {
       el("trust").hidden = false;
       showSigners(data.signers);
@@ -166,7 +220,7 @@ async function load() {
     try {
       const result = await api(endpoint, {
         method:"POST", headers:{"Content-Type":"application/json"},
-        body:JSON.stringify({account:data.account, label, challenge})
+        body:JSON.stringify({account:data.account, label, challenge, includeHome:true})
       });
       if (!token(result.code)) throw new Error("Start sign-in again from Darude Shelves.");
       // Only the fixed app package can receive this short-lived authorization code.

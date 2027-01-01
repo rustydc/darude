@@ -236,7 +236,16 @@ each call. Joining from a second tab replaces the first. The room list
 shows active call counts to eligible members. Open a conversation to see
 who's in the call and whether a screen is being shared. Expand the banner
 to see all participants, or select **Join** to preview your mic and camera
-settings. Calls do not ring devices.
+settings.
+
+On Darude, the first participant in a one-to-one or group DM call rings
+other unmuted members who have edit access and have opted in on
+[Android](../../../../android/README.md#receive-incoming-calls). The alert
+shows the caller and grain names. Answer opens a preview with the camera
+and mic off. Joining on another device, muting the conversation or
+declining stops your alert. When the caller leaves, all outstanding rings
+stop. Android invitations expire after 30 seconds. Channels stay drop-in.
+Standalone Relay continues to use in-app call indicators.
 
 Once in the call, choose **Share screen** and pick a tab, window or display
 in the browser. You can present even when you're the only person in the

@@ -23,6 +23,9 @@ pub fn settings(app: &App, me: i64, room: i64, body: &Value) -> Result<Value> {
             ON CONFLICT(person,room) DO UPDATE SET level=excluded.level",
             params![me, room, level],
         )?;
+        if level == "off" {
+            app.calls.borrow_mut().silence(room, me);
+        }
         app.update();
     }
     let Some(vapid) = &app.vapid else { return Ok(json!({})) };

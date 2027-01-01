@@ -7194,7 +7194,12 @@ pub fn build_router(state: AppState) -> Router {
         )
         .route("/android", get(launcher::page))
         .route("/api/launcher/devices", get(launcher::devices).post(launcher::authorize))
-        .route("/api/launcher/devices/:id", axum::routing::delete(launcher::revoke))
+        .route(
+            "/api/launcher/devices/:id",
+            axum::routing::delete(launcher::revoke).post(launcher::settings),
+        )
+        .route("/api/launcher/calls", get(launcher::calls))
+        .route("/api/launcher/calls/:event", post(launcher::respond))
         .route("/api/launcher/signers", post(launcher::trust_signer))
         .route("/api/launcher/signers/:fingerprint", axum::routing::delete(launcher::remove_signer))
         .route("/api/launcher/token", post(launcher::exchange))
