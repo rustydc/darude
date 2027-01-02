@@ -35,6 +35,7 @@ mod devices;
 mod install;
 mod invites;
 mod launcher;
+mod oauth;
 mod sharing;
 
 // --- Shell asset bundling ---------------------------------------------------
@@ -1448,6 +1449,11 @@ async fn route_app_proxy(
     // not a bare `owner` token every grain has to expand itself.
     let perms = rights.join(",");
     out_headers.insert("x-darude-permissions", header_or(&perms, ""));
+    if let Err(response) =
+        oauth::inject(&state, &req, &rest, &user.id, &instance_id, &rights, &mut out_headers)
+    {
+        return response;
+    }
     inject_acts_as_headers(&state, &instance_id, &mut out_headers);
     let path_and_query =
         format!("/{}{}", rest, req.uri().query().map(|q| format!("?{q}")).unwrap_or_default());
@@ -6380,6 +6386,17 @@ async fn route_grain_subdomain(
             out_headers.insert("x-darude-share-tag", v);
         }
     }
+    if let Err(response) = oauth::inject(
+        &state,
+        &req,
+        req.uri().path().trim_start_matches('/'),
+        &user.id,
+        &entry.instance_id,
+        &rights,
+        &mut out_headers,
+    ) {
+        return response;
+    }
     inject_acts_as_headers(&state, &entry.instance_id, &mut out_headers);
     let path_and_query = format!(
         "{}{}",
@@ -7153,6 +7170,7 @@ pub fn build_router(state: AppState) -> Router {
         // Auth.
         .route("/login", get(route_login_get).post(route_login_post))
         .route("/logout", post(route_logout))
+        .route("/oauth/callback", get(oauth::callback))
         .route("/setup", get(route_setup_get).post(route_setup_post))
         .route("/signup", get(sharing::signup_get).post(sharing::signup_post))
         .route("/invite/:handle", get(invites::page).post(invites::accept))
@@ -7364,6 +7382,7 @@ pub fn build_router(state: AppState) -> Router {
         // dispatch; else 404.
         .fallback(route_grain_subdomain)
         .layer(axum::middleware::from_fn_with_state(state.clone(), route_by_host))
+        .layer(axum::Extension(oauth::Callbacks::default()))
         .with_state(state)
 }
 

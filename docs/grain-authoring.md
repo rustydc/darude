@@ -9,6 +9,12 @@ calling surface in
 change-notification in `platformd-rs/docs/durable-held-caps.md` — this
 doc is the map, the sharp edges, and the ship checklist.
 
+For owner-configured integrations, see [OAuth callbacks](oauth-callbacks.md).
+The [shared schema generator](../platformd-rs/crates/schema-gen/src/lib.rs)
+builds introspectable interfaces from method and record definitions. See
+[Google Bridge](../platformd-rs/crates/apps/google-bridge/) for a pinned
+Discovery implementation.
+
 Motivating context: porting the current catalog surfaced the same
 handful of bugs over and over, and none of them show up on a grain's
 *first* boot. Mealie boot-looped after hibernation (an unconditional
