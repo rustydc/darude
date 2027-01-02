@@ -17,6 +17,7 @@ struct Review {
 pub struct Task {
     pub id: String,
     owner: String,
+    review_tools: bool,
     pub retry: Option<store::StepRow>,
     pub stop: Notify,
     pub stopped: Cell<bool>,
@@ -57,8 +58,8 @@ impl Task {
     }
 }
 
-// Require explicit approval by default. Check the actual interface and
-// method together. A label like "search" does not establish read access.
+// Even in review mode, let selected reads through. Only the real
+// interface and method identify them, never a user-controlled label.
 fn known_read(interface: u64, method: &str) -> bool {
     let is = |name| {
         darude_wire::compiled_schema_for_interface(name).is_some_and(|(id, _)| id == interface)
@@ -99,6 +100,9 @@ impl AppCtx {
         let task = Rc::new(Task {
             id: Uuid::new_v4().to_string(),
             owner: u.user_id.clone(),
+            // Freeze the sender's choice before dispatch. A settings change
+            // in another tab must never release a pending approval.
+            review_tools: self.store.review_tools(&u.user_id)?,
             retry,
             stop: Notify::new(),
             stopped: Cell::new(false),
@@ -322,7 +326,12 @@ impl StreamSink {
             {
                 return Promise::err(capnp::Error::failed("The original tool has changed.".into()));
             }
-        } else if known_read(p.get_interface_id(), &text_of(p.get_method())) {
+        }
+        // Keep the provider's control channel in both modes. Steering, stop
+        // and exact retry validation apply even when no human review is needed.
+        if !task.review_tools
+            || (task.retry.is_none() && known_read(p.get_interface_id(), &text_of(p.get_method())))
+        {
             results.get().set_allow(true);
             return Promise::ok(());
         }
@@ -460,19 +469,89 @@ mod tests {
         task
     }
 
-    async fn start(app: &AppCtx, user: &HeaderUser, retry: Option<store::StepRow>) -> Rc<Task> {
-        let task = launch(app, user, retry).await;
-        wait_until(|| task.reviews.borrow().len() == if task.retry.is_some() { 1 } else { 2 })
-            .await;
+    async fn start_for_review(app: &AppCtx, user: &HeaderUser) -> Rc<Task> {
+        app.store.set_review_tools(&user.user_id, true).unwrap();
+        let task = launch(app, user, None).await;
+        wait_until(|| task.reviews.borrow().len() == 2).await;
         task
     }
 
     #[test]
-    fn automatic_dispatch_checks_the_interface_and_method() {
+    fn review_is_personal_and_does_not_require_editing_other_settings() {
+        let (app, u) = session();
+        let id = &u.user_id;
+        let update = |user: &HeaderUser, body: &[u8]| update_settings(&app, user, body).status();
+        assert!(!app.store.review_tools(id).unwrap());
+        let enable = br#"{"reviewTools":true}"#;
+        for right in ["view", "edit", "run"] {
+            let other = HeaderUser { permissions: vec![right.into()], ..u.clone() };
+            assert_eq!(update(&other, enable), 403);
+        }
+        assert_eq!(update(&u, br#"{"reviewTools":true,"maxSteps":2}"#), 403);
+        assert_eq!(update(&u, br#"{"reviewTools":true,"personality":"test"}"#), 403);
+        assert_eq!(update(&u, br#"{"reviewTools":"yes"}"#), 400);
+        assert!(!app.store.review_tools(id).unwrap());
+        assert_eq!(update(&u, enable), 200);
+        assert!(app.store.review_tools(id).unwrap());
+        assert!(!app.store.review_tools("another-user").unwrap());
+
+        let editor = HeaderUser { permissions: vec!["edit".into()], ..u.clone() };
+        assert_eq!(update(&editor, br#"{"personality":"Brief","maxSteps":8}"#), 200);
+        assert!(app.store.review_tools(id).unwrap());
+        assert_eq!(update(&u, br#"{"reviewTools":false}"#), 200);
+        assert!(!app.store.review_tools(id).unwrap());
+        assert_eq!(app.personality(id), "Brief");
+        assert_eq!(app.max_steps(id), 8);
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn granted_actions_run_by_default_even_after_disconnect() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (app, u) = session();
+                let task = launch(&app, &u, None).await;
+                wait_until(|| app.tasks.borrow().is_empty()).await;
+                assert!(task.reviews.borrow().is_empty());
+                let trace = app.store.all_steps(ROOM_KEY, "c1").unwrap();
+                let calls: Vec<_> = trace.iter().filter(|s| s.kind == "toolResult").collect();
+                assert_eq!(calls.len(), 2);
+                assert!(calls.iter().all(|s| !s.content.contains("error")));
+                assert_eq!(app.list_tasks(&u).unwrap()[0]["status"], "completed");
+            })
+            .await
+    }
+
+    #[test]
+    fn review_exemptions_check_the_interface_and_method() {
         let (fs, _) = darude_wire::compiled_schema_for_interface("fs.v1").unwrap();
         assert!(known_read(fs, "readFile"));
         assert!(!known_read(fs, "writeFile"));
         assert!(!known_read(0, "readFile"));
+    }
+
+    async fn pause_during_generation(app: &AppCtx, u: &HeaderUser) -> (Rc<Task>, Rc<Notify>) {
+        let started = Rc::new(Notify::new());
+        let resume = Rc::new(Notify::new());
+        *app.llm.borrow_mut() =
+            Some(capnp_rpc::new_client(Local { pause: Some((started.clone(), resume.clone())) }));
+        let task = launch(app, u, None).await;
+        tokio::time::timeout(Duration::from_secs(3), started.notified()).await.unwrap();
+        (task, resume)
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn stop_prevents_automatic_dispatch() {
+        tokio::task::LocalSet::new()
+            .run_until(async {
+                let (app, u) = session();
+                let (task, resume) = pause_during_generation(&app, &u).await;
+                assert_eq!(app.control_task(&u, &task.id, Control::Stop).status(), 200);
+                resume.notify_one();
+                wait_until(|| app.tasks.borrow().is_empty()).await;
+                assert_eq!(app.list_tasks(&u).unwrap()[0]["status"], "stopped");
+                assert!(app.store.call_log(&task.id).unwrap().is_empty());
+            })
+            .await
     }
 
     #[tokio::test(flavor = "current_thread")]
@@ -480,13 +559,7 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let (app, u) = session();
-                let started = Rc::new(Notify::new());
-                let resume = Rc::new(Notify::new());
-                *app.llm.borrow_mut() = Some(capnp_rpc::new_client(Local {
-                    pause: Some((started.clone(), resume.clone())),
-                }));
-                let task = launch(&app, &u, None).await;
-                tokio::time::timeout(Duration::from_secs(3), started.notified()).await.unwrap();
+                let (task, resume) = pause_during_generation(&app, &u).await;
                 let steer = Control::Steer { text: "Draft only".into() };
                 assert_eq!(app.control_task(&u, &task.id, steer).status(), 200);
                 resume.notify_one();
@@ -504,7 +577,12 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let (app, u) = session();
-                let task = start(&app, &u, None).await;
+                app.store.set_review_tools(&u.user_id, true).unwrap();
+                let (task, resume) = pause_during_generation(&app, &u).await;
+                // Changing the setting before the model replies only affects future tasks.
+                app.store.set_review_tools(&u.user_id, false).unwrap();
+                resume.notify_one();
+                wait_until(|| task.reviews.borrow().len() == 2).await;
                 assert!(app.store.call_log(&task.id).unwrap().is_empty());
                 let pending = app.list_tasks(&u).unwrap();
                 assert_eq!(pending[0]["status"], "waiting");
@@ -542,7 +620,7 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let (app, u) = session();
-                let task = start(&app, &u, None).await;
+                let task = start_for_review(&app, &u).await;
                 let review = task.reviews.borrow()[0].id.clone();
                 assert_eq!(
                     app.control_task(&u, &task.id, Control::Steer { text: "Draft only".into() })
@@ -566,7 +644,7 @@ mod tests {
         tokio::task::LocalSet::new()
             .run_until(async {
                 let (app, u) = session();
-                let task = start(&app, &u, None).await;
+                let task = start_for_review(&app, &u).await;
                 assert_eq!(app.control_task(&u, &task.id, Control::Stop).status(), 200);
                 wait_until(|| app.tasks.borrow().is_empty()).await;
                 assert_eq!(app.list_tasks(&u).unwrap()[0]["status"], "stopped");
@@ -604,19 +682,25 @@ mod tests {
                 assert!(!app.can_retry(&other, "c1", &retry));
                 retry.tool_args = r#"{"memo":"blob://expired"}"#.into();
                 assert!(!app.can_retry(&u, "c1", &retry));
-                retry.tool_args = failure.tool_args.clone();
-                let task = start(&app, &u, Some(retry)).await;
-                let review = task.reviews.borrow()[0].id.clone();
-                assert_eq!(
-                    app.control_task(&u, &task.id, Control::Approve { review }).status(),
-                    200
-                );
-                wait_until(|| app.tasks.borrow().is_empty()).await;
-                let trace = app.store.steps_in_range(ROOM_KEY, "c1", 3, 4).unwrap();
-                let calls: Vec<_> = trace.iter().filter(|s| s.kind == "toolResult").collect();
-                assert_eq!(calls.len(), 1);
-                assert_eq!(calls[0].tool_args, failure.tool_args);
-                assert!(!calls[0].content.contains("error"));
+                for (review, reply) in [(true, 3), (false, 5)] {
+                    app.store.set_review_tools(&u.user_id, review).unwrap();
+                    let retry = app.retry_step(&u, "c1", Retry { message: 1, step: 1 }).unwrap();
+                    let task = launch(&app, &u, Some(retry)).await;
+                    if review {
+                        wait_until(|| task.reviews.borrow().len() == 1).await;
+                        let review = task.reviews.borrow()[0].id.clone();
+                        assert_eq!(
+                            app.control_task(&u, &task.id, Control::Approve { review }).status(),
+                            200
+                        );
+                    }
+                    wait_until(|| app.tasks.borrow().is_empty()).await;
+                    let trace = app.store.steps_in_range(ROOM_KEY, "c1", reply, reply + 1).unwrap();
+                    let calls: Vec<_> = trace.iter().filter(|s| s.kind == "toolResult").collect();
+                    assert_eq!(calls.len(), 1);
+                    assert_eq!(calls[0].tool_args, failure.tool_args);
+                    assert!(!calls[0].content.contains("error"));
+                }
             })
             .await
     }

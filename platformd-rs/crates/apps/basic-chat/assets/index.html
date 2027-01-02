@@ -108,8 +108,14 @@
   </dialog>
   <dialog id="settings" aria-labelledby="settingsHeading">
     <div class="heading"><h2 id="settingsHeading">Chat settings</h2></div>
-    <p class="hint">These preferences apply to your messages across conversations in this grain. The agent’s own instructions still apply.</p>
+    <p class="hint">These settings apply to new tasks you start in any conversation in this grain. The agent’s own instructions still apply.</p>
     <form id="preferences" class="scroll">
+      <div id="toolReview" hidden>
+        <label for="reviewTools">Review tool actions
+          <input type="checkbox" role="switch" id="reviewTools" aria-describedby="reviewHint">
+        </label>
+        <p class="hint" id="reviewHint"></p>
+      </div>
       <label for="personalityInput">Personal instructions</label>
       <textarea id="personalityInput" placeholder="For example, ask before changing shared plans." rows="5"></textarea>
       <label for="maxStepsInput">Tool step limit</label>

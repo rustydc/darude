@@ -184,6 +184,13 @@ form input, form textarea, .search { border: 1px solid var(--border); padding: 9
 .search { gap: 8px; color: var(--muted); }
 .search:focus-within { border-color: var(--blue); }
 .search input { flex: 1; color: var(--fg); outline: none; min-width: 0; }
+#toolReview { border-bottom: 1px solid var(--border); padding-bottom: 14px; }
+#toolReview label { display: flex; align-items: center; justify-content: space-between; min-height: 36px; cursor: pointer; }
+#reviewTools { appearance: none; cursor: pointer; width: 38px; height: 22px; padding: 3px; border: 0; border-radius: 11px; background: var(--muted); }
+#reviewTools::before { content: ""; display: block; width: 16px; height: 16px; border-radius: 50%; background: var(--page); }
+#reviewTools:checked { background: var(--blue); }
+#reviewTools:checked::before { transform: translateX(16px); }
+#reviewTools:disabled { opacity: .54; cursor: default; }
 .limit { gap: 12px; }
 .limit input { width: 82px; }
 .actions { margin-top: 10px; gap: 8px; justify-content: flex-end; }
