@@ -55,6 +55,7 @@ const PLATFORM_SYNTH = [
 // interval is the safety net for a dropped stream racing its
 // reconnect, or an event kind nothing emits yet.
 const REFRESH_MS = 30000;
+const newHomeView = () => ({ filter: "All", scroll: new Map(), helpers: false });
 
 // --- client-side routing ----------------------------------------------
 // The shell is a single page served at /shell/. We mirror the current
@@ -94,7 +95,7 @@ function App() {
   const [editor, editName] = useState(null);
   const [notice, setNotice] = useState(null);
   const noticeId = useRef(0);
-  const homeView = useRef({ filter: "All", scroll: 0, helpers: false });
+  const homeView = useRef(newHomeView());
   function notify(message, undo) {
     setNotice({ id: ++noticeId.current, message, undo });
   }
@@ -169,7 +170,7 @@ function App() {
     setShare(null);
     editName(null);
     setNotice(null);
-    if (r.type === "tab" && r.tab) homeView.current = { filter: "All", scroll: 0, helpers: false };
+    if (r.type === "tab" && r.tab && !r.tab.startsWith("shelf/")) homeView.current = newHomeView();
     setRoute(r);
     setUrl(r, mode);
   }
@@ -307,6 +308,11 @@ function App() {
     if (currentGrain && currentGrain.id === inst.id) setCurrentGrain({ ...currentGrain, name });
     await refreshLists();
     return true;
+  }
+
+  function manageShelf(s) {
+    setPaused(true);
+    setShelfManage(s.id);
   }
 
   function createCollection(volume) {
@@ -461,9 +467,9 @@ function App() {
   }, REFRESH_MS);
 
   const page = me && route.type === "tab" ? pageFor(route.tab, me) : null;
-  useEffect(() => {
-    document.title = (page?.label || currentGrain?.name || "Shell") + " · Darude";
-  }, [page, currentGrain?.name]);
+  const currentShelf = page?.shelfId && namedShelves.find(s => s.id === page.shelfId);
+  const title = currentShelf?.name || page?.label || currentGrain?.name || "Shell";
+  useEffect(() => { document.title = title + " · Darude"; }, [title]);
   useEffect(() => {
     function onKey(e) {
       if (e.key === "Escape" && !document.querySelector("dialog[open]")) setNavOpen(false);
@@ -492,10 +498,10 @@ function App() {
   const details = grains.find(i => i.id === detailsId);
   const profile = grains.find(i => i.id === profileId && i.embodied && (me.is_admin || i.owner_id === me.id));
   const ctx = {
-    me, tick, page, goTab, openGrain: i => openGrain(i), openShare, launch, setPaused,
+    me, tick, page, currentShelf, goTab, openGrain: i => openGrain(i), openShare, launch, setPaused,
     refresh: refreshLists, grains, apps, shelf, namedShelves, launching,
     visible: visibleGrains(grains, shelf), requests, submissions, domains, pending, inboxError,
-    inspect: setDetailsId, promptRename, addToShelf, grainActionFor, deleteGrainFor,
+    inspect: setDetailsId, promptRename, addToShelf, manageShelf, grainActionFor, deleteGrainFor,
     editName, notify, openNotifications, homeView, editProfile, agentId, selectAgent,
     manageAgent: id => { selectAgent(id); goTab("agents"); },
     switchTo: () => setSwitching(true),
@@ -517,10 +523,7 @@ function App() {
         onRename=${rename}
         onHome=${() => goTab("")}
         onCreateShelf=${() => createCollection(false)}
-        onManageShelf=${(s) => {
-          setPaused(true);
-          setShelfManage(s.id);
-        }}
+        onManageShelf=${manageShelf}
         volumes=${volumes}
         onCreateVolume=${() => createCollection(true)}
         onManageVolume=${(v) => {
@@ -1792,7 +1795,7 @@ function Topbar({ me, onMe, onNav, grain, shelves, onHome, onRename, onShare, on
   return html`<header id="topbar">
     <button id="nav-btn" class="icon-btn" aria-controls="sidebar" aria-label="Toggle navigation" onClick=${onNav}><${Icon} name="menu" /></button>
     ${!grain ? html`<button class="jump" onClick=${switchTo}>
-      <${Icon} name="search" /><span>Find a grain or page</span><kbd>${/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K"}</kbd>
+      <${Icon} name="search" /><span>Find a grain, shelf or page</span><kbd>${/Mac|iPhone|iPad/.test(navigator.platform) ? "⌘ K" : "Ctrl K"}</kbd>
     </button>` : html`<button class="icon-btn" title="Back to workspace" aria-label="Back to workspace" onClick=${onHome}><${Icon} name="back" /></button>`}
     ${grain && (renaming
       ? html`<input
