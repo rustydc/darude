@@ -122,9 +122,9 @@ public final class MainActivity extends Screen {
             params.topMargin = dp(12);
             content.addView(card, params);
             text(card, shelf.optString("name"), 21, INK);
-            int count = Shelves.items(shelf).length();
+            String summary = Shelves.layout(this, key, shelf).summary();
             text(card, (shelf.optBoolean("owned") ? "Yours" : "Shared with you") + " · " +
-                    count + (count == 1 ? " grain" : " grains"), 14, GRAY);
+                    summary, 14, GRAY);
             if (configure) {
                 action(card, "Use this shelf", true, v -> {
                     if (ShelfWidget.bind(this, widget, key)) {

@@ -12,12 +12,12 @@ import android.graphics.Bitmap;
 import android.graphics.Canvas;
 import android.graphics.Paint;
 import android.graphics.Rect;
+import android.graphics.drawable.Drawable;
 import android.graphics.drawable.Icon;
 import android.net.Uri;
 import android.os.Build;
 import android.os.Bundle;
 import android.widget.RemoteViews;
-import org.json.JSONArray;
 import org.json.JSONObject;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -80,10 +80,14 @@ public final class ShelfWidget extends AppWidgetProvider {
     }
 
     static void changed(Context c, String key) {
+        redraw(c, key);
+        updateShortcuts(c, key);
+    }
+
+    static void redraw(Context c, String key) {
         AppWidgetManager manager = AppWidgetManager.getInstance(c);
         for (int id : manager.getAppWidgetIds(new ComponentName(c, ShelfWidget.class)))
             if (binding(c, id).equals(key)) draw(c, manager, id);
-        updateShortcuts(c, key);
     }
 
     static Intent open(Context c, String key, String item) {
@@ -98,7 +102,7 @@ public final class ShelfWidget extends AppWidgetProvider {
 
     private static ShortcutInfo shortcut(Context c, String key, JSONObject shelf, JSONObject item) {
         String id = item.optString("id");
-        Bitmap image = Shelves.icon(shelf, item);
+        Bitmap image = Shelves.icon(shelf, item.optString("icon"));
         return new ShortcutInfo.Builder(c, key + "/" + id)
                 .setShortLabel(item.optString("label"))
                 .setIcon(image == null ? Icon.createWithResource(c, R.drawable.icon) : Icon.createWithBitmap(image))
@@ -128,7 +132,7 @@ public final class ShelfWidget extends AppWidgetProvider {
         if (!changes.isEmpty()) manager.updateShortcuts(changes);
     }
 
-    private static Bitmap preview(JSONObject shelf, JSONArray items) {
+    private static Bitmap preview(Context c, JSONObject shelf, List<ShelfLayout.Tile> items) {
         Bitmap tile = Bitmap.createBitmap(192, 192, Bitmap.Config.ARGB_8888);
         Canvas canvas = new Canvas(tile);
         Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG | Paint.FILTER_BITMAP_FLAG);
@@ -136,7 +140,14 @@ public final class ShelfWidget extends AppWidgetProvider {
         canvas.drawRoundRect(0, 0, 192, 192, 50, 50, paint);
         for (int i = 0; i < 4; i++) {
             int x = 19 + i % 2 * 82, y = 19 + i / 2 * 82;
-            Bitmap image = i < items.length() ? Shelves.icon(shelf, items.optJSONObject(i)) : null;
+            ShelfLayout.Tile item = i < items.size() ? items.get(i) : null;
+            if (item != null && item.folder()) {
+                Drawable folder = c.getDrawable(R.drawable.folder);
+                folder.setBounds(x, y, x + 72, y + 72);
+                folder.draw(canvas);
+                continue;
+            }
+            Bitmap image = item == null ? null : Shelves.icon(shelf, item.icon);
             if (image != null) canvas.drawBitmap(image, null, new Rect(x, y, x + 72, y + 72), paint);
             else {
                 paint.setColor(0xFFDDE6F8);
@@ -149,17 +160,17 @@ public final class ShelfWidget extends AppWidgetProvider {
     private static void draw(Context c, AppWidgetManager manager, int id) {
         String key = binding(c, id);
         JSONObject shelf = Shelves.read(c, key);
-        JSONArray items = Shelves.items(shelf);
+        List<ShelfLayout.Tile> items = Shelves.layout(c, key, shelf).tiles;
         Bundle options = manager.getAppWidgetOptions(id);
         int width = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH);
         int height = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT);
         String title = shelf.optString("name", "Choose shelf");
         String pkg = c.getPackageName();
-        if (width < 150 || height < 106 || items.length() == 0) {
+        if (width < 150 || height < 106 || items.size() == 0) {
             RemoteViews view = new RemoteViews(pkg, R.layout.compact);
             view.setTextViewText(R.id.title, title);
             if (shelf.has("id")) {
-                view.setImageViewBitmap(R.id.icon, preview(shelf, items));
+                view.setImageViewBitmap(R.id.icon, preview(c, shelf, items));
                 view.setOnClickPendingIntent(R.id.panel, tap(c, key, ""));
             } else {
                 Intent choose = new Intent(c, MainActivity.class).setAction(AppWidgetManager.ACTION_APPWIDGET_CONFIGURE)
@@ -173,8 +184,8 @@ public final class ShelfWidget extends AppWidgetProvider {
         RemoteViews view = new RemoteViews(pkg, R.layout.expanded);
         int cols = Math.min(5, (width - 18) / 64);
         int rows = Math.min(3, Math.max(1, (height - 48) / 58));
-        int shown = Math.min(cols * rows, items.length());
-        int extra = items.length() - shown;
+        int shown = Math.min(cols * rows, items.size());
+        int extra = items.size() - shown;
         view.setTextViewText(R.id.title, title + (extra > 0 ? "   +" + extra : "") + "  ›");
         view.setOnClickPendingIntent(R.id.title, tap(c, key, ""));
         view.removeAllViews(R.id.rows);
@@ -183,11 +194,16 @@ public final class ShelfWidget extends AppWidgetProvider {
             for (int n = offset; n < offset + cols; n++) {
                 RemoteViews cell = new RemoteViews(pkg, R.layout.tile);
                 if (n < shown) {
-                    JSONObject item = items.optJSONObject(n);
-                    cell.setTextViewText(R.id.title, item.optString("label"));
-                    Bitmap image = Shelves.icon(shelf, item);
-                    if (image != null) cell.setImageViewBitmap(R.id.icon, image);
-                    cell.setOnClickPendingIntent(R.id.panel, tap(c, key, item.optString("id")));
+                    ShelfLayout.Tile item = items.get(n);
+                    cell.setTextViewText(R.id.title, item.label);
+                    if (item.folder()) {
+                        cell.setImageViewResource(R.id.icon, R.drawable.folder);
+                        cell.setContentDescription(R.id.panel, "Open shelf " + item.label);
+                    } else {
+                        Bitmap image = Shelves.icon(shelf, item.icon);
+                        if (image != null) cell.setImageViewBitmap(R.id.icon, image);
+                    }
+                    cell.setOnClickPendingIntent(R.id.panel, tap(c, item.key, item.id));
                 } else cell.setViewVisibility(R.id.panel, android.view.View.INVISIBLE);
                 row.addView(R.id.row, cell);
             }
