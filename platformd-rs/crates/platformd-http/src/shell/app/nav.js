@@ -3,7 +3,7 @@
 import { html, useEffect, useState } from "@app/preact.js";
 import { Icon, AppIcon, useModal } from "@app/ui.js";
 import { useApp } from "@app/ctx.js";
-import { Home, Library } from "@app/workspace.js";
+import { Home, Library, Shelf } from "@app/workspace.js";
 import {
   Requests, CapabilitiesTab, ShareLinksTab, PowerboxTab,
   AuditTab, UsersTab, IsolationTab, EgressTab,
@@ -33,6 +33,8 @@ const pages = sections.flatMap(section => section.pages.map(([path, label, view]
   ({ path, label, view, section })));
 
 export function pageFor(path, me) {
+  const shelf = /^shelf\/([\w-]+)$/.exec(path);
+  if (shelf) return { ...pages[0], path, shelfId: shelf[1], label: "Shelf", view: Shelf };
   return pages.find(p => p.path === path && (!p.section.admin || me.is_admin)) || pages[0];
 }
 
@@ -93,7 +95,7 @@ export function Page() {
 // Results are derived only from the signed-in user's visible shelf and
 // allowed pages. Selecting a result navigates and never launches an app.
 export function Switcher({ close }) {
-  const { me, visible, apps, goTab, openGrain } = useApp();
+  const { me, visible, apps, namedShelves, goTab, openGrain } = useApp();
   const ref = useModal();
   const [text, setText] = useState("");
   const [index, setIndex] = useState(0);
@@ -102,16 +104,30 @@ export function Switcher({ close }) {
   const appNames = new Map(apps.map(a => [a.app_id || a.id, a.name]));
   const names = new Map();
   for (const g of visible) names.set(g.name, (names.get(g.name) || 0) + 1);
+  const labels = new Map();
+  for (const shelf of namedShelves) {
+    for (const item of shelf.items) {
+      if (!labels.has(item.instanceId)) labels.set(item.instanceId, []);
+      labels.get(item.instanceId).push(item.label);
+    }
+  }
   const results = [
     ...visible.map(g => {
       const app = appNames.get(g.app_id) || g.app_id;
       const original = g.originalName !== g.name && g.originalName;
       const suffix = names.get(g.name) > 1 && g.id.slice(0, 8);
+      const aliases = labels.get(g.id) || [];
+      const match = query && aliases.find(label => label !== g.name && label !== original
+        && words.some(word => label.toLowerCase().includes(word)));
       return {
-        name: g.name, detail: [original, app !== g.name && app, suffix].filter(Boolean).join(" · ") || "Grain",
-        keywords: [g.id, g.app_id, "grain"].join(" "), id: g.id, action: () => openGrain(g),
+        name: g.name, detail: [match, original, app !== g.name && app, suffix].filter(Boolean).join(" · ") || "Grain",
+        keywords: [g.id, g.app_id, "grain", ...aliases].join(" "), id: g.id, action: () => openGrain(g),
       };
     }),
+    ...namedShelves.map(s => ({
+      name: s.name, detail: s.role !== "owner" && s.ownerHandle ? "Shelf · @" + s.ownerHandle : "Shelf",
+      icon: "folder", action: () => goTab("shelf/" + s.id),
+    })),
     ...pages.filter(p => !p.section.admin || me.is_admin).map(p => ({
       name: p.label, detail: p.section.pages.length > 1 ? p.section.name : "Page",
       icon: p.section.icon, action: () => goTab(p.path),
@@ -139,10 +155,10 @@ export function Switcher({ close }) {
     }}>
     <div class="switch-input">
       <${Icon} name="search" />
-      <input autofocus role="combobox" aria-label="Find a grain or page" aria-expanded="true"
+      <input autofocus role="combobox" aria-label="Find a grain, shelf or page" aria-expanded="true"
         autocomplete="off" autocapitalize="none" spellcheck="false"
         aria-controls="results" aria-activedescendant=${results.length ? "result-" + selected : undefined}
-        placeholder="Find a grain or page…" value=${text}
+        placeholder="Find a grain, shelf or page…" value=${text}
         onInput=${e => { setText(e.currentTarget.value); setIndex(0); }}
         onKeyDown=${e => {
           if (!results.length || e.isComposing) return;
@@ -154,13 +170,13 @@ export function Switcher({ close }) {
         }} />
       <button class="icon-btn" aria-label="Close" onClick=${close}><${Icon} name="close" /></button>
     </div>
-    <div id="results" role="listbox" aria-label="Grains and pages">
+    <div id="results" role="listbox" aria-label="Grains, shelves and pages">
       ${results.map((item, i) => html`<button role="option" id=${"result-" + i}
         aria-selected=${i === selected} tabIndex="-1" onClick=${() => pick(item)}>
         ${item.id ? html`<${AppIcon} instanceId=${item.id} size=${22} />` : html`<${Icon} name=${item.icon} />`}
         <span>${item.name}</span><small>${item.detail}</small>
       </button>`)}
-      ${!results.length && html`<p class="status" role="status">No matching grains or pages. Try an app name or grain ID.</p>`}
+      ${!results.length && html`<p class="status" role="status">No matching grains, shelves or pages. Try an app name or grain ID.</p>`}
     </div>
     <div class="switch-help" aria-hidden="true">
       <kbd>↑</kbd><kbd>↓</kbd> Navigate <kbd>Enter</kbd> Open <kbd>Esc</kbd> Close

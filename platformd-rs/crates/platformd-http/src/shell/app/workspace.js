@@ -158,33 +158,125 @@ function Grain({ grain }) {
   </article>`;
 }
 
-function GrainList({ rows, layout }) {
+function shelfSummary(shelf) {
+  const n = shelf.items.length;
+  const owner = shelf.role !== "owner" && shelf.ownerHandle;
+  return html`<span class="metadata">
+    <span>${n} ${n === 1 ? "grain" : "grains"}</span>
+    ${owner ? html`<span title=${"Shared by @" + owner}><span class="shared-by">Shared by </span>@${owner}</span>` :
+      (shelf.role !== "owner" || shelf.shares?.length > 0) && html`<span>Shared</span>`}
+  </span>`;
+}
+
+function Folder({ shelf }) {
+  const { goTab, manageShelf } = useApp();
+  const path = "shelf/" + shelf.id;
+  return html`<article class="grain folder">
+    <a class="grain-open" href=${"/shell/" + path} title=${shelf.name}
+      onClick=${e => {
+        if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+        e.preventDefault();
+        goTab(path);
+      }}>
+      <svg width="40" height="40" viewBox="0 0 40 40" aria-hidden="true">
+        <path fill="#285ad4" d="M2 10Q2 5 7 5H14Q16 5 18 7L21 10H33Q38 10 38 15V29Q38 34 33 34H7Q2 34 2 29Z"/>
+        <rect x="6" y="13" width="28" height="14" rx="3" fill="#f2f7ff"/>
+        <path fill="#78a9ff" d="M1 20Q1 16 5 16H35Q39 16 39 20L38 30Q37 35 32 35H8Q3 35 2 30Z"/>
+      </svg>
+      <span class="grain-info"><strong>${shelf.name}</strong>${shelfSummary(shelf)}</span>
+    </a>
+    <button class="icon-btn grain-more" aria-label=${"Manage shelf " + shelf.name} title="Manage shelf"
+      onClick=${() => manageShelf(shelf)}><${Icon} name="more" /></button>
+  </article>`;
+}
+
+function GrainList({ rows, folders = [], layout }) {
   return html`<div class=${"grains " + layout}>
+    ${folders.map(s => html`<${Folder} key=${"s:" + s.id} shelf=${s} />`)}
     ${rows.map(g => html`<${Grain} key=${g.id} grain=${g} />`)}
   </div>`;
 }
 
-export function Home() {
-  const { me, goTab, visible, grains, shelf, pending, inboxError, launching, homeView } = useApp();
-  const view = homeView.current;
-  const [filter, setFilter] = useState(view.filter);
-  const [arranging, setArranging] = useState(false);
+// Keep a separate scroll position for the root and each shelf when opening a grain.
+function useHomeLayout() {
+  const { page, homeView } = useApp();
+  const { scroll } = homeView.current;
   const section = useRef(null);
   useLayoutEffect(() => {
     const pane = section.current.closest("#tabviews");
-    pane.scrollTop = view.scroll;
-    const remember = () => { view.scroll = pane.scrollTop; };
+    pane.scrollTop = scroll.get(page.path) || 0;
+    const remember = () => scroll.set(page.path, pane.scrollTop);
     pane.addEventListener("scroll", remember);
     return () => pane.removeEventListener("scroll", remember);
-  }, []);
+  }, [page.path, scroll]);
   const [layout, setLayout] = useState(() => {
     try { return localStorage.getItem("darude.layout") === "list" ? "list" : "grid"; }
     catch { return "grid"; }
   });
+  return { section, layout, setLayout };
+}
+
+function LayoutToggle({ layout, setLayout }) {
+  return html`<div class="view-toggle" role="group" aria-label="Layout">
+    ${["grid", "list"].map(v => html`<button class="icon-btn" title=${v + " view"}
+      aria-label=${v + " view"} aria-pressed=${layout === v} onClick=${() => {
+        setLayout(v);
+        try { localStorage.setItem("darude.layout", v); } catch { /* optional */ }
+      }}><${Icon} name=${v === "grid" ? "apps" : "list"} size=${16} /></button>`)}
+  </div>`;
+}
+
+export function Shelf() {
+  const { currentShelf: folder, goTab, manageShelf, grains } = useApp();
+  const { section, layout, setLayout } = useHomeLayout();
+  const byId = new Map(grains.map(g => [g.id, g]));
+  // Named shelves have their own order and labels, independent of personal
+  // visibility. Use the same live items as the sidebar, including services.
+  const rows = (folder?.items || []).map(item => ({
+    ...(byId.get(item.instanceId) || {
+      id: item.instanceId, status: item.status || "stopped",
+      route_url: item.routeUrl, route_path: item.routePath,
+    }),
+    name: item.label,
+  }));
+  return html`<section ref=${section}>
+    <button class="shelf-up" onClick=${() => goTab("")}><${Icon} name="back" size=${16} />My grains</button>
+    ${folder ? html`
+      <div class="heading">
+        <h1>${folder.name}</h1>
+        <button onClick=${() => manageShelf(folder)}><${Icon} name="more" />Manage shelf</button>
+      </div>
+      <div class="toolbar">
+        ${shelfSummary(folder)}
+        <${LayoutToggle} layout=${layout} setLayout=${setLayout} />
+      </div>
+      ${rows.length ? html`<${GrainList} rows=${rows} layout=${layout} />` :
+        html`<${Empty} icon="folder" title="This shelf is empty">
+          ${["edit", "owner"].includes(folder.role) && html`<p>Open a grain’s details in My grains to add it to this shelf.</p>`}
+        <//>`}
+    ` : html`<${Empty} icon="folder" title="Shelf unavailable">
+      <p>The shelf may have been removed or your access may have changed.</p>
+    <//>`}
+  </section>`;
+}
+
+export function Home() {
+  const { me, goTab, visible, grains, shelf, namedShelves, pending, inboxError, launching, homeView } = useApp();
+  const view = homeView.current;
+  const [filter, setFilter] = useState(view.filter);
+  const [arranging, setArranging] = useState(false);
+  const { section, layout, setLayout } = useHomeLayout();
   const hidden = grains.length - visible.length;
+  const empty = !grains.length && !namedShelves.length;
+  // Group only the root. Grain ownership can differ from shelf ownership,
+  // so Mine and Shared still include grains from all of the user's shelves.
+  const folders = filter === "All" ? namedShelves : [];
+  const filed = new Set(folders.flatMap(s => s.items.map(item => item.instanceId)));
   const rows = filter === "Hidden" ? visibleGrains(grains, shelf, true)
-    : visible.filter(g => filter === "All" || (filter === "Mine" ? g.owner_id === me.id : g.owner_id !== me.id));
+    : filter === "All" ? visible.filter(g => !filed.has(g.id))
+    : visible.filter(g => filter === "Mine" ? g.owner_id === me.id : g.owner_id !== me.id);
   const primary = rows.filter(g => g.route_url);
+  const hasCards = folders.length + primary.length > 0;
   const helpers = rows.filter(g => !g.route_url);
   const movable = primary.filter(g => g.entryId);
   function chooseFilter(next) {
@@ -194,7 +286,7 @@ export function Home() {
 
   return html`<section ref=${section}>
     <div class="heading"><h1>My grains</h1>
-      ${grains.length > 0 && html`<button class="primary" onClick=${() => goTab("library")}><${Icon} name="plus" />New grain</button>`}
+      ${!empty && html`<button class="primary" onClick=${() => goTab("library")}><${Icon} name="plus" />New grain</button>`}
     </div>
     ${(pending > 0 || inboxError) && html`<button class="notice" onClick=${() => goTab("access")}>
       <${Icon} name=${inboxError ? "warning" : "inbox"} size=${20} />
@@ -203,7 +295,7 @@ export function Home() {
       <${Icon} name="right" />
     </button>`}
     ${launching.map(p => html`<p role="status" key=${p.key}>Starting ${p.name}…</p>`)}
-    ${!grains.length ? html`<${Welcome} />` : html`
+    ${empty ? html`<${Welcome} />` : html`
       <div class="toolbar">
         <div class="filters" role="group" aria-label="Filter grains">
           ${["All", "Mine", "Shared", ...(hidden || filter === "Hidden" ? ["Hidden"] : [])].map(f =>
@@ -214,22 +306,16 @@ export function Home() {
           title="Arrange grains" aria-label="Arrange grains" onClick=${() => setArranging(true)}>
           <${Icon} name="arrange" size=${16} /><span>Arrange</span>
         </button>`}
-        <div class="view-toggle" role="group" aria-label="Layout">
-          ${["grid", "list"].map(v => html`<button class="icon-btn" title=${v + " view"}
-            aria-label=${v + " view"} aria-pressed=${layout === v} onClick=${() => {
-              setLayout(v);
-              try { localStorage.setItem("darude.layout", v); } catch { /* optional */ }
-            }}><${Icon} name=${v === "grid" ? "apps" : "list"} size=${16} /></button>`)}
-        </div>
+        <${LayoutToggle} layout=${layout} setLayout=${setLayout} />
         </div>
       </div>
       ${arranging && html`<${Arrange} grains=${movable} close=${() => setArranging(false)} />`}
-      ${!rows.length && html`<${Empty} icon="stack" title=${filter === "Shared" ? "No grains shared with you" : "No grains in this view"}>
+      ${!rows.length && !folders.length && html`<${Empty} icon="stack" title=${filter === "Shared" ? "No grains shared with you" : "No grains in this view"}>
         ${hidden > 0 && filter !== "Hidden" && html`<button onClick=${() => chooseFilter("Hidden")}>View hidden grains</button>`}
       <//>`}
-      ${primary.length > 0 && html`<${GrainList} rows=${primary} layout=${layout} />`}
-      ${helpers.length > 0 && html`<details class="helpers" open=${!primary.length || view.helpers}
-        onToggle=${e => { if (primary.length) view.helpers = e.currentTarget.open; }}>
+      ${hasCards && html`<${GrainList} folders=${folders} rows=${primary} layout=${layout} />`}
+      ${helpers.length > 0 && html`<details class="helpers" open=${!hasCards || view.helpers}
+        onToggle=${e => { if (hasCards) view.helpers = e.currentTarget.open; }}>
         <summary>Background services <span>${helpers.length}</span><${Icon} name="down" size=${16} /></summary>
         <${GrainList} rows=${helpers} layout="list" />
       </details>`}
@@ -237,8 +323,8 @@ export function Home() {
   </section>`;
 }
 
-// Reorder only the visible, routed grains. Keep hidden entries, helpers and
-// app factories in their existing slots, even if the shelf is interleaved.
+// Only reorder routed grains shown at the root. Shelved and hidden grains,
+// helpers and app factories keep their slots in the personal order.
 function Arrange({ grains, close }) {
   const { shelf, refresh, notify } = useApp();
   const dialog = useModal();

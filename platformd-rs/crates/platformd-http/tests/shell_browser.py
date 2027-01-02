@@ -121,6 +121,107 @@ def check_android_menu(browser, serve):
     page.close()
 
 
+def check_home_shelves(browser, serve):
+    page = browser.new_page(service_workers="block")
+    page.set_default_timeout(6000)
+    errors = []
+    page.on("pageerror", lambda error: errors.append(str(error)))
+    page.route("**/*", serve)
+    kitchen = dict(id="kitchen", name="Kitchen", role="owner", shares=[], items=[
+        dict(id="a", instanceId="book", label="Weeknight dinners"),
+        dict(id="b", instanceId="helper", label="Kitchen tools"),
+    ])
+    team = dict(id="team-id", name="Team", role="view", ownerHandle="sam",
+                items=[dict(id="c", instanceId="book", label="Potluck")])
+    folders = [kitchen, team, dict(id="empty", name="Empty", role="owner", items=[])]
+    page.route("**/api/shelves", lambda r: r.fulfill(json={"shelves": folders}))
+    page.goto(ORIGIN + "/shell/")
+    main = page.locator("#tabviews")
+    names = main.locator(".grain-info strong")
+
+    def button(name):
+        return page.get_by_role("button", name=name, exact=True)
+
+    def folder(name):
+        return main.locator(".folder .grain-open", has_text=name)
+
+    expect(names).to_have_text(["Kitchen", "Team", "Empty", "Assistant"])
+    expect(folder("Team")).to_contain_text("Shared by @sam")
+    expect(button("Arrange grains")).to_have_count(0)
+    button("Shared").click()
+    expect(names).to_have_text(["Family recipes"])
+    button("Hidden").click()
+    expect(names).to_have_text(["Private notes"])
+    button("All").click()
+    folder("Kitchen").click()
+    expect(page).to_have_url(ORIGIN + "/shell/shelf/kitchen")
+    expect(names).to_have_text(["Weeknight dinners", "Kitchen tools"])
+    main.locator(".grain-open").first.click()
+    expect(page).to_have_url(ORIGIN + "/shell/grain/book")
+    button("Back to workspace").click()
+    expect(page).to_have_title("Kitchen · Darude")
+    page.reload()
+    expect(names).to_have_text(["Weeknight dinners", "Kitchen tools"])
+    button("list view").click()
+    button("My grains").click()
+    expect(main.locator(".grains.list .folder")).to_have_count(3)
+    page.go_back()
+    expect(page).to_have_title("Kitchen · Darude")
+    page.go_forward()
+    expect(button("list view")).to_have_attribute("aria-pressed", "true")
+
+    page.keyboard.press("Control+k")
+    search = page.get_by_role("combobox")
+    search.fill("potluck")
+    expect(page.get_by_role("option")).to_contain_text("Family recipes")
+    expect(page.get_by_role("option")).to_contain_text("Potluck")
+    search.fill("team")
+    page.keyboard.press("Enter")
+    expect(page).to_have_url(ORIGIN + "/shell/shelf/team-id")
+    expect(names).to_have_text(["Potluck"])
+    button("Manage shelf").click()
+    expect(page.get_by_role("dialog")).to_contain_text("Shared by @sam")
+    expect(button("remove")).to_have_count(0)
+    page.keyboard.press("Escape")
+    button("My grains").click()
+    folder("Empty").click()
+    expect(main.get_by_text("This shelf is empty")).to_be_visible()
+
+    # Removing a shared shelf only restores grains with no other shelf.
+    folders.remove(team)
+    page.goto(ORIGIN + "/shell/shelf/team-id")
+    expect(main.get_by_text("Shelf unavailable")).to_be_visible()
+    button("My grains").click()
+    expect(names).to_have_text(["Kitchen", "Empty", "Assistant"])
+    def remove_item(route):
+        assert route.request.method == "DELETE"
+        item_id = route.request.url.split("/")[-1]
+        kitchen["items"] = [it for it in kitchen["items"] if it["id"] != item_id]
+        route.fulfill(json={})
+
+    page.route("**/api/shelves/kitchen/items/*", remove_item)
+    button("Manage shelf Kitchen").click()
+    for label in ("Weeknight dinners", "Kitchen tools"):
+        row = page.locator(".shelf-dlg-items li", has_text=label)
+        page.once("dialog", lambda d: d.accept())
+        row.get_by_role("button", name="remove").click()
+        expect(row).to_have_count(0)
+    page.keyboard.press("Escape")
+    expect(names).to_have_text(["Kitchen", "Empty", "Family recipes", "Assistant", "Router"])
+    expect(button("Arrange grains")).to_be_visible()
+    page.set_viewport_size(dict(width=390, height=820))
+    button("grid view").click()
+    # Empty folders remain usable even before the user has their first grain.
+    page.route("**/api/instances", lambda r: r.fulfill(json=[]))
+    page.reload()
+    expect(names).to_have_text(["Kitchen", "Empty"])
+    folder("Kitchen").click()
+    expect(main.get_by_text("This shelf is empty")).to_be_visible()
+    assert main.evaluate("node => node.scrollWidth <= node.clientWidth")
+    page.close()
+    assert not errors, errors
+
+
 def check(browser):
     page = browser.new_page(service_workers="block")
     page.set_default_timeout(6000)
@@ -326,6 +427,7 @@ def check(browser):
     def link(name):
         return page.get_by_role("link", name=name, exact=True)
 
+    check_home_shelves(browser, serve)
     check_mobile_grain(browser, serve)
     check_android_menu(browser, serve)
     page.route("**/*", serve)

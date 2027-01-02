@@ -104,12 +104,21 @@ screen, subject to device settings.
 | Console | `/shell/console` | Invoke a grain method or schedule a call. |
 | Administration | `/shell/admin` | Manage users and sandbox grants. Visible to administrators. |
 
-Press **Ctrl+K** or **⌘K** in the shell to find a visible grain or a page.
-You can combine words from the app name, original name, grain ID and personal label.
+**My grains → All** shows owned and shared shelves as folders, followed by
+unshelved grains. Open a folder to see its contents in shelf order with
+the shelf's labels. You can bookmark the shelf at `/shell/shelf/<id>`.
+The link requires existing access. Use **Manage shelf** for sharing and
+organization. A grain on several shelves appears inside each one. If you
+remove it from the last one, it returns to the top level when you still
+have access and haven't hidden it. **Mine** and **Shared** filter by
+grain ownership across shelves.
+
+Press **Ctrl+K** or **⌘K** in the shell to find a visible grain, shelf or page.
+You can combine words from the app name, original name, grain ID, shelf labels and personal label.
 The arrow keys select a result. Enter opens it. A framed grain has its
 own keyboard context. The back arrow returns to the last workspace page.
 
-In **My grains → All**, use **Arrange** to move grains with the drag handles
+In **My grains → All**, use **Arrange** to move unshelved grains with the drag handles
 or arrow buttons. **Save order** updates your shelf across devices. Hidden
 grains, background services and apps keep their positions. In grain details,
 the pencil edits your personal label. **Rename** changes the grain name
