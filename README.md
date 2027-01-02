@@ -112,6 +112,9 @@ First-party grains (`platformd-rs/crates/apps/`):
 - [**Jot**](platformd-rs/crates/apps/jot/) keeps one shared note per grain.
   Paste a shopping list, arrange it in aisle order, and bring checked items
   back on the next trip. Share `jot.v1` with agents to read or edit the note.
+- [**Skylight Bridge**](platformd-rs/crates/apps/skylight-bridge/) syncs one
+  shopping or to-do list with Jot in both directions. Grant agents scoped
+  access to lists, events, chores, meals and photo uploads on one frame.
 - [**Whiteboard**](platformd-rs/crates/apps/whiteboard/) supports multiple
   shared canvases in one grain, with pressure-sensitive ink, notes, shapes,
   touch navigation and image export. Its `whiteboard.v1` capability lets other

@@ -1,0 +1,21 @@
+id: skylight-bridge
+name: Skylight Bridge
+version: 0.1.0
+icon: icon.svg
+rights: [lists, edit-lists, calendar, add-events, chores, edit-chores, meals, plan-meals, send-photos]
+runtime:
+  type: image
+  image: "darude.local/skylight-bridge"
+  archive: "img.tar"
+  command: ["/skylight-bridge"]
+# An enabled bridge polls even after the setup tab closes.
+hibernate: { idle_secs: 0 }
+routes:
+  - path: /
+    type: http
+api: skylight.v1
+requires:
+  self: { interface: self.v1, rights: [read] }
+  net:
+    # Only the photo upload step talks to S3, without Skylight authorization.
+    egress: [app.ourskylight.com, "*.s3.amazonaws.com", "*.s3.us-east-1.amazonaws.com", "*.s3.us-west-2.amazonaws.com"]

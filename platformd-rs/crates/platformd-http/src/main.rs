@@ -751,6 +751,8 @@ fn maybe_seed_defaults(
         // (server URL + optional HTTP credentials entered via the
         // grain's own UI; a LAN server needs a `reach: lan` egress cap).
         "platformd-rs/crates/apps/rms-bridge",
+        // Skylight Bridge — scoped household tools and optional two-way Jot sync.
+        "platformd-rs/crates/apps/skylight-bridge",
         // Static Site — serves a website from a volume shared into its
         // read-only `site` slot (fs.v1, mounted at /srv/site).
         "platformd-rs/crates/apps/static-site",

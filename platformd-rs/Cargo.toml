@@ -30,6 +30,7 @@ members = [
     "crates/apps/grist-bridge",
     "crates/apps/ha-bridge",
     "crates/apps/rms-bridge",
+    "crates/apps/skylight-bridge",
     "crates/apps/hedgedoc-bridge",
     "crates/apps/memos-bridge",
     "crates/apps/outline-bridge",
