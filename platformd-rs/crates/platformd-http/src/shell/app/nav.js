@@ -6,7 +6,7 @@ import { useApp } from "@app/ctx.js";
 import { Home, Library, Shelf } from "@app/workspace.js";
 import {
   Requests, CapabilitiesTab, ShareLinksTab, PowerboxTab,
-  AuditTab, UsersTab, IsolationTab, EgressTab,
+  AuditTab, UsersTab, IsolationTab, StorageTab, EgressTab,
 } from "@app/dashboard.js";
 import { AgentsTab } from "@app/agents.js";
 import { ConsoleTab } from "@app/console.js";
@@ -27,6 +27,7 @@ const sections = [
   { name: "Administration", icon: "admin", utility: true, admin: true, pages: [
     ["admin", "Users", UsersTab],
     ["admin/isolation", "Sandbox", IsolationTab],
+    ["admin/storage", "Storage", StorageTab],
   ] },
 ];
 const pages = sections.flatMap(section => section.pages.map(([path, label, view]) =>

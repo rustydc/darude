@@ -7258,6 +7258,7 @@ pub fn build_router(state: AppState) -> Router {
                 .delete(route_api_service_account_avatar_delete),
         )
         .route("/api/admin/udp", post(route_admin_udp))
+        .route("/api/admin/storage-security", get(crate::storage::status))
         .route("/api/admin/isolation", get(route_api_admin_isolation_get))
         .route("/api/admin/isolation/grant", post(route_api_admin_isolation_grant))
         .route("/api/admin/isolation/revoke", post(route_api_admin_isolation_revoke))
@@ -7296,11 +7297,12 @@ pub fn build_router(state: AppState) -> Router {
         // dir; upload one back into an existing grain.
         .route(
             "/api/instances/:instance_id/backup",
-            get(darude_platformd_lib::backup::route_api_instance_backup),
+            post(darude_platformd_lib::backup::route_api_instance_backup),
         )
         .route(
             "/api/instances/:instance_id/restore",
-            post(darude_platformd_lib::backup::route_api_instance_restore),
+            post(darude_platformd_lib::backup::route_api_instance_restore)
+                .layer(axum::extract::DefaultBodyLimit::disable()),
         )
         .route(
             "/api/instances/:instance_id/package",

@@ -12,10 +12,10 @@ function roleOf(inst, me) {
 
 // Navigate-to-download: the endpoint answers with Content-Disposition:
 // attachment, so the browser saves the stream without leaving the page.
-function downloadFile(url) {
+function downloadFile(url, filename = "") {
   const a = document.createElement("a");
   a.href = url;
-  a.download = "";
+  a.download = filename;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -53,49 +53,119 @@ function uploadPackage(url = "/api/apps/upload") {
   });
 }
 
-// Pick a .grain.tgz and POST it as the raw request body (same
-// no-multipart convention as the app-upload endpoint). Resolves when
-// the restore round-trip finishes (or the picker is cancelled) so
-// AsyncButton's busy state tracks the actual work.
-function restoreGrain(inst) {
-  return new Promise((resolve) => {
-    const input = document.createElement("input");
-    input.type = "file";
-    input.accept = ".tgz,.gz,.tar,application/gzip";
-    input.addEventListener("cancel", () => resolve());
-    input.onchange = async () => {
-      const f = input.files && input.files[0];
-      if (!f) return resolve();
-      if (
-        !confirm(
-          `Replace ALL data in "${inst.name}" with this backup?\n\n` +
-            "The grain is stopped for the swap and restarted after. " +
-            "Its previous state is kept server-side as a one-slot undo " +
-            "(state.pre-restore) until the next restore.",
-        )
-      )
-        return resolve();
-      try {
-        const r = await fetch(`/api/instances/${inst.id}/restore`, {
-          method: "POST",
-          body: f,
-        });
-        if (!r.ok) {
-          let msg = `HTTP ${r.status}`;
-          try {
-            msg = (await r.json()).error || msg;
-          } catch {}
-          alert(`restore failed: ${msg}`);
-        }
-      } catch (e) {
-        alert(`restore failed: ${e}`);
-      }
-      resolve();
-    };
-    input.click();
-  });
-}
+// Keep credentials out of URLs, browser storage, and app state. For age
+// backups the first stanza tells us which credential to ask for.
+function BackupDialog({ grain, restoring, close }) {
+  const ref = useModal();
+  const app = useApp();
+  const [kind, setKind] = useState(restoring ? "" : "passphrase");
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState("");
+  const path = "/api/instances/" + grain.id;
+  const title = restoring ? "Restore backup" : "Back up data";
 
+  async function inspect(input) {
+    setKind("");
+    setError("");
+    const file = input.files[0];
+    if (!file) return;
+    try {
+      const bytes = new Uint8Array(await file.slice(0, 64).arrayBuffer());
+      if (input.files[0] !== file) return;
+      const header = new TextDecoder().decode(bytes);
+      if (header.startsWith("age-encryption.org/v1\n-> scrypt ")) setKind("passphrase");
+      else if (header.startsWith("age-encryption.org/v1\n-> X25519 ")) setKind("identity");
+      else if (bytes[0] === 31 && bytes[1] === 139) setKind("legacy");
+      else setError("Choose a Darude .grain.age or .grain.tgz file.");
+    } catch { setError("Couldn’t read this file."); }
+  }
+
+  async function submit(event) {
+    event.preventDefault();
+    if (busy || !kind) return;
+    const fields = event.currentTarget.elements;
+    const secret = fields.credential?.value;
+    if (fields.repeat && fields.repeat.value !== secret) {
+      setError("Passphrases don’t match.");
+      return;
+    }
+    setBusy(true);
+    setError("");
+    try {
+      let response;
+      if (restoring) {
+        let body = fields.archive.files[0];
+        if (kind !== "legacy") {
+          const parts = new FormData();
+          parts.append(kind, secret);
+          parts.append("backup", body);
+          body = parts;
+        }
+        response = await fetch(path + "/restore", { method: "POST", body });
+      } else {
+        response = await fetch(path + "/backup" + (fields.bundle.checked ? "?package=1" : ""), {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ [kind]: secret }),
+        });
+      }
+      if (!response.ok) {
+        const data = await response.json().catch(() => ({}));
+        setError(data.error || "Couldn’t complete the request. Please try again.");
+        return;
+      }
+      if (!restoring) {
+        const filename = response.headers.get("Content-Disposition")?.match(/filename="([^"]+)"/)?.[1];
+        const url = URL.createObjectURL(await response.blob());
+        downloadFile(url, filename || "backup.grain.age");
+        setTimeout(() => URL.revokeObjectURL(url), 60000);
+      } else {
+        app.refresh();
+        app.notify("Restored “" + grain.name + "”.");
+      }
+      close();
+    } catch {
+      setError("Couldn’t finish the transfer. Check your connection and try again.");
+    } finally { setBusy(false); }
+  }
+
+  return html`<dialog ref=${ref} aria-label=${title} onClose=${close} onCancel=${e => busy && e.preventDefault()}>
+    <form class="body" onSubmit=${submit} autocomplete="off">
+      <h3>${title}</h3>
+      ${restoring ? html`
+        <p class="status">This replaces all data in “${grain.name}”. The server keeps one previous copy until the next restore.</p>
+        <label for="backup-file">Backup file</label>
+        <input id="backup-file" type="file" name="archive" disabled=${busy} required
+          accept=".age,.tgz,.gz,application/gzip" onChange=${e => inspect(e.currentTarget)} />` : html`
+        <p class="status">“${grain.name}” will pause briefly. Keep the passphrase or secret key somewhere safe. Darude can’t recover it.</p>
+        <label for="backup-method">Encrypt with</label>
+        <select id="backup-method" value=${kind} disabled=${busy}
+          onChange=${e => { setKind(e.currentTarget.value); setError(""); }}>
+          <option value="passphrase">Passphrase</option>
+          <option value="recipient">age public key</option>
+        </select>`}
+      ${kind === "legacy" && html`<p class="status">This is an older, unencrypted backup.</p>`}
+      ${kind && kind !== "legacy" && html`<div key=${kind}>
+        <label for="backup-key">${kind === "identity" ? "age secret key" : kind === "recipient"
+          ? "age public key" : restoring ? "Passphrase" : "Passphrase (at least 12 characters)"}</label>
+        <input name="credential" id="backup-key" disabled=${busy} required spellcheck="false"
+          type=${kind === "recipient" ? "text" : "password"} autocomplete="off"
+          placeholder=${kind === "identity" ? "AGE-SECRET-KEY-…" : kind === "recipient" ? "age1…" : ""}
+          minlength=${!restoring && kind === "passphrase" ? 12 : undefined} maxlength="512" />
+        ${!restoring && kind === "passphrase" && html`
+          <label for="backup-confirm">Confirm passphrase</label>
+          <input id="backup-confirm" name="repeat" type="password" autocomplete="off" disabled=${busy} required />`}
+        ${kind === "identity" && html`<p class="status">Darude uses this key on the server for this restore. To keep it offline, decrypt locally with age and upload the .tgz file.</p>`}
+      </div>`}
+      ${!restoring && html`<label><input type="checkbox" name="bundle" disabled=${busy} /> Include the app package</label>`}
+      ${error && html`<p class="err" role="alert">${error}</p>`}
+      <div class="row">
+        <button type="button" disabled=${busy} onClick=${close}>Cancel</button>
+        <button class=${restoring ? "danger" : "primary"} disabled=${busy || !kind}>
+          ${restoring ? busy ? "Restoring…" : "Replace data" : busy ? "Encrypting…" : "Download encrypted backup"}</button>
+      </div>
+    </form>
+  </dialog>`;
+}
 
 // Personal labels and order come from the shelf. Use live instance rows
 // for status, routes and management, including new arrivals before a shelf event.
@@ -528,6 +598,7 @@ export function GrainDetails({ grain, close }) {
   const { me, openShare, openGrain, namedShelves, shelf, editName, notify } = app;
   const dialog = useModal();
   const [devices, setDevices] = useState(false);
+  const [backup, setBackup] = useState("");
   const [logs, setLogs] = useState(false);
   const [error, setError] = useState("");
   const manage = me.is_admin || grain.owner_id === me.id;
@@ -596,10 +667,11 @@ export function GrainDetails({ grain, close }) {
         ${logs && html`<${LogPanel} id=${grain.id} />`}
         <${GrainVersion} grain=${grain} me=${me} />
         <h2>Data & package</h2>
-        <p class="status">A backup briefly pauses the grain. Restoring replaces its current data.</p>
+        <p class="status">Backups are encrypted with a passphrase or an age public key.</p>
         <div class="row-actions">
-          <button onClick=${() => downloadFile(path + "/backup")}>Back up data</button>
-          <${AsyncButton} busy="Restoring…" onClick=${async () => { await restoreGrain(grain); await app.refresh(); }}>Restore backup<//>
+          <button onClick=${() => setBackup("export")}>Back up data</button>
+          <button onClick=${() => setBackup("restore")}>Restore backup</button>
+          ${backup && html`<${BackupDialog} grain=${grain} restoring=${backup === "restore"} close=${() => setBackup("")} />`}
           <button onClick=${() => downloadFile(path + "/package")}>Download app</button>
         </div>
         <div class="danger-zone"><button class="danger" onClick=${() => app.deleteGrainFor(grain)}>Delete grain</button></div>

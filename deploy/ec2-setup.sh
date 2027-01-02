@@ -49,6 +49,7 @@
 #   --host <fqdn>     DARUDE_SHELL_HOST for .env (e.g. darude.example.com)
 #   --email <addr>    ACME_EMAIL for .env (Let's Encrypt expiry notices)
 #   --device <dev>    block device to format as the btrfs data volume
+#   --encrypted       require the managed LUKS2 volume (see encrypted-storage.md)
 #   --wipe            allow mkfs over an existing filesystem signature
 #   --mount <dir>     btrfs mountpoint / data root   (default /srv/darude)
 #   --repo <url>      repo to clone (default https://github.com/rustydc/darude.git)
@@ -68,13 +69,14 @@ MOUNT=/srv/darude
 REPO_URL=https://github.com/rustydc/darude.git
 BRANCH=main
 DEVICE="" HOST="" EMAIL=""
-WIPE=0 WITH_APPS=0 UP=0 ASSUME_YES=0
+ENCRYPTED=0 WIPE=0 WITH_APPS=0 UP=0 ASSUME_YES=0
 
 while [ $# -gt 0 ]; do
   case "$1" in
     --host)    HOST=$2; shift 2 ;;
     --email)   EMAIL=$2; shift 2 ;;
     --device)  DEVICE=$2; shift 2 ;;
+    --encrypted) ENCRYPTED=1; shift ;;
     --wipe)    WIPE=1; shift ;;
     --mount)   MOUNT=$2; shift 2 ;;
     --repo)    REPO_URL=$2; shift 2 ;;
@@ -102,6 +104,16 @@ command -v sudo >/dev/null || die "sudo required"
 REPO_DIR="$MOUNT/darude"
 DATA_DIR="$MOUNT/data"
 
+# Managed installations must never fall back to the root disk, even
+# when re-running setup without the flag after a failed unlock.
+if [ -e /etc/darude-storage.json ] || [ "$ENCRYPTED" = 1 ]; then
+  [ -z "$DEVICE" ] && [ "$WIPE" = 0 ] && [ "$MOUNT" = /srv/darude ] ||
+    die "managed encryption is incompatible with --device, --wipe or a custom mount"
+  sudo /usr/local/sbin/darude-storage verify ||
+    die "encrypted storage unavailable (see deploy/encrypted-storage.md)"
+  ENCRYPTED=1
+fi
+
 # ---- step 3 (chat)/prereq: base packages -----------------------------
 step "base packages (git, docker, btrfs tools)"
 sudo apt-get update -q
@@ -119,6 +131,9 @@ if mountpoint -q "$MOUNT"; then
 elif [ -n "$DEVICE" ]; then
   [ -b "$DEVICE" ] || die "$DEVICE is not a block device (lsblk to find the EBS volume; nitro instances name it /dev/nvme1n1)"
   grep -q "^$DEVICE " /proc/mounts && die "$DEVICE is mounted — refusing"
+  if sudo cryptsetup isLuks "$DEVICE" 2>/dev/null || [ "$(sudo blkid -p -s TYPE -o value "$DEVICE" || true)" = crypto_LUKS ]; then
+    die "refusing to overwrite LUKS, use darude-storage instead"
+  fi
   if sudo blkid -p "$DEVICE" >/dev/null 2>&1; then
     [ "$WIPE" = 1 ] || die "$DEVICE carries an existing filesystem/partition signature; pass --wipe if you really mean to destroy it"
     confirm "WIPE $DEVICE ($(lsblk -ndo SIZE "$DEVICE")) and format as btrfs?" || die "aborted"
@@ -233,6 +248,9 @@ fi
 step "deploy/docker-compose.override.yml"
 OVERRIDE="$REPO_DIR/deploy/docker-compose.override.yml"
 if [ -f "$OVERRIDE" ]; then
+  if [ "$ENCRYPTED" = 1 ] && ! grep -q 'DARUDE_STORAGE_STATUS: /run/darude-storage/status.json' "$OVERRIDE"; then
+    die "add the encrypted storage override from deploy/encrypted-storage.md before continuing"
+  fi
   note "exists — not touching it"
 else
   cat > "$OVERRIDE" <<EOF
@@ -259,6 +277,15 @@ services:
     volumes:
       - $DATA_DIR:/opt/darude/data
       - $REPO_DIR/apps:/opt/darude/apps
+EOF
+  if [ "$ENCRYPTED" = 1 ]; then
+    cat >> "$OVERRIDE" <<'EOF'
+      - /run/darude-storage:/run/darude-storage:ro
+    environment:
+      DARUDE_STORAGE_STATUS: /run/darude-storage/status.json
+EOF
+  fi
+  cat >> "$OVERRIDE" <<'EOF'
   caddy:
     logging: *darude-logging
 EOF

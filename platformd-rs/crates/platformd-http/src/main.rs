@@ -68,6 +68,7 @@ async fn run() -> Result<()> {
     let data_dir = std::env::var("DARUDE_DATA_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from("./data"));
+    darude_platformd_http::storage::check(&data_dir)?;
     let workspace_root = std::env::var("DARUDE_WORKSPACE")
         .map(PathBuf::from)
         .unwrap_or_else(|_| std::env::current_dir().unwrap());
