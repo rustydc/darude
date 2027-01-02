@@ -77,6 +77,7 @@ fn write_item(mut row: jot::item::Builder<'_>, item: &crate::note::Item) {
     row.set_text(&item.text);
     row.set_checked(item.checked);
     row.set_section_id(&item.section);
+    row.set_parent_id(&item.parent);
     if let Some(author) = &item.added_by {
         row.set_added_by(&author.id);
         row.set_added_by_name(&author.name);
@@ -170,7 +171,8 @@ impl jot::Server for Api {
         let p = pry!(p.get());
         let line = pry!(text(p.get_text()));
         let section = pry!(text(p.get_section_id()));
-        let id = pry!(self.commit(Change::Add { lines: vec![line], section }));
+        let parent = pry!(text(p.get_parent_id()));
+        let id = pry!(self.commit(Change::Add { lines: vec![line], section, parent }));
         out.get().set_id(id.unwrap());
         Promise::ok(())
     }
@@ -263,6 +265,7 @@ impl jot::Server for Api {
         pry!(self.commit(Change::Move {
             id: pry!(text(p.get_id())),
             section: pry!(text(p.get_section_id())),
+            parent: pry!(text(p.get_parent_id())),
             before: None
         }));
         Promise::ok(())
@@ -326,6 +329,31 @@ mod tests {
                 let item_id = text(item.get_id())?;
                 req.get().set_id(&item_id);
                 let handle = req.send().promise.await?.get()?.get_cap()?;
+                let mut add = editor.add_item_request();
+                add.get().set_section_id(&id);
+                add.get().set_parent_id(&item_id);
+                add.get().set_text("Fresh");
+                let child_id = text(add.send().promise.await?.get()?.get_id())?;
+                let contents = section.read_request().send().promise.await?;
+                assert_eq!(text(contents.get()?.get_items()?.get(1).get_parent_id())?, item_id);
+                // A single-item grant cannot check the whole group.
+                let mut req = editor.open_item_request();
+                req.get().set_id(&item_id);
+                req.get().set_writable(true);
+                let one = req.send().promise.await?.get()?.get_cap()?;
+                let mut check = one.set_checked_request();
+                check.get().set_checked(true);
+                assert!(check.send().promise.await.is_err());
+                assert!(store.borrow().note().items.iter().all(|i| !i.checked));
+                let mut check = editor.set_checked_request();
+                check.get().set_id(&item_id);
+                check.get().set_checked(true);
+                check.send().promise.await?;
+                assert!(store.borrow().note().items.iter().all(|i| i.checked));
+                let mut detach = editor.move_item_request();
+                detach.get().set_id(&child_id);
+                detach.send().promise.await?;
+                assert!(store.borrow().note().items[1].parent.is_empty());
                 let user = Author { id: "a".into(), name: "A".into() };
                 {
                     let mut store = store.borrow_mut();

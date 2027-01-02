@@ -96,9 +96,12 @@
   </template>
   <template id="item">
     <div class="row" role="listitem">
-      <button class="grip" data-icon="grip" title="Drag to reorder or use Alt + ↑ / ↓"></button>
+      <button class="grip" data-icon="grip" title="Drag up or down to reorder, left or right to indent. Or use Alt + arrow keys."></button>
       <button class="tick" role="checkbox"><span data-icon="check"></span></button>
-      <textarea rows="1" maxlength="500" enterkeyhint="done" aria-label="Item text"></textarea>
+      <div class="item-text">
+        <div class="parent-name" hidden></div>
+        <textarea rows="1" maxlength="500" enterkeyhint="done" aria-label="Item text"></textarea>
+      </div>
       <button class="author" hidden></button>
       <button class="options" aria-haspopup="true" data-icon="more" title="Item options"></button>
     </div>

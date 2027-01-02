@@ -19,17 +19,25 @@ permissions.
   items** to put your existing list under that heading. Tap the heading
   to rename it. Its menu lets you reorder sections or remove a heading
   while keeping the items.
-- Drag an item by its dotted handle to reorder it or drop it in another
-  section. Its menu also offers **Move to section**. **Alt + ↑ / ↓** moves
-  an item within its section.
+- Swipe an active item right to tuck it under the previous top-level
+  item in the same section. Swipe left to bring it back out. Jot supports
+  one level of sub-items. On desktop, drag the dotted handle sideways or
+  use **Alt + → / ←**. The item menu also offers **Indent**, **Outdent**
+  and **Add sub-item** where available.
+- Drag the handle up or down to reorder items, or drop an item in another
+  section. Moving a parent moves its sub-items together. Use **Alt + ↑ / ↓**
+  to move between siblings or **Move to section** to choose a destination.
+  Deleting a parent keeps its sub-items as top-level items. Undo restores
+  the group if the sub-items are still together.
 - Tap the small avatar next to an item to see who originally added it.
   Edits, moves and repeat purchases keep that attribution. Items from
   before version 0.2.0 have no recorded author.
-- Check an item to move it out of the way. Fold **Checked** to hide past
-  purchases on this device. For the next trip, type a few letters and
-  choose **Add again**. Adding the same name ignores capitalization and
+- Check or uncheck a parent to do the same to its sub-items. Checking a
+  sub-item leaves its siblings alone. Unchecking one reopens its parent.
+  Fold **Checked** to hide past purchases on this device. For the next
+  trip, type a few letters and choose **Add again**. Adding the same name ignores capitalization and
   restores the original row in its original order within the section.
-  Different sections can have items with the same name.
+  Different sections and parents can have items with the same name.
 - Use the menu beside **Checked** to uncheck everything or permanently
   delete checked rows. Search matches item text and section names across
   active and checked items. Individual deletions have a short **Undo**
@@ -52,9 +60,9 @@ receipts in a single atomically replaced file, `jot.json`.
    wait for **Available offline on this device**. This is optional for
    each list. No Android app install is required.
 3. Open that grain directly even without a signal. The offline copy
-   includes the note, sections, item order and checked items. Editors can
-   add, edit, move, delete and check off items. Viewers can read and
-   search. Bulk actions on checked items require a synced list.
+   includes the note, sections, sub-items, item order and checked items.
+   Editors can add, edit, indent, move, delete and check off items. Viewers
+   can read and search. Bulk actions on checked items require a synced list.
 4. Wait for the **Offline** indicator and pending count before closing
    Jot. Return to the list online to sync. **Saved** means the grain has
    accepted the changes. If someone edited the same text, choose **Keep
@@ -83,6 +91,13 @@ stable IDs and original authors. Group items by `sectionId` in their
 returned order. An empty section ID means ungrouped. Pass a section ID
 to `addItem` or `moveItem` to target a store. Use `addSection` and
 `renameSection` to organize the list. All changes require edit rights.
+
+Sub-items immediately follow their parent and carry its ID in `parentId`.
+Pass that ID to `addItem` or `moveItem` together with the parent's section.
+Leave it empty for a top-level item. A writable `ItemCap` can only change
+its own row. If checking it would require changing another row, the call
+fails. Use the full checklist's `setChecked` to check a group together.
+
 The browser and capability API use the same operations.
 See [jot-v1.capnp](jot-v1.capnp) for parameters and preconditions.
 No external service or network access is needed.

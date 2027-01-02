@@ -95,6 +95,7 @@ export function remap(change,ids) {
   const value = Object.values(change)[0]
   if (value.id && ids.has(value.id)) value.id = ids.get(value.id)
   if (value.before && ids.has(value.before)) value.before = ids.get(value.before)
+  if (value.parent && ids.has(value.parent)) value.parent = ids.get(value.parent)
   if (value.include) value.include = value.include.map(id => ids.get(id) || id)
 }
 

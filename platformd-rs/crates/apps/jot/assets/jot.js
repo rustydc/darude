@@ -8,6 +8,8 @@ const paths = {
   check: 'M5 12l4.5 4.5L19 7',
   down: 'M6 9l6 6 6-6',
   up: 'M12 19V5m-6 6 6-6 6 6',
+  indent: 'M4 5h16M4 19h16M13 10h7M13 14h7M4 9l3 3-3 3',
+  outdent: 'M4 5h16M4 19h16M13 10h7M13 14h7M7 9l-3 3 3 3',
   moveDown: 'M12 5v14m-6-6 6 6 6-6',
   section: 'M4 5h16M4 11h8M4 17h6m7-4v8m-4-4h8',
   plus: 'M5 12h14M12 5v14',
@@ -256,8 +258,24 @@ function offlineSettings() {
 }
 // Keep the server snapshot and any unsent edits separate. Only one POST is
 // in flight. A retry keeps the same nonce across dropped connections.
+// A root and its children are stored as one contiguous block, including
+// checked rows. Replay pending changes in the same order as the grain.
+function blockEnd(items,row) {
+  let i = items.indexOf(row)+1
+  while (items[i]?.parent===row.id) i++
+  return i
+}
+
+function setChecked(items,row,checked) {
+  row.checked = checked
+  for (const r of items) {
+    if (r.parent===row.id) r.checked = checked
+    if (!checked && r.id===row.parent) r.checked = false
+  }
+}
+
 function preview() {
-  const next = {...base, items:base.items.map(r => ({...r})), sections:base.sections.map(s => ({...s}))}
+  const next = {...base, items:base.items.map(r => ({parent:'',...r})), sections:base.sections.map(s => ({...s}))}
   const removed = new Map()
   for (const {change,nonce,error} of queue) {
     if (error) continue
@@ -268,10 +286,17 @@ function preview() {
     if (key === 'add' && copyId) {
       const group = value.section || ''
       if (group && !next.sections.some(s=>s.id===group)) continue
+      const parent = value.parent || ''
+      const root = next.items.find(r=>r.id===parent)
+      if (parent && (!root || root.parent || root.section!==group || root.checked)) continue
       value.lines.forEach((text,i) => {
-        const match = next.items.find(r=>r.section===group && r.text.toLowerCase()===text.toLowerCase())
-        if (match) match.checked = false
-        else next.items.push({id:nonce+':'+i,text,section:group,checked:false,added_by:author})
+        const match = next.items.find(r=>r.section===group && r.parent===parent && r.text.toLowerCase()===text.toLowerCase())
+        if (match) {
+          if (match.checked) setChecked(next.items,match,false)
+        } else {
+          const at = root ? blockEnd(next.items,root) : next.items.length
+          next.items.splice(at,0,{id:nonce+':'+i,text,section:group,parent,checked:false,added_by:author})
+        }
       })
     }
     else if (key === 'section' && !section) {
@@ -287,26 +312,41 @@ function preview() {
     else if (key === 'title' || key === 'body') next[key] = value.text
     else if (key === 'color') next.color = value
     else if (key === 'rename' && row) row.text = value.text
-    else if (key === 'check' && row) row.checked = value.checked
+    else if (key === 'check' && row) setChecked(next.items,row,value.checked)
     else if (key === 'remove' && row) {
-      removed.set(row.id,{row,at:next.items.indexOf(row)})
-      next.items = next.items.filter(r => r !== row)
+      const at = next.items.indexOf(row)
+      const children = next.items.slice(at+1,blockEnd(next.items,row))
+      removed.set(row.id,{row,at,children})
+      for (const child of children) child.parent=''
+      next.items.splice(at,1)
     }
     else if (key === 'restore' && removed.has(value.id)) {
-      const {at,row} = removed.get(value.id)
+      const {at,row,children} = removed.get(value.id)
       next.items.splice(at,0,row)
+      for (const child of children) child.parent=row.id
     }
     else if (key === 'reset') next.items.forEach(r=>r.checked=false)
     else if (key === 'clear') next.items = next.items.filter(r=>!r.checked)
-    else if (key === 'move' || key === 'reorder') {
-      const entry = key === 'move' ? row : section
-      if (!entry) continue
-      const list = key === 'move' ? next.items : next.sections
-      if (key === 'move' && value.section && !next.sections.some(s=>s.id===value.section)) continue
-      if (key === 'move') entry.section = value.section
-      list.splice(list.indexOf(entry),1)
-      const i = list.findIndex(r => r.id === value.before)
-      list.splice(i < 0 ? list.length : i,0,entry)
+    else if (key === 'move' && row) {
+      const {section='',parent='',before} = value
+      if (section && !next.sections.some(s=>s.id===section)) continue
+      const list = next.items
+      const start = list.indexOf(row), end = blockEnd(list,row)
+      const root = list.find(r=>r.id===parent)
+      if (parent && (!root || root===row || root.parent || root.section!==section ||
+          end>start+1 || (root.checked && !row.checked))) continue
+      const target = list.find(r=>r.id===before)
+      if (before && (!target || target===row || target.section!==section || target.parent!==parent)) continue
+      const block = list.splice(start,end-start)
+      row.parent = parent
+      for (const item of block) item.section=section
+      const at = target ? list.indexOf(target) : root ? blockEnd(list,root) : list.length
+      list.splice(at,0,...block)
+    }
+    else if (key === 'reorder' && section) {
+      next.sections.splice(next.sections.indexOf(section),1)
+      const i = next.sections.findIndex(r => r.id === value.before)
+      next.sections.splice(i<0 ? next.sections.length : i,0,section)
     }
   }
   return next
@@ -696,15 +736,18 @@ function makeRow(id) {
   }
   $('.options',row).onclick = e => itemMenu(e.currentTarget,row.dataset.id)
   const grip = $('.grip',row)
-  grip.onpointerdown = e => beginDrag(e,row)
+  row.onpointerdown = e => beginDrag(e,row)
   grip.onclick = e => {if (!drag) itemMenu(e.currentTarget,row.dataset.id)}
   row.onkeydown = e => {
-    if (!e.altKey || !['ArrowUp','ArrowDown'].includes(e.key) || !editable) return
+    if (!e.altKey || !['ArrowUp','ArrowDown','ArrowLeft','ArrowRight'].includes(e.key) || !editable) return
     if (!$('#active').contains(row) || searching) return
     e.preventDefault()
     const id = row.dataset.id
     flush(id)
-    nudge(id,e.key==='ArrowUp'?-1:1)
+    if (e.key==='ArrowLeft' || e.key==='ArrowRight') {
+      const move = indentMove(id,e.key==='ArrowRight')
+      if (move) enqueue({move})
+    } else nudge(id,e.key==='ArrowUp'?-1:1)
     e.target.focus()
   }
   rows.set(id,row)
@@ -713,8 +756,15 @@ function makeRow(id) {
 
 function fillGroup(holder, items) {
   let start = holder.firstElementChild
-  for (const {id,text,checked,added_by} of items) {
+  const present = new Set(items.map(item=>item.id))
+  for (const {id,text,checked,added_by,parent} of items) {
     const row = rows.get(id) || makeRow(id)
+    const nested = parent && present.has(parent)
+    row.classList.toggle('subitem',!!nested)
+    row.setAttribute('aria-level',nested ? '2' : '1')
+    const context = $('.parent-name',row)
+    context.hidden = !parent || !!nested
+    if (!context.hidden) context.textContent = note.items.find(i=>i.id===parent)?.text || ''
     const box = $('.tick',row)
     box.setAttribute('aria-checked',checked)
     box.setAttribute('aria-label',text)
@@ -899,7 +949,7 @@ function addLines(lines,section='') {
     return
   }
   const key = unique[0].toLowerCase()
-  const match = unique.length===1 && note.items.find(i => i.section===section && i.text.toLowerCase()===key)
+  const match = unique.length===1 && note.items.find(i => !i.parent && i.section===section && i.text.toLowerCase()===key)
   if (match && !match.checked) toast('Already on the list')
   else {
     enqueue({add:{lines:unique,section}})
@@ -936,7 +986,7 @@ function setupEntry(group,section) {
 function suggest(add,section) {
   const list = $('.matches',add.form)
   const term = add.value.trim().toLowerCase()
-  const matches = term ? note.items.filter(r => r.section===section && r.text.toLowerCase().includes(term)).slice(0,4) : []
+  const matches = term ? note.items.filter(r => !r.parent && r.section===section && r.text.toLowerCase().includes(term)).slice(0,4) : []
   list.hidden = !matches.length
   list.replaceChildren(...matches.map(item => {
     const pick = button(item.text,() => {
@@ -1028,7 +1078,7 @@ function asText() {
   for (const {id,text} of [{id:''},...note.sections]) {
     if (id) lines.push('',text)
     for (const item of note.items) {
-      if (item.section===id) lines.push((item.checked?'[x] ':'[ ] ')+item.text)
+      if (item.section===id) lines.push((item.parent?'  ':'')+(item.checked?'[x] ':'[ ] ')+item.text)
     }
   }
   return lines.join('\n')
@@ -1107,30 +1157,72 @@ function sectionMenu(target,id) {
   },'note'),up,down,remove])
 }
 
-function nudge(id,direction) {
-  const section = note.items.find(i => i.id===id)?.section
-  const active = note.items.filter(i => !i.checked && i.section===section)
-  const index = active.findIndex(i => i.id===id)
+// A repeated right swipe on consecutive rows extends the same list.
+// A left swipe puts the row after its whole former group.
+function indentMove(id,indent) {
+  const index = note.items.findIndex(i=>i.id===id)
+  const item = note.items[index]
+  if (!item || item.checked || searching || !editable || indent===!!item.parent) return
+  const {section} = item
+  if (!indent) {
+    const next = note.items.slice(index+1).find(r=>!r.parent && r.section===section)
+    return {id,section,parent:'',before:next?.id ?? null}
+  }
+  if (note.items[index+1]?.parent===id) return
+  const root = note.items.slice(0,index).findLast(r=>!r.parent && !r.checked && r.section===section)
+  if (root) return {id,section,parent:root.id,before:null}
+}
+
+function siblingMove(id,direction) {
+  const row = note.items.find(i=>i.id===id)
+  if (!row) return
+  const {section,parent} = row
+  const active = note.items.filter(i=>!i.checked && i.section===section && i.parent===parent)
+  const index = active.indexOf(row)
   if (index<0 || !active[index+direction]) return
   const before = active[index+(direction<0?-1:2)]?.id ?? null
-  enqueue({move:{id,section,before}})
+  return {id,section,parent,before}
+}
+
+function nudge(id,direction) {
+  const move = siblingMove(id,direction)
+  if (move) enqueue({move})
+}
+
+function addSubitem(item) {
+  const input = element('input',null,'subentry')
+  input.setAttribute('aria-label','Sub-item')
+  input.placeholder = 'Add a sub-item…'
+  input.maxLength = 500
+  input.enterKeyHint = 'done'
+  ask('Add under “'+item.text+'”',[input],'Add',()=>{
+    const text = input.value.trim()
+    if (text) enqueue({add:{lines:[text],section:item.section,parent:item.id}})
+  })
+  const submit = $('#actions .solid')
+  submit.disabled = true
+  input.oninput = () => {submit.disabled = !input.value.trim()}
+  input.onkeydown = e => {if (!e.isComposing && e.key==='Enter') submit.click()}
+  input.focus()
 }
 
 function itemMenu(target,id) {
-  const index = note.items.findIndex(i => i.id===id)
-  const item = note.items[index]
+  const item = note.items.find(i=>i.id===id)
   if (!item) return
   const remove = button('Delete item',() => {
+    const hasChildren = note.items.some(r=>r.parent===id)
     enqueue({remove:{id,text:item.text,checked:item.checked}})
-    toast('Item deleted',() => enqueue({restore:{id}}))
+    toast(hasChildren?'Item deleted. Sub-items kept.':'Item deleted',() => enqueue({restore:{id}}))
   },'delete','danger')
   const options = []
   if (!item.checked && !searching) {
     const up = button('Move up',() => nudge(id,-1),'up')
     const down = button('Move down',() => nudge(id,1),'moveDown')
-    const peer = i => !i.checked && i.section===item.section
-    up.disabled = !note.items.slice(0,index).some(peer)
-    down.disabled = !note.items.slice(index+1).some(peer)
+    up.disabled = !siblingMove(id,-1)
+    down.disabled = !siblingMove(id,1)
+    if (!item.parent) options.push(button('Add sub-item',()=>addSubitem(item),'plus'))
+    const move = indentMove(id,!item.parent)
+    if (move) options.push(button(item.parent?'Outdent':'Indent',()=>enqueue({move}),item.parent?'outdent':'indent'))
     options.push(up,down)
   }
   if (note.sections.length) {
@@ -1147,35 +1239,65 @@ function itemMenu(target,id) {
 }
 
 function beginDrag(e,row) {
-  if (!e.isPrimary || e.button!==0 || drag) return
-  const grip=e.currentTarget
-  grip.setPointerCapture(e.pointerId)
-  drag={grip,row,y:e.clientY,origin:e.clientY,scroll:scrollY,active:false}
-  grip.onpointermove = e => {
-    if (!drag) return
-    drag.y=e.clientY
-    if (!drag.active && Math.abs(drag.y-drag.origin)>5) {
-      drag.active=true
-      row.classList.add('dragging')
-      document.body.classList.add('grabbing')
-      dragFrame()
+  if (!e.isPrimary || e.button!==0 || drag || !editable || searching || !$('#active').contains(row)) return
+  const grip = e.target.closest('.grip')
+  // Leave mouse selection and vertical touch scrolling to the browser.
+  if (!grip && e.pointerType==='mouse') return
+  const {clientX:x,clientY:y,pointerId} = e
+  if (grip) grip.setPointerCapture(pointerId)
+  drag={row,y,origin:y,scroll:scrollY,pointerId}
+  row.onpointermove = e => {
+    if (e.pointerId!==pointerId) return
+    const dx=e.clientX-x, dy=e.clientY-y
+    if (!drag.kind) {
+      if (Math.max(Math.abs(dx),Math.abs(dy))<8) return
+      if (Math.abs(dx)>Math.abs(dy)*1.2) {
+        drag.kind='slide'
+        drag.move=indentMove(row.dataset.id,dx>0)
+        if (drag.move) {
+          drag.width=parseFloat(getComputedStyle(row).getPropertyValue('--indent'))
+          row.classList.add('sliding')
+        }
+      } else if (grip) {
+        drag.kind='sort'
+        row.classList.add('dragging')
+        document.body.classList.add('grabbing')
+        dragFrame()
+      } else return endDrag(false)
+    }
+    if (drag.kind==='sort') drag.y=e.clientY
+    else if (drag.move) {
+      const indent=!!drag.move.parent
+      const distance=Math.max(0,indent?dx:-dx)
+      drag.commit=distance>=drag.width*.85
+      row.style.paddingLeft=(indent?Math.min(drag.width,distance):Math.max(0,drag.width-distance))+'px'
+      row.classList.toggle('ready',drag.commit)
     }
   }
-  grip.onpointerup = () => endDrag(true)
-  grip.onlostpointercapture = grip.onpointercancel = () => endDrag(false)
+  row.onpointerup = e => {if (e.pointerId===pointerId) endDrag(true)}
+  row.onlostpointercapture = row.onpointercancel = e => {
+    if (e.pointerId===pointerId) endDrag(false)
+  }
 }
 function dragFrame() {
-  if (!drag?.active) return
+  if (drag?.kind!=='sort') return
   const {row,y,origin,scroll}=drag
   row.style.transform='translateY('+(y-origin+scrollY-scroll)+'px)'
   const targets = [...$('#active').querySelectorAll('.group:not([hidden])')]
   const group = targets.find(g=>y<g.getBoundingClientRect().bottom) || targets.at(-1)
-  drag.section = group.dataset.section
+  const section = group.dataset.section, id = row.dataset.id
+  // Roots move in blocks. Children stay at their level while sorting in
+  // their section. A drop into a different section starts a top-level row.
+  const child = row.classList.contains('subitem') && section===row.closest('.group').dataset.section
+  let parent = ''
   const before = [...group.querySelectorAll('.row')].find(el=>{
+    if (el===row || (!child && el.classList.contains('subitem'))) return false
     const box=el.getBoundingClientRect()
-    return el!==row && y<box.top+box.height/2
+    if (y<box.top+box.height/2) return true
+    if (child && !el.classList.contains('subitem')) parent=el.dataset.id
+    return false
   })
-  drag.before = before?.dataset.id ?? null
+  drag.move = {id,section,parent,before:parent && !before?.classList.contains('subitem') ? null : before?.dataset.id ?? null}
   const marker = before || $('form',group)
   if (marker!==drag.marker) {
     drag.marker?.classList.remove('before')
@@ -1187,20 +1309,25 @@ function dragFrame() {
 }
 function endDrag(commit) {
   if (!drag) return
-  const {grip,row,active,section,before,marker,frame}=drag
+  const {row,kind,move,marker,frame,commit:ready}=drag
   drag=null
-  grip.onpointermove=grip.onpointerup=grip.onpointercancel=grip.onlostpointercapture=null
-  if (!active) return render()
+  row.onpointermove=row.onpointerup=row.onpointercancel=row.onlostpointercapture=null
+  if (!kind) return render()
   cancelAnimationFrame(frame)
   document.body.classList.remove('grabbing')
-  row.classList.remove('dragging')
-  row.style.transform=''
+  row.classList.remove('dragging','sliding','ready')
+  row.style.transform=row.style.paddingLeft=''
   marker?.classList.remove('before')
-  // Suppress the click synthesized on release after a drag.
-  grip.addEventListener('click',cancelClick,{capture:true,once:true})
-  function cancelClick(e) {e.stopImmediatePropagation()}
-  setTimeout(() => grip.removeEventListener('click',cancelClick,true),300)
-  if (commit) enqueue({move:{id:row.dataset.id,section,before}})
+  // A swipe starting on the checkbox must not also toggle it.
+  row.addEventListener('click',cancelClick,{capture:true,once:true})
+  function cancelClick(e) {
+    if (e.detail) {
+      e.preventDefault()
+      e.stopImmediatePropagation()
+    }
+  }
+  setTimeout(() => row.removeEventListener('click',cancelClick,true),0)
+  if (commit && move && (kind==='sort'||ready)) enqueue({move})
   else render()
 }
 

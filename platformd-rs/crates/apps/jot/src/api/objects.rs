@@ -175,7 +175,7 @@ impl jot::item_cap::Server for Object {
         p: jot::item_cap::SetCheckedParams,
         _: jot::item_cap::SetCheckedResults,
     ) -> Promise<(), Error> {
-        pry!(self.api.commit(Change::Check {
+        pry!(self.api.commit(Change::CheckOne {
             id: pry!(self.item_id()),
             checked: pry!(p.get()).get_checked()
         }));

@@ -1,5 +1,5 @@
 //! Changes are small, serialized operations on the latest committed note.
-//! Checking an item never writes its text or touches a sibling's state.
+//! Each top-level item and its sub-items form a contiguous block.
 use serde::{Deserialize, Serialize};
 use std::{collections::VecDeque, fs, io::Write, path::PathBuf};
 use tokio::sync::watch;
@@ -29,6 +29,9 @@ pub struct Item {
     // Empty is the original, unsectioned list. Older rows have no author.
     #[serde(default)]
     pub section: String,
+    // Empty for top-level items. Direct children always follow their parent.
+    #[serde(default)]
+    pub parent: String,
     #[serde(default)]
     pub added_by: Option<Author>,
 }
@@ -108,11 +111,19 @@ pub enum Change {
         lines: Vec<String>,
         #[serde(default)]
         section: String,
+        #[serde(default)]
+        parent: String,
     },
     Rename {
         id: String,
         was: String,
         text: String,
+    },
+    // A delegated item capability may only change its own checkbox.
+    #[serde(skip)]
+    CheckOne {
+        id: String,
+        checked: bool,
     },
     Check {
         id: String,
@@ -123,6 +134,8 @@ pub enum Change {
         before: Option<String>,
         #[serde(default)]
         section: String,
+        #[serde(default)]
+        parent: String,
     },
     Remove {
         id: String,
@@ -189,6 +202,7 @@ fn heading(text: &str) -> Result<String> {
 struct Removed {
     by: String,
     item: Item,
+    children: Vec<String>,
     before: Option<String>,
 }
 
@@ -208,18 +222,55 @@ impl Note {
         self.items.iter().position(|r| r.id == id).ok_or(Error::Conflict)
     }
 
-    fn insert(&mut self, item: Item, before: Option<String>) -> Result<()> {
-        let at = match before {
-            Some(id) => {
-                let index = self.index(&id)?;
-                if self.items[index].section != item.section {
-                    return Err(Error::Conflict);
-                }
-                index
+    fn block_end(&self, index: usize) -> usize {
+        let id = &self.items[index].id;
+        index + 1 + self.items[index + 1..].iter().take_while(|i| i.parent == *id).count()
+    }
+
+    fn destination(&self, section: &str, parent: &str, before: Option<&str>) -> Result<usize> {
+        if let Some(id) = before {
+            let i = self.index(id)?;
+            let next = &self.items[i];
+            if next.section != section || next.parent != parent {
+                return Err(Error::Conflict);
             }
-            None => self.items.len(),
-        };
-        self.items.insert(at, item);
+            return Ok(i);
+        }
+        if parent.is_empty() {
+            return Ok(self.items.len());
+        }
+        let i = self.index(parent)?;
+        if self.items[i].section != section || !self.items[i].parent.is_empty() {
+            return Err(Error::Conflict);
+        }
+        Ok(self.block_end(i))
+    }
+
+    // Also catches stale or partial section moves and a scoped checkbox
+    // operation that would require changing an item outside its grant.
+    fn validate_groups(&self) -> Result<()> {
+        let mut root: Option<&Item> = None;
+        for item in &self.items {
+            if item.parent.is_empty() {
+                root = Some(item);
+            } else if !root.is_some_and(|r| {
+                r.id == item.parent && r.section == item.section && (!r.checked || item.checked)
+            }) {
+                return Err(Error::Conflict);
+            }
+        }
+        Ok(())
+    }
+
+    fn check(&mut self, index: usize, checked: bool) -> Result<()> {
+        if !checked && !self.items[index].parent.is_empty() {
+            let parent = self.index(&self.items[index].parent)?;
+            self.items[parent].checked = false;
+        }
+        let end = self.block_end(index);
+        for item in &mut self.items[index..end] {
+            item.checked = checked;
+        }
         Ok(())
     }
 
@@ -298,33 +349,45 @@ impl Note {
                 let key = text.to_lowercase();
                 if !self.items.iter().any(|i| i.section == section && i.text.to_lowercase() == key)
                 {
-                    return self.apply(Add { lines: vec![text], section }, author, undo);
+                    return self.apply(
+                        Add { lines: vec![text], section, parent: String::new() },
+                        author,
+                        undo,
+                    );
                 }
             }
-            Add { lines, section } => {
+            Add { lines, section, parent } => {
                 self.check_section(&section)?;
+                if !parent.is_empty() && self.items[self.index(&parent)?].checked {
+                    return Err(Error::Conflict);
+                }
                 if lines.is_empty() || lines.len() > 200 {
                     return Err(Error::Invalid("Add between 1 and 200 items at once."));
                 }
                 for line in lines {
                     let text = item_text(&line)?;
                     let key = text.to_lowercase();
-                    if let Some(existing) = self
-                        .items
-                        .iter_mut()
-                        .find(|r| r.section == section && r.text.to_lowercase() == key)
-                    {
-                        existing.checked = false;
-                        added.push(existing.id.clone());
+                    if let Some(existing) = self.items.iter().position(|r| {
+                        r.section == section && r.parent == parent && r.text.to_lowercase() == key
+                    }) {
+                        if self.items[existing].checked {
+                            self.check(existing, false)?;
+                        }
+                        added.push(self.items[existing].id.clone());
                     } else {
                         let id = Uuid::new_v4().to_string();
-                        self.items.push(Item {
-                            id: id.clone(),
-                            text,
-                            checked: false,
-                            section: section.clone(),
-                            added_by: (!author.id.is_empty()).then(|| author.clone()),
-                        });
+                        let at = self.destination(&section, &parent, None)?;
+                        self.items.insert(
+                            at,
+                            Item {
+                                parent: parent.clone(),
+                                id: id.clone(),
+                                text,
+                                checked: false,
+                                section: section.clone(),
+                                added_by: (!author.id.is_empty()).then(|| author.clone()),
+                            },
+                        );
                         added.push(id);
                     }
                 }
@@ -333,28 +396,46 @@ impl Note {
                 let idx = self.index(&id)?;
                 replace(&mut self.items[idx].text, was, item_text(&text)?)?;
             }
-            Check { id, checked } => {
+            Check { id, checked } => self.check(self.index(&id)?, checked)?,
+            CheckOne { id, checked } => {
                 let idx = self.index(&id)?;
                 self.items[idx].checked = checked;
             }
-            Move { id, section, before } => {
+            Move { id, section, before, parent } => {
                 self.check_section(&section)?;
-                let idx = self.index(&id)?;
-                let mut item = self.items.remove(idx);
-                item.section = section;
-                self.insert(item, before)?;
+                let start = self.index(&id)?;
+                let end = self.block_end(start);
+                if !parent.is_empty() && end > start + 1 {
+                    return Err(Error::Invalid("Move the sub-items out first."));
+                }
+                let mut block: Vec<_> = self.items.drain(start..end).collect();
+                let at = self.destination(&section, &parent, before.as_deref())?;
+                block[0].parent = parent;
+                for item in &mut block {
+                    item.section.clone_from(&section);
+                }
+                self.items.splice(at..at, block);
             }
             Remove { id, text, checked } => {
                 let idx = self.index(&id)?;
+                let end = self.block_end(idx);
+                // Deleting one row never silently deletes someone else's work.
+                let children = self.items[idx + 1..end]
+                    .iter_mut()
+                    .map(|child| {
+                        child.parent.clear();
+                        child.id.clone()
+                    })
+                    .collect();
                 let item = self.items.remove(idx);
                 if item.text != text || item.checked != checked {
                     return Err(Error::Conflict);
                 }
                 let before = self.items[idx..]
                     .iter()
-                    .find(|r| r.section == item.section)
+                    .find(|r| r.section == item.section && r.parent == item.parent)
                     .map(|r| r.id.clone());
-                undo.push_back(Removed { by: author.id.clone(), item, before });
+                undo.push_back(Removed { by: author.id.clone(), item, children, before });
                 if undo.len() > 64 {
                     undo.pop_front();
                 }
@@ -364,14 +445,43 @@ impl Note {
                     .iter()
                     .position(|r| r.item.id == id && r.by == author.id)
                     .ok_or(Error::Conflict)?;
-                let Removed { mut item, before, .. } = undo.remove(idx).unwrap();
+                let Removed { mut item, children, before, .. } = undo.remove(idx).unwrap();
                 if self.check_section(&item.section).is_err() {
                     item.section.clear();
                 }
+                if !self.items.iter().any(|r| {
+                    r.id == item.parent
+                        && r.parent.is_empty()
+                        && r.section == item.section
+                        && (!r.checked || item.checked)
+                }) {
+                    item.parent.clear();
+                }
                 let before = before.filter(|id| {
-                    self.items.iter().any(|r| r.id == *id && r.section == item.section)
+                    self.items.iter().any(|r| {
+                        r.id == *id && r.section == item.section && r.parent == item.parent
+                    })
                 });
-                self.insert(item, before)?;
+                let at = self.destination(&item.section, &item.parent, before.as_deref())?;
+                // Reattach only an intact group. Never adopt a new sibling
+                // inserted by another editor during the undo window.
+                let end = at + children.len();
+                if !children.is_empty()
+                    && self.items.get(end).is_none_or(|r| r.parent.is_empty())
+                    && self.items.get(at..end).is_some_and(|rows| {
+                        rows.iter().zip(&children).all(|(r, id)| {
+                            r.id == *id
+                                && r.parent.is_empty()
+                                && r.section == item.section
+                                && (!item.checked || r.checked)
+                        })
+                    })
+                {
+                    for child in &mut self.items[at..end] {
+                        child.parent.clone_from(&item.id);
+                    }
+                }
+                self.items.insert(at, item);
             }
             Reset { revision } | Clear { revision } if revision != self.revision => {
                 return Err(Error::Conflict)
@@ -382,6 +492,7 @@ impl Note {
         if self.items.len() > 2000 {
             return Err(Error::Invalid("This list is full. Clear some checked items."));
         }
+        self.validate_groups()?;
         Ok(added)
     }
 }
@@ -508,7 +619,86 @@ mod tests {
     }
 
     fn add(line: &str) -> Change {
-        Add { section: String::new(), lines: vec![line.to_owned()] }
+        Add { parent: String::new(), section: String::new(), lines: vec![line.to_owned()] }
+    }
+
+    #[test]
+    fn subitems_travel_with_their_parent_without_crossing_sections_or_nesting_twice() {
+        let mut s = store();
+        let user = lee();
+        let root = s.commit(add("Tacos"), None, &user).unwrap().unwrap();
+        let other = s.commit(add("Dessert"), None, &user).unwrap().unwrap();
+        let child = s.commit(add("Beans"), None, &user).unwrap().unwrap();
+        let place = |id: &str, parent: &str, section: &str| Move {
+            id: id.into(),
+            parent: parent.into(),
+            section: section.into(),
+            before: None,
+        };
+        s.commit(place(&child, &root, ""), None, &user).unwrap();
+        let section = Uuid::new_v4().to_string();
+        let group = |include| Change::Section {
+            section: super::Section { id: section.clone(), generation: 0, text: "Market".into() },
+            include,
+        };
+        let before = s.note().clone();
+        for bad in [
+            place(&other, &child, ""),
+            place(&root, &other, ""),
+            place(&child, &child, ""),
+            group([child.clone()].into()),
+        ] {
+            assert!(s.commit(bad, None, &user).is_err());
+            assert_eq!(s.note(), &before);
+        }
+        s.commit(group(Default::default()), None, &user).unwrap();
+        s.commit(place(&root, "", &section), None, &user).unwrap();
+        assert!(s.commit(place(&other, &root, ""), None, &user).is_err());
+        let mut s = Store::open(s.path).unwrap();
+        let items = &s.note().items;
+        assert_eq!(items[0].id, other);
+        assert_eq!(items[1].id, root);
+        assert_eq!(items[2].id, child);
+        assert_eq!(items[2].section, section);
+        assert_eq!(items[2].parent, root);
+        assert_eq!(items[2].added_by, Some(user.clone()));
+        s.commit(place(&child, "", &section), None, &user).unwrap();
+        assert!(s.note().items[2].parent.is_empty());
+        fs::remove_file(s.path).unwrap();
+    }
+
+    #[test]
+    fn group_checking_reuse_and_removal_preserve_unrelated_rows() {
+        let mut s = store();
+        let user = lee();
+        let root = s.commit(add("Picnic"), None, &user).unwrap().unwrap();
+        let loose = s.commit(add("Bread"), None, &user).unwrap().unwrap();
+        let groceries = || Add {
+            parent: root.clone(),
+            section: String::new(),
+            lines: vec!["Bread".into(), "Cheese".into()],
+        };
+        let child = s.commit(groceries(), None, &user).unwrap().unwrap();
+        assert_eq!(s.commit(groceries(), None, &user).unwrap(), Some(child.clone()));
+        assert_eq!(s.note().items.len(), 4);
+        let toggle = |id: &str, checked| Check { id: id.into(), checked };
+        s.commit(toggle(&root, true), None, &user).unwrap();
+        assert!(s.note().items[..3].iter().all(|r| r.checked));
+        assert!(!s.note().items[3].checked);
+        assert!(s.commit(groceries(), None, &user).is_err());
+        s.commit(toggle(&child, false), None, &user).unwrap();
+        assert!(!s.note().items[0].checked);
+        assert!(s.note().items[1].checked);
+        let remove = Remove { id: root.clone(), text: "Picnic".into(), checked: false };
+        s.commit(remove, None, &user).unwrap();
+        assert!(s.note().items.iter().all(|r| r.parent.is_empty()));
+        s.commit(Restore { id: root.clone() }, None, &user).unwrap();
+        assert!(s.note().items[1..3].iter().all(|r| r.parent == root));
+        s.commit(toggle(&root, true), None, &user).unwrap();
+        s.commit(Clear { revision: s.note().revision }, None, &user).unwrap();
+        assert_eq!(s.note().items.len(), 1);
+        assert_eq!(s.note().items[0].id, loose);
+        fs::remove_file(s.path).unwrap();
     }
 
     #[test]
@@ -554,7 +744,12 @@ mod tests {
         assert_eq!(s.commit(stale, None, &lee()), Err(Error::Conflict));
         let other = s.commit(add("Milk"), None, &sam).unwrap().unwrap();
         assert_ne!(id, other);
-        let bad_move = Move { id: other, section: String::new(), before: Some(id.clone()) };
+        let bad_move = Move {
+            parent: String::new(),
+            id: other,
+            section: String::new(),
+            before: Some(id.clone()),
+        };
         assert_eq!(s.commit(bad_move, None, &sam), Err(Error::Conflict));
         s.commit(Remove { id: id.clone(), text: "Milk".into(), checked: false }, None, &sam)
             .unwrap();
@@ -568,7 +763,8 @@ mod tests {
         s.commit(Unsection { id: store_id.clone(), was: "Dairy".into() }, None, &lee()).unwrap();
         assert!(s.note().items.iter().all(|r| r.section.is_empty()));
         assert_eq!(s.note().items.len(), 2);
-        let stale_add = Add { lines: vec!["Bread".into()], section: store_id };
+        let stale_add =
+            Add { parent: String::new(), lines: vec!["Bread".into()], section: store_id };
         assert_eq!(s.commit(stale_add, None, &lee()), Err(Error::Conflict));
         fs::remove_file(s.path).unwrap();
     }
@@ -594,7 +790,11 @@ mod tests {
     fn retried_paste_returns_canonical_ids_after_rename_and_restart() {
         let mut s = store();
         let old = s.commit(add("Milk"), None, &lee()).unwrap().unwrap();
-        let paste = || Add { lines: vec!["milk".into(), "Eggs".into()], section: String::new() };
+        let paste = || Add {
+            parent: String::new(),
+            lines: vec!["milk".into(), "Eggs".into()],
+            section: String::new(),
+        };
         let last = s.commit(paste(), Some("user/1".into()), &lee()).unwrap().unwrap();
         let change = Rename { id: last.clone(), was: "Eggs".into(), text: "Large eggs".into() };
         s.commit(change, None, &lee()).unwrap();
@@ -636,11 +836,20 @@ mod tests {
         let mut s = store();
         let id = s.commit(add("A"), None, &lee()).unwrap().unwrap();
         let initial = s.note().clone();
-        let paste = Add { section: String::new(), lines: vec!["B".into(), "x".repeat(501)] };
+        let paste = Add {
+            parent: String::new(),
+            section: String::new(),
+            lines: vec!["B".into(), "x".repeat(501)],
+        };
         assert!(matches!(s.commit(paste, None, &lee()), Err(Error::Invalid(_))));
         assert_eq!(
             s.commit(
-                Move { section: String::new(), id, before: Some("gone".into()) },
+                Move {
+                    parent: String::new(),
+                    section: String::new(),
+                    id,
+                    before: Some("gone".into())
+                },
                 None,
                 &lee()
             ),
@@ -657,7 +866,12 @@ mod tests {
         let a = s.commit(add("A"), None, &lee()).unwrap().unwrap();
         let b = s.commit(add("B"), None, &lee()).unwrap().unwrap();
         s.commit(Check { id: b.clone(), checked: true }, None, &lee()).unwrap();
-        s.commit(Move { section: String::new(), id: b, before: Some(a) }, None, &lee()).unwrap();
+        s.commit(
+            Move { parent: String::new(), section: String::new(), id: b, before: Some(a) },
+            None,
+            &lee(),
+        )
+        .unwrap();
         s.commit(Body { was: "".into(), text: "Some text".into() }, None, &lee()).unwrap();
         let mut s = Store::open(s.path).unwrap();
         s.commit(Reset { revision: s.note().revision }, None, &lee()).unwrap();
