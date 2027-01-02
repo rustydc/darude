@@ -1,10 +1,11 @@
 id: basic-chat
 name: Agent Chat
-version: 0.2.0
+version: 0.3.0
 icon: icon.svg
 # View reads the shared chat. Run starts agent tasks with this grain's tools.
-# Add view to run for interactive use or continuation. Edit manages titles
-# and settings and includes view. Only run (or owner) permits execution.
+# Add view to run for interactive use, personal tool review or continuation.
+# Edit includes view and manages titles, instructions, model and step limits.
+# Only run (or owner) permits execution.
 rights: [view, run, edit]
 
 # A chat UI whose `llm` slot (declared at registration — the manifest

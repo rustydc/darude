@@ -348,7 +348,7 @@ function renderRow(m, absIdx, stepsByMsg) {
       if (canRun && s.canRetry && badge.classList.contains("err")) {
         const again = taskButton("Retry this call", "refresh", () =>
           send({message:absIdx, step:s.stepIdx, name:s.toolName}), "retry-call");
-        badge._body.append(again, element("small", "retry-hint", "Review the original inputs again before it runs."));
+        badge._body.append(again, element("small", "retry-hint", "Uses the original inputs. Runs immediately unless tool review is on."));
       }
     } else if (s.content) {
       appendText(div, s.content);
@@ -1428,37 +1428,52 @@ $("toolsBtn").onclick = () => {
 };
 $("filter").oninput = renderTools;
 
-let preferencesLoaded = false;
+const reviewTools = $("reviewTools");
+function updateReviewHint() {
+  $("reviewHint").textContent = reviewTools.checked
+    ? "Ask before actions and retries. Selected reads, web searches and web fetches still run automatically."
+    : "The agent can read and make changes with its granted tools without asking.";
+}
+reviewTools.onchange = updateReviewHint;
 const setPrefsEnabled = enabled => {
-  personalityInput.disabled = maxStepsInput.disabled = $("savePersonality").disabled = !enabled;
+  personalityInput.disabled = maxStepsInput.disabled = !enabled || !canEdit;
+  reviewTools.disabled = !enabled || !canRun;
+  $("savePersonality").disabled = !enabled || (!canEdit && !canRun);
 };
 $("settingsBtn").onclick = async () => {
   if (!me) return;
   $("settings").showModal();
   loadModels();
-  if (preferencesLoaded) return;
   setPrefsEnabled(false);
-  $("savePersonality").hidden = !canEdit;
+  $("toolReview").hidden = !canRun;
+  $("savePersonality").hidden = !canEdit && !canRun;
   $("settingsMsg").textContent = "Loading…";
   try {
     const settings = await json("/api/settings");
     personalityInput.value = settings.personality || "";
     maxStepsInput.value = settings.maxSteps || 0;
-    preferencesLoaded = true;
-    setPrefsEnabled(canEdit);
-    $("settingsMsg").textContent = canEdit ? "" : "Settings are read-only";
+    reviewTools.checked = reviewTools.defaultChecked = settings.reviewTools === true;
+    updateReviewHint();
+    setPrefsEnabled(true);
+    $("settingsMsg").textContent = canEdit || canRun ? "" : "Settings are read-only";
   } catch { $("settingsMsg").textContent = "Couldn’t load settings. Reopen to retry."; }
 };
 $("preferences").onsubmit = async e => {
   e.preventDefault();
-  if (!canEdit || !preferencesLoaded || $("savePersonality").disabled) return;
+  if ($("savePersonality").disabled) return;
   setPrefsEnabled(false);
   $("settingsMsg").textContent = "Saving…";
   try {
-    await json("/api/settings", "PUT", {
-      personality: personalityInput.value, maxSteps: Number(maxStepsInput.value),
-    });
-    preferencesLoaded = false;
+    const changes = {};
+    if (canEdit) {
+      changes.personality = personalityInput.value;
+      changes.maxSteps = Number(maxStepsInput.value);
+    }
+    // Saving instructions from an older tab must not silently turn off review.
+    if (canRun && reviewTools.checked !== reviewTools.defaultChecked) {
+      changes.reviewTools = reviewTools.checked;
+    }
+    if (Object.keys(changes).length) await json("/api/settings", "PUT", changes);
     $("settingsMsg").textContent = "";
     $("settings").close();
     $("announcer").textContent = "Chat settings saved.";

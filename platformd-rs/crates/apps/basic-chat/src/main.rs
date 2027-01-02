@@ -3548,6 +3548,60 @@ fn err_resp(status: StatusCode, msg: &str) -> Response<ChatBody> {
     json_resp(status, &serde_json::json!({ "error": msg }))
 }
 
+fn settings_response(ctx: &AppCtx, user_id: &str) -> Response<ChatBody> {
+    let Ok(review) = ctx.store.review_tools(user_id) else {
+        return err_resp(StatusCode::INTERNAL_SERVER_ERROR, "Could not load tool review settings.");
+    };
+    json_resp(
+        StatusCode::OK,
+        &serde_json::json!({
+            "personality": ctx.personality(user_id),
+            "maxSteps": ctx.max_steps(user_id),
+            "reviewTools": review,
+        }),
+    )
+}
+
+fn update_settings(ctx: &AppCtx, user: &HeaderUser, bytes: &[u8]) -> Response<ChatBody> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    struct SettingsBody {
+        personality: Option<String>,
+        max_steps: Option<u32>,
+        review_tools: Option<bool>,
+    }
+
+    let Ok(body) = serde_json::from_slice::<SettingsBody>(bytes) else {
+        return err_resp(StatusCode::BAD_REQUEST, "Invalid chat settings.");
+    };
+    let access = user.access();
+    // Participants can choose review for their own tasks without permission
+    // to change instructions or step limits. Reject mixed requests up front.
+    let changes_preferences = body.personality.is_some() || body.max_steps.is_some();
+    if !access.view
+        || (!access.edit && changes_preferences)
+        || (!access.run && body.review_tools.is_some())
+    {
+        return err_resp(StatusCode::FORBIDDEN, "Cannot change these chat settings.");
+    }
+    let id = &user.user_id;
+    if let Some(review) = body.review_tools {
+        if ctx.store.set_review_tools(id, review).is_err() {
+            return err_resp(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "Could not save tool review settings.",
+            );
+        }
+    }
+    if let Some(personality) = body.personality {
+        ctx.set_personality(id, &personality);
+    }
+    if let Some(steps) = body.max_steps {
+        ctx.set_max_steps(id, steps.min(MAX_STEPS_CEILING));
+    }
+    settings_response(ctx, id)
+}
+
 /// Decoded size of a base64 payload, without decoding it — for the
 /// `bytes` label the UI puts on file chips.
 fn b64_len(b64: &str) -> usize {
@@ -3792,45 +3846,20 @@ async fn handle(
         }
     }
 
-    // User-configurable personality prompt. GET is open; PUT needs
-    // write access (it's a per-user setting, but viewers can't chat
-    // anyway). Handled before the `room` borrow since the AppCtx
-    // helpers take their own borrows.
-    if method == Method::GET && path == "/api/settings" {
-        return Ok(json_resp(
-            StatusCode::OK,
-            &serde_json::json!({
-                "personality": ctx.personality(&u.user_id),
-                "maxSteps": ctx.max_steps(&u.user_id),
-            }),
-        ));
-    }
-    if method == Method::PUT && path == "/api/settings" {
-        if !access.edit {
-            return Ok(err_resp(StatusCode::FORBIDDEN, "read-only access"));
+    if path == "/api/settings" {
+        if method == Method::GET {
+            return Ok(settings_response(&ctx, &u.user_id));
         }
-        let body_bytes = match req.collect().await {
-            Ok(b) => b.to_bytes(),
-            Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &format!("body: {e}"))),
-        };
-        #[derive(Deserialize)]
-        struct SettingsBody {
-            personality: Option<String>,
-            #[serde(rename = "maxSteps")]
-            max_steps: Option<u32>,
+        if method == Method::PUT {
+            if !access.edit && !access.run {
+                return Ok(err_resp(StatusCode::FORBIDDEN, "read-only access"));
+            }
+            let body = match req.collect().await {
+                Ok(b) => b.to_bytes(),
+                Err(e) => return Ok(err_resp(StatusCode::BAD_REQUEST, &format!("body: {e}"))),
+            };
+            return Ok(update_settings(&ctx, &u, &body));
         }
-        let body = serde_json::from_slice::<SettingsBody>(&body_bytes)
-            .unwrap_or(SettingsBody { personality: None, max_steps: None });
-        let personality = body.personality.unwrap_or_default();
-        ctx.set_personality(&u.user_id, &personality);
-        // Step budget: 0 (or absent) = provider default, capped so a
-        // typo can't grant an unbounded loop.
-        let max_steps = body.max_steps.unwrap_or_default().min(MAX_STEPS_CEILING);
-        ctx.set_max_steps(&u.user_id, max_steps);
-        return Ok(json_resp(
-            StatusCode::OK,
-            &serde_json::json!({ "personality": personality, "maxSteps": max_steps }),
-        ));
     }
 
     // Snapshot of the agent's available tools: the stashed caps,
@@ -4354,7 +4383,7 @@ async fn run_send_turn(
     // model actually sees. The stored transcript is
     // untouched — this only chooses context.
     let context_msgs = if task.as_ref().is_some_and(|t| t.retry.is_some()) {
-        // Retrying uses the stored call and fresh approval. No model
+        // Retrying uses the stored call and current review setting. No model
         // planning, history compaction or personal context is needed.
         Vec::new()
     } else {

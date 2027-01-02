@@ -250,6 +250,8 @@ impl Store {
             "ALTER TABLE steps ADD COLUMN cache_write_tokens INTEGER NOT NULL DEFAULT 0",
             // Per-user agent step budget (0 = provider default).
             "ALTER TABLE settings ADD COLUMN max_steps INTEGER NOT NULL DEFAULT 0",
+            // Optional review applies to new interactive tasks by this sender.
+            "ALTER TABLE settings ADD COLUMN review_tools INTEGER NOT NULL DEFAULT 0",
         ] {
             if let Err(e) = conn.execute(stmt, []) {
                 let msg = e.to_string();
@@ -394,6 +396,27 @@ impl Store {
             "INSERT INTO settings (user_id, personality) VALUES (?1, ?2)
              ON CONFLICT(user_id) DO UPDATE SET personality = excluded.personality",
             params![user_id, personality],
+        )?;
+        Ok(())
+    }
+
+    pub fn review_tools(&self, user_id: &str) -> rusqlite::Result<bool> {
+        self.conn
+            .borrow()
+            .query_row(
+                "SELECT review_tools FROM settings WHERE user_id = ?1",
+                params![user_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map(|value| value.unwrap_or(false))
+    }
+
+    pub fn set_review_tools(&self, user_id: &str, review: bool) -> rusqlite::Result<()> {
+        self.conn.borrow().execute(
+            "INSERT INTO settings (user_id, personality, review_tools) VALUES (?1, '', ?2)
+             ON CONFLICT(user_id) DO UPDATE SET review_tools = excluded.review_tools",
+            params![user_id, review],
         )?;
         Ok(())
     }

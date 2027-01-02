@@ -9,7 +9,8 @@ Open the conversation title to search by title or switch chats.
   With just `run`, a caller can submit fresh tasks via `subagent.v1.run`
   and `start`. Their transcripts are visible to everyone who can view the chat.
 - **View + run** lets someone participate in the browser and continue existing
-  conversations by ID through the API.
+  conversations by ID through the API. Participants can choose whether to
+  review tool actions on their own interactive tasks.
 - **Edit** includes view and allows creating and renaming conversations and
   changing personal settings such as model, instructions and tool step limits.
   It grants no execution permission on its own.
@@ -29,6 +30,16 @@ that should still send messages or run tools.
 
 ## Controlling a task
 
+By default, Agent Chat uses its granted tools without asking for approval,
+including tools that make changes. This also applies to existing chats after
+an upgrade. Tool permissions and step limits still apply.
+
+Turn on **Chat settings → Review tool actions** to approve individual actions
+before they run. Selected file and pinned note reads, web searches and web
+fetches still run automatically. This setting applies to new tasks you start
+across conversations in this grain. Changing it leaves running tasks, pending
+decisions and other participants’ settings alone.
+
 Open **Tasks** to see active requests and the 60 most recent results across
 the conversations in this chat grain. Choose a row to return to the relevant
 thread or reply. Closing the tab leaves work running on the server. Only the
@@ -43,10 +54,10 @@ person who started the task can control it, and they still need run access.
 - **Stop** cancels the turn and pending decisions. An action already sent to
   a tool may still take effect. After a service restart, unfinished tasks are
   marked interrupted and calls without results are marked unconfirmed.
-- **Retry this call** requests fresh approval for a single recorded failure.
-  It reuses the stored inputs without asking the model to repeat the plan.
-  Calls with uncertain outcomes, skipped calls and calls relying on temporary
-  file or capability references are ineligible.
+- **Retry this call** repeats a single recorded failure with its original
+  inputs. It runs immediately by default. With review on, every retry needs
+  fresh approval. Calls with uncertain outcomes, skipped calls and calls
+  relying on temporary file or capability references are ineligible.
 
 The web client opts in with `interactive: true` on a signed-in streaming
 send. `GET /api/tasks` provides the current user's task view. The shared
@@ -55,11 +66,15 @@ JSON `action` of `stop`, `steer` (with `text`), `approve` or `skip` (with
 the single-use `review` ID). A retry sends `retry: {message, step}` in
 place of message content to the conversation's send endpoint.
 
-The provider asks the chat controller before direct external tool calls.
-Selected file reads, pinned note reads, web search and web fetch are
-automatically allowed. Other methods require review by default. These
-controls cover the interactive turn. Delegated work, later reminder turns
-and clients using the noninteractive API retain their own execution paths.
+`GET /api/settings` returns the personal `reviewTools` flag. Participants
+with view and run can send `{"reviewTools":true}` or `{"reviewTools":false}`
+to `PUT /api/settings`. Omitted fields keep their values. Changing personal
+instructions or the step limit still requires edit permission.
+
+The provider checks with the chat controller before direct external tool
+calls in both modes. These controls cover the interactive turn. Delegated
+work, later reminder turns and clients using the noninteractive API retain
+their own execution paths.
 Rebuild chat and the providers together. Older providers cannot use the
 grants in `controlledTools`.
 

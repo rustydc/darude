@@ -43,7 +43,7 @@ def check(browser, capture=lambda page, name: None):
     models = dict(models=[dict(id="a", displayName="Sonnet", provider="Anthropic"),
                           dict(id="b", displayName="GPT-4.1", provider="OpenAI")],
                   selected="a", recents=["a"], connected=True)
-    settings = dict(personality="Keep answers concise and ask before changing shared plans.", maxSteps=0)
+    settings = dict(personality="Keep answers concise and ask before changing shared plans.", maxSteps=0, reviewTools=False)
     tools = [dict(label="Family recipes", interface="mealie.v1", tools=[
         dict(name="search_recipes", description="Find recipes by ingredient, tag or name."),
         dict(name="get_recipe", description="Look up ingredients and instructions for a recipe.")]),
@@ -299,11 +299,34 @@ def check(browser, capture=lambda page, name: None):
     expect(page.locator(".assistant")).to_contain_text("All caught up.")
     expect(page.locator(".msg[data-inflight]")).to_have_count(0)
     button("Chat settings").click()
+    review_tools = page.get_by_role("switch", name="Review tool actions")
+    expect(review_tools).to_be_enabled()
+    expect(review_tools).not_to_be_checked()
+    snapshot("automatic")
+    review_tools.click()
+    expect(review_tools).to_be_checked()
+    page.keyboard.press("Escape")
+    button("Chat settings").click()
+    expect(review_tools).to_be_enabled()
+    expect(review_tools).not_to_be_checked()
+    # Another tab enables review while this one is editing the step limit.
+    settings["reviewTools"] = True
+    page.get_by_label("Tool step limit").fill("6")
+    button("Save changes").click()
+    expect(page.locator("#settings")).not_to_be_visible()
+    assert "reviewTools" not in actions[-1][2]
+    assert settings["reviewTools"] is True
+    settings["reviewTools"] = False
+    button("Chat settings").click()
+    expect(review_tools).to_be_enabled()
+    review_tools.click()
+    expect(page.locator("#reviewHint")).to_contain_text("Ask before")
+    snapshot("review")
     page.get_by_label("Personal instructions").fill("Explain changes.")
     page.get_by_label("Tool step limit").fill("8")
     button("Save changes").click()
     expect(page.locator("#settings")).not_to_be_visible()
-    assert settings == {"personality": "Explain changes.", "maxSteps": 8}
+    assert settings == {"personality": "Explain changes.", "maxSteps": 8, "reviewTools": True}
     page.get_by_label("Model", exact=True).select_option("b")
     expect(page.locator("#modelSelect")).to_be_enabled()
     assert actions[-1] == ("PUT", "models/select", {"model": "b"})
@@ -527,7 +550,16 @@ def check(browser, capture=lambda page, name: None):
     expect(field).to_be_editable()
     expect(button("New chat")).to_be_enabled()
     button("Chat settings").click()
+    expect(review_tools).to_be_enabled()
+    expect(review_tools).to_be_checked()
     expect(page.get_by_label("Personal instructions")).to_be_disabled()
+    expect(page.get_by_label("Tool step limit")).to_be_disabled()
+    snapshot("participant-review")
+    review_tools.click()
+    button("Save changes").click()
+    expect(page.locator("#settings")).not_to_be_visible()
+    assert actions[-1] == ("PUT", "settings", {"reviewTools": False})
+    assert settings == {"personality": "Explain changes.", "maxSteps": 8, "reviewTools": False}
     me["permissions"] = ["edit"]
     page.reload()
     expect(page.locator("#readonly")).to_contain_text("run permission")
@@ -535,6 +567,7 @@ def check(browser, capture=lambda page, name: None):
     expect(field).not_to_be_visible()
     button("Chat settings").click()
     expect(page.get_by_label("Personal instructions")).to_be_editable()
+    expect(review_tools).not_to_be_visible()
     me["permissions"] = ["view"]
     page.reload()
     expect(page.locator("#readonly")).to_be_visible()
@@ -549,6 +582,7 @@ def check(browser, capture=lambda page, name: None):
     page.keyboard.press("Escape")
     button("Chat settings").click()
     expect(page.get_by_label("Personal instructions")).to_be_disabled()
+    expect(review_tools).not_to_be_visible()
     expect(button("Save changes")).not_to_be_visible()
     assert not failures, failures
     page.close()
