@@ -1,6 +1,6 @@
 # Grain API review and object capabilities
 
-This review covers the 39 app manifests in [apps](../apps) and [crates/apps](../platformd-rs/crates/apps), their Cap'n Proto interfaces, provider session setup, and selected authority checks. It includes runtime registrations and the platform volume interface used by Drive. It excludes test fixtures, vendor trees, upstream REST endpoints and browser routes. There are 34 static API declarations across 27 distinct names, one dynamic provider, and four apps without a public Cap'n Proto API. A shared interface can have multiple implementations.
+This review covers the 40 app manifests in [apps](../apps) and [crates/apps](../platformd-rs/crates/apps), their Cap'n Proto interfaces, provider session setup, and selected authority checks. It includes runtime registrations and the platform volume interface used by Drive. It excludes test fixtures, vendor trees, upstream REST endpoints and browser routes. There are 35 static API declarations across 28 distinct names, one dynamic provider, and four apps without a public Cap'n Proto API. A shared interface can have multiple implementations.
 
 This is a source review. The four new providers have cross-grain tests. The other rows describe the code and proposed boundaries, without claiming that every provider has been exercised against its upstream service.
 
@@ -77,6 +77,7 @@ Paths below are app IDs. Schemas live beside the provider under [crates/apps](..
 | workspace, remote-host · workspace.v1 | Observe/control, terminals and sessions, commands and files. Remote Host additionally registers SFTP fs.v1 with subtree handles. | Fixed command or directory without terminal control. Test local and remote parity. |
 | forgejo, github-repo · forgejo.v1 | Read/write repository, files, commits, issues, PRs, Git transport and watches. GitHub uses a configured upstream repository and token. | Issue commenter, branch writer and independent merge authority. |
 | home-assistant · homeassistant.v1 | Read/write/admin, state, service calls, registry and management. Already returns one dashboard with its own methods. | Durable dashboard, entity reader and specific service/target pair. |
+| [skylight-bridge](../platformd-rs/crates/apps/skylight-bridge/skylight-v1.capnp) · skylight.v1 | One fixed frame and optional list. Separate rights for reading and changing lists, calendar events, chores and meals, plus photo sending. Only the owner can configure credentials and pair Jot. | Add-only list handle and single chore occurrence. |
 | rms · rms.v1 | Read/write/announce over a music server. Raw request is owner-only. | Player-bound announcement and queue controls. |
 | nodered · nodered.v1 | Read/write flows, context, endpoint calls and deployment. Endpoint invocation requires write. | One endpoint with fixed method and path, independent of deployment. |
 | web-fetch · web.fetch.v1 | Fetch through the configured network grant. | Fixed origin, method and response budget. |
@@ -93,4 +94,4 @@ Paths below are app IDs. Schemas live beside the provider under [crates/apps](..
 | cap-echo · cap_echo.v1 | Echo, pass-through, shelf and powerbox exercises, plus a session trigger source. | Retain as an integration fixture. |
 | observer-probe · observer.v1 | Receives observation callbacks, no declared app rights. | Retain as an audit fixture. |
 
-Platform-issued services such as self, spawn, shelf, delegate, schedule, publish and notification capabilities are platform dependencies. The two manifests under `scripts/fixtures` exercise readiness and spawning and are outside the 39-app count.
+Platform-issued services such as self, spawn, shelf, delegate, schedule, publish and notification capabilities are platform dependencies. The two manifests under `scripts/fixtures` exercise readiness and spawning and are outside the 40-app count.

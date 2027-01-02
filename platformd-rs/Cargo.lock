@@ -2051,6 +2051,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "darude-skylight-bridge"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "base64",
+ "capnp",
+ "capnp-rpc",
+ "capnpc",
+ "chrono",
+ "chrono-tz",
+ "darude-runtime",
+ "darude-schema-docs",
+ "http-body-util",
+ "hyper",
+ "hyper-util",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tokio",
+ "uuid",
+]
+
+[[package]]
 name = "darude-static-site"
 version = "0.0.0"
 dependencies = [
