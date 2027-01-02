@@ -68,6 +68,31 @@ final class Shelves {
         return items == null ? new JSONArray() : items;
     }
 
+    static ShelfLayout layout(Context c, String key, JSONObject shelf) {
+        ShelfLayout layout = new ShelfLayout();
+        if ("home".equals(shelf.optString("id"))) {
+            // All current named shelves are top-level. Only group entries in
+            // this device's already-authorized snapshot, even when offline.
+            for (String child : ids(c)) {
+                if (child.equals(key)) continue;
+                JSONObject folder = row(c, child);
+                if (!folder.has("id")) continue;
+                JSONArray contents = items(folder);
+                List<String> urls = new ArrayList<>(contents.length());
+                for (int i = 0; i < contents.length(); i++)
+                    urls.add(contents.optJSONObject(i).optString("url"));
+                layout.addFolder(child, folder.optString("name"), urls);
+            }
+        }
+        JSONArray items = items(shelf);
+        for (int i = 0; i < items.length(); i++) {
+            JSONObject item = items.optJSONObject(i);
+            layout.addGrain(key, item.optString("id"), item.optString("label"),
+                    item.optString("icon"), item.optString("url"));
+        }
+        return layout;
+    }
+
     static JSONObject item(JSONObject shelf, String id) {
         JSONArray items = items(shelf);
         for (int i = 0; i < items.length(); i++) {
@@ -77,9 +102,9 @@ final class Shelves {
         return null;
     }
 
-    static Bitmap icon(JSONObject shelf, JSONObject item) {
+    static Bitmap icon(JSONObject shelf, String icon) {
         try {
-            String encoded = shelf.getJSONObject("icons").getString(item.getString("icon"));
+            String encoded = shelf.getJSONObject("icons").getString(icon);
             byte[] data = Base64.decode(encoded, Base64.DEFAULT);
             BitmapFactory.Options bounds = new BitmapFactory.Options();
             bounds.inJustDecodeBounds = true;
@@ -247,10 +272,16 @@ final class Shelves {
             }
             for (String key : removed) edit.remove("shelf:" + key);
             // Only acknowledge a validator after the entire snapshot has passed validation.
+            boolean reordered = !order.toString().equals(prefs.getString("order", ""));
             edit.putString("etag", tag).putString("handle", result.getString("handle"))
                     .putString("icons", icons).putString("order", order.toString()).commit();
             changed.addAll(removed);
             for (String key : changed) ShelfWidget.changed(c, key);
+            // A rename, move or share can change the visible home grid even
+            // when the server's flat home row and its shortcuts didn't change.
+            String home = prefs.getString("namespace", "") + ":home";
+            if (seen.contains(home) && !changed.contains(home) && (reordered || !changed.isEmpty()))
+                ShelfWidget.redraw(c, home);
             return true;
         } catch (Revoked revoked) {
             forget(c);

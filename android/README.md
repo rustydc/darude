@@ -33,10 +33,15 @@ widgets. It requires no Google account or Play Services.
    widgets as you want. You can also long-press the home screen, select
    **Widgets → Darude** and choose the shelf for that widget.
 
-**My grains** follows the default list in the web shell, including your
-order, renamed entries, and shared grains. Hidden entries and grains
-without an accessible web route are omitted. This is a personal view and
-cannot be shared as a group. Existing device logins keep their original
+**My grains** shows your own and shared shelves as folders, followed by
+visible grains that aren't on any of those shelves. It preserves the web
+shell's grain order and personal labels. A grain on several shelves appears
+inside each one with its shelf label. Removing it from the last shelf
+returns it to the top level if you still have access. A pinned grain
+shortcut keeps working when you file the grain. Only accessible web
+entries count. You can still add any named shelf as its own widget.
+
+This is a personal view. Existing device logins keep their original
 scope. Check **Include My grains** under **Account menu → Android devices**
 for that phone. It appears on the next automatic sync. New sign-ins
 include it by default.
@@ -120,7 +125,7 @@ takes too long to start falls back to an ordinary browser tab or Custom Tab.
 To enable this for a server, an administrator needs to approve the
 signing certificate once for all its grain origins.
 
-1. Use **Browser toolbar → Copy fingerprint** in the signed-in Shelves app.
+1. Use **Browser toolbar → Copy fingerprint** in the signed-in Darude app.
    Check it against the SHA-256 fingerprint in the trusted build's
    `certificate.txt`. Use the signing certificate fingerprint, not the
    APK file checksum. Only trust signing keys you control or trust to
