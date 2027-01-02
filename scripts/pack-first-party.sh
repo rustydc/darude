@@ -16,7 +16,7 @@ PACK="$ROOT/scripts/pack-oci.sh"
 PACK_APP="$ROOT/scripts/pack-app-image.sh"
 
 # Standalone single-grain apps (binary name == app dir).
-STANDALONE=(basic-chat whiteboard relay jot drive projects calendar web-search llm-enforcer llm-router
+STANDALONE=(basic-chat whiteboard relay jot drive projects calendar google-bridge web-search llm-enforcer llm-router
             llm-openai-provider llm-anthropic-provider llm-openrouter-provider cap-echo
             code-exec capscript github-bridge ha-bridge rms-bridge workspace-monitor
             remote-host egress-tailscale llm-fake web-fetch observer-probe static-site)

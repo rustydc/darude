@@ -102,6 +102,9 @@ First-party grains (`platformd-rs/crates/apps/`):
   multiple Darude volumes, search filenames, transfer files and read PDFs.
   Share a volume with the grain without a mount slot. All grain viewers can
   read it. Editors can change files on volumes shared with write access.
+- [**Google Bridge**](platformd-rs/crates/apps/google-bridge/) connects one
+  Google account and exposes separate, scoped Calendar, Drive and Sheets
+  capabilities to grains, agents and CapsScript.
 - [**Calendar**](platformd-rs/crates/apps/calendar/) shares timed, all-day and
   recurring events. Import or export ICS, sync with CalDAV, or delegate
   free/busy, view or edit access through `calendar.v1`.

@@ -1,0 +1,184 @@
+{
+  "id": "calendar:v3",
+  "revision": "20261207",
+  "rootUrl": "https://www.googleapis.com/",
+  "servicePath": "calendar/v3/",
+  "methods": {
+    "calendar.events.list": {
+      "httpMethod": "GET",
+      "path": "calendars/{calendarId}/events",
+      "response": {
+        "$ref": "Events"
+      },
+      "parameters": {
+        "calendarId": {
+          "type": "string"
+        },
+        "maxResults": {
+          "type": "integer"
+        },
+        "pageToken": {
+          "type": "string"
+        },
+        "q": {
+          "type": "string"
+        },
+        "syncToken": {
+          "type": "string"
+        },
+        "timeMax": {
+          "type": "string"
+        },
+        "timeMin": {
+          "type": "string"
+        }
+      }
+    },
+    "calendar.events.get": {
+      "httpMethod": "GET",
+      "path": "calendars/{calendarId}/events/{eventId}",
+      "response": {
+        "$ref": "Event"
+      },
+      "parameters": {
+        "calendarId": {
+          "type": "string"
+        },
+        "eventId": {
+          "type": "string"
+        }
+      }
+    },
+    "calendar.events.insert": {
+      "httpMethod": "POST",
+      "path": "calendars/{calendarId}/events",
+      "request": {
+        "$ref": "Event"
+      },
+      "response": {
+        "$ref": "Event"
+      },
+      "parameters": {
+        "calendarId": {
+          "type": "string"
+        }
+      }
+    },
+    "calendar.events.patch": {
+      "httpMethod": "PATCH",
+      "path": "calendars/{calendarId}/events/{eventId}",
+      "request": {
+        "$ref": "Event"
+      },
+      "response": {
+        "$ref": "Event"
+      },
+      "parameters": {
+        "calendarId": {
+          "type": "string"
+        },
+        "eventId": {
+          "type": "string"
+        }
+      }
+    },
+    "calendar.events.delete": {
+      "httpMethod": "DELETE",
+      "path": "calendars/{calendarId}/events/{eventId}",
+      "parameters": {
+        "calendarId": {
+          "type": "string"
+        },
+        "eventId": {
+          "type": "string"
+        }
+      }
+    },
+    "calendar.calendarList.list": {
+      "httpMethod": "GET",
+      "path": "users/me/calendarList",
+      "response": {
+        "$ref": "CalendarList"
+      },
+      "parameters": {
+        "maxResults": {
+          "type": "integer"
+        },
+        "pageToken": {
+          "type": "string"
+        },
+        "syncToken": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "schemas": {
+    "Event": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "etag": {
+          "type": "string"
+        },
+        "status": {
+          "type": "string"
+        },
+        "summary": {
+          "type": "string"
+        },
+        "description": {
+          "type": "string"
+        },
+        "start": {
+          "$ref": "EventDateTime"
+        },
+        "end": {
+          "$ref": "EventDateTime"
+        },
+        "location": {
+          "type": "string"
+        },
+        "htmlLink": {
+          "type": "string"
+        },
+        "updated": {
+          "type": "string"
+        },
+        "recurringEventId": {
+          "type": "string"
+        }
+      }
+    },
+    "Events": {
+      "properties": {
+        "items": {
+          "type": "array",
+          "items": {
+            "$ref": "Event"
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        },
+        "nextSyncToken": {
+          "type": "string"
+        }
+      }
+    },
+    "EventDateTime": {
+      "properties": {
+        "date": {
+          "type": "string"
+        },
+        "dateTime": {
+          "type": "string"
+        },
+        "timeZone": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

@@ -719,6 +719,8 @@ fn maybe_seed_defaults(
         "platformd-rs/crates/apps/drive",
         "platformd-rs/crates/apps/projects",
         "platformd-rs/crates/apps/calendar",
+        // Google Bridge — one account with independently delegated Calendar, Drive and Sheets.
+        "platformd-rs/crates/apps/google-bridge",
         // cap-echo — hidden test grain exercising the console's
         // cap-param delegation (echo(llm, prompt) calls chat()
         // through the passed cap).

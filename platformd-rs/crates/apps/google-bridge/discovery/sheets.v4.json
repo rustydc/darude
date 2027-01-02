@@ -1,0 +1,109 @@
+{
+  "id": "sheets:v4",
+  "revision": "20261215",
+  "rootUrl": "https://sheets.googleapis.com/",
+  "servicePath": "",
+  "methods": {
+    "sheets.spreadsheets.values.get": {
+      "httpMethod": "GET",
+      "path": "v4/spreadsheets/{spreadsheetId}/values/{range}",
+      "response": {
+        "$ref": "ValueRange"
+      },
+      "parameters": {
+        "range": {
+          "type": "string"
+        },
+        "spreadsheetId": {
+          "type": "string"
+        }
+      }
+    },
+    "sheets.spreadsheets.values.update": {
+      "httpMethod": "PUT",
+      "path": "v4/spreadsheets/{spreadsheetId}/values/{range}",
+      "request": {
+        "$ref": "ValueRange"
+      },
+      "response": {
+        "$ref": "UpdateValuesResponse"
+      },
+      "parameters": {
+        "range": {
+          "type": "string"
+        },
+        "spreadsheetId": {
+          "type": "string"
+        }
+      }
+    },
+    "sheets.spreadsheets.values.append": {
+      "httpMethod": "POST",
+      "path": "v4/spreadsheets/{spreadsheetId}/values/{range}:append",
+      "request": {
+        "$ref": "ValueRange"
+      },
+      "response": {
+        "$ref": "AppendValuesResponse"
+      },
+      "parameters": {
+        "range": {
+          "type": "string"
+        },
+        "spreadsheetId": {
+          "type": "string"
+        }
+      }
+    },
+    "sheets.spreadsheets.get": {
+      "httpMethod": "GET",
+      "path": "v4/spreadsheets/{spreadsheetId}",
+      "response": {
+        "$ref": "Spreadsheet"
+      },
+      "parameters": {
+        "spreadsheetId": {
+          "type": "string"
+        }
+      }
+    }
+  },
+  "schemas": {
+    "ValueRange": {
+      "properties": {
+        "range": {
+          "type": "string"
+        },
+        "values": {
+          "type": "array",
+          "items": {
+            "type": "array"
+          }
+        }
+      }
+    },
+    "UpdateValuesResponse": {
+      "properties": {
+        "updatedRange": {
+          "type": "string"
+        },
+        "updatedRows": {
+          "type": "integer"
+        },
+        "updatedColumns": {
+          "type": "integer"
+        },
+        "updatedCells": {
+          "type": "integer"
+        }
+      }
+    },
+    "AppendValuesResponse": {
+      "properties": {
+        "updates": {
+          "$ref": "UpdateValuesResponse"
+        }
+      }
+    }
+  }
+}

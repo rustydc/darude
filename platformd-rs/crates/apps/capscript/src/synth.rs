@@ -218,23 +218,7 @@ fn parse_docstring(lines: &[&str], start: usize) -> Option<String> {
     None
 }
 
-/// Stable 64-bit capnp id derived from strings (top bit set, as capnp
-/// requires for declared ids).
-fn derive_id(parts: &[&str]) -> u64 {
-    // FNV-1a over the joined parts — no crypto needed, just stable
-    // spread; collisions across a single project's methods are
-    // effectively impossible at these counts.
-    let mut h: u64 = 0xcbf29ce484222325;
-    for p in parts {
-        for b in p.as_bytes() {
-            h ^= *b as u64;
-            h = h.wrapping_mul(0x100000001b3);
-        }
-        h ^= 0x1f;
-        h = h.wrapping_mul(0x100000001b3);
-    }
-    h | (1u64 << 63)
-}
+use darude_schema_gen::{derive_id, Type};
 
 pub struct Synthesized {
     pub interface_id: u64,
@@ -257,102 +241,21 @@ pub struct Synthesized {
     pub closure_ifaces: BTreeMap<String, u64>,
 }
 
-/// One method's field layout, shared by param and result structs.
-struct Layout {
-    data_words: u16,
-    pointers: u16,
-    /// (name, ty, slot offset) — offset units per capnp: pointer
-    /// index for Text/Data, 64-bit word index for Int/Float, BIT for
-    /// Bool.
-    slots: Vec<(String, PyTy, u32)>,
-}
-
-fn layout(fields: &[(String, PyTy)]) -> Layout {
-    let mut data_words: u16 = 0;
-    let mut pointers: u16 = 0;
-    let mut bools = 0u32;
-    let mut slots = Vec::new();
-    // Two passes so bools share one trailing word: scalars first.
-    for (n, t) in fields {
-        match t {
-            // Fn only means "closure cap" as a RETURN type; in a
-            // field position (a param annotated callable) it degrades
-            // to Text like any exotic annotation.
-            PyTy::Str | PyTy::Bytes | PyTy::Fn => {
-                slots.push((n.clone(), *t, pointers as u32));
-                pointers += 1;
-            }
-            PyTy::Int | PyTy::Float => {
-                slots.push((n.clone(), *t, data_words as u32));
-                data_words += 1;
-            }
-            PyTy::Bool => {}
-        }
-    }
-    let bool_word = data_words;
-    for (n, t) in fields {
-        if matches!(t, PyTy::Bool) {
-            slots.push((n.clone(), *t, bool_word as u32 * 64 + bools));
-            bools += 1;
-        }
-    }
-    if bools > 0 {
-        data_words += 1;
-    }
-    // Slot order is irrelevant — build_struct walks `fields` in
-    // declaration order and looks slots up by name.
-    Layout { data_words, pointers, slots }
-}
-
-fn slot_for<'a>(l: &'a Layout, name: &str) -> &'a (String, PyTy, u32) {
-    l.slots.iter().find(|(n, ..)| n == name).expect("slot")
-}
-
-/// Build one struct node (param or result) into `nb`.
-fn build_struct(
-    mut nb: node::Builder,
-    id: u64,
-    scope: u64,
-    display: &str,
-    fields: &[(String, PyTy)],
-) {
-    nb.set_id(id);
-    nb.set_display_name(display);
-    nb.set_scope_id(scope);
-    let l = layout(fields);
-    let mut st = nb.init_struct();
-    st.set_data_word_count(l.data_words);
-    st.set_pointer_count(l.pointers);
-    st.set_is_group(false);
-    st.set_discriminant_count(0);
-    let mut fl = st.init_fields(fields.len() as u32);
-    for (i, (name, ty)) in fields.iter().enumerate() {
-        let mut f = fl.reborrow().get(i as u32);
-        f.set_name(name);
-        f.set_code_order(i as u16);
-        f.reborrow().init_ordinal().set_explicit(i as u16);
-        let (_, _, off) = slot_for(&l, name);
-        let mut slot = f.init_slot();
-        slot.set_offset(*off);
-        {
-            let mut tb = slot.reborrow().init_type();
-            match ty {
-                PyTy::Str | PyTy::Fn => tb.set_text(()),
-                PyTy::Bytes => tb.set_data(()),
-                PyTy::Int => tb.set_int64(()),
-                PyTy::Float => tb.set_float64(()),
-                PyTy::Bool => tb.set_bool(()),
-            }
-        }
-        let mut dv = slot.init_default_value();
-        match ty {
-            PyTy::Str | PyTy::Fn => dv.set_text(""),
-            PyTy::Bytes => dv.set_data(b""),
-            PyTy::Int => dv.set_int64(0),
-            PyTy::Float => dv.set_float64(0.0),
-            PyTy::Bool => dv.set_bool(false),
-        }
-    }
+fn build_struct(nb: node::Builder, id: u64, scope: u64, display: &str, fields: &[(String, PyTy)]) {
+    let fields = fields
+        .iter()
+        .map(|(name, ty)| {
+            let field = match ty {
+                PyTy::Str | PyTy::Fn => Type::Text,
+                PyTy::Bytes => Type::Data,
+                PyTy::Int => Type::Int64,
+                PyTy::Float => Type::Float64,
+                PyTy::Bool => Type::Bool,
+            };
+            (name.clone(), field)
+        })
+        .collect::<Vec<_>>();
+    darude_schema_gen::build_struct(nb, id, scope, display, &fields)
 }
 
 /// Synthesize the project's served interface. `key` is the stable

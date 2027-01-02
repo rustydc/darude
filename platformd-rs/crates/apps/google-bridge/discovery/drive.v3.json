@@ -1,0 +1,87 @@
+{
+  "id": "drive:v3",
+  "revision": "20261211",
+  "rootUrl": "https://www.googleapis.com/",
+  "servicePath": "drive/v3/",
+  "methods": {
+    "drive.files.list": {
+      "httpMethod": "GET",
+      "path": "files",
+      "response": {
+        "$ref": "FileList"
+      },
+      "parameters": {
+        "pageSize": {
+          "type": "integer"
+        },
+        "pageToken": {
+          "type": "string"
+        },
+        "q": {
+          "type": "string"
+        }
+      }
+    },
+    "drive.files.get": {
+      "httpMethod": "GET",
+      "path": "files/{fileId}",
+      "response": {
+        "$ref": "File"
+      },
+      "parameters": {
+        "fileId": {
+          "type": "string"
+        }
+      }
+    },
+    "drive.files.create": {
+      "httpMethod": "POST",
+      "path": "files",
+      "request": {
+        "$ref": "File"
+      },
+      "response": {
+        "$ref": "File"
+      },
+      "parameters": {},
+      "upload": "/upload/drive/v3/files"
+    }
+  },
+  "schemas": {
+    "File": {
+      "properties": {
+        "id": {
+          "type": "string"
+        },
+        "name": {
+          "type": "string"
+        },
+        "mimeType": {
+          "type": "string"
+        },
+        "modifiedTime": {
+          "type": "string"
+        },
+        "size": {
+          "type": "string"
+        },
+        "webViewLink": {
+          "type": "string"
+        }
+      }
+    },
+    "FileList": {
+      "properties": {
+        "files": {
+          "type": "array",
+          "items": {
+            "$ref": "File"
+          }
+        },
+        "nextPageToken": {
+          "type": "string"
+        }
+      }
+    }
+  }
+}

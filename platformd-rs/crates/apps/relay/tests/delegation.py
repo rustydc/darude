@@ -232,11 +232,12 @@ def run(directory, check=check):
     opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
         urllib.request.HTTPCookieProcessor(http.cookiejar.CookieJar()))
 
-    def request(path, body=None, method=None, raw=False):
+    def request(path, body=None, method=None, raw=False, headers=None):
         binary = isinstance(body,bytes)
         data = body if binary or body is None else json.dumps(body).encode()
         req = urllib.request.Request(BASE + path, data=data, method=method,
-            headers={"Content-Type": "application/octet-stream" if binary else "application/json"})
+            headers={"Content-Type": "application/octet-stream" if binary else "application/json",
+                     **(headers or {})})
         result = opener.open(req, timeout=45).read()
         return result if raw else json.loads(result or b"null")
 

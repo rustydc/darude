@@ -1,0 +1,18 @@
+id: google-bridge
+name: Google Bridge
+version: 0.1.0
+icon: icon.svg
+rights: [calendar-read, calendar-create, calendar-edit, drive-read, drive-create, sheets-read, sheets-edit]
+runtime:
+  type: image
+  image: "darude.local/google-bridge"
+  archive: "img.tar"
+  command: ["/google-bridge"]
+routes:
+  - path: /
+    type: http
+api: google.calendar.v1
+exports: [google.drive.v1, google.sheets.v1]
+requires:
+  net:
+    egress: [oauth2.googleapis.com, openidconnect.googleapis.com, www.googleapis.com, sheets.googleapis.com]

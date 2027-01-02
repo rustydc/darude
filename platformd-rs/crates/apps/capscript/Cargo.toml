@@ -13,6 +13,7 @@ name = "capscript"
 path = "src/main.rs"
 
 [dependencies]
+darude-schema-gen = { path = "../../schema-gen" }
 darude-monty-driver = { path = "../../monty-driver" }
 # The same parser Monty compiles scripts with (same pinned rev, shared
 # build): closures.rs statically analyzes capability() sites — nested
