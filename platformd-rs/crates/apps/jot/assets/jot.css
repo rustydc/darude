@@ -99,7 +99,22 @@ input::placeholder{color:#777f76}
 #progress::-moz-progress-bar{background:#519570;border-radius:inherit}
 .row{display:flex;align-items:center;position:relative;border-bottom:1px solid var(--line);min-height:56px;margin:0 -6px;padding:4px 0}
 #done .row:last-child,.viewer .row:last-child{border-bottom:none}
-.row textarea{flex:1;line-height:1.52;padding:7px 4px;margin-left:2px;color:#30352e;font-size:17px;letter-spacing:-.25px;border-radius:5px}
+.item-text{flex:1;min-width:0}
+.parent-name{font-size:12px;font-weight:550;color:var(--green);padding:5px 6px 0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.parent-name:not([hidden])+textarea{padding-top:0}
+#active .row,#active .row textarea{touch-action:pan-y pinch-zoom}
+#sheet{--indent:32px;--branch:#c7d8c9}
+.row.subitem{padding-left:var(--indent)}
+.row:has(+.subitem){border-bottom-color:transparent;background-image:linear-gradient(var(--line),var(--line));background-repeat:no-repeat;background-position:right bottom;background-size:calc(100% - var(--indent)) 1px}
+.row.subitem:has(+.subitem):not(.sliding):not(.before)::before{content:"";position:absolute;left:11px;top:0;bottom:-1px;border-left:1.5px solid var(--branch);pointer-events:none}
+.row.subitem:not(.sliding)::after{content:"";position:absolute;left:11px;top:0;height:50%;width:12px;border:solid var(--branch);border-width:0 0 1.5px 1.5px;border-bottom-left-radius:9px;pointer-events:none}
+.row.sliding{background:#f5f8f4;border-radius:8px}
+.row.sliding.ready{background:#e2f1e4;box-shadow:inset 3px 0 var(--green)}
+.row.sliding .tick span{border-color:var(--green)}
+.subentry{width:100%;border:1px solid var(--line);padding:6px 10px;border-radius:8px}
+.subentry:focus{border-color:var(--green)}
+#actions button:disabled{opacity:.5}
+.row textarea{line-height:1.52;padding:7px 4px;margin-left:2px;color:#30352e;font-size:17px;letter-spacing:-.25px;border-radius:5px}
 .row textarea:not([readonly]):focus{background:#f7f8f4}
 .grip,.options{padding:0;min-width:30px;color:#afb6ac}
 .grip{touch-action:none;cursor:grab;margin-left:-4px}

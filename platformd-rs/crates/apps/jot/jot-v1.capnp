@@ -17,14 +17,16 @@ interface JotV1 {
     sectionId @3 :Text;
     addedBy @4 :Text;
     addedByName @5 :Text;
+    parentId @6 :Text; # Empty on top-level items.
   }
 
-  # Add one item (1 to 500 characters). Reuse a matching checked item or
-  # return the existing active item in this section. Use an empty sectionId
-  # for ungrouped items. Requires edit.
-  addItem @1 (text :Text, sectionId :Text) -> (id :Text);
+  # Add an item (1–500 characters) or reuse a match under the same parent.
+  # Leave sectionId empty for ungrouped items. Optional parentId targets an
+  # unchecked top-level item in that section. Requires edit.
+  addItem @1 (text :Text, sectionId :Text, parentId :Text) -> (id :Text);
 
-  # Check an item, or uncheck to put it back in the active list. Requires edit.
+  # Check or uncheck a group together. Unchecking a sub-item also reopens
+  # its parent. Requires edit.
   setChecked @2 (id :Text, checked :Bool) -> ();
 
   # Rename an item. Supply its current text from snapshot to avoid overwriting
@@ -36,7 +38,7 @@ interface JotV1 {
   editNote @4 (field :Text, currentText :Text, text :Text) -> ();
 
   # Remove one item permanently. Supply its text and checked state from
-  # snapshot. Prefer setChecked for recurring purchases. Requires edit.
+  # snapshot. Sub-items become top-level items. Prefer setChecked for recurring purchases. Requires edit.
   removeItem @5 (id :Text, currentText :Text, checked :Bool) -> ();
 
   # Create a store or category heading (1 to 100 characters). Requires edit.
@@ -45,9 +47,10 @@ interface JotV1 {
   # Rename a heading using its current text from snapshot. Requires edit.
   renameSection @7 (id :Text, currentText :Text, text :Text) -> ();
 
-  # Move an item to the end of a section. Use an empty sectionId for
-  # ungrouped items. Requires edit.
-  moveItem @8 (id :Text, sectionId :Text) -> ();
+  # Move an item with its sub-items to the end of a section. An empty
+  # sectionId means ungrouped. To indent a leaf, supply the top-level
+  # parentId in the target section. An empty parentId outdents. Requires edit.
+  moveItem @8 (id :Text, sectionId :Text, parentId :Text) -> ();
 
   # Open one section (empty ID for ungrouped). Writable requires edit.
   openSection @9 (sectionId :Text, writable :Bool) -> (cap :SectionCap, interfaceId :UInt64, schema :Data);
@@ -67,7 +70,7 @@ interface JotV1 {
   interface ItemCap {
     # Read this item.
     read @0 () -> (item :Item);
-    # Check or uncheck this item.
+    # Check or uncheck this item only. Fails if another row must change.
     setChecked @1 (checked :Bool) -> ();
     # Rename using the text from read for conflict detection.
     rename @2 (currentText :Text, text :Text) -> ();

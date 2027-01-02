@@ -1,6 +1,6 @@
 // The platform serves this script without grain credentials. Only cache the
 // fixed application shell, never the note, avatars, handoffs or API replies.
-const shell = 'jot-shell-v1'
+const shell = 'jot-shell-v2'
 const root = self.registration.scope
 const assets = ['', 'jot.js','offline.js','jot.css','icon.svg','inter.woff2','market.svg','pencil.svg']
   .map(path => root+path)

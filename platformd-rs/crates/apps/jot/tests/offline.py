@@ -93,11 +93,15 @@ def check(pw, profile, url):
     page.get_by_label("Create section").tap()
     add(page, "Blueberries", "Farmers’ market")
     add(page, "Basil", "Farmers’ market")
+    # Both IDs here are temporary. Both references need durable aliases.
+    row(page, "Basil").locator(".options").tap()
+    page.get_by_text("Indent", exact=True).tap()
+    expect(row(page, "Basil")).to_have_attribute("aria-level", "2")
     row(page, "Oat milk").locator(".options").tap()
     page.get_by_text("Move to section", exact=True).tap()
     page.locator("dialog .destination", has_text="Farmers’ market").tap()
     box(page, "Oat milk").tap()
-    pending(page, 8)
+    pending(page, 9)
     page.context.close()
 
     peer_browser = pw.chromium.launch(executable_path=chromium)
@@ -108,8 +112,9 @@ def check(pw, profile, url):
     saved(peer)
 
     page = launch(offline=True)
-    pending(page, 8)
+    pending(page, 9)
     expect(box(page, "Oat milk")).to_be_checked()
+    expect(row(page, "Basil")).to_have_attribute("aria-level", "2")
     expect(box(page, "Sourdough")).to_be_checked()
     expect(box(page, "Coffee beans")).not_to_be_checked()
     expect(page.locator("#done .heading:visible")).to_have_text("Farmers’ market")
@@ -123,6 +128,7 @@ def check(pw, profile, url):
     expect(box(page, "Coffee beans")).to_be_checked()
     expect(row(peer, "Oat milk").locator(".author")).to_have_attribute("title", "Added by Sam")
     expect(row(peer, "Basil").locator(".author")).to_have_attribute("title", "Added by Alex")
+    expect(row(peer, "Basil")).to_have_attribute("aria-level", "2")
     assert not copy(page)["queue"]
     shot(page, "synced")
     print("Reconciled new rows, attribution, moves, checks and another editor's changes")

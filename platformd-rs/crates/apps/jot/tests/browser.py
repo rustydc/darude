@@ -345,6 +345,101 @@ def check(browser, url):
     assert not errors, errors
 
 
+def subitems(browser, url):
+    phone = browser.new_page(viewport={"width":390, "height":844}, is_mobile=True, has_touch=True,
+                             extra_http_headers={"test-user":"Sasha"})
+    desktop = browser.new_page(viewport={"width":1200, "height":890}, extra_http_headers={"test-user":"Taylor"})
+    errors = []
+    for page in (phone, desktop):
+        page.set_default_timeout(4500)
+        page.on("pageerror",lambda e: errors.append(str(e)))
+        page.goto(url)
+        expect(page.locator("#sheet")).to_be_visible()
+
+    def box(page, name):
+        return page.get_by_role("checkbox", name=name, exact=True)
+
+    def row(page, name):
+        return page.locator(".row").filter(has=box(page, name))
+
+    def level(page, name, depth):
+        expect(row(page, name)).to_have_attribute("aria-level", str(depth))
+
+    # Send real browser touch events so native vertical scrolling, pointer
+    # cancellation and synthesized taps take part in the test.
+    session = phone.context.new_cdp_session(phone)
+    def slide(name, distance, source="textarea"):
+        el = row(phone, name).locator(source)
+        el.scroll_into_view_if_needed()
+        rect = el.bounding_box()
+        x, y = rect["x"]+rect["width"]/2, rect["y"]+rect["height"]/2
+        for i in range(7):
+            session.send("Input.dispatchTouchEvent",{
+                "type":"touchStart" if i==0 else "touchMove",
+                "touchPoints":[{"x":x+distance*i/6, "y":y+2*i/6}]})
+        session.send("Input.dispatchTouchEvent", {"type":"touchEnd","touchPoints":[]})
+
+    for name in ("Taco night","Corn tortillas","Black beans","Avocados","Coffee beans","Oat milk"):
+        field = desktop.locator("#add")
+        field.fill(name)
+        field.press("Enter")
+        expect(box(phone, name)).to_be_visible()
+    desktop.locator("#add").blur()
+    slide("Taco night",65)
+    level(phone,"Taco night",1)
+    slide("Corn tortillas",15)
+    level(phone,"Corn tortillas",1)
+    slide("Corn tortillas",65)
+    level(desktop,"Corn tortillas",2)
+    slide("Black beans",70,".tick")
+    level(desktop,"Black beans",2)
+    expect(box(phone,"Black beans")).not_to_be_checked()
+    slide("Black beans",-65)
+    level(desktop,"Black beans",1)
+    row(desktop,"Black beans").locator("textarea").press("Alt+ArrowRight")
+    level(phone,"Black beans",2)
+    grip = row(desktop,"Avocados").locator(".grip").bounding_box()
+    desktop.mouse.move(grip["x"]+10,grip["y"]+18)
+    desktop.mouse.down()
+    desktop.mouse.move(grip["x"]+74,grip["y"]+20,steps=6)
+    desktop.mouse.up()
+    level(phone,"Avocados",2)
+    row(phone,"Coffee beans").locator(".options").tap()
+    phone.get_by_text("Add sub-item", exact=True).tap()
+    phone.get_by_label("Sub-item",exact=True).fill("Decaf")
+    phone.get_by_label("Sub-item",exact=True).press("Enter")
+    level(desktop,"Decaf",2)
+    desktop.locator("#add").focus()
+    desktop.locator("#add").blur()
+    phone.evaluate("scrollTo(0,0)")
+    shot(phone,"subitems-phone")
+    shot(desktop,"subitems-desktop")
+    row(desktop,"Black beans").locator("textarea").press("Alt+ArrowUp")
+    expect(phone.locator("#active .row textarea").nth(1)).to_have_value("Black beans")
+    row(desktop,"Taco night").locator(".grip").press("Alt+ArrowDown")
+    expect(phone.locator("#active .row textarea").nth(2)).to_have_value("Taco night")
+    level(phone,"Black beans",2)
+    box(desktop,"Taco night").click()
+    expect(phone.locator("#done .row")).to_have_count(4)
+    expect(box(phone,"Avocados")).to_be_checked()
+    box(desktop,"Black beans").click()
+    expect(box(phone,"Taco night")).not_to_be_checked()
+    expect(row(phone,"Avocados").locator(".parent-name")).to_have_text("Taco night")
+    row(desktop,"Taco night").locator(".options").click()
+    desktop.get_by_text("Delete item",exact=True).click()
+    level(phone,"Black beans",1)
+    desktop.get_by_text("Undo",exact=True).click()
+    level(phone,"Black beans",2)
+    row(desktop,"Black beans").locator("textarea").press("Alt+ArrowLeft")
+    level(phone,"Black beans",1)
+    phone.set_viewport_size({"width":320,"height":640})
+    assert phone.evaluate("document.documentElement.scrollWidth <= innerWidth")
+    assert not errors, errors
+    desktop.close()
+    phone.close()
+    print("Sub-item touch, keyboard, menu and collaboration checks passed.")
+
+
 @contextmanager
 def serve():
     global sock
@@ -366,8 +461,11 @@ def serve():
 
 
 if __name__ == "__main__":
-    with serve() as url, sync_playwright() as p:
+    with sync_playwright() as p:
         browser = p.chromium.launch(executable_path=os.environ.get("CHROMIUM",shutil.which("chromium")))
-        check(browser, url)
+        with serve() as url:
+            subitems(browser, url)
+        with serve() as url:
+            check(browser, url)
         browser.close()
     print("Jot browser checks passed.")
