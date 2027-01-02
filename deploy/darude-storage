@@ -1,0 +1,235 @@
+#!/usr/bin/python3 -I
+"""Provision a fresh LUKS2 + Btrfs disk, or unlock and verify it at boot."""
+import argparse
+import base64
+import getpass
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import shutil
+import subprocess
+import sys
+import uuid
+import warnings
+
+CONFIG = Path("/etc/darude-storage.json")
+MOUNT = Path("/srv/darude")
+MAPPER = Path("/dev/mapper/darude")
+STATUS = Path("/run/darude-storage/status.json")
+SYSTEMD = Path("/etc/systemd/system")
+HELPER = Path("/usr/local/sbin/darude-storage")
+CRYPTSETUP = "/usr/lib/systemd/systemd-cryptsetup"
+
+
+def require(ok, message):
+    if not ok:
+        raise RuntimeError(message)
+
+
+def run(*args, data=b"", pass_fds=()):
+    # No secret arguments, shell, tracing or inherited stdin.
+    # KMS runs as the host role even if the caller has DNS credentials.
+    env = None
+    if args[0] == "aws":
+        env = {"PATH": os.environ["PATH"], "AWS_PAGER": "", "AWS_CONFIG_FILE": "/dev/null",
+               "AWS_SHARED_CREDENTIALS_FILE": "/dev/null"}
+    return subprocess.run(args, input=data, env=env, stdout=subprocess.PIPE,
+                          check=True, pass_fds=pass_fds).stdout
+
+
+def kms(config, generate=False):
+    arn = config["key_arn"]
+    require(re.fullmatch(r"arn:aws(?:-us-gov|-cn)?:kms:[a-z0-9-]+:[0-9]{12}:key/[-a-zA-Z0-9]+", arn),
+            "Expected the full ARN of a symmetric KMS key")
+    context = "Purpose=darude-storage,LuksUUID=" + config["uuid"]
+    options = ["--key-id", arn, "--region", arn.split(":")[3],
+               "--encryption-context", context, "--output", "json"]
+    if generate:
+        response = run("aws", "kms", "generate-data-key", "--key-spec", "AES_256", *options)
+    else:
+        response = run("aws", "kms", "decrypt", "--ciphertext-blob", "fileb:///dev/stdin",
+                       *options, data=base64.b64decode(config["wrapped"], validate=True))
+    result = json.loads(response)
+    require(result["KeyId"] == arn, "KMS returned a different key")
+    if generate:
+        config["wrapped"] = result["CiphertextBlob"]
+    key = base64.b64decode(result["Plaintext"], validate=True)
+    require(len(key) == 32, "Unexpected data key length")
+    return key
+
+
+def check_blank(device):
+    require(device.is_block_device(), "Expected a block device")
+    rows = json.loads(run("lsblk", "--json", "--output", "NAME,TYPE,MOUNTPOINTS,RO", device))["blockdevices"]
+    require(len(rows) == 1 and rows[0]["type"] == "disk" and not rows[0]["ro"]
+            and not rows[0].get("children") and not any(rows[0]["mountpoints"]),
+            "Use an unused, writable whole disk with no partitions or holders")
+    require(not run("wipefs", "--noheadings", "--output", "TYPE", device).strip(),
+            "Existing device signature, refusing to format")
+
+
+def check_mount_dir():
+    require(MOUNT.resolve() == MOUNT, "Unexpected mount path")
+    MOUNT.mkdir(exist_ok=True, mode=0o755)
+    require(not os.path.ismount(MOUNT) and not any(MOUNT.iterdir()),
+            "Mount directory must be empty and unmounted")
+
+
+def check_mapping(config):
+    dm_uuid = run("dmsetup", "info", "-c", "--noheadings", "-o", "uuid", MAPPER).decode().strip()
+    expected = "CRYPT-LUKS2-" + uuid.UUID(config["uuid"]).hex + "-darude"
+    require(dm_uuid == expected, "Wrong LUKS2 mapping")
+
+
+def verify(config):
+    check_mapping(config)
+    mount = run("findmnt", "-nro", "SOURCE,FSTYPE,FSROOT", "--mountpoint", MOUNT).decode().split()
+    require(len(mount) == 3 and mount[1:] == ["btrfs", "/"] and MAPPER.samefile(mount[0]),
+            "Expected the encrypted Btrfs root on /srv/darude")
+    return {"device": MOUNT.stat().st_dev, "unlock": config["unlock"],
+            "boot_id": Path("/proc/sys/kernel/random/boot_id").read_text().strip()}
+
+
+def unlock(config):
+    if not MAPPER.exists():
+        device = Path("/dev/disk/by-uuid") / str(uuid.UUID(config["uuid"]))
+        if config["unlock"] == "kms":
+            run("cryptsetup", "open", "--key-file=-", device, "darude", data=kms(config))
+        else:
+            require(config["unlock"] == "tpm2", "Unknown unlock provider")
+            run(CRYPTSETUP, "attach", "darude", device, "-", "tpm2-device=auto,headless=yes")
+    check_mapping(config)
+
+
+def open_storage(config):
+    if not os.path.ismount(MOUNT):
+        check_mount_dir()
+        unlock(config)
+        run("mount", "-t", "btrfs", "-o", "noatime,compress=zstd:3", MAPPER, MOUNT)
+    status = verify(config)
+    STATUS.parent.mkdir(mode=0o755, exist_ok=True)
+    STATUS.parent.chmod(0o755)
+    tmp = STATUS.with_suffix(".new")
+    tmp.write_text(json.dumps(status))
+    tmp.chmod(0o644)
+    tmp.replace(STATUS)
+
+
+def install_service():
+    if Path(__file__).resolve() != HELPER:
+        run("install", "-m", "0755", Path(__file__).resolve(), HELPER)
+    unit = SYSTEMD / "darude-storage.service"
+    unit.write_text(f"""[Unit]
+Description=Unlock and verify Darude storage
+Wants=network-online.target
+After=network-online.target
+Before=containerd.service docker.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+LimitCORE=0
+TimeoutStartSec=180
+ExecStart={HELPER} open
+
+[Install]
+WantedBy=multi-user.target
+""")
+    unit.chmod(0o644)
+    for service in ("docker", "containerd"):
+        directory = SYSTEMD / (service + ".service.d")
+        directory.mkdir(exist_ok=True, mode=0o755)
+        dropin = directory / "darude-storage.conf"
+        dropin.write_text(f"""[Unit]
+Requires=darude-storage.service
+After=darude-storage.service
+
+[Service]
+ExecStartPre={HELPER} verify
+""")
+        dropin.chmod(0o644)
+    run("systemctl", "daemon-reload")
+    run("systemctl", "enable", "--now", unit.name)
+
+
+def provision(device, arn):
+    require(not CONFIG.exists() and not MAPPER.exists(), "Storage is already configured")
+    check_mount_dir()
+    check_blank(device)
+    for tool in ("cryptsetup", "mkfs.btrfs", "dmsetup", "findmnt", "systemctl", "udevadm",
+                 *(["aws"] if arn else ["systemd-cryptenroll", CRYPTSETUP])):
+        require(shutil.which(tool), f"Missing {tool}")
+    if not arn:
+        require(Path("/dev/tpmrm0").exists(), "TPM 2.0 required")
+    config = {"uuid": str(uuid.uuid4()), "unlock": "kms" if arn else "tpm2"}
+    if arn:
+        config["key_arn"] = arn
+        key = kms(config, generate=True)
+        require(kms(config) == key, "KMS round trip failed")
+    print(f"New LUKS UUID {config['uuid']}. Save a unique, random recovery passphrase offline.")
+    recovery = getpass.getpass("Recovery passphrase (at least 24 characters): ")
+    require(len(recovery.strip()) >= 24 and recovery == getpass.getpass("Confirm recovery passphrase: "),
+            "Short or mismatched passphrase")
+    recovery = recovery.encode()
+    require(input(f"Type {device} to format it as encrypted storage: ") == str(device), "Cancelled")
+    check_blank(device)
+    # Independent recovery always comes first, even if enrollment fails.
+    run("cryptsetup", "luksFormat", "--batch-mode", "--type", "luks2", "--uuid",
+        config["uuid"], "--key-file=-", device, data=recovery)
+    run("cryptsetup", "open", "--test-passphrase", "--key-file=-", device, data=recovery)
+    # Both enrollment tools take a file path. Use an anonymous memory fd
+    # so no key file lands on the host, including on an interrupted init.
+    with os.fdopen(os.memfd_create("darude"), "w+b") as key_file:
+        key_file.write(key if arn else recovery)
+        key_file.seek(0)
+        path = f"/proc/self/fd/{key_file.fileno()}"
+        if arn:
+            run("cryptsetup", "luksAddKey", "--key-file=-", device,
+                path, data=recovery, pass_fds=(key_file.fileno(),))
+        else:
+            run("systemd-cryptenroll", "--unlock-key-file=" + path, "--tpm2-device=auto",
+                "--tpm2-pcrs=7", device, pass_fds=(key_file.fileno(),))
+    run("udevadm", "settle")
+    unlock(config)
+    run("mkfs.btrfs", MAPPER)
+    with CONFIG.open("x") as out:
+        json.dump(config, out)
+        out.flush()
+        os.fsync(out.fileno())
+    install_service()
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    commands = parser.add_subparsers(dest="command", required=True)
+    init = commands.add_parser("init", help="Format a NEW, empty whole disk only")
+    init.add_argument("device", type=Path)
+    providers = init.add_mutually_exclusive_group(required=True)
+    providers.add_argument("--kms-key")
+    providers.add_argument("--tpm2", action="store_true")
+    for command in ("open", "verify", "install-service"):
+        commands.add_parser(command)
+    args = parser.parse_args()
+    require(os.geteuid() == 0, "Run as root")
+    os.umask(0o077)
+    resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    warnings.simplefilter("error", getpass.GetPassWarning)
+    if args.command == "init":
+        provision(args.device.resolve(), args.kms_key)
+    else:
+        config = json.loads(CONFIG.read_bytes())
+        if args.command == "open":
+            open_storage(config)
+        elif args.command == "verify":
+            require(json.loads(STATUS.read_bytes()) == verify(config), "Storage status mismatch")
+        else:
+            install_service()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (RuntimeError, OSError, subprocess.CalledProcessError, ValueError, KeyError) as error:
+        sys.exit(f"darude-storage: {error}")

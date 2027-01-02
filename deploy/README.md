@@ -86,6 +86,10 @@ exit && ssh back in   # so the docker group sticks
 
 ### Or: script the host half (`deploy/ec2-setup.sh`)
 
+For encrypted storage, follow [LUKS2 setup and recovery](encrypted-storage.md)
+**before** formatting a data volume. Use `--encrypted` with a prepared disk.
+The plain `--device` example below creates an unencrypted Btrfs filesystem.
+
 Everything from here through Step 5 — minus the AWS-console clicks —
 is automated by one idempotent script. It installs Docker, clones the
 repo, scaffolds `.env`, writes a compose override, and (optionally)

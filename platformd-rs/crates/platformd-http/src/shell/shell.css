@@ -568,3 +568,18 @@ tr.log-row > td { padding: 0 8px; background: transparent; }
   .feedback, dialog[open] { animation: appear .14s ease-out; }
   @keyframes appear { from { opacity: 0; translate: 0 4px; } }
 }
+
+.storage-security { max-width: 790px; margin-top: 24px; }
+.storage-security .heading { margin-bottom: 14px; }
+.storage-security h2 { margin: 0; }
+.storage-list { background: var(--card); border: 1px solid var(--border); border-radius: 14px; box-shadow: var(--shadow); }
+.storage-list > div { display: grid; grid-template-columns: auto 1fr auto; gap: 10px 16px; align-items: start; padding: 22px; }
+.storage-list > div + div { border-top: 1px solid var(--border); }
+.storage-list svg { color: var(--muted); }
+.storage-list h3 { font-size: 15px; }
+.storage-list p { font-size: 14px; color: var(--muted); line-height: 1.5; max-width: 54ch; margin-top: 5px; }
+.storage-security p.status { margin-top: 18px; }
+@media (max-width: 600px) {
+  .storage-list > div { grid-template-columns: auto 1fr; padding: 16px; gap: 10px; }
+  .storage-list .pill { grid-column: 2; justify-self: start; }
+}

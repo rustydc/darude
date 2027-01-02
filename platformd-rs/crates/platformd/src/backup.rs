@@ -15,7 +15,7 @@
 // so every capability, share, and audit row keeps pointing at the
 // restored grain.
 //
-// Backup format: a gzipped tar with two members at the root —
+// Backup format: an age-encrypted gzipped tar with two members at the root —
 //   darude-backup.json   format marker + app/grain identity (the
 //                        restore endpoint refuses a backup whose app
 //                        or grain template doesn't match the target)
@@ -24,6 +24,8 @@
 // Package download is the trivial cousin: tar the (immutable) app dir
 // so the archive round-trips through POST /api/apps/upload. Admin-only,
 // like install/upload.
+
+mod encrypted;
 
 use axum::{
     body::Body,
@@ -167,7 +169,15 @@ async fn stream_archive(staging: &Path, archive: &Path, filename: &str) -> Respo
     let _ = tokio::fs::remove_dir_all(staging).await;
     let mut builder = Response::builder()
         .status(StatusCode::OK)
-        .header("content-type", "application/gzip")
+        .header(
+            "content-type",
+            if filename.ends_with(".age") {
+                "application/octet-stream"
+            } else {
+                "application/gzip"
+            },
+        )
+        .header("cache-control", "no-store")
         .header("content-disposition", format!("attachment; filename=\"{filename}\""));
     if let Some(len) = len {
         builder = builder.header("content-length", len);
@@ -208,10 +218,10 @@ fn flag_set(v: &Option<String>) -> bool {
     matches!(v.as_deref(), Some("1") | Some("true"))
 }
 
-/// GET /api/instances/:id/backup — download the grain's packed state.
+/// POST /api/instances/:id/backup — download the grain's packed state.
 ///
 /// Owner-or-admin. Quiesces the grain (so the packed bytes are a clean
-/// shutdown, not a mid-write snapshot), tars state/ + metadata into a
+/// shutdown, not a mid-write snapshot), encrypts state/ + metadata into a
 /// staging file, releases the hold (restarting the grain if it was
 /// running), then streams the file. The grain is only held for the
 /// pack itself, not for the client's download — and the optional
@@ -222,6 +232,7 @@ pub async fn route_api_instance_backup(
     headers: HeaderMap,
     axum::extract::Path(instance_id): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<BackupQuery>,
+    req: axum::extract::Request,
 ) -> Response {
     if let Err(resp) = require_instance_manager(&state, &headers, &instance_id) {
         return resp;
@@ -229,62 +240,81 @@ pub async fn route_api_instance_backup(
     let Some(info) = instance_info(&state, &instance_id) else {
         return err(StatusCode::NOT_FOUND, "no such instance");
     };
-    // App/grain identity for the metadata member; best-effort (a grain
-    // whose package vanished can still be backed up).
-    let identity = crate::rpc::offer::read_manifest_for_instance(&state.db, &instance_id)
-        .ok()
-        .map(|m| (m.id, m.grain.id.clone()));
+    let encryptor = match encrypted::prepare(req.into_body()).await {
+        Ok(dest) => dest,
+        Err(resp) => return resp,
+    };
+    // A disconnected HTTP client must never strand a maintenance hold.
+    tokio::spawn(async move {
+        // App/grain identity for the metadata member; best-effort (a grain
+        // whose package vanished can still be backed up).
+        let identity = crate::rpc::offer::read_manifest_for_instance(&state.db, &instance_id)
+            .ok()
+            .map(|m| (m.id, m.grain.id.clone()));
 
-    let staging = state.data_dir.join("backups").join(uuid::Uuid::new_v4().to_string());
-    if let Err(e) = tokio::fs::create_dir_all(&staging).await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir staging: {e}"));
-    }
+        let staging = state.data_dir.join("backups").join(uuid::Uuid::new_v4().to_string());
+        if let Err(e) =
+            tokio::fs::DirBuilder::new().recursive(true).mode(0o700).create(&staging).await
+        {
+            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir staging: {e}"));
+        }
 
-    // Optional package member, packed before the grain is touched.
-    // Requested-but-unpackable is an error, not a silent omission — a
-    // "self-contained" backup missing its package would be a nasty
-    // surprise at restore-into-a-fresh-deployment time.
-    let include_package = flag_set(&query.package);
-    if include_package {
-        let app_dir = match app_dir_for_instance(&state, &instance_id, &info.package_id) {
-            Ok(d) => d,
-            Err(e) => {
+        // Optional package member, packed before the grain is touched.
+        // Requested-but-unpackable is an error, not a silent omission — a
+        // "self-contained" backup missing its package would be a nasty
+        // surprise at restore-into-a-fresh-deployment time.
+        let include_package = flag_set(&query.package);
+        if include_package {
+            let app_dir = match app_dir_for_instance(&state, &instance_id, &info.package_id) {
+                Ok(d) => d,
+                Err(e) => {
+                    let _ = tokio::fs::remove_dir_all(&staging).await;
+                    return err(StatusCode::NOT_FOUND, format!("{e}; back up without ?package=1"));
+                }
+            };
+            if let Err(e) = pack_app_dir(&app_dir, &staging.join("package.app.tgz")).await {
                 let _ = tokio::fs::remove_dir_all(&staging).await;
-                return err(StatusCode::NOT_FOUND, format!("{e}; back up without ?package=1"));
+                return err(StatusCode::INTERNAL_SERVER_ERROR, format!("pack package: {e}"));
+            }
+        }
+
+        let quiesce_info = match quiesce(&state, &instance_id).await {
+            Ok(q) => q,
+            Err(resp) => {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return resp;
             }
         };
-        if let Err(e) = pack_app_dir(&app_dir, &staging.join("package.app.tgz")).await {
-            let _ = tokio::fs::remove_dir_all(&staging).await;
-            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("pack package: {e}"));
-        }
-    }
 
-    let quiesce_info = match quiesce(&state, &instance_id).await {
-        Ok(q) => q,
-        Err(resp) => {
-            let _ = tokio::fs::remove_dir_all(&staging).await;
-            return resp;
-        }
-    };
+        // Pack under the hold; ALWAYS resume afterwards.
+        let packed = pack_grain(
+            &instance_id,
+            &info,
+            identity,
+            quiesce_info,
+            &staging,
+            include_package,
+            encryptor,
+        )
+        .await;
+        resume(&state, &instance_id, quiesce_info.was_running);
 
-    // Pack under the hold; ALWAYS resume afterwards.
-    let packed =
-        pack_grain(&instance_id, &info, identity, quiesce_info, &staging, include_package).await;
-    resume(&state, &instance_id, quiesce_info.was_running);
-
-    let archive = match packed {
-        Ok(v) => v,
-        Err(e) => {
-            let _ = tokio::fs::remove_dir_all(&staging).await;
-            return err(StatusCode::INTERNAL_SERVER_ERROR, e);
-        }
-    };
-    let filename = format!(
-        "{}-{}.grain.tgz",
-        sanitize_filename(&info.name),
-        &instance_id[..8.min(instance_id.len())]
-    );
-    stream_archive(&staging, &archive, &filename).await
+        let archive = match packed {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = tokio::fs::remove_dir_all(&staging).await;
+                return err(StatusCode::INTERNAL_SERVER_ERROR, e);
+            }
+        };
+        let filename = format!(
+            "{}-{}.grain.age",
+            sanitize_filename(&info.name),
+            &instance_id[..8.min(instance_id.len())]
+        );
+        stream_archive(&staging, &archive, &filename).await
+    })
+    .await
+    .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "backup task failed"))
 }
 
 /// The pack itself: metadata json + `tar -czf` into the caller's
@@ -297,6 +327,7 @@ async fn pack_grain(
     quiesce_info: QuiesceInfo,
     staging: &Path,
     include_package: bool,
+    encryptor: age::Encryptor,
 ) -> Result<PathBuf, String> {
     let state_dir = &info.state_path;
     // A grain that never wrote anything still has the dir from install;
@@ -332,27 +363,25 @@ async fn pack_grain(
         .await
         .map_err(|e| format!("write metadata: {e}"))?;
 
-    let archive = staging.join("grain.tgz");
-    let mut args: Vec<&std::ffi::OsStr> = vec![
-        "-czf".as_ref(),
-        archive.as_os_str(),
-        "-C".as_ref(),
-        staging.as_os_str(),
-        "darude-backup.json".as_ref(),
-    ];
+    let archive = staging.join("grain.age");
+    let mut tar = std::process::Command::new("tar");
+    tar.args(["-czf", "-", "-C"]).arg(staging).arg("darude-backup.json");
     if include_package {
-        args.push("package.app.tgz".as_ref());
+        tar.arg("package.app.tgz");
     }
-    args.push("-C".as_ref());
-    args.push(state_parent.as_os_str());
-    args.push(state_member.as_os_str());
-    run_tar(&args).await.map_err(|e| format!("pack: {e}"))?;
+    // A second relative -C would be interpreted from inside staging.
+    let parent = std::path::absolute(state_parent).map_err(|e| format!("state path: {e}"))?;
+    tar.arg("-C").arg(parent).arg(state_member);
+    let output = archive.clone();
+    tokio::task::spawn_blocking(move || encrypted::pack(tar, &output, encryptor))
+        .await
+        .map_err(|_| "backup worker failed".to_owned())?
+        .map_err(|e| format!("pack: {e}"))?;
     Ok(archive)
 }
 
-/// POST /api/instances/:id/restore — replace the grain's state dir
-/// with an uploaded backup archive (the body is the raw .tgz, same
-/// no-multipart streaming convention as /api/apps/upload).
+/// POST /api/instances/:id/restore — multipart credential + encrypted backup
+/// or a legacy raw gzip tarball.
 ///
 /// Owner-or-admin. The upload is streamed to disk and extracted+
 /// validated BEFORE the grain is touched — a corrupt or mismatched
@@ -366,9 +395,6 @@ pub async fn route_api_instance_restore(
     headers: HeaderMap,
     req: axum::extract::Request,
 ) -> Response {
-    use futures::StreamExt;
-    use tokio::io::AsyncWriteExt;
-
     if let Err(resp) = require_instance_manager(&state, &headers, &instance_id) {
         return resp;
     }
@@ -385,72 +411,22 @@ pub async fn route_api_instance_restore(
             (m, gid)
         });
 
-    // 1. Stream the upload to a temp tar (same pattern as app upload).
-    let scratch_id = uuid::Uuid::new_v4().to_string();
-    let uploads = state.data_dir.join("uploads");
-    if let Err(e) = tokio::fs::create_dir_all(&uploads).await {
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir uploads: {e}"));
-    }
-    let tar_path = uploads.join(format!("restore-{scratch_id}.tar"));
-    {
-        let mut file = match tokio::fs::File::create(&tar_path).await {
-            Ok(f) => f,
-            Err(e) => return err(StatusCode::INTERNAL_SERVER_ERROR, format!("create temp: {e}")),
-        };
-        let mut stream = req.into_body().into_data_stream();
-        while let Some(chunk) = stream.next().await {
-            match chunk {
-                Ok(b) => {
-                    if let Err(e) = file.write_all(&b).await {
-                        let _ = tokio::fs::remove_file(&tar_path).await;
-                        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("write: {e}"));
-                    }
-                }
-                Err(e) => {
-                    let _ = tokio::fs::remove_file(&tar_path).await;
-                    return err(StatusCode::BAD_REQUEST, format!("read body: {e}"));
-                }
-            }
-        }
-        if let Err(e) = file.flush().await {
-            let _ = tokio::fs::remove_file(&tar_path).await;
-            return err(StatusCode::INTERNAL_SERVER_ERROR, format!("flush: {e}"));
-        }
-    }
-
-    // 2. Extract into a scratch dir NEXT TO the state dir (same
-    // filesystem, so the swap below is two renames). tar auto-detects
-    // gzip; --no-same-owner for the same reason as app upload.
-    let extract_dir = instance_dir.join(format!("restore-tmp-{scratch_id}"));
-    let cleanup_scratch = |tar_path: PathBuf, extract_dir: PathBuf| async move {
-        let _ = tokio::fs::remove_file(&tar_path).await;
-        let _ = tokio::fs::remove_dir_all(&extract_dir).await;
+    // Keep the private scratch tree on the same filesystem for rename.
+    let scratch = match encrypted::unpack(req, &instance_dir).await {
+        Ok(dir) => dir,
+        Err(resp) => return resp,
     };
-    if let Err(e) = tokio::fs::create_dir_all(&extract_dir).await {
-        let _ = tokio::fs::remove_file(&tar_path).await;
-        return err(StatusCode::INTERNAL_SERVER_ERROR, format!("mkdir extract: {e}"));
-    }
-    if let Err(e) = run_tar(&[
-        "--no-same-owner".as_ref(),
-        "-xf".as_ref(),
-        tar_path.as_os_str(),
-        "-C".as_ref(),
-        extract_dir.as_os_str(),
-    ])
-    .await
-    {
-        cleanup_scratch(tar_path, extract_dir).await;
-        return err(
-            StatusCode::BAD_REQUEST,
-            format!("extract failed (upload a .grain.tgz backup): {e}"),
-        );
-    }
+    let extract_dir = scratch.path();
 
-    // 3. Validate before touching the grain.
-    let meta_bytes = match tokio::fs::read(extract_dir.join("darude-backup.json")).await {
+    // Never follow a link or open a FIFO supplied in the archive.
+    let meta_path = extract_dir.join("darude-backup.json");
+    if !tokio::fs::symlink_metadata(&meta_path).await.is_ok_and(|m| m.is_file() && m.len() <= 65536)
+    {
+        return err(StatusCode::BAD_REQUEST, "missing or invalid backup metadata");
+    }
+    let meta_bytes = match tokio::fs::read(meta_path).await {
         Ok(b) => b,
         Err(_) => {
-            cleanup_scratch(tar_path, extract_dir).await;
             return err(
                 StatusCode::BAD_REQUEST,
                 "not a darude grain backup (missing darude-backup.json)",
@@ -460,17 +436,14 @@ pub async fn route_api_instance_restore(
     let meta: BackupMeta = match serde_json::from_slice(&meta_bytes) {
         Ok(m) => m,
         Err(e) => {
-            cleanup_scratch(tar_path, extract_dir).await;
             return err(StatusCode::BAD_REQUEST, format!("bad darude-backup.json: {e}"));
         }
     };
     if meta.kind != BACKUP_KIND {
-        cleanup_scratch(tar_path, extract_dir).await;
         return err(StatusCode::BAD_REQUEST, "not a darude grain backup");
     }
     let new_state = extract_dir.join("state");
-    if !new_state.is_dir() {
-        cleanup_scratch(tar_path, extract_dir).await;
+    if !new_state.symlink_metadata().is_ok_and(|m| m.is_dir()) {
         return err(StatusCode::BAD_REQUEST, "backup has no state/ directory");
     }
     // Same app + same grain template, or the restored bytes are for a
@@ -478,7 +451,6 @@ pub async fn route_api_instance_restore(
     // way when restoring into a fresh grain.)
     if let (Some((manifest, target_grain)), Some(app)) = (&target_identity, &meta.app) {
         if app != &manifest.id {
-            cleanup_scratch(tar_path, extract_dir).await;
             return err(
                 StatusCode::BAD_REQUEST,
                 format!("backup is of app `{app}`, but this grain runs `{}`", manifest.id),
@@ -486,7 +458,6 @@ pub async fn route_api_instance_restore(
         }
         if let Some(g) = &meta.grain {
             if g != target_grain {
-                cleanup_scratch(tar_path, extract_dir).await;
                 return err(
                     StatusCode::BAD_REQUEST,
                     format!("backup is of grain template `{g}`, but this instance runs `{target_grain}`"),
@@ -495,28 +466,31 @@ pub async fn route_api_instance_restore(
         }
     }
 
-    // 4. Quiesce, swap, release.
-    let quiesce_info = match quiesce(&state, &instance_id).await {
-        Ok(q) => q,
-        Err(resp) => {
-            cleanup_scratch(tar_path, extract_dir).await;
-            return resp;
+    // Complete both renames and release the hold even on disconnect.
+    tokio::spawn(async move {
+        let _scratch = scratch;
+        let quiesce_info = match quiesce(&state, &instance_id).await {
+            Ok(q) => q,
+            Err(resp) => {
+                return resp;
+            }
+        };
+        let swap = swap_state_dir(&state_dir, &new_state, &instance_dir).await;
+        resume(&state, &instance_id, quiesce_info.was_running);
+        match swap {
+            Ok(()) => json(
+                StatusCode::OK,
+                serde_json::json!({
+                    "ok": true,
+                    "id": instance_id,
+                    "restarted": quiesce_info.was_running,
+                }),
+            ),
+            Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("restore swap: {e}")),
         }
-    };
-    let swap = swap_state_dir(&state_dir, &new_state, &instance_dir).await;
-    resume(&state, &instance_id, quiesce_info.was_running);
-    cleanup_scratch(tar_path, extract_dir).await;
-    match swap {
-        Ok(()) => json(
-            StatusCode::OK,
-            serde_json::json!({
-                "ok": true,
-                "id": instance_id,
-                "restarted": quiesce_info.was_running,
-            }),
-        ),
-        Err(e) => err(StatusCode::INTERNAL_SERVER_ERROR, format!("restore swap: {e}")),
-    }
+    })
+    .await
+    .unwrap_or_else(|_| err(StatusCode::INTERNAL_SERVER_ERROR, "restore task failed"))
 }
 
 /// Replace `state_dir` with `new_state` in two renames, keeping the

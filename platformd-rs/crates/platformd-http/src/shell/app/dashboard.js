@@ -1774,3 +1774,47 @@ function NewUserDialog({ open, onClose, onCreated }) {
     </div>
   </div></dialog>`;
 }
+
+export function StorageTab() {
+  const { data, reload, loading, error } = useLoader(() => getJson("/api/admin/storage-security"));
+  const managed = data?.mount === "luks2";
+  const failed = data?.mount === "failed";
+  return html`<section class="storage-security">
+    <div class="heading">
+      <h2>Storage protection</h2>
+      <button onClick=${reload} disabled=${loading}>${loading ? "Checking…" : "Check again"}</button>
+    </div>
+    ${error && html`<p role="alert">Couldn’t check storage. Try again.</p>`}
+    ${data && html`<div class="storage-list">
+      <div>
+        <${Icon} name="drive" size=${21} />
+        <div>
+          <h3>Server data</h3>
+          <p>${managed ? "Grain state, managed volumes and the control database share an encrypted Btrfs filesystem."
+            : failed ? "The host check no longer matches the data directory. Verify the mount before restarting Darude."
+            : "This host manages its own storage. Check disk encryption on the server or with your hosting provider."}</p>
+        </div>
+        <span class=${"pill " + (managed ? "ready" : failed ? "stopped" : "")}>
+          ${managed ? "LUKS2 verified" : failed ? "Check failed" : "Unverified"}
+        </span>
+      </div>
+      ${managed && html`<div>
+        <${Icon} name="key" size=${21} />
+        <div>
+          <h3>Automatic unlock</h3>
+          <p>Keep the independent recovery passphrase offline. Test it before changing the host or its access.</p>
+        </div>
+        <span class="pill">${data.unlock === "kms" ? "AWS KMS" : "TPM 2.0"}</span>
+      </div>`}
+      <div>
+        <${Icon} name="lock" size=${21} />
+        <div>
+          <h3>Grain backups</h3>
+          <p>Each export needs a passphrase or an age public key. You can still restore older .grain.tgz files.</p>
+        </div>
+        <span class="pill ready">age encrypted</span>
+      </div>
+    </div>
+    <p class="status">This check covers the Darude data directory and grain exports. External storage and offline copies on devices have their own protection.</p>`}
+  </section>`;
+}
